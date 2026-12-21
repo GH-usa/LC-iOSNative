@@ -4,6 +4,7 @@
 #import "LCNPCommon.h"
 #import <objc/message.h>
 #import <objc/runtime.h>
+#import <string.h>
 
 NSString *const LCNPVersion = @"1";
 NSString *const LCNPDisplayName = @"LC原生插件（LC-iOSNative）";
@@ -191,14 +192,28 @@ static NSInteger LCNPPreferredIconStyle(void) {
     // 第一级：私有类方法 generateIconForBundleURL:style:hasBorder:
     @try {
         SEL selector = NSSelectorFromString(@"generateIconForBundleURL:style:hasBorder:");
-        if (self.appURL != nil && [UIImage respondsToSelector:selector]) {
+        // 私有方法硬崩 @try 救不了：调用前核对包路径存在、方法签名形状
+        // （返回对象、参数 NSURL/整数/BOOL），对不上就走包内图标文件兜底。
+        Method method = class_getClassMethod([UIImage class], selector);
+        const char *encoding = method != NULL
+            ? method_getTypeEncoding(method) : NULL;
+        BOOL encodingOK = encoding != NULL && encoding[0] == '@' &&
+            strstr(encoding, "@") != NULL;
+        BOOL bundleExists = self.appURL != nil &&
+            [[NSFileManager defaultManager]
+                fileExistsAtPath:self.appURL.path];
+        if (bundleExists && encodingOK &&
+            [UIImage respondsToSelector:selector]) {
             id (*function)(id, SEL, NSURL *, NSInteger, BOOL) =
                 (id (*)(id, SEL, NSURL *, NSInteger, BOOL))objc_msgSend;
             id result = function((id)[UIImage class], selector, self.appURL,
                                  LCNPPreferredIconStyle(), NO);
             if ([result isKindOfClass:[UIImage class]]) {
                 UIImage *image = (UIImage *)result;
-                if (image.size.width > 0 && image.size.height > 0) {
+                if (image.CGImage != NULL &&
+                    image.size.width > 0 && image.size.height > 0 &&
+                    image.size.width <= 1024.0 &&
+                    image.size.height <= 1024.0) {
                     return image;
                 }
             }

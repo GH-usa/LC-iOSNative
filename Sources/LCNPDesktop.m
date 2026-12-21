@@ -107,6 +107,9 @@ static void LCNPSaveDockOrder(NSArray<NSString *> *folderNames) {
             }
         }
         NSUserDefaults *defaults = [LCNPEnv pluginDefaults];
+        if ([[defaults objectForKey:LCNPDockOrderKey()] isEqual:names]) {
+            return;
+        }
         [defaults setObject:names forKey:LCNPDockOrderKey()];
         [defaults synchronize];
     } @catch (NSException *exception) {
@@ -240,6 +243,9 @@ static void LCNPSaveFolders(NSArray<LCNPFolderModel *> *folders) {
             }];
         }
         NSUserDefaults *defaults = [LCNPEnv pluginDefaults];
+        if ([[defaults objectForKey:LCNPFoldersKey()] isEqual:entries]) {
+            return;
+        }
         [defaults setObject:entries forKey:LCNPFoldersKey()];
         [defaults synchronize];
     } @catch (NSException *exception) {
@@ -328,6 +334,9 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 @end
 
 @interface LCNPAppIconView () <UIGestureRecognizerDelegate>
+- (void)ensureFolderBackground;
+- (void)ensureMinusButton;
+- (void)ensureBadgeLabel;
 @property (nonatomic, strong) UIImageView *iconImageView;
 @property (nonatomic, strong) UIVisualEffectView *folderBackgroundView;
 @property (nonatomic, strong) NSMutableArray<UIImageView *> *folderMiniIconViews;
@@ -362,6 +371,41 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     self.iconImageView.userInteractionEnabled = NO;
     [self addSubview:self.iconImageView];
 
+    self.nameLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    self.nameLabel.font = [UIFont systemFontOfSize:12.0];
+    self.nameLabel.textColor = [UIColor whiteColor];
+    self.nameLabel.textAlignment = NSTextAlignmentCenter;
+    self.nameLabel.numberOfLines = 2;
+    self.nameLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    self.nameLabel.shadowColor = [UIColor colorWithWhite:0.0 alpha:0.45];
+    self.nameLabel.shadowOffset = CGSizeMake(0.0, 1.0);
+    self.nameLabel.userInteractionEnabled = NO;
+    [self addSubview:self.nameLabel];
+
+    UILongPressGestureRecognizer *longPress =
+        [[UILongPressGestureRecognizer alloc] initWithTarget:self
+                                                      action:@selector(handleLongPress:)];
+    longPress.minimumPressDuration = 0.45;
+    // 触发前移动超限判失败，免得翻页滑动误进编辑；触发后继续拖动
+    // 由 Changed 事件全程跟踪，不受此限。
+    longPress.allowableMovement = 15.0;
+    longPress.cancelsTouchesInView = NO;
+    longPress.delegate = self;
+    // 桌面与 Dock 图标长按都进抖动编辑并可立即拖动（iOS 原生），常开。
+    self.iconLongPress = longPress;
+    [self addGestureRecognizer:longPress];
+
+    // 编辑模式拖动换位；非编辑时禁用，不挡桌面翻页滚动。
+    self.dragPan = [[UIPanGestureRecognizer alloc] initWithTarget:self
+                                                           action:@selector(handleDragPan:)];
+    self.dragPan.enabled = NO;
+    self.dragPan.cancelsTouchesInView = NO;
+    self.dragPan.delegate = self;
+    [self addGestureRecognizer:self.dragPan];
+}
+
+- (void)ensureFolderBackground {
+    if (self.folderBackgroundView != nil) { return; }
     // 文件夹图标：玻璃圆角底 + 最多 9 个成员小图标九宫格（iOS 原生）。
     UIBlurEffect *folderBlur =
         [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark];
@@ -387,17 +431,10 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         [self.folderMiniIconViews addObject:mini];
     }
 
-    self.nameLabel = [[UILabel alloc] initWithFrame:CGRectZero];
-    self.nameLabel.font = [UIFont systemFontOfSize:12.0];
-    self.nameLabel.textColor = [UIColor whiteColor];
-    self.nameLabel.textAlignment = NSTextAlignmentCenter;
-    self.nameLabel.numberOfLines = 2;
-    self.nameLabel.lineBreakMode = NSLineBreakByTruncatingTail;
-    self.nameLabel.shadowColor = [UIColor colorWithWhite:0.0 alpha:0.45];
-    self.nameLabel.shadowOffset = CGSizeMake(0.0, 1.0);
-    self.nameLabel.userInteractionEnabled = NO;
-    [self addSubview:self.nameLabel];
+}
 
+- (void)ensureMinusButton {
+    if (self.minusButton != nil) { return; }
     // 编辑模式左上角减号徽标（iOS 原生：浅色圆底 + 深色减号 + 轻阴影）。
     self.minusButton = [UIButton buttonWithType:UIButtonTypeCustom];
     self.minusButton.backgroundColor = [UIColor colorWithWhite:0.96 alpha:1.0];
@@ -423,6 +460,10 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
                forControlEvents:UIControlEventTouchUpInside];
     [self addSubview:self.minusButton];
 
+}
+
+- (void)ensureBadgeLabel {
+    if (self.badgeLabel != nil) { return; }
     // iOS 原生角标：红底白字、圆角胶囊，压在图标右上角。
     self.badgeLabel = [[UILabel alloc] initWithFrame:CGRectZero];
     self.badgeLabel.backgroundColor =
@@ -440,26 +481,6 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     self.badgeLabel.hidden = YES;
     [self addSubview:self.badgeLabel];
 
-    UILongPressGestureRecognizer *longPress =
-        [[UILongPressGestureRecognizer alloc] initWithTarget:self
-                                                      action:@selector(handleLongPress:)];
-    longPress.minimumPressDuration = 0.45;
-    // 触发前移动超限判失败，免得翻页滑动误进编辑；触发后继续拖动
-    // 由 Changed 事件全程跟踪，不受此限。
-    longPress.allowableMovement = 15.0;
-    longPress.cancelsTouchesInView = NO;
-    longPress.delegate = self;
-    // 桌面与 Dock 图标长按都进抖动编辑并可立即拖动（iOS 原生），常开。
-    self.iconLongPress = longPress;
-    [self addGestureRecognizer:longPress];
-
-    // 编辑模式拖动换位；非编辑时禁用，不挡桌面翻页滚动。
-    self.dragPan = [[UIPanGestureRecognizer alloc] initWithTarget:self
-                                                           action:@selector(handleDragPan:)];
-    self.dragPan.enabled = NO;
-    self.dragPan.cancelsTouchesInView = NO;
-    self.dragPan.delegate = self;
-    [self addGestureRecognizer:self.dragPan];
 }
 
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
@@ -471,6 +492,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 
 - (void)setBadgeCount:(NSInteger)count {
     [self setupIfNeeded];
+    if (count > 0) { [self ensureBadgeLabel]; }
     self.badgeCount = count;
     self.badgeLabel.hidden = count <= 0;
     self.badgeLabel.text = count > 99 ? @"99+"
@@ -493,6 +515,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 - (void)setEditing:(BOOL)editing {
     [self setupIfNeeded];
     _editing = editing;
+    if (editing) { [self ensureMinusButton]; }
     self.minusButton.hidden = !(editing && !self.isDockIcon && self.folder == nil);
     self.dragPan.enabled = editing;
     self.iconLongPress.enabled = YES;
@@ -550,6 +573,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
                   showsLabel:(BOOL)showsLabel {
     [self setupIfNeeded];
     self.app = nil;
+    [self ensureFolderBackground];
     self.folder = folder;
     self.folderApps = apps ?: @[];
     self.showsLabel = showsLabel;
@@ -635,7 +659,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     self.minusButton.frame = CGRectMake(CGRectGetMinX(iconFrame) - 8.0,
                                         CGRectGetMinY(iconFrame) - 8.0,
                                         22.0, 22.0);
-    if (!self.badgeLabel.hidden) {
+    if (self.badgeLabel != nil && !self.badgeLabel.hidden) {
         CGSize textSize = [self.badgeLabel.text
             sizeWithAttributes:@{NSFontAttributeName: self.badgeLabel.font}];
         CGFloat badgeWidth = MAX(19.0, ceil(textSize.width) + 11.0);
@@ -644,7 +668,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
             CGRectGetMaxX(iconFrame) - badgeWidth / 2.0 - 2.0,
             CGRectGetMinY(iconFrame) - badgeHeight / 2.0 + 2.0,
             badgeWidth, badgeHeight);
-        [self bringSubviewToFront:self.badgeLabel];
+        self.badgeLabel.layer.zPosition = 10.0;
     }
 }
 
@@ -771,6 +795,11 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 @property (nonatomic, assign) BOOL didRestorePage;
 @property (nonatomic, assign) CGSize lastLayoutSize;
 @property (nonatomic, assign) BOOL needsRebuild;
+@property (nonatomic, assign) BOOL initialContentReady;
+@property (nonatomic, assign) BOOL applyingApps;
+@property (nonatomic, assign) BOOL rebuildingGrid;
+@property (nonatomic, assign) BOOL rebuildScheduled;
+@property (nonatomic, assign) NSUInteger gridBuildToken;
 @property (nonatomic, assign) NSUInteger iconLoadToken;
 @property (nonatomic, strong) UIView *tabBarView;
 @property (nonatomic, strong) NSMutableArray<UIButton *> *tabButtons;
@@ -843,6 +872,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 - (void)closeFolderAnimated:(BOOL)animated;
 - (void)rebuildFolderContents;
 - (void)refreshBadges;
+- (void)scheduleRebuildGridAndDock;
 - (void)setupFolderOverlay;
 - (void)layoutFolderOverlay;
 - (void)layoutFolderIconViewsAnimated:(BOOL)animated;
@@ -876,6 +906,10 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 @end
 
 @implementation LCNPDesktopViewController
+
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
 
 - (UIStatusBarStyle)preferredStatusBarStyle {
     return UIStatusBarStyleLightContent;
@@ -917,21 +951,22 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     self.apps = self.apps ?: @[];
     self.pageIconViews = [NSMutableArray array];
     self.dockIconViews = [NSMutableArray array];
-    self.folders = self.folders ?: LCNPLoadFolders();
+    // 文件夹结构随应用扫描在后台读好再注入，首帧不读 defaults。
+    self.folders = self.folders ?: [NSMutableArray array];
     self.desktopItems = self.desktopItems ?: [NSMutableArray array];
     self.folderIconViews = [NSMutableArray array];
     self.blobLayers = [NSMutableArray array];
     self.searchResults = @[];
     self.thumbnailCache = [NSMutableDictionary dictionary];
     self.lastLayoutSize = CGSizeZero;
-    self.needsRebuild = YES;
+    self.needsRebuild = NO;
+    self.initialContentReady = NO;
 
     // 首启每步独立 @try：壁纸/内容/搜索/文件夹/标签栏任一抛异常
     // 只缺那一块，绝不让 viewDidLoad 异常带崩 LC。
     @try { [self setupWallpaper]; } @catch (NSException *exception) {}
     @try { [self setupContent]; } @catch (NSException *exception) {}
-    @try { [self setupSearchOverlay]; } @catch (NSException *exception) {}
-    @try { [self setupFolderOverlay]; } @catch (NSException *exception) {}
+    // 搜索/文件夹覆盖层（含多层模糊）懒建：首帧只建壁纸+空网格+Dock+标签栏。
     @try { [self setupTabBar]; } @catch (NSException *exception) {}
     @try {
         [[NSNotificationCenter defaultCenter]
@@ -1013,14 +1048,25 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 /// 读插件 defaults 里的自定义背景并铺满桌面（aspect fill）；
 /// 没有/读不出则隐藏图片层，恢复默认渐变。设置页换图后调用，立即生效。
 - (void)reloadWallpaper {
-    @try {
-        UIImage *image = [LCNPSettings customWallpaperImage];
-        self.wallpaperImageView.image = image;
-        self.wallpaperImageView.hidden = image == nil;
-        self.wallpaperImageView.frame = self.wallpaperView.bounds;
-    } @catch (NSException *exception) {
-        self.wallpaperImageView.hidden = YES;
-    }
+    // 自定义图在后台解码，首帧先露默认渐变；解好回主线程铺上。
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        UIImage *image = nil;
+        @try { image = [LCNPSettings customWallpaperImage]; }
+        @catch (NSException *exception) { image = nil; }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            typeof(self) strongSelf = weakSelf;
+            if (strongSelf == nil) { return; }
+            @try {
+                strongSelf.wallpaperImageView.image = image;
+                strongSelf.wallpaperImageView.hidden = image == nil;
+                strongSelf.wallpaperImageView.frame =
+                    strongSelf.wallpaperView.bounds;
+            } @catch (NSException *exception) {
+                strongSelf.wallpaperImageView.hidden = YES;
+            }
+        });
+    });
 }
 
 - (void)setupContent {
@@ -1205,11 +1251,13 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     self.sourceTabBadgeLabel.hidden = YES;
     [self.tabBarView addSubview:self.sourceTabBadgeLabel];
     self.selectedTab = 0;
+    self.tabBarView.layer.zPosition = 50.0;
     [self updateTabButtonColors];
-    [self refreshBadges];
+    // 角标等扫描完成/桌面出现后再刷，viewDidLoad 不触发布局链。
 }
 
 - (void)refreshBadges {
+    if (self.applyingApps) { return; }
     @try {
         NSMutableArray<LCNPAppIconView *> *all = [NSMutableArray array];
         [all addObjectsFromArray:self.pageIconViews ?: @[]];
@@ -1269,9 +1317,10 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
             CGRectGetMidX(sourceButton.frame) + 6.0,
             CGRectGetMinY(sourceButton.frame) - 2.0,
             badgeWidth, 16.0);
-        [self.tabBarView bringSubviewToFront:self.sourceTabBadgeLabel];
+        self.sourceTabBadgeLabel.layer.zPosition = 10.0;
     }
-    [self.view bringSubviewToFront:self.tabBarView];
+    // 布局回调里绝不重排子视图（会再次失效布局，极端时递归栈溢出）；
+    // 标签栏靠 zPosition 常驻最上层。
 }
 
 - (CGFloat)tabBarTopInBounds:(CGRect)bounds safeArea:(UIEdgeInsets)safe {
@@ -1471,9 +1520,10 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     BOOL sizeChanged = fabs(self.lastLayoutSize.width - width) > 1.0 ||
                        fabs(self.lastLayoutSize.height - height) > 1.0;
     self.lastLayoutSize = bounds.size;
-    if (sizeChanged || self.needsRebuild) {
-        self.needsRebuild = NO;
-        [self rebuildGridAndDock];
+    if (self.initialContentReady && (sizeChanged || self.needsRebuild)) {
+        // 只登记，下一轮 runloop 再重建：不在布局回调里增删图标/改 contentSize。
+        self.needsRebuild = YES;
+        [self scheduleRebuildGridAndDock];
     }
 }
 
@@ -1726,6 +1776,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 }
 
 - (void)applyApps:(NSArray<LCNPAppModel *> *)apps {
+    self.applyingApps = YES;
     self.apps = [apps isKindOfClass:[NSArray class]] ? apps : @[];
     // 角标与文件夹对账分开 @try，任一失败不挡桌面刷新。
     @try {
@@ -1736,6 +1787,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         // 文件夹对账：清理已卸载/隐藏成员、解散单成员、重建桌面项顺序。
         [self reconcileFoldersAndItems];
     } @catch (NSException *exception) {}
+    self.applyingApps = NO;
     if (self.dragCloneView != nil) {
         // 拖动进行中不重建网格打断手势，收尾时再重建。
         self.needsRebuild = YES;
@@ -1747,16 +1799,16 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         // 提示显隐会改变网格顶部位置，布局后按新高度重建网格。
         self.needsRebuild = YES;
     }
+    self.initialContentReady = YES;
+    self.needsRebuild = YES;
     if (self.isViewLoaded) {
         [self.view setNeedsLayout];
-    }
-    if (self.isViewLoaded && !CGRectIsEmpty(self.view.bounds)) {
-        [self rebuildGridAndDock];
-        if (!self.searchOverlayView.hidden) {
+        // 空桌面先完成一帧，下一轮再填充图标，避免扫描回调里同步建满桌面。
+        [self scheduleRebuildGridAndDock];
+        if (self.searchOverlayView != nil &&
+            (self.searchOverlayView != nil && !self.searchOverlayView.hidden)) {
             [self refreshSearchResults];
         }
-    } else {
-        self.needsRebuild = YES;
     }
 }
 
@@ -1772,7 +1824,31 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     return rows;
 }
 
+- (void)scheduleRebuildGridAndDock {
+    if (self.rebuildScheduled) { return; }
+    self.rebuildScheduled = YES;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        typeof(self) strongSelf = weakSelf;
+        if (strongSelf == nil) { return; }
+        strongSelf.rebuildScheduled = NO;
+        if (!strongSelf.initialContentReady) { return; }
+        strongSelf.needsRebuild = NO;
+        @try { [strongSelf rebuildGridAndDock]; }
+        @catch (NSException *exception) {}
+        @try { [strongSelf refreshBadges]; }
+        @catch (NSException *exception) {}
+    });
+}
+
 - (void)rebuildGridAndDock {
+    if (self.rebuildingGrid) {
+        self.needsRebuild = YES;
+        [self scheduleRebuildGridAndDock];
+        return;
+    }
+    self.rebuildingGrid = YES;
+    @try {
     if (self.dragCloneView == nil && self.folderDragCloneView == nil) {
         [self reconcileFoldersAndItems];
     }
@@ -1859,6 +1935,9 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 
     [self rebuildDock];
     [self scheduleIconLoading];
+    } @finally {
+        self.rebuildingGrid = NO;
+    }
 }
 
 #pragma mark 图标分片加载（主线程）
@@ -1925,7 +2004,11 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         return;
     }
     __weak typeof(self) weakSelf = self;
-    dispatch_async(dispatch_get_main_queue(), ^{
+    // 首帧稳定后再碰私有图标生成，且逐个限速：某个应用图标生成硬崩
+    // 也不会在桌面刚出现、LC 还没稳定时连环触发。
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(0.8 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
         [weakSelf loadNextIconBatchWithToken:token queue:queue];
     });
 }
@@ -1936,16 +2019,18 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         return;
     }
     NSInteger loaded = 0;
-    while (queue.count > 0 && loaded < 4) {
+    while (queue.count > 0 && loaded < 1) {
         LCNPAppModel *app = queue.firstObject;
         [queue removeObjectAtIndex:0];
         if ([app cachedIconImage] != nil) {
             continue;
         }
+        @autoreleasepool {
         @try {
             (void)[app iconImage];
         } @catch (NSException *exception) {
             // 单个图标失败不挡其余图标，占位图继续显示。
+        }
         }
         loaded += 1;
     }
@@ -1954,7 +2039,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         return;
     }
     __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.01 * NSEC_PER_SEC)),
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.03 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         [weakSelf loadNextIconBatchWithToken:token queue:queue];
     });
@@ -2253,7 +2338,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         }
         return self.openFolderID != nil;
     }
-    if (!self.searchOverlayView.hidden || self.selectedTab != 0 ||
+    if ((self.searchOverlayView != nil && !self.searchOverlayView.hidden) || self.selectedTab != 0 ||
         self.openFolderID != nil) {
         return NO;
     }
@@ -2288,7 +2373,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
                  recognizer:(UIGestureRecognizer *)recognizer {
     @try {
         if (iconView == nil || (iconView.app == nil && iconView.folder == nil) || self.launching ||
-            self.selectedTab != 0 || !self.searchOverlayView.hidden) {
+            self.selectedTab != 0 || (self.searchOverlayView != nil && !self.searchOverlayView.hidden)) {
             return;
         }
         CGPoint point = [recognizer locationInView:self.view];
@@ -3193,7 +3278,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 /// 编辑模式顶部有「插件设置 / 回 LC」胶囊，设置页也有回 LC 入口。
 - (void)handleBlankLongPress:(UILongPressGestureRecognizer *)recognizer {
     if (recognizer.state != UIGestureRecognizerStateBegan || self.launching ||
-        self.selectedTab != 0 || !self.searchOverlayView.hidden ||
+        self.selectedTab != 0 || (self.searchOverlayView != nil && !self.searchOverlayView.hidden) ||
         self.editingDesktop) {
         return;
     }
@@ -3463,9 +3548,11 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 #pragma mark 文件夹打开面板（iOS 原生：模糊变暗 + 面板展开 + 改名 + 分页网格）
 
 - (void)setupFolderOverlay {
+    if (self.folderOverlayView != nil) { return; }
     self.folderOverlayView = [[UIView alloc] initWithFrame:self.view.bounds];
     self.folderOverlayView.hidden = YES;
     self.folderOverlayView.alpha = 0.0;
+    self.folderOverlayView.layer.zPosition = 40.0;
     [self.view addSubview:self.folderOverlayView];
 
     UIBlurEffect *blur =
@@ -3482,7 +3569,9 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
                            UIViewAutoresizingFlexibleHeight;
     [self.folderOverlayView addSubview:dim];
 
-    self.folderPanelView = [[UIVisualEffectView alloc] initWithEffect:blur];
+    UIBlurEffect *panelBlur =
+        [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark];
+    self.folderPanelView = [[UIVisualEffectView alloc] initWithEffect:panelBlur];
     self.folderPanelView.layer.cornerRadius = 28.0;
     self.folderPanelView.clipsToBounds = YES;
     self.folderPanelView.layer.borderWidth = 0.5;
@@ -3642,6 +3731,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         if (folder == nil || self.launching || self.selectedTab != 0) {
             return;
         }
+        [self setupFolderOverlay];
         self.openFolderID = folder.folderID;
         [self rebuildFolderContents];
         [self layoutFolderOverlay];
@@ -3966,11 +4056,13 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 #pragma mark 搜索
 
 - (void)setupSearchOverlay {
+    if (self.searchOverlayView != nil) { return; }
     UIBlurEffect *blur =
         [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark];
     UIVisualEffectView *overlay = [[UIVisualEffectView alloc] initWithEffect:blur];
     overlay.hidden = YES;
     overlay.alpha = 0.0;
+    overlay.layer.zPosition = 40.0;
     [self.view addSubview:overlay];
     self.searchOverlayView = overlay;
 
@@ -4037,6 +4129,8 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     if (self.launching || self.editingDesktop || self.pageDotsShowing) {
         return;
     }
+    [self setupSearchOverlay];
+    [self layoutSearchOverlay];
     self.searchTextField.text = @"";
     [self refreshSearchResults];
     self.searchOverlayView.hidden = NO;
@@ -4314,8 +4408,12 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
 @property (nonatomic, assign) BOOL scanning;
 @property (nonatomic, assign) BOOL pendingRefresh;
 @property (nonatomic, assign) BOOL lastGuestVisible;
+@property (nonatomic, assign) BOOL installScheduled;
+@property (nonatomic, assign) NSUInteger installToken;
 - (void)startObservingActiveIfNeeded;
 - (void)handleDidBecomeActive;
+- (UIWindowScene *)stableForegroundScene;
+- (void)attemptInstallDesktopWithToken:(NSUInteger)token attempt:(NSInteger)attempt;
 - (void)showDesktopFromEscape;
 - (void)activateNativeWindow;
 - (void)showEscapeWindow;
@@ -4343,6 +4441,39 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
     return self.mode == LCNPDesktopModeHiddenToNative;
 }
 
+- (UIWindowScene *)stableForegroundScene {
+    // 只认真正前台活跃的 scene；inactive/后台 scene 建窗并 makeKey
+    // 会跟 LC 自己的启动/恢复流程抢窗口，硬崩 @try 救不了。
+    if ([UIApplication sharedApplication].applicationState !=
+        UIApplicationStateActive) {
+        return nil;
+    }
+    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]] ||
+            scene.activationState != UISceneActivationStateForegroundActive) {
+            continue;
+        }
+        UIWindowScene *windowScene = (UIWindowScene *)scene;
+        if (CGRectIsEmpty(windowScene.coordinateSpace.bounds)) {
+            continue;
+        }
+        // LC 原生窗口必须已经可见且有根 VC，说明 LC 界面已稳定。
+        for (UIWindow *window in windowScene.windows) {
+            if (window == self.desktopWindow ||
+                window == self.escapeWindow || window.hidden ||
+                window.alpha <= 0.01 ||
+                window.rootViewController == nil ||
+                CGRectIsEmpty(window.bounds)) {
+                continue;
+            }
+            if (window.windowLevel == UIWindowLevelNormal) {
+                return windowScene;
+            }
+        }
+    }
+    return nil;
+}
+
 - (void)installDesktop {
 #if LCNP_VARIANT == 2
     // B 只轮询变体：绝不建桌面窗口/桌面 VC，也不登记前台重试。
@@ -4353,37 +4484,97 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
             self.installRequested = YES;
             [self startObservingActiveIfNeeded];
             if (self.desktopWindow != nil) {
-                if (self.mode == LCNPDesktopModeVisible) {
+                if (self.mode == LCNPDesktopModeVisible &&
+                    [self stableForegroundScene] != nil) {
                     [self.desktopWindow makeKeyAndVisible];
                 }
                 [self refreshApps];
                 return;
             }
-            UIWindowScene *scene = [LCNPEnv foregroundWindowScene];
-            if (scene == nil) {
-                // 等 UIApplicationDidBecomeActiveNotification 再试。
+            if (self.installScheduled) {
                 return;
             }
-            LCNPDesktopViewController *viewController =
-                [[LCNPDesktopViewController alloc] init];
-            UIWindow *window = [[UIWindow alloc] initWithWindowScene:scene];
-            window.frame = scene.coordinateSpace.bounds;
-            window.windowLevel = UIWindowLevelNormal + 1.0;
-            window.backgroundColor = [UIColor blackColor];
-            window.rootViewController = viewController;
-            self.desktopViewController = viewController;
-            self.desktopWindow = window;
-            self.mode = LCNPDesktopModeVisible;
-            [window makeKeyAndVisible];
-            [self refreshApps];
-            if (![LCNPSettings desktopEnabled]) {
-                // 桌面模块关着：装好但立刻回原生界面，浮动按钮可临时回来改设置。
-                [self hideDesktopToNativeInterface];
-            }
+            self.installScheduled = YES;
+            NSUInteger token = ++self.installToken;
+            // 延迟到 LC 界面稳定后再装桌面：入口后先让 LC 自己完成启动，
+            // 不在启动/恢复/解锁流程中途抢 key window。
+            __weak typeof(self) weakSelf = self;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                         (int64_t)(1.5 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                [weakSelf attemptInstallDesktopWithToken:token attempt:0];
+            });
         } @catch (NSException *exception) {
-            // 桌面装不上也不能影响宿主。
         }
     });
+#endif
+}
+
+- (void)attemptInstallDesktopWithToken:(NSUInteger)token
+                               attempt:(NSInteger)attempt {
+#if LCNP_VARIANT == 2
+    return;
+#else
+    @try {
+        if (token != self.installToken || !self.installRequested) {
+            return;
+        }
+        if (self.desktopWindow != nil) {
+            self.installScheduled = NO;
+            return;
+        }
+        UIWindowScene *scene = [self stableForegroundScene];
+        if (scene == nil) {
+            if (attempt < 20) {
+                __weak typeof(self) weakSelf = self;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                             (int64_t)(0.5 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{
+                    [weakSelf attemptInstallDesktopWithToken:token
+                                                     attempt:attempt + 1];
+                });
+            } else {
+                // 等下一次 DidBecomeActive 再重新排。
+                self.installScheduled = NO;
+            }
+            return;
+        }
+        self.installScheduled = NO;
+        LCNPDesktopViewController *viewController =
+            [[LCNPDesktopViewController alloc] init];
+        UIWindow *window = [[UIWindow alloc] initWithWindowScene:scene];
+        window.frame = scene.coordinateSpace.bounds;
+        window.windowLevel = UIWindowLevelNormal + 1.0;
+        window.backgroundColor = [UIColor blackColor];
+        window.rootViewController = viewController;
+        self.desktopViewController = viewController;
+        self.desktopWindow = window;
+        self.mode = LCNPDesktopModeVisible;
+        // 首帧只显示空桌面，先不抢 key；下一轮确认仍稳定再 makeKey，
+        // 扫描也延后到首帧之后。
+        window.hidden = ![LCNPSettings desktopEnabled];
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                     (int64_t)(0.35 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            typeof(self) strongSelf = weakSelf;
+            if (strongSelf == nil ||
+                strongSelf.desktopWindow != window ||
+                strongSelf.mode != LCNPDesktopModeVisible) {
+                return;
+            }
+            if ([strongSelf stableForegroundScene] != nil) {
+                [window makeKeyWindow];
+            }
+            [strongSelf refreshApps];
+            if (![LCNPSettings desktopEnabled]) {
+                [strongSelf hideDesktopToNativeInterface];
+            }
+        });
+    } @catch (NSException *exception) {
+        self.installScheduled = NO;
+        // 桌面装不上也不能影响宿主。
+    }
 #endif
 }
 
@@ -4430,15 +4621,28 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
         NSURL *sharedURL = [LCNPEnv sharedApplicationsURL];
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             NSArray<LCNPAppModel *> *apps = @[];
+            NSMutableArray<LCNPFolderModel *> *folders = nil;
+            @autoreleasepool {
             @try {
                 apps = [LCNPEnv scanAppsWithPrivateApplicationsURL:privateURL
                                                sharedApplicationsURL:sharedURL];
             } @catch (NSException *exception) {
                 apps = @[];
             }
+            @try {
+                folders = LCNPLoadFolders();
+            } @catch (NSException *exception) {
+                folders = nil;
+            }
+            }
             dispatch_async(dispatch_get_main_queue(), ^{
                 self.scanning = NO;
                 @try {
+                    if (self.desktopViewController != nil &&
+                        self.desktopViewController.folders.count == 0 &&
+                        folders.count > 0) {
+                        self.desktopViewController.folders = folders;
+                    }
                     [self.desktopViewController applyApps:apps];
                 } @catch (NSException *exception) {
                     // 刷新失败保持旧列表。
