@@ -1828,6 +1828,7 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     BOOL _dispatching;
     NSMutableArray<NSString *> *_dispatchQueue;
     NSTimer *_dispatchTimer;
+    NSTimeInterval _lastDispatchInstalledRefreshAt;
     NSDictionary *_updateSummaryCache;
     NSDictionary *_recordCountsCache;
     NSArray *_sortedCatalogCache;
@@ -1842,6 +1843,7 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     NSMutableArray *_refreshQueue;
     NSInteger _activeRefreshes;
     NSMutableDictionary *_progressPostedAt;
+    NSInteger _bulkRefreshDepth;
 }
 
 + (instancetype)sharedStore {
@@ -1880,8 +1882,9 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         NSURLSessionConfiguration *configuration =
             [NSURLSessionConfiguration defaultSessionConfiguration];
         configuration.HTTPMaximumConnectionsPerHost = 8;
-        configuration.timeoutIntervalForRequest = 60.0;
-        configuration.waitsForConnectivity = YES;
+        configuration.timeoutIntervalForRequest = 20.0;
+        // 下拉刷新要快：没网直接失败报部分失败，不挂着等连通。
+        configuration.waitsForConnectivity = NO;
         _fetchSession = [NSURLSession sessionWithConfiguration:configuration
                                                       delegate:self delegateQueue:nil];
         __weak typeof(self) weakSelf = self;
@@ -2530,7 +2533,10 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     // 多源先后刷完只合并重建一次，避免目录反复全量重算卡界面。
     // 被新一轮合并掉时完成回调不丢，等真正重建完一起回调。
     NSUInteger token = ++_rebuildToken;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
+    // 有人等结果（下拉刷新收尾）就立刻重建，不再白等 0.35 秒防抖；
+    // 无人等的中间重建才防抖合并。
+    NSTimeInterval delay = completion != nil ? 0 : 0.35;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         if (token != self->_rebuildToken) return;
         [self rebuildCatalogNow];
@@ -3557,8 +3563,10 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
                 return NSOrderedSame;
             }];
         __block NSInteger pending = 2;
+        strongSelf->_bulkRefreshDepth++;
         void (^finishOne)(void) = ^{
             if (--pending > 0) return;
+            if (strongSelf->_bulkRefreshDepth > 0) strongSelf->_bulkRefreshDepth--;
             [strongSelf rebuildCatalogWithCompletion:^{
                 NSInteger total = 0, failed = 0;
                 NSString *firstError = nil;
@@ -3609,9 +3617,13 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         return;
     }
     if (force) {
-        // 强制刷新真拉网络：不带 ETag/修改时间，不吃 304 旧目录。
-        [target removeObjectForKey:@"etag"];
-        [target removeObjectForKey:@"lastModified"];
+        // 强制刷新真拉网络、绕过 5 分钟节流与本地 URL 缓存；普通源
+        // 带 ETag 条件请求，没变 304 秒回（内容真变服务器才给新数据，
+        // 不是读旧缓存装样子）。商店源响应随 UDID/激活状态变，仍全量拉。
+        if ([self isStoreRecord:target]) {
+            [target removeObjectForKey:@"etag"];
+            [target removeObjectForKey:@"lastModified"];
+        }
         _fetchForce[recordID] = @YES;
     }
     if ([_refreshing containsObject:recordID]) {
@@ -3641,7 +3653,7 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         if (completion != nil) completion();
         return;
     }
-    if (_activeRefreshes >= 3) {
+    if (_activeRefreshes >= 6) {
         [_refreshQueue addObject:@{@"id": recordID, @"force": @(force)}];
         if (completion != nil) {
             NSMutableArray *c = _fetchCompletions[recordID] ?: [NSMutableArray array];
@@ -3658,6 +3670,20 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     NSMutableArray<NSString *> *candidates = [NSMutableArray array];
     for (NSURL *url in [self candidateURLsForURL:fetchURL]) {
         [candidates addObject:url.absoluteString];
+    }
+    // 上次哪个地址拉成功这次先试哪个：直连被墙的 GitHub 源不用
+    // 每轮先在直连上耗完超时才换镜像。
+    NSString *preferredHost = LCNPSBString(target[@"preferredFetchHost"]);
+    if (preferredHost.length > 0 && candidates.count > 1) {
+        for (NSUInteger i = 1; i < candidates.count; i++) {
+            if ([[NSURL URLWithString:candidates[i]].host
+                    isEqualToString:preferredHost]) {
+                NSString *hit = candidates[i];
+                [candidates removeObjectAtIndex:i];
+                [candidates insertObject:hit atIndex:0];
+                break;
+            }
+        }
     }
     _fetchCandidates[recordID] = candidates;
     if (completion != nil) {
@@ -3679,18 +3705,25 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     _fetchData[recordID] = [NSMutableData data];
     NSMutableURLRequest *request =
         [NSMutableURLRequest requestWithURL:[NSURL URLWithString:urlString]];
-    request.timeoutInterval = [record[@"lastBytes"] longLongValue] > 5 * 1024 * 1024
-        ? 120.0 : 45.0;
+    // 还有备选地址时单次尝试只给 8 秒，死地址快速换下一个；
+    // 最后一个地址才给足时间拉大源。
+    BOOL hasFallback = candidates.count > 0;
+    request.timeoutInterval = hasFallback ? 8.0
+        : ([record[@"lastBytes"] longLongValue] > 5 * 1024 * 1024 ? 45.0 : 20.0);
     if ([_fetchForce[recordID] boolValue]) {
         request.cachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
     }
     [request setValue:@"application/json, text/plain, */*" forHTTPHeaderField:@"Accept"];
     [request setValue:@"LC-iOSNative/1 SourceBox" forHTTPHeaderField:@"User-Agent"];
     BOOL isDirect = [urlString isEqualToString:[self fetchURLForRecord:record].absoluteString];
-    if (isDirect && LCNPSBString(record[@"etag"]).length > 0) {
+    // 上次成功的镜像地址也带条件请求，没变同样 304 秒回。
+    BOOL canConditional = isDirect ||
+        [[NSURL URLWithString:urlString].host
+            isEqualToString:LCNPSBString(record[@"preferredFetchHost"])];
+    if (canConditional && LCNPSBString(record[@"etag"]).length > 0) {
         [request setValue:record[@"etag"] forHTTPHeaderField:@"If-None-Match"];
     }
-    if (isDirect && LCNPSBString(record[@"lastModified"]).length > 0) {
+    if (canConditional && LCNPSBString(record[@"lastModified"]).length > 0) {
         [request setValue:record[@"lastModified"] forHTTPHeaderField:@"If-Modified-Since"];
     }
     NSURLSessionDataTask *task = [_fetchSession dataTaskWithRequest:request];
@@ -3706,7 +3739,7 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     [_refreshing removeObject:recordID];
     [_fetchForce removeObjectForKey:recordID];
     if (_activeRefreshes > 0) _activeRefreshes--;
-    while (_activeRefreshes < 3 && _refreshQueue.count > 0) {
+    while (_activeRefreshes < 6 && _refreshQueue.count > 0) {
         NSDictionary *next = _refreshQueue.firstObject;
         [_refreshQueue removeObjectAtIndex:0];
         NSMutableDictionary *target = [self recordWithID:next[@"id"]];
@@ -3733,6 +3766,30 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     [_fetchCandidates removeObjectForKey:recordID];
     NSArray *completions = [_fetchCompletions[recordID] copy];
     [_fetchCompletions removeObjectForKey:recordID];
+    if (status == 304 && _payloads[recordID] == nil) {
+        // 304 但本地没目录（缓存丢了）：清掉校验头全量重拉一次，
+        // 不能拿空目录当刷新成功。完成回调挂回新一轮。
+        [record removeObjectForKey:@"etag"];
+        [record removeObjectForKey:@"lastModified"];
+        [_fetchUsedUDID removeObjectForKey:recordID];
+        __block NSInteger left = completions.count;
+        if (left == 0) {
+            [self refreshRecord:record force:YES completion:nil];
+        } else {
+            for (void (^done)(void) in completions) {
+                [self refreshRecord:record force:YES completion:^{
+                    if (--left <= 0) done();
+                }];
+                break;
+            }
+            for (NSUInteger i = 1; i < completions.count; i++) {
+                NSMutableArray *c = _fetchCompletions[recordID] ?: [NSMutableArray array];
+                [c addObject:completions[i]];
+                _fetchCompletions[recordID] = c;
+            }
+        }
+        return;
+    }
     if (status == 304) {
         [_fetchUsedUDID removeObjectForKey:recordID];
         record[@"lastFetchedAt"] = @([NSDate date].timeIntervalSince1970);
@@ -3742,6 +3799,27 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         [self saveRecords];
         LCNPSBPostChanged();
     } else if (data.length > 0) {
+        // 内容指纹没变就别再解析几 MB JSON、写缓存、重建目录：
+        // 商店源不给 ETag 时下拉刷新大半时间耗在这。
+        uint64_t fingerprint = 1469598103934665603ULL;
+        const unsigned char *bytes = data.bytes;
+        for (NSUInteger i = 0; i < data.length; i++) {
+            fingerprint ^= bytes[i];
+            fingerprint *= 1099511628211ULL;
+        }
+        NSString *fingerprintText = [NSString stringWithFormat:@"%llu-%lu",
+            (unsigned long long)fingerprint, (unsigned long)data.length];
+        if (_payloads[recordID] != nil &&
+            [record[@"lastDataFingerprint"] isEqualToString:fingerprintText]) {
+            [_fetchUsedUDID removeObjectForKey:recordID];
+            record[@"lastFetchedAt"] = @([NSDate date].timeIntervalSince1970);
+            [record removeObjectForKey:@"lastError"];
+            [record removeObjectForKey:@"lastErrorDetail"];
+            _refreshFinishedAt[recordID] = [NSDate date];
+            [self saveRecords];
+            for (void (^done)(void) in completions) done();
+            return;
+        }
         dispatch_async(_workQueue, ^{
             NSString *parseError = nil;
             NSDictionary *payload = [self parseSourceData:data
@@ -3756,12 +3834,14 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
                     self->_payloads[recordID] = payload;
                     record[@"lastFetchedAt"] = @([NSDate date].timeIntervalSince1970);
                     record[@"lastBytes"] = @(data.length);
+                    record[@"lastDataFingerprint"] = fingerprintText;
                     record[@"isStore"] = payload[@"isStore"] ?: @NO;
                     [record removeObjectForKey:@"lastError"];
                     [record removeObjectForKey:@"lastErrorDetail"];
                     self->_refreshFinishedAt[recordID] = [NSDate date];
                     [self saveRecords];
-                    [self rebuildCatalog];
+                    // 整批刷新中不逐源全量重建目录，收尾统一重建一次。
+                    if (self->_bulkRefreshDepth == 0) [self rebuildCatalog];
                     // 新加的商店源首刷没带 UDID（还不知道是商店源）：已填
                     // UDID 且服务器已激活过时，立刻带 UDID 重读一次，
                     // 直接读到已解锁内容，不用再走激活。只补读一次，
@@ -3820,27 +3900,40 @@ didReceiveResponse:(NSURLResponse *)response
 - (void)URLSession:(NSURLSession *)session
           dataTask:(NSURLSessionDataTask *)dataTask
     didReceiveData:(NSData *)data {
+    // 代理回调在会话自己的串行队列：数据直接在这里拼，不再每块
+    // 都派发主线程拼几 MB JSON 把界面和转圈拖卡。进度节流通知。
     NSString *recordID = dataTask.taskDescription;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        NSMutableData *buffer = self->_fetchData[recordID];
-        [buffer appendData:data];
-        long long expected = dataTask.response.expectedContentLength;
-        if (expected > 0) {
-            self->_refreshProgress[recordID] =
-                @(MIN(1.0, (double)buffer.length / (double)expected));
-            NSTimeInterval now = [NSDate date].timeIntervalSince1970;
+    NSMutableData *buffer = nil;
+    @synchronized (self) { buffer = self->_fetchData[recordID]; }
+    if (buffer == nil) return;
+    [buffer appendData:data];
+    long long expected = dataTask.response.expectedContentLength;
+    if (expected > 0) {
+        double progress = MIN(1.0, (double)buffer.length / (double)expected);
+        NSTimeInterval now = [NSDate date].timeIntervalSince1970;
+        BOOL shouldPost = NO;
+        @synchronized (self) {
             if (now - [self->_progressPostedAt[recordID] doubleValue] > 0.6) {
                 self->_progressPostedAt[recordID] = @(now);
-                LCNPSBPostChanged();
+                shouldPost = YES;
             }
         }
-    });
+        if (shouldPost) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                self->_refreshProgress[recordID] = @(progress);
+                LCNPSBPostChanged();
+            });
+        }
+    }
 }
 
 - (void)URLSession:(NSURLSession *)session
               task:(NSURLSessionTask *)task
 didCompleteWithError:(NSError *)error {
     NSString *recordID = task.taskDescription;
+    NSData *receivedData = nil;
+    @synchronized (self) { receivedData = [self->_fetchData[recordID] copy]; }
+    NSString *taskHost = task.currentRequest.URL.host;
     dispatch_async(dispatch_get_main_queue(), ^{
         NSMutableDictionary *record = [self recordWithID:recordID];
         if (record == nil) return;
@@ -3848,7 +3941,11 @@ didCompleteWithError:(NSError *)error {
             [task.response isKindOfClass:[NSHTTPURLResponse class]]
                 ? (NSHTTPURLResponse *)task.response : nil;
         NSInteger status = http.statusCode;
-        NSData *data = [self->_fetchData[recordID] copy];
+        NSData *data = receivedData;
+        if (error == nil && status >= 200 && status < 400 &&
+            taskHost.length > 0) {
+            record[@"preferredFetchHost"] = taskHost;
+        }
         BOOL hasMoreCandidates = [self->_fetchCandidates[recordID] count] > 0;
         if (status == 304) {
             [self finishFetchForRecord:record data:nil status:304 errorMessage:nil];
@@ -4376,6 +4473,15 @@ didCompleteWithError:(NSError *)error {
 }
 
 - (void)queueDispatchForJob:(NSDictionary *)job {
+    // 下载完成回调在下载引擎的后台队列上：藏桌面、切 key window、
+    // 定时器全是主线程活，后台直接动 UIKit 会在转完圈交安装时闪退，
+    // 定时器挂后台队列也没 runloop 永远不响。统一回主队列再派发。
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self queueDispatchForJob:job];
+        });
+        return;
+    }
     NSString *jobID = job[@"id"];
     if (jobID.length == 0) return;
     if (![_dispatchQueue containsObject:jobID]) [_dispatchQueue addObject:jobID];
@@ -4429,15 +4535,47 @@ didCompleteWithError:(NSError *)error {
         @"dispatchMessage": [NSNull null],
     }];
     // 插件在 LC 宿主内：藏桌面露出 LC 原生应用页，把本地 IPA 文件
-    // URL 发给 LC 自己的 InstallAppNotification 安装入口（替换确认、
-    // 签名都走 LC 本体），不再让 LC 重新下载。
+    // URL 发给 LC 自己的 InstallAppNotification 安装入口（签名走 LC
+    // 本体），不再让 LC 重新下载。已装同包（商店/源内更新）必须带
+    // autoReplace=YES 原地替换：不带的话 LC 会弹同包替换确认框，
+    // 框压在刚藏起的桌面/商店覆盖层下呈现，正是转完圈闪退那一步；
+    // 带上后转完直接安装完。name/bundleID/version/iconURL 一并带，
+    // LC 安装胶囊与完成卡才认得出是哪个应用。
+    NSString *effectiveBundleID = realBundleID.length > 0
+        ? realBundleID : sourceBundleID;
+    BOOL alreadyInstalled = NO;
+    if (effectiveBundleID.length > 0 &&
+        [_installedByBundleID[effectiveBundleID] count] > 0) {
+        alreadyInstalled = YES;
+    }
+    if (!alreadyInstalled &&
+        [_installedByNameKey[LCNPSBNormalizedName(job[@"appName"])] count] > 0) {
+        alreadyInstalled = YES;
+    }
+    NSMutableDictionary *payload = [@{
+        @"url": fileURL,
+        @"autoReplace": @(alreadyInstalled),
+    } mutableCopy];
+    if (LCNPSBString(job[@"appName"]).length > 0) {
+        payload[@"name"] = job[@"appName"];
+    }
+    if (effectiveBundleID.length > 0 &&
+        ![effectiveBundleID hasPrefix:@"sb."]) {
+        payload[@"bundleID"] = effectiveBundleID;
+    }
+    if (LCNPSBString(job[@"version"]).length > 0) {
+        payload[@"version"] = job[@"version"];
+    }
+    NSURL *iconURL = [NSURL URLWithString:
+        LCNPSBString(job[@"iconURL"]) ?: @""];
+    if (iconURL.host.length > 0) payload[@"iconURL"] = iconURL;
     [[LCNPDesktopManager sharedManager] resignKeyToNativeWindow];
     [[LCNPDesktopManager sharedManager] hideDesktopToNativeInterface];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         [[NSNotificationCenter defaultCenter]
             postNotificationName:@"InstallAppNotification"
-                          object:@{@"url": fileURL}];
+                          object:payload];
     });
     [_dispatchTimer invalidate];
     _dispatchTimer = [NSTimer scheduledTimerWithTimeInterval:2.0
@@ -4447,6 +4585,12 @@ didCompleteWithError:(NSError *)error {
 }
 
 - (void)checkPendingDispatches {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self checkPendingDispatches];
+        });
+        return;
+    }
     LCNPSBDownloadEngine *engine = [LCNPSBDownloadEngine sharedEngine];
     BOOL anyWaiting = NO;
     for (NSDictionary *job in [engine.jobs copy]) {
@@ -4481,6 +4625,8 @@ didCompleteWithError:(NSError *)error {
             }];
             _dispatching = NO;
             [self refreshInstalled];
+            [[LCNPDesktopManager sharedManager]
+                showAppUpdatesPageAfterInstall];
             [self pumpDispatchQueue];
             continue;
         }
@@ -4492,6 +4638,15 @@ didCompleteWithError:(NSError *)error {
             }];
             _dispatching = NO;
             [self pumpDispatchQueue];
+        }
+    }
+    if (anyWaiting) {
+        // 等安装结果期间定时重扫已安装名单（节流 4 秒）：只读旧名单
+        // 永远等不到新版本，圈转完装完也收不了尾、回不了商店页。
+        NSTimeInterval now = [NSDate date].timeIntervalSince1970;
+        if (now - _lastDispatchInstalledRefreshAt > 4.0) {
+            _lastDispatchInstalledRefreshAt = now;
+            [self refreshInstalled];
         }
     }
     if (!anyWaiting) {

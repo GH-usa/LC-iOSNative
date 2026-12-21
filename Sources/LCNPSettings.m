@@ -1214,7 +1214,7 @@ titleForFooterInSection:(NSInteger)section {
                 LCNPSymbolSquareImage(@"gearshape.2.fill",
                     [UIColor systemBlueColor]),
                 @"原生设置",
-                @"免JIT、多任务、JIT、外观、杂项与开发者设置");
+                @"多任务、外观、杂项");
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
             return cell;
         }
@@ -2893,13 +2893,9 @@ didFinishPickingMediaWithInfo:(NSDictionary *)info {
 
 #pragma mark - 原生设置（同 defaults 逐项补齐）
 
-// 对照 LCSettingsView / LCMultitaskSettingView：能写的开关、选择、
-// 文本、滑杆全部写 LC 同一 defaults（standard 或应用组，键名原样）；
-// 证书导入/删除、多 LiveContainer、存储/数据管理、导出证书等涉及
-// 文件选择、密码校验或破坏性操作，标明回 LC 原生界面操作。
+// 只留多任务、外观、杂项三区，全部写 LC 同一 defaults（standard
+// 或应用组，键名原样）。
 @interface LCNPNativeSettingsViewController ()
-@property (nonatomic, assign) BOOL developerRevealed;
-@property (nonatomic, assign) NSInteger versionTapCount;
 - (NSArray<NSDictionary *> *)nativeSections;
 @end
 
@@ -2928,11 +2924,6 @@ didFinishPickingMediaWithInfo:(NSDictionary *)info {
     return [value isKindOfClass:[NSNumber class]]
         ? [value boolValue] : [row[@"default"] boolValue];
 }
-- (NSString *)stringForRow:(NSDictionary *)row {
-    NSString *value = [[self defaultsForStore:row[@"store"]]
-        stringForKey:row[@"key"]];
-    return value ?: row[@"default"] ?: @"";
-}
 - (NSInteger)integerForRow:(NSDictionary *)row {
     id value = [[self defaultsForStore:row[@"store"]]
         objectForKey:row[@"key"]];
@@ -2954,57 +2945,8 @@ didFinishPickingMediaWithInfo:(NSDictionary *)info {
              @"key": key, @"store": store, @"default": @(defaultValue),
              @"symbol": symbol, @"color": color};
 }
-- (NSDictionary *)actionRow:(NSString *)title detail:(NSString *)detail
-                     action:(NSString *)action
-                     symbol:(NSString *)symbol color:(UIColor *)color {
-    return @{@"kind": @"action", @"title": title, @"detail": detail ?: @"",
-             @"action": action, @"symbol": symbol, @"color": color};
-}
-
-- (BOOL)certificateImported {
-    @try {
-        Class shared = NSClassFromString(@"LCSharedUtils");
-        SEL selector = NSSelectorFromString(@"certificatePassword");
-        if (shared != Nil && [shared respondsToSelector:selector]) {
-            id password = ((id (*)(id, SEL))objc_msgSend)(
-                (id)shared, selector);
-            return password != nil;
-        }
-    } @catch (NSException *exception) {
-    }
-    return NO;
-}
-
 - (NSArray<NSDictionary *> *)nativeSections {
     NSMutableArray<NSDictionary *> *sections = [NSMutableArray array];
-    BOOL cert = [self certificateImported];
-    [sections addObject:@{
-        @"title": @"免JIT模式",
-        @"footer": @"配置免JIT模式后，LiveContainer 无需 JIT 即可使用。"
-                   @"证书导入/删除涉及文件与密码校验，回 LC 原生界面操作。",
-        @"rows": @[
-            [self actionRow:cert ? @"删除证书" : @"导入证书"
-                detail:cert ? @"已导入证书 · 回 LC 原生界面删除"
-                            : @"未导入证书 · 回 LC 原生界面导入"
-                action:@"native" symbol:@"key.fill"
-                color:[UIColor systemGreenColor]],
-            [self actionRow:@"从 SideStore/AltStore 导入或刷新证书"
-                detail:@"回 LC 原生界面操作" action:@"native"
-                symbol:@"arrow.down.doc.fill"
-                color:[UIColor systemTealColor]],
-            [self actionRow:@"免JIT模式诊断" detail:@"回 LC 原生界面查看"
-                action:@"native" symbol:@"stethoscope"
-                color:[UIColor systemOrangeColor]],
-        ]}];
-    [sections addObject:@{
-        @"title": @"多 LiveContainer",
-        @"footer": @"安装另一个 LiveContainer 并共享应用，回 LC 原生界面操作。",
-        @"rows": @[
-            [self actionRow:@"多 LiveContainer"
-                detail:@"回 LC 原生界面管理" action:@"native"
-                symbol:@"square.on.square" color:[UIColor systemIndigoColor]],
-        ]}];
-
     // 多任务（LCMultitaskSettingView 逐项）
     NSMutableArray<NSDictionary *> *multitaskRows = [NSMutableArray array];
     if ([UIApplication sharedApplication].supportsMultipleScenes) {
@@ -3072,69 +3014,6 @@ didFinishPickingMediaWithInfo:(NSDictionary *)info {
         @"footer": @"通过多任务模式可以同时打开多个 App。",
         @"rows": multitaskRows}];
 
-    // JIT
-    NSInteger jitType = [[self defaultsForStore:@"group"]
-        objectForKey:@"LCJITEnablerType"] != nil
-        ? [[self defaultsForStore:@"group"]
-            integerForKey:@"LCJITEnablerType"] : 0;
-    NSMutableArray<NSDictionary *> *jitRows = [NSMutableArray array];
-    if (jitType == 0 || jitType == 2) {
-        [jitRows addObject:@{
-            @"kind": @"text", @"title": @"地址",
-            @"detail": jitType == 0 ? @"http://x.x.x.x:8080"
-                                    : @"http://[fd00::]:9172",
-            @"key": @"LCSideJITServerAddress", @"store": @"group",
-            @"default": @"", @"symbol": @"network",
-            @"color": [UIColor systemBlueColor]}];
-    }
-    if (jitType == 0) {
-        [jitRows addObject:@{
-            @"kind": @"text", @"title": @"UDID", @"detail": @"设备 UDID",
-            @"key": @"LCDeviceUDID", @"store": @"group", @"default": @"",
-            @"symbol": @"iphone", @"color": [UIColor systemGrayColor]}];
-    }
-    [jitRows addObject:@{
-        @"kind": @"picker", @"title": @"JIT启用工具", @"detail": @"",
-        @"key": @"LCJITEnablerType", @"store": @"group", @"default": @0,
-        @"symbol": @"bolt.fill", @"color": [UIColor systemYellowColor],
-        @"options": @[
-            @{@"title": @"SideJITServer/JITStreamer 2.0", @"value": @0},
-            @{@"title": @"StikDebug", @"value": @1},
-            @{@"title": @"JitStreamer-EB (Relaunch)", @"value": @2},
-            @{@"title": @"StikDebug (Another LiveContainer/Multitask)",
-              @"value": @3},
-            @{@"title": @"SideStore", @"value": @4},
-            @{@"title": @"StosDebug", @"value": @5},
-            @{@"title": @"StosDebug (Another LiveContainer/Multitask)",
-              @"value": @6}]}];
-    [sections addObject:@{
-        @"title": @"JIT",
-        @"footer": @"配置 JIT 启用工具。可能需要本地网络权限。",
-        @"rows": jitRows}];
-
-    // 32 位模拟器
-    NSMutableArray<NSDictionary *> *emuOptions =
-        [NSMutableArray arrayWithObject:
-            @{@"title": @"无", @"value": @""}];
-    for (LCNPAppModel *app in [[LCNPDesktopManager sharedManager]
-            installedAppsForSwitcherIconLookup]) {
-        if ([[LCNPEnv appInfoDictionaryForApp:app][@"is32bitEmulator"]
-                boolValue]) {
-            [emuOptions addObject:@{
-                @"title": app.displayName ?: app.folderName ?: @"",
-                @"value": app.folderName ?: @""}];
-        }
-    }
-    [sections addObject:@{
-        @"title": @"32 位模拟器", @"footer": @"",
-        @"rows": @[@{
-            @"kind": @"picker", @"title": @"默认 32 位模拟器",
-            @"detail": emuOptions.count > 1 ? @"" : @"没有已安装的模拟器应用",
-            @"key": @"LCSelected32BitEmulator", @"store": @"group",
-            @"default": @"", @"symbol": @"cpu",
-            @"color": [UIColor systemGrayColor],
-            @"options": emuOptions, @"stringValue": @YES}]}];
-
     [sections addObject:@{
         @"title": @"外观",
         @"footer": @"App 横幅的颜色随图标动态变化。",
@@ -3172,95 +3051,6 @@ didFinishPickingMediaWithInfo:(NSDictionary *)info {
                 key:@"LCDontSignApp" store:@"group" default:NO
                 symbol:@"signature" color:[UIColor systemRedColor]],
         ]}];
-    [sections addObject:@{
-        @"title": @"通知与数据", @"footer": @"",
-        @"rows": @[
-            [self actionRow:@"清除通知" detail:@"清除已送达与待送达通知"
-                action:@"clearNotifications" symbol:@"bell.slash.fill"
-                color:[UIColor systemRedColor]],
-            [self actionRow:@"存储管理" detail:@"回 LC 原生界面操作"
-                action:@"native" symbol:@"internaldrive.fill"
-                color:[UIColor systemBlueColor]],
-            [self actionRow:@"数据管理" detail:@"回 LC 原生界面操作"
-                action:@"native" symbol:@"folder.fill"
-                color:[UIColor systemOrangeColor]],
-        ]}];
-
-    NSString *versionInfo = LCNPStringFromObject(
-        LCNPCallObjectClassMethod(@"LCUtils", @"getVersionInfo"));
-    [sections addObject:@{
-        @"title": @"关于",
-        @"footer": @"请勿将 LiveContainer 用于盗版。",
-        @"rows": @[
-            [self actionRow:@"LiveContainer/LiveContainer"
-                detail:@"GitHub" action:@"githubLC" symbol:@"link"
-                color:[UIColor systemGrayColor]],
-            [self actionRow:@"khanhduytran0" detail:@"Twitter"
-                action:@"twitter" symbol:@"at"
-                color:[UIColor systemBlueColor]],
-            [self actionRow:@"Huge_Black" detail:@"GitHub"
-                action:@"githubHuge" symbol:@"link"
-                color:[UIColor systemGrayColor]],
-            [self actionRow:@"LiveContainer 版本"
-                detail:versionInfo.length > 0 ? versionInfo
-                    : @"连点 5 次打开开发者设置"
-                action:@"version" symbol:@"info.circle.fill"
-                color:[UIColor systemGrayColor]],
-        ]}];
-
-    if (self.developerRevealed) {
-        [sections addObject:@{
-            @"title": @"开发者设置",
-            @"footer": @"启用后，LiveContainer 自身会加载全局模块文件夹中的模块。",
-            @"rows": @[
-                [self toggleRow:@"向LiveContainer加载模块" detail:@""
-                    key:@"LCLoadTweaksToSelf" store:@"standard" default:NO
-                    symbol:@"puzzlepiece.extension.fill"
-                    color:[UIColor systemPurpleColor]],
-                [self toggleRow:@"Ignore JIT on Launching App" detail:@""
-                    key:@"LCIgnoreJITOnLaunch" store:@"standard"
-                    default:NO symbol:@"bolt.slash"
-                    color:[UIColor systemYellowColor]],
-                [self toggleRow:@"Keep Selected App when Quit" detail:@""
-                    key:@"LCKeepSelectedWhenQuit" store:@"standard"
-                    default:NO symbol:@"pin.fill"
-                    color:[UIColor systemBlueColor]],
-                [self toggleRow:@"Wait For Debugger" detail:@""
-                    key:@"LCWaitForDebugger" store:@"standard" default:NO
-                    symbol:@"ladybug.fill" color:[UIColor systemRedColor]],
-                [self toggleRow:@"Allow Private Data access from LiveProcess"
-                    detail:@"" key:@"LCSharePrivateDataWithLiveProcess"
-                    store:@"standard" default:NO symbol:@"lock.open.fill"
-                    color:[UIColor systemOrangeColor]],
-                [self toggleRow:@"Disable LiveProcess watchdog termination"
-                    detail:@"" key:@"BKNoWatchdogs" store:@"standard"
-                    default:NO symbol:@"shield.slash"
-                    color:[UIColor systemGrayColor]],
-                [self actionRow:@"Export Cert"
-                    detail:@"导出证书 · 回 LC 原生界面操作"
-                    action:@"native" symbol:@"key.fill"
-                    color:[UIColor systemGreenColor]],
-                [self actionRow:@"Export Dyld"
-                    detail:@"回 LC 原生界面操作" action:@"native"
-                    symbol:@"doc.fill" color:[UIColor systemGrayColor]],
-                [self actionRow:@"Nuke SideStore"
-                    detail:@"回 LC 原生界面操作" action:@"native"
-                    symbol:@"trash.fill" color:[UIColor systemRedColor]],
-                [self actionRow:@"Export Main Bundle"
-                    detail:@"回 LC 原生界面操作" action:@"native"
-                    symbol:@"shippingbox.fill"
-                    color:[UIColor systemBrownColor]],
-                [self actionRow:@"Reset Symbol Offsets"
-                    detail:@"清除符号偏移缓存" action:@"resetOffsets"
-                    symbol:@"arrow.counterclockwise"
-                    color:[UIColor systemBlueColor]],
-                [self actionRow:@"Show FLEX Overlay"
-                    detail:NSClassFromString(@"FLEXManager") != Nil
-                        ? @"" : @"当前 LC 没有 FLEX"
-                    action:@"flex" symbol:@"magnifyingglass"
-                    color:[UIColor systemTealColor]],
-            ]}];
-    }
     return sections;
 }
 
@@ -3284,9 +3074,7 @@ didFinishPickingMediaWithInfo:(NSDictionary *)info {
 - (NSString *)detailForRow:(NSDictionary *)row {
     NSString *detail = row[@"detail"] ?: @"";
     if ([row[@"kind"] isEqualToString:@"picker"]) {
-        id current = [row[@"stringValue"] boolValue]
-            ? (id)[self stringForRow:row]
-            : (id)@([self integerForRow:row]);
+        id current = @([self integerForRow:row]);
         for (NSDictionary *option in row[@"options"]) {
             if ([option[@"value"] isEqual:current]) {
                 return detail.length > 0
@@ -3296,10 +3084,6 @@ didFinishPickingMediaWithInfo:(NSDictionary *)info {
             }
         }
         return detail;
-    }
-    if ([row[@"kind"] isEqualToString:@"text"]) {
-        NSString *value = [self stringForRow:row];
-        return value.length > 0 ? value : detail;
     }
     if ([row[@"kind"] isEqualToString:@"slider"]) {
         double value = [[self defaultsForStore:row[@"store"]]
@@ -3378,23 +3162,6 @@ didFinishPickingMediaWithInfo:(NSDictionary *)info {
     if (!sender.tracking) [self.tableView reloadData];
 }
 
-- (void)presentBackToNativeAlert:(NSString *)title {
-    UIAlertController *alert = [UIAlertController
-        alertControllerWithTitle:title
-            message:@"这项涉及文件选择、密码校验或数据操作，"
-                    @"请回 LC 原生界面设置里操作。"
-            preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"取消"
-        style:UIAlertActionStyleCancel handler:nil]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"LC 原生界面"
-        style:UIAlertActionStyleDefault
-        handler:^(UIAlertAction *action) {
-            [[LCNPDesktopManager sharedManager]
-                hideDesktopToNativeInterface];
-        }]];
-    [self presentViewController:alert animated:YES completion:nil];
-}
-
 - (void)tableView:(UITableView *)tableView
     didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
@@ -3405,9 +3172,7 @@ didFinishPickingMediaWithInfo:(NSDictionary *)info {
         UIAlertController *sheet = [UIAlertController
             alertControllerWithTitle:row[@"title"] message:nil
                 preferredStyle:UIAlertControllerStyleActionSheet];
-        id current = [row[@"stringValue"] boolValue]
-            ? (id)[self stringForRow:row]
-            : (id)@([self integerForRow:row]);
+        id current = @([self integerForRow:row]);
         __weak typeof(self) weakSelf = self;
         for (NSDictionary *option in row[@"options"]) {
             NSString *title = option[@"title"];
@@ -3428,97 +3193,6 @@ didFinishPickingMediaWithInfo:(NSDictionary *)info {
             [tableView rectForRowAtIndexPath:indexPath];
         [self presentViewController:sheet animated:YES completion:nil];
         return;
-    }
-    if ([kind isEqualToString:@"text"]) {
-        UIAlertController *alert = [UIAlertController
-            alertControllerWithTitle:row[@"title"] message:row[@"detail"]
-                preferredStyle:UIAlertControllerStyleAlert];
-        [alert addTextFieldWithConfigurationHandler:
-            ^(UITextField *textField) {
-                textField.text = [self stringForRow:row];
-                textField.placeholder = row[@"detail"];
-                textField.autocorrectionType =
-                    UITextAutocorrectionTypeNo;
-                textField.autocapitalizationType =
-                    UITextAutocapitalizationTypeNone;
-            }];
-        __weak typeof(self) weakSelf = self;
-        [alert addAction:[UIAlertAction actionWithTitle:@"取消"
-            style:UIAlertActionStyleCancel handler:nil]];
-        [alert addAction:[UIAlertAction actionWithTitle:@"保存"
-            style:UIAlertActionStyleDefault
-            handler:^(UIAlertAction *action) {
-                NSString *value =
-                    alert.textFields.firstObject.text ?: @"";
-                [weakSelf setValue:value forRow:row];
-                [weakSelf.tableView reloadData];
-            }]];
-        [self presentViewController:alert animated:YES completion:nil];
-        return;
-    }
-    if (![kind isEqualToString:@"action"]) return;
-    NSString *action = row[@"action"];
-    if ([action isEqualToString:@"native"]) {
-        [self presentBackToNativeAlert:row[@"title"]];
-    } else if ([action isEqualToString:@"clearNotifications"]) {
-        @try {
-            Class centerClass =
-                NSClassFromString(@"UNUserNotificationCenter");
-            id center = centerClass != Nil
-                ? LCNPCallObjectClassMethod(
-                    @"UNUserNotificationCenter",
-                    @"currentNotificationCenter") : nil;
-            LCNPCallVoidInstanceMethod(center,
-                @"removeAllDeliveredNotifications");
-            LCNPCallVoidInstanceMethod(center,
-                @"removeAllPendingNotificationRequests");
-            SEL badgeSelector =
-                NSSelectorFromString(@"setBadgeCount:withCompletionHandler:");
-            if (center != nil &&
-                [center respondsToSelector:badgeSelector]) {
-                ((void (*)(id, SEL, NSInteger, id))objc_msgSend)(
-                    center, badgeSelector, 0, nil);
-            }
-        } @catch (NSException *exception) {
-        }
-        LCNPShowAlert(self, @"已清除通知", @"已清除通知与角标。");
-    } else if ([action isEqualToString:@"resetOffsets"]) {
-        NSUserDefaults *group = [self defaultsForStore:@"group"];
-        [group removeObjectForKey:@"symbolOffsetCache"];
-        [group synchronize];
-        LCNPShowAlert(self, @"已重置", @"符号偏移缓存已清除。");
-    } else if ([action isEqualToString:@"flex"]) {
-        Class flexClass = NSClassFromString(@"FLEXManager");
-        if (flexClass == Nil) {
-            LCNPShowAlert(self, @"Show FLEX Overlay",
-                @"当前 LC 没有 FLEX。");
-            return;
-        }
-        id manager = LCNPCallObjectClassMethod(@"FLEXManager",
-                                               @"sharedManager");
-        LCNPCallVoidInstanceMethod(manager, @"showExplorer");
-    } else if ([action isEqualToString:@"version"]) {
-        self.versionTapCount += 1;
-        if (self.versionTapCount >= 5 && !self.developerRevealed) {
-            self.developerRevealed = YES;
-            [self.tableView reloadData];
-            LCNPShowAlert(self, @"开发者设置",
-                @"已打开开发者设置（本页底部）。");
-        }
-    } else {
-        NSString *urlString = nil;
-        if ([action isEqualToString:@"githubLC"]) {
-            urlString = @"https://github.com/LiveContainer/LiveContainer";
-        } else if ([action isEqualToString:@"githubHuge"]) {
-            urlString = @"https://github.com/hugeBlack";
-        } else if ([action isEqualToString:@"twitter"]) {
-            urlString = @"https://twitter.com/khanhduytran0";
-        }
-        if (urlString.length > 0) {
-            [[UIApplication sharedApplication]
-                openURL:[NSURL URLWithString:urlString]
-                options:@{} completionHandler:nil];
-        }
     }
 }
 

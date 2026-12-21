@@ -21,6 +21,9 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)refreshApps;
 /// 逃生口：隐藏桌面回 LC 原生界面，显示可拖动的「桌面」浮动按钮。
 - (void)hideDesktopToNativeInterface;
+/// 商店/源内更新交 LC 安装完成：回插件商店页（最近更新），
+/// 不把人留在 LC 原生界面靠逃生按钮自己找回。
+- (void)showAppUpdatesPageAfterInstall;
 
 /// 客体可见性变化（客体模块轮询回调）：可见时自动藏桌面，全关后恢复。
 /// 逃生到原生界面期间只同步浮动按钮显隐，不抢回桌面。

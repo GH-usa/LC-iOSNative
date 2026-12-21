@@ -69,7 +69,8 @@ static BOOL LCNPSuppressingNativeChrome = NO;
 #pragma mark - 客体视频自动暂停/恢复
 
 // 照三合一口径：回桌面/切换器/后台时，只暂停真正在播的视频
-// （含声音），切回按原速率恢复。纯音乐（无视频轨）、画中画、
+// （含声音），完全进入应用页面后才按原速率恢复；桌面/任务卡
+// 盖着时应用自己自动续播也要拦下。纯音乐（无视频轨）、画中画、
 // AirPlay 外部播放、用户手动暂停一律不动。播放器在客体进程里，
 // 宿主只按应用+容器发 Darwin 信号，客体暂停/恢复自己的播放器；
 // 宿主进程不装钩子，宿主自己的播放器永不碰。经典客体没有宿主
@@ -231,24 +232,83 @@ static void LCNPResumeAutoPausedVideo(void) {
     }
 }
 
+// 桌面/任务卡盖着（homePaused）时用户根本点不到客体页面，这时
+// 应用调 play/setRate>0 必是它自己自动续播（如 lilite 回桌面、
+// 切任务卡就续播），必须拦下并保留待恢复记录，完全进入应用
+// 页面收到 playing 信号才真恢复。只拦自动暂停过的播放器，以及
+// 盖着期间新起播的真视频；纯音乐、画中画、AirPlay 不拦。
+static BOOL LCNPBlockAutoResumeWhileCovered(AVPlayer *player, float rate) {
+    if (!LCNPVideoHomePaused || player == nil || rate <= 0) return NO;
+    @try {
+        BOOL recorded = NO;
+        @synchronized (LCNPGuestVideoAutoPause.class) {
+            recorded = [LCNPAutoPausedPlayers objectForKey:player] != nil;
+        }
+        if (!recorded &&
+            (player.isExternalPlaybackActive ||
+             !LCNPPlayerIsVideo(player) ||
+             LCNPPlayerInActivePiP(player))) {
+            return NO;
+        }
+        LCNPTrackPlayer(player);
+        @synchronized (LCNPGuestVideoAutoPause.class) {
+            if (LCNPAutoPausedPlayers == nil) {
+                LCNPAutoPausedPlayers =
+                    [NSMapTable weakToStrongObjectsMapTable];
+            }
+            NSDictionary *old =
+                [LCNPAutoPausedPlayers objectForKey:player];
+            // 同条目保留第一次的原速率；盖着期间换了条目（自动
+            // 下一集）则按新条目记，进页面恢复新条目不恢复旧的。
+            if (old == nil || old[@"item"] != player.currentItem) {
+                [LCNPAutoPausedPlayers setObject:@{
+                    @"rate": @(rate),
+                    @"item": player.currentItem ?: (id)[NSNull null],
+                } forKey:player];
+            }
+        }
+        return YES;
+    } @catch (NSException *exception) {
+        return NO;
+    }
+}
+
+static BOOL LCNPIsAutoPausedPlayer(AVPlayer *player) {
+    @synchronized (LCNPGuestVideoAutoPause.class) {
+        return [LCNPAutoPausedPlayers objectForKey:player] != nil;
+    }
+}
+
 static void (*LCNPOriginalPlay)(id, SEL);
 static void LCNPPlayHook(AVPlayer *self, SEL selector) {
     LCNPTrackPlayer(self);
+    float rate = 1.0;
+    @synchronized (LCNPGuestVideoAutoPause.class) {
+        NSDictionary *old = [LCNPAutoPausedPlayers objectForKey:self];
+        if (old != nil) rate = [old[@"rate"] floatValue];
+    }
+    if (LCNPBlockAutoResumeWhileCovered(self, rate > 0 ? rate : 1.0)) {
+        return;
+    }
     // 应用自己再播，盖过待恢复记录。
     LCNPForgetAutoPaused(self);
     if (LCNPOriginalPlay != NULL) LCNPOriginalPlay(self, selector);
 }
 static void (*LCNPOriginalPause)(id, SEL);
 static void LCNPPauseHook(AVPlayer *self, SEL selector) {
-    // 手动暂停绝不在切回时被恢复。
-    LCNPForgetAutoPaused(self);
+    // 手动暂停绝不在切回时被恢复；但盖着期间用户点不到页面，
+    // 应用自己 pause 不能清掉待恢复记录。
+    if (!LCNPVideoHomePaused || !LCNPIsAutoPausedPlayer(self)) {
+        LCNPForgetAutoPaused(self);
+    }
     if (LCNPOriginalPause != NULL) LCNPOriginalPause(self, selector);
 }
 static void LCNPSetRateHook(AVPlayer *self, SEL selector, float rate) {
     if (rate > 0) {
         LCNPTrackPlayer(self);
+        if (LCNPBlockAutoResumeWhileCovered(self, rate)) return;
         LCNPForgetAutoPaused(self);
-    } else {
+    } else if (!LCNPVideoHomePaused || !LCNPIsAutoPausedPlayer(self)) {
         // 应用自己 setRate:0 也是手动暂停；我们暂停走原 IMP 不进这里。
         LCNPForgetAutoPaused(self);
     }
@@ -260,8 +320,9 @@ static void (*LCNPOriginalPlayImmediately)(id, SEL, float);
 static void LCNPPlayImmediatelyHook(AVPlayer *self, SEL selector, float rate) {
     if (rate > 0) {
         LCNPTrackPlayer(self);
+        if (LCNPBlockAutoResumeWhileCovered(self, rate)) return;
         LCNPForgetAutoPaused(self);
-    } else {
+    } else if (!LCNPVideoHomePaused || !LCNPIsAutoPausedPlayer(self)) {
         LCNPForgetAutoPaused(self);
     }
     if (LCNPOriginalPlayImmediately != NULL) {
@@ -546,6 +607,7 @@ static void LCNPVideoSignalCallback(CFNotificationCenterRef center,
 - (void)signalVideoAction:(NSString *)action
                  forState:(LCNPGuestState *)state;
 - (void)pauseVideoForState:(LCNPGuestState *)state;
+- (BOOL)isStateFullyEnteredForVideoResume:(LCNPGuestState *)state;
 - (void)resumeVideoForState:(LCNPGuestState *)state;
 - (void)handleHostDidEnterBackground;
 - (void)handleHostDidBecomeActive;
@@ -734,11 +796,24 @@ static void LCNPVideoSignalCallback(CFNotificationCenterRef center,
 
 - (void)pauseVideoForState:(LCNPGuestState *)state {
     if (state == nil || [self isHostPiPActive]) return;
+    // 暂停后必须重新完全进入应用页面才许续播，轮询据此判边沿。
+    state.videoWasVisible = NO;
     [self signalVideoAction:@"background" forState:state];
 }
 
+// 完全进入应用页面才算数：客体几何可见还不够，桌面/任务卡盖着、
+// 进出动画没走完时都不许续播（回桌面、切任务卡续播就是这么来的：
+// 客体在覆盖层底下仍几何可见，轮询/回前台误发了 playing）。
+- (BOOL)isStateFullyEnteredForVideoResume:(LCNPGuestState *)state {
+    return state != nil && !state.transitioning &&
+        !self.switcherPresented &&
+        ![[LCNPDesktopManager sharedManager] isDesktopVisible] &&
+        [self isStateForegroundVisible:state];
+}
+
 - (void)resumeVideoForState:(LCNPGuestState *)state {
-    if (state == nil) return;
+    if (![self isStateFullyEnteredForVideoResume:state]) return;
+    state.videoWasVisible = YES;
     [self signalVideoAction:@"playing" forState:state];
 }
 
@@ -753,11 +828,10 @@ static void LCNPVideoSignalCallback(CFNotificationCenterRef center,
 }
 
 - (void)handleHostDidBecomeActive {
-    if (self.switcherPresented) return;
+    // 只恢复已完全进入应用页面的客体；桌面/任务卡盖着的不恢复，
+    // 保活在桌面底下的更不恢复（resumeVideoForState 内统一把关）。
     for (LCNPGuestState *state in [self.states copy]) {
-        if ([self isStateForegroundVisible:state]) {
-            [self resumeVideoForState:state];
-        }
+        [self resumeVideoForState:state];
     }
 }
 
@@ -1375,12 +1449,19 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
                 continue;
             }
             anyVisible = YES;
-            if (!state.videoWasVisible && !self.switcherPresented) {
-                // 客体刚切回前台（启动链接带回等路径）：恢复被
-                // 自动暂停的视频；切换器盖着时不恢复。
-                [self resumeVideoForState:state];
+            if ([self isStateFullyEnteredForVideoResume:state]) {
+                if (!state.videoWasVisible) {
+                    // 客体已完全进入应用页面（启动链接带回等路径）：
+                    // 恢复被自动暂停的视频。
+                    [self resumeVideoForState:state];
+                }
+                state.videoWasVisible = YES;
+            } else {
+                // 桌面/任务卡盖着或进出动画中：几何可见也不算进入
+                // 应用页面，不续播、不记已可见，覆盖层收起后的
+                // 下一轮轮询再续播。
+                state.videoWasVisible = NO;
             }
-            state.videoWasVisible = YES;
             [self noteVisibleState:state];
             if (state.lastSnapshotAt <= 0.0) {
                 // 客体刚出现先不截快照：全屏渲染+空白检测是主线程

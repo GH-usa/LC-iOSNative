@@ -6754,6 +6754,16 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
     [self activateNativeWindow];
 }
 
+- (void)showAppUpdatesPageAfterInstall {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @try {
+            if (self.desktopWindow == nil) return;
+            [self forceShowDesktopSelectingTab:4];
+        } @catch (NSException *exception) {
+        }
+    });
+}
+
 - (void)showDesktopFromEscape {
     [self clearLaunchVisuals];
     self.homeDesktopPinned = YES;
