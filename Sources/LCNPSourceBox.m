@@ -299,6 +299,7 @@ static UIButton *LCNPSBBlueCapsule(NSString *title, NSString *symbol) {
     [button setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
     [button setTitle:title forState:UIControlStateNormal];
     button.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    button.titleLabel.lineBreakMode = NSLineBreakByClipping;
     button.contentEdgeInsets = UIEdgeInsetsMake(0, 16, 0, 16);
     if (symbol.length > 0) {
         [button setImage:LCNPSBSymbol(symbol, 15, [UIColor whiteColor])
@@ -4077,16 +4078,10 @@ didCompleteWithError:(NSError *)error {
 
 #pragma mark - 界面组件（照 SourceBox Components）
 
-static BOOL LCNPSBHasWallpaper(void) {
-    return [LCNPSettings customWallpaperData].length > 0;
-}
-
 static UIColor *LCNPSBCardColor(UIView *view) {
-    BOOL dark = view.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark;
-    if (LCNPSBHasWallpaper()) {
-        return dark ? [UIColor colorWithWhite:0.12 alpha:0.62]
-                    : [UIColor colorWithWhite:1.0 alpha:0.66];
-    }
+    // 自定义背景只给桌面应用列表，源管理四页一律系统分组底色，
+    // 卡片不做壁纸半透明。
+    (void)view;
     return [UIColor secondarySystemGroupedBackgroundColor];
 }
 
@@ -4423,8 +4418,7 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
 @end
 
 @interface LCNPSourcesViewController () <UITableViewDataSource, UITableViewDelegate,
-    UITextFieldDelegate, UIDocumentPickerDelegate, UIImagePickerControllerDelegate,
-    UINavigationControllerDelegate>
+    UITextFieldDelegate, UIDocumentPickerDelegate>
 @property (nonatomic, strong) LCNPSBStore *store;
 @property (nonatomic, assign) NSInteger page;
 @property (nonatomic, strong) NSMutableArray<UIView *> *pageViews;
@@ -4433,7 +4427,6 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
 @property (nonatomic, strong) UIView *dockView;
 @property (nonatomic, strong) NSMutableArray<UIButton *> *dockButtons;
 @property (nonatomic, strong) UILabel *dockBadge;
-@property (nonatomic, strong) UIImageView *wallpaperView;
 @property (nonatomic, assign) BOOL editingSources;
 @property (nonatomic, assign) BOOL selecting;
 @property (nonatomic, strong) NSMutableSet<NSString *> *selectedKeys;
@@ -4454,7 +4447,6 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
 @property (nonatomic, strong) NSMutableArray<UIButton *> *sortButtons;
 @property (nonatomic, strong) NSMutableArray<UIButton *> *layoutButtons;
 @property (nonatomic, strong) NSTimer *reloadTimer;
-@property (nonatomic, assign) BOOL pickerForWallpaper;
 - (LCNPSBCardView *)appCard:(NSDictionary *)entry
                       width:(CGFloat)width height:(CGFloat)height
                     compact:(BOOL)compact update:(BOOL)isUpdate;
@@ -4478,11 +4470,6 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
     _sortButtons = [NSMutableArray array];
     _layoutButtons = [NSMutableArray array];
     self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
-    _wallpaperView = [[UIImageView alloc] initWithFrame:CGRectZero];
-    _wallpaperView.contentMode = UIViewContentModeScaleAspectFill;
-    _wallpaperView.clipsToBounds = YES;
-    [self.view addSubview:_wallpaperView];
-    [self refreshWallpaper];
     NSArray<NSString *> *titles = @[@"软件源", @"软件", @"更新", @"下载"];
     for (NSInteger i = 0; i < 4; i++) {
         UIView *pageView = [self buildPage:i title:titles[i]];
@@ -4512,7 +4499,6 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
     [super viewWillAppear:animated];
     [self.navigationController setNavigationBarHidden:YES animated:animated];
     self.navigationController.interactivePopGestureRecognizer.enabled = YES;
-    [self refreshWallpaper];
     [_store refreshInstalled];
     [_store autoRefreshIfNeeded];
     [self reloadAll];
@@ -4528,7 +4514,6 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
 
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
-    _wallpaperView.frame = self.view.bounds;
     for (UIView *pageView in _pageViews) pageView.frame = self.view.bounds;
     CGFloat width = self.view.bounds.size.width;
     CGFloat height = self.view.bounds.size.height;
@@ -4549,12 +4534,6 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
     _batchBar.frame = CGRectMake(16.0, CGRectGetMinY(_dockView.frame) - 62.0,
                                  width - 32.0, 52.0);
     [self layoutChips];
-}
-
-- (void)refreshWallpaper {
-    NSData *data = [LCNPSettings customWallpaperData];
-    _wallpaperView.image = data.length > 0 ? [UIImage imageWithData:data] : nil;
-    _wallpaperView.hidden = _wallpaperView.image == nil;
 }
 
 - (void)appDidBecomeActive {
@@ -4581,9 +4560,7 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
 
 - (UIButton *)glassCircleButton:(NSString *)symbol action:(SEL)action {
     UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom];
-    button.backgroundColor = LCNPSBHasWallpaper()
-        ? [UIColor colorWithWhite:1.0 alpha:0.55]
-        : [UIColor secondarySystemGroupedBackgroundColor];
+    button.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
     button.layer.cornerRadius = 19.0;
     button.layer.cornerCurve = kCACornerCurveContinuous;
     [button setImage:LCNPSBSymbol(symbol, 16.0, [UIColor labelColor])
@@ -4596,9 +4573,7 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
 
 - (UIButton *)glassCapsuleButton:(NSString *)title action:(SEL)action {
     UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom];
-    button.backgroundColor = LCNPSBHasWallpaper()
-        ? [UIColor colorWithWhite:1.0 alpha:0.55]
-        : [UIColor secondarySystemGroupedBackgroundColor];
+    button.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
     button.layer.cornerRadius = 19.0;
     button.layer.cornerCurve = kCACornerCurveContinuous;
     [button setTitle:title forState:UIControlStateNormal];
@@ -4645,15 +4620,6 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
                                 image:LCNPSBSymbol(@"square.and.arrow.down", 14, nil)
                            identifier:nil handler:^(__kindof UIAction *action) {
                 [weakSelf importHostSources];
-            }],
-            [UIAction actionWithTitle:@"设置壁纸" image:LCNPSBSymbol(@"photo", 14, nil)
-                           identifier:nil handler:^(__kindof UIAction *action) {
-                [weakSelf pickWallpaper];
-            }],
-            [UIAction actionWithTitle:@"恢复默认壁纸"
-                                image:LCNPSBSymbol(@"arrow.counterclockwise", 14, nil)
-                           identifier:nil handler:^(__kindof UIAction *action) {
-                [weakSelf clearWallpaper];
             }],
         ]];
         [pageView addSubview:plus];
@@ -4769,6 +4735,19 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
     return pageView;
 }
 
+/// 底部四项图标在上文字在下，逐项按实际图标/文字尺寸居中对齐。
+- (void)centerDockButton:(UIButton *)button {
+    CGSize imageSize = button.currentImage.size;
+    NSString *title = [button titleForState:UIControlStateNormal] ?: @"";
+    CGSize titleSize = [title sizeWithAttributes:
+        @{NSFontAttributeName: button.titleLabel.font}];
+    CGFloat spacing = 3.0;
+    button.imageEdgeInsets = UIEdgeInsetsMake(
+        -(titleSize.height + spacing), 0, 0, -titleSize.width);
+    button.titleEdgeInsets = UIEdgeInsetsMake(
+        0, -imageSize.width, -(imageSize.height + spacing), 0);
+}
+
 - (void)buildDock {
     _dockView = [[UIView alloc] initWithFrame:CGRectZero];
     BOOL dark = self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark;
@@ -4797,8 +4776,10 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
         button.titleLabel.font = [UIFont systemFontOfSize:11.0 weight:UIFontWeightMedium];
         [button setImage:LCNPSBSymbol(symbols[i], 20.0, nil)
                 forState:UIControlStateNormal];
-        button.imageEdgeInsets = UIEdgeInsetsMake(-14.0, 0, 0, -34.0);
-        button.titleEdgeInsets = UIEdgeInsetsMake(22.0, -24.0, 0, 0);
+        button.contentHorizontalAlignment = UIControlContentHorizontalAlignmentCenter;
+        button.contentVerticalAlignment = UIControlContentVerticalAlignmentCenter;
+        button.titleLabel.textAlignment = NSTextAlignmentCenter;
+        [self centerDockButton:button];
         [button addTarget:self action:@selector(dockTapped:)
          forControlEvents:UIControlEventTouchUpInside];
         [_dockView addSubview:button];
@@ -4832,6 +4813,7 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
         [button setImage:LCNPSBSymbol(selected ? filled[i] : symbols[i], 20.0, color)
                 forState:UIControlStateNormal];
         button.tintColor = color;
+        [self centerDockButton:button];
     }
     NSInteger badge = [_store badgeUpdateCount];
     _dockBadge.hidden = badge <= 0;
@@ -4930,10 +4912,18 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
     tokenRow.frame = CGRectMake(20.0, 152.0, width - 40.0, 26.0);
     _tokenLabel.frame = CGRectMake(20.0, 152.0, width - 40.0, 26.0);
     UIButton *importButton = [_pageViews[3] viewWithTag:9006];
-    importButton.frame = CGRectMake(16.0, 152.0, 112.0, 38.0);
     UIButton *linkButton = [_pageViews[3] viewWithTag:9007];
-    linkButton.frame = CGRectMake(136.0, 152.0, 112.0, 38.0);
     UIButton *clearButton = [_pageViews[3] viewWithTag:9008];
+    // 一行两个自适应宽度：均分可用宽度，文字完整显示；
+    // 有已完成时右侧留清除按钮，两蓝按钮均分剩余宽度。
+    CGFloat clearWidth = clearButton.hidden ? 0 : 104.0;
+    CGFloat gap = 12.0;
+    CGFloat pairWidth = width - 32.0 - clearWidth -
+        (clearButton.hidden ? gap : gap * 2.0);
+    CGFloat eachWidth = floor(pairWidth / 2.0);
+    importButton.frame = CGRectMake(16.0, 152.0, eachWidth, 38.0);
+    linkButton.frame = CGRectMake(16.0 + eachWidth + gap, 152.0,
+                                  pairWidth - eachWidth, 38.0);
     clearButton.frame = CGRectMake(width - 16.0 - 104.0, 152.0, 104.0, 38.0);
     UIButton *batchInstall = objc_getAssociatedObject(_batchBar, @"installButton");
     batchInstall.frame = CGRectMake(_batchBar.bounds.size.width - 112.0, 7.0, 104.0, 38.0);
@@ -5120,6 +5110,7 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
     [self rebuildChips];
     UIButton *clearButton = [_pageViews[3] viewWithTag:9008];
     clearButton.hidden = completed.count == 0;
+    [self layoutPages];
 }
 
 - (void)refreshHeaderState {
@@ -5142,8 +5133,7 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
     BOOL githubOn = [_store githubUpdatesEnabled];
     _githubButton.backgroundColor = githubOn
         ? [UIColor systemGreenColor]
-        : (LCNPSBHasWallpaper() ? [UIColor colorWithWhite:1.0 alpha:0.55]
-                                : [UIColor secondarySystemGroupedBackgroundColor]);
+        : [UIColor secondarySystemGroupedBackgroundColor];
     [_githubButton setTitleColor:githubOn ? [UIColor whiteColor] : [UIColor labelColor]
                         forState:UIControlStateNormal];
     _tokenLabel.text = LCNPSBGitHubToken().length > 0
@@ -5205,8 +5195,7 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
                      forState:UIControlStateNormal];
         button.backgroundColor = selected
             ? [UIColor colorWithWhite:0.12 alpha:1.0]
-            : (LCNPSBHasWallpaper() ? [UIColor colorWithWhite:1.0 alpha:0.55]
-                                    : [UIColor secondarySystemGroupedBackgroundColor]);
+            : [UIColor secondarySystemGroupedBackgroundColor];
         button.layer.cornerRadius = 21.0;
         button.layer.cornerCurve = kCACornerCurveContinuous;
         CGSize size = [chip[@"name"] sizeWithAttributes:
@@ -5572,8 +5561,7 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
     UIColor *tint = LCNPSBColorFromHex(payload[@"tintColor"] ?:
         _store.metadata[record[@"id"]][@"tintColor"]);
     BOOL enabled = LCNPSBBool(record[@"enabled"], YES);
-    card.backgroundColor = [tint colorWithAlphaComponent:
-        LCNPSBHasWallpaper() ? 0.42 : 0.16];
+    card.backgroundColor = [tint colorWithAlphaComponent:0.16];
     card.layer.cornerRadius = 28.0;
     card.layer.cornerCurve = kCACornerCurveContinuous;
     card.alpha = enabled ? 1.0 : 0.55;
@@ -6320,47 +6308,6 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
         return;
     }
     [self presentLinkDownloadWithText:text];
-}
-
-- (void)pickWallpaper {
-    _pickerForWallpaper = YES;
-    UIImagePickerController *picker = [[UIImagePickerController alloc] init];
-    picker.sourceType = UIImagePickerControllerSourceTypePhotoLibrary;
-    picker.delegate = self;
-    [self presentViewController:picker animated:YES completion:nil];
-}
-
-- (void)clearWallpaper {
-    [LCNPSettings setCustomWallpaperData:nil];
-    [self refreshWallpaper];
-    [self reloadAll];
-    [self showToast:@"已恢复默认壁纸"];
-}
-
-- (void)imagePickerController:(UIImagePickerController *)picker
-didFinishPickingMediaWithInfo:(NSDictionary *)info {
-    UIImage *image = info[UIImagePickerControllerOriginalImage];
-    [picker dismissViewControllerAnimated:YES completion:nil];
-    if (image == nil) return;
-    CGFloat longEdge = MAX(image.size.width, image.size.height);
-    CGFloat scale = longEdge > 2048.0 ? 2048.0 / longEdge : 1.0;
-    CGSize size = CGSizeMake(image.size.width * scale, image.size.height * scale);
-    UIGraphicsBeginImageContextWithOptions(size, YES, 1.0);
-    [image drawInRect:CGRectMake(0, 0, size.width, size.height)];
-    UIImage *scaled = UIGraphicsGetImageFromCurrentImageContext();
-    UIGraphicsEndImageContext();
-    NSData *data = UIImageJPEGRepresentation(scaled ?: image, 0.88);
-    if (data.length > 8 * 1024 * 1024) {
-        [self showToast:@"图片太大了，换一张小一点的"];
-        return;
-    }
-    if ([LCNPSettings setCustomWallpaperData:data]) {
-        [self refreshWallpaper];
-        [self reloadAll];
-        [self showToast:@"壁纸已设置"];
-    } else {
-        [self showToast:@"壁纸保存失败"];
-    }
 }
 
 - (void)importLocalFiles {

@@ -1442,6 +1442,9 @@ oppositeMultitask:(BOOL)currentlyMultitask;
         self.selectedTab = tab;
         [self updateDesktopScrollEnabled];
         BOOL isDesktopPage = tab == 0;
+        // 自定义背景只属于桌面应用列表；设置/源/模块/App 更新页
+        // 盖在桌面上时整层隐藏，避免导航栏、回弹等透明区域透出壁纸。
+        self.wallpaperView.hidden = !isDesktopPage;
         self.contentView.hidden = !isDesktopPage;
         if (!isDesktopPage) [self hideSearchOverlay];
         UIViewController *settingsPage = [self pageViewControllerForTab:3];
@@ -1456,6 +1459,8 @@ oppositeMultitask:(BOOL)currentlyMultitask;
                 [page didMoveToParentViewController:self];
             }
             page.view.hidden = NO;
+            page.view.backgroundColor =
+                [UIColor systemGroupedBackgroundColor];
             page.view.alpha = 0.0;
             page.view.frame = self.view.bounds;
             if (tab == 4) {
@@ -1667,7 +1672,8 @@ oppositeMultitask:(BOOL)currentlyMultitask;
         model.versionString = LCNPVersion;
         model.isPluginSettings = YES;
         model.folderMemberNames = @[];
-        // iOS 原生设置观感：浅灰底 + 深灰齿轮（SF Symbol 自绘，不用系统图标文件）。
+        // iOS 原生设置图标：浅灰底 + 金属齿轮（齿圈 + 三辐 + 中心毂，
+        // 辐间镂空透底色，自绘不用系统图标文件）。
         CGSize size = CGSizeMake(180.0, 180.0);
         UIGraphicsImageRendererFormat *format =
             [UIGraphicsImageRendererFormat defaultFormat];
@@ -1677,42 +1683,132 @@ oppositeMultitask:(BOOL)currentlyMultitask;
             [[UIGraphicsImageRenderer alloc] initWithSize:size format:format];
         model.customIconImage = [renderer imageWithActions:
             ^(UIGraphicsImageRendererContext *context) {
-            CGRect rect = CGRectMake(0.0, 0.0, size.width, size.height);
             CGContextRef ctx = context.CGContext;
             CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
-            NSArray *colors = @[
-                (id)[UIColor colorWithWhite:0.96 alpha:1.0].CGColor,
-                (id)[UIColor colorWithWhite:0.82 alpha:1.0].CGColor];
-            CGGradientRef gradient = CGGradientCreateWithColors(
-                space, (__bridge CFArrayRef)colors, NULL);
-            CGContextDrawLinearGradient(ctx, gradient,
+            CGPoint center = CGPointMake(size.width / 2.0, size.height / 2.0);
+            // 浅灰底（上浅下深）。
+            NSArray *bgColors = @[
+                (id)[UIColor colorWithWhite:0.93 alpha:1.0].CGColor,
+                (id)[UIColor colorWithWhite:0.76 alpha:1.0].CGColor];
+            CGGradientRef bgGradient = CGGradientCreateWithColors(
+                space, (__bridge CFArrayRef)bgColors, NULL);
+            CGContextDrawLinearGradient(ctx, bgGradient,
                 CGPointMake(0.0, 0.0), CGPointMake(0.0, size.height), 0);
-            CGGradientRelease(gradient);
-            CGColorSpaceRelease(space);
-            if (@available(iOS 13.0, *)) {
-                UIImageSymbolConfiguration *configuration =
-                    [UIImageSymbolConfiguration
-                        configurationWithPointSize:118.0
-                                            weight:UIImageSymbolWeightRegular];
-                UIImage *gear = [UIImage systemImageNamed:@"gearshape.fill"
-                                        withConfiguration:configuration];
-                gear = [gear imageWithTintColor:
-                    [UIColor colorWithWhite:0.32 alpha:1.0]
-                    renderingMode:UIImageRenderingModeAlwaysOriginal];
-                CGSize gearSize = gear.size;
-                [gear drawInRect:CGRectMake(
-                    (size.width - gearSize.width) / 2.0,
-                    (size.height - gearSize.height) / 2.0,
-                    gearSize.width, gearSize.height)];
+            CGGradientRelease(bgGradient);
+            // 金属银渐变（左上亮、右下暗、中段反光）。
+            NSArray *metalColors = @[
+                (id)[UIColor colorWithWhite:0.98 alpha:1.0].CGColor,
+                (id)[UIColor colorWithWhite:0.72 alpha:1.0].CGColor,
+                (id)[UIColor colorWithWhite:0.88 alpha:1.0].CGColor,
+                (id)[UIColor colorWithWhite:0.58 alpha:1.0].CGColor];
+            CGFloat metalStops[] = {0.0, 0.45, 0.72, 1.0};
+            CGGradientRef metalGradient = CGGradientCreateWithColors(
+                space, (__bridge CFArrayRef)metalColors, metalStops);
+            // 齿圈路径：12 齿梯形齿 + 内圆镂空（even-odd）。
+            CGMutablePathRef gearPath = CGPathCreateMutable();
+            const NSInteger teeth = 12;
+            const CGFloat rootRadius = 57.0;
+            const CGFloat tipRadius = 70.0;
+            for (NSInteger i = 0; i < teeth; i++) {
+                CGFloat mid = (CGFloat)i / (CGFloat)teeth * 2.0 * M_PI
+                    - M_PI_2;
+                CGFloat rootHalf = 0.155; // 齿根半角（弧度）
+                CGFloat tipHalf = 0.098;  // 齿顶半角
+                CGFloat step = 2.0 * M_PI / (CGFloat)teeth;
+                CGPoint p1 = CGPointMake(
+                    center.x + rootRadius * cos(mid - rootHalf),
+                    center.y + rootRadius * sin(mid - rootHalf));
+                CGPoint p2 = CGPointMake(
+                    center.x + tipRadius * cos(mid - tipHalf),
+                    center.y + tipRadius * sin(mid - tipHalf));
+                CGPoint p3 = CGPointMake(
+                    center.x + tipRadius * cos(mid + tipHalf),
+                    center.y + tipRadius * sin(mid + tipHalf));
+                CGPoint p4 = CGPointMake(
+                    center.x + rootRadius * cos(mid + rootHalf),
+                    center.y + rootRadius * sin(mid + rootHalf));
+                if (i == 0) {
+                    CGPathMoveToPoint(gearPath, NULL, p1.x, p1.y);
+                } else {
+                    CGPathAddArc(gearPath, NULL, center.x, center.y,
+                        rootRadius, mid - step + rootHalf, mid - rootHalf,
+                        NO);
+                }
+                CGPathAddLineToPoint(gearPath, NULL, p2.x, p2.y);
+                CGPathAddArc(gearPath, NULL, center.x, center.y,
+                    tipRadius, mid - tipHalf, mid + tipHalf, NO);
+                CGPathAddLineToPoint(gearPath, NULL, p4.x, p4.y);
+                (void)p3;
             }
-            (void)rect;
+            CGPathCloseSubpath(gearPath);
+            const CGFloat innerRadius = 45.0;
+            CGPathAddEllipseInRect(gearPath, NULL,
+                CGRectMake(center.x - innerRadius, center.y - innerRadius,
+                    innerRadius * 2.0, innerRadius * 2.0));
+            CGContextSaveGState(ctx);
+            CGContextAddPath(ctx, gearPath);
+            CGContextEOClip(ctx);
+            CGContextDrawLinearGradient(ctx, metalGradient,
+                CGPointMake(center.x - tipRadius, center.y - tipRadius),
+                CGPointMake(center.x + tipRadius, center.y + tipRadius), 0);
+            CGContextRestoreGState(ctx);
+            // 齿圈描边（深灰细线压出金属边）。
+            CGContextAddPath(ctx, gearPath);
+            CGContextSetStrokeColorWithColor(ctx,
+                [UIColor colorWithWhite:0.42 alpha:0.55].CGColor);
+            CGContextSetLineWidth(ctx, 1.6);
+            CGContextStrokePath(ctx);
+            CGPathRelease(gearPath);
+            // 三辐：上、左下、右下，圆头粗线，银灰底 + 高光芯。
+            const CGFloat spokeAngles[] = {
+                -M_PI_2, -M_PI_2 + 2.0 * M_PI / 3.0,
+                -M_PI_2 + 4.0 * M_PI / 3.0};
+            CGContextSetLineCap(ctx, kCGLineCapRound);
+            for (NSInteger i = 0; i < 3; i++) {
+                CGPoint end = CGPointMake(
+                    center.x + (innerRadius + 4.0) * cos(spokeAngles[i]),
+                    center.y + (innerRadius + 4.0) * sin(spokeAngles[i]));
+                CGContextSetStrokeColorWithColor(ctx,
+                    [UIColor colorWithWhite:0.80 alpha:1.0].CGColor);
+                CGContextSetLineWidth(ctx, 21.0);
+                CGContextBeginPath(ctx);
+                CGContextMoveToPoint(ctx, center.x, center.y);
+                CGContextAddLineToPoint(ctx, end.x, end.y);
+                CGContextStrokePath(ctx);
+                CGContextSetStrokeColorWithColor(ctx,
+                    [UIColor colorWithWhite:1.0 alpha:0.45].CGColor);
+                CGContextSetLineWidth(ctx, 8.0);
+                CGContextBeginPath(ctx);
+                CGContextMoveToPoint(ctx, center.x, center.y);
+                CGContextAddLineToPoint(ctx, end.x, end.y);
+                CGContextStrokePath(ctx);
+            }
+            // 中心毂：金属圆 + 描边 + 高光点。
+            const CGFloat hubRadius = 16.0;
+            CGRect hubRect = CGRectMake(center.x - hubRadius,
+                center.y - hubRadius, hubRadius * 2.0, hubRadius * 2.0);
+            CGContextSaveGState(ctx);
+            CGContextAddEllipseInRect(ctx, hubRect);
+            CGContextClip(ctx);
+            CGContextDrawLinearGradient(ctx, metalGradient,
+                CGPointMake(center.x - hubRadius, center.y - hubRadius),
+                CGPointMake(center.x + hubRadius, center.y + hubRadius), 0);
+            CGContextRestoreGState(ctx);
+            CGContextAddEllipseInRect(ctx, hubRect);
+            CGContextSetStrokeColorWithColor(ctx,
+                [UIColor colorWithWhite:0.42 alpha:0.55].CGColor);
+            CGContextSetLineWidth(ctx, 1.6);
+            CGContextStrokePath(ctx);
+            CGGradientRelease(metalGradient);
+            CGColorSpaceRelease(space);
         }];
     });
     return model;
 }
 
-/// 插件「App Store」伪应用：自绘蓝底白 A 字形（笔画绘制，不复制系统
-/// 图标文件），点开进「App 更新」页；可拖/Dock/文件夹/搜索，不可删除。
+/// 插件「App Store」伪应用：原生商店图标样式——蓝渐变底，三根圆头棒
+/// （左右斜棒 + 横棒）半透明交叠拼 A。点开进「App 更新」页；
+/// 可拖/Dock/文件夹/搜索，不可删除。
 - (LCNPAppModel *)pluginAppStoreAppModel {
     static LCNPAppModel *model = nil;
     static dispatch_once_t onceToken;
@@ -1736,30 +1832,37 @@ oppositeMultitask:(BOOL)currentlyMultitask;
             CGContextRef ctx = context.CGContext;
             CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
             NSArray *colors = @[
-                (id)[UIColor colorWithRed:0.10 green:0.55 blue:1.0
+                (id)[UIColor colorWithRed:0.13 green:0.62 blue:1.0
                                      alpha:1.0].CGColor,
-                (id)[UIColor colorWithRed:0.05 green:0.32 blue:0.95
+                (id)[UIColor colorWithRed:0.02 green:0.35 blue:0.96
                                      alpha:1.0].CGColor];
             CGGradientRef gradient = CGGradientCreateWithColors(
                 space, (__bridge CFArrayRef)colors, NULL);
             CGContextDrawLinearGradient(ctx, gradient,
-                CGPointMake(0.0, 0.0), CGPointMake(0.0, size.height), 0);
+                CGPointMake(0.0, 0.0),
+                CGPointMake(size.width, size.height), 0);
             CGGradientRelease(gradient);
             CGColorSpaceRelease(space);
-            // 白色 A 字形：两斜笔画 + 横笔画，圆头线帽。
+            // 三根圆头棒拼 A：左右斜棒在顶部交叠，横棒在下部横穿，
+            // 每根半透明白，交叠处叠亮，跟原生商店图标一致。
             CGContextSetStrokeColorWithColor(ctx,
-                [UIColor whiteColor].CGColor);
-            CGContextSetLineWidth(ctx, 15.0);
+                [UIColor colorWithWhite:1.0 alpha:0.82].CGColor);
+            CGContextSetLineWidth(ctx, 17.0);
             CGContextSetLineCap(ctx, kCGLineCapRound);
-            CGContextSetLineJoin(ctx, kCGLineJoinRound);
+            // 左斜棒：左下到顶部偏右。
             CGContextBeginPath(ctx);
-            CGContextMoveToPoint(ctx, 48.0, 128.0);
-            CGContextAddLineToPoint(ctx, 90.0, 52.0);
-            CGContextAddLineToPoint(ctx, 132.0, 128.0);
+            CGContextMoveToPoint(ctx, 46.0, 130.0);
+            CGContextAddLineToPoint(ctx, 96.0, 50.0);
             CGContextStrokePath(ctx);
+            // 右斜棒：右下到顶部偏左。
             CGContextBeginPath(ctx);
-            CGContextMoveToPoint(ctx, 62.0, 104.0);
-            CGContextAddLineToPoint(ctx, 118.0, 104.0);
+            CGContextMoveToPoint(ctx, 134.0, 130.0);
+            CGContextAddLineToPoint(ctx, 84.0, 50.0);
+            CGContextStrokePath(ctx);
+            // 横棒：两端略伸出斜棒。
+            CGContextBeginPath(ctx);
+            CGContextMoveToPoint(ctx, 54.0, 116.0);
+            CGContextAddLineToPoint(ctx, 126.0, 116.0);
             CGContextStrokePath(ctx);
         }];
     });

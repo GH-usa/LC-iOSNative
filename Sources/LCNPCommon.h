@@ -55,7 +55,7 @@ extern NSString *const LCNPDefaultsPrefix;
 @property (nonatomic, assign) BOOL isPluginAppStore;
 /// 设置/App Store 任一伪应用。
 @property (nonatomic, readonly) BOOL isPluginPseudoApp;
-/// 自绘图标（设置齿轮/App Store 蓝底白 A），有值时 iconImage 直接用它。
+/// 自绘图标（原生设置图标（浅灰底金属齿轮三辐）/App Store 原生商店图标（三根圆头棒拼 A）），有值时 iconImage 直接用它。
 @property (nonatomic, strong, nullable) UIImage *customIconImage;
 
 /// 图标（带缓存，永不返回 nil；私有生成失败时逐级兜底）。
