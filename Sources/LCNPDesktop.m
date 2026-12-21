@@ -892,7 +892,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 }
 
 // 桌面不延后系统底部手势（见上）。进客体后系统查 LC 原生窗口根 VC 链，
-// 那条链由 LCNPGuestManager 全链包裹，门控仅客体前台可见时开。
+// 那条链由 LCNPGuestManager 包裹根 VC 类，门控仅客体前台可见时开。
 - (UIRectEdge)preferredScreenEdgesDeferringSystemGestures {
     return UIRectEdgeNone;
 }
@@ -903,9 +903,12 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
-    [self refreshBadges];
-    [self setNeedsUpdateOfScreenEdgesDeferringSystemGestures];
-    [self setNeedsUpdateOfHomeIndicatorAutoHidden];
+    @try {
+        [self refreshBadges];
+        [self setNeedsUpdateOfScreenEdgesDeferringSystemGestures];
+        [self setNeedsUpdateOfHomeIndicatorAutoHidden];
+    } @catch (NSException *exception) {
+    }
 }
 
 - (void)viewDidLoad {
@@ -923,17 +926,22 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     self.lastLayoutSize = CGSizeZero;
     self.needsRebuild = YES;
 
-    [self setupWallpaper];
-    [self setupContent];
-    [self setupSearchOverlay];
-    [self setupFolderOverlay];
-    [self setupTabBar];
-    [[NSNotificationCenter defaultCenter]
-        addObserver:self
-           selector:@selector(refreshBadges)
-               name:LCNPBadgeCountsChangedNotification
-             object:nil];
+    // 首启每步独立 @try：壁纸/内容/搜索/文件夹/标签栏任一抛异常
+    // 只缺那一块，绝不让 viewDidLoad 异常带崩 LC。
+    @try { [self setupWallpaper]; } @catch (NSException *exception) {}
+    @try { [self setupContent]; } @catch (NSException *exception) {}
+    @try { [self setupSearchOverlay]; } @catch (NSException *exception) {}
+    @try { [self setupFolderOverlay]; } @catch (NSException *exception) {}
+    @try { [self setupTabBar]; } @catch (NSException *exception) {}
+    @try {
+        [[NSNotificationCenter defaultCenter]
+            addObserver:self
+               selector:@selector(refreshBadges)
+                   name:LCNPBadgeCountsChangedNotification
+                 object:nil];
+    } @catch (NSException *exception) {}
 
+    @try {
     UILongPressGestureRecognizer *blankLongPress =
         [[UILongPressGestureRecognizer alloc] initWithTarget:self
                                                       action:@selector(handleBlankLongPress:)];
@@ -950,6 +958,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     editBlankTap.cancelsTouchesInView = NO;
     self.editBlankTapGesture = editBlankTap;
     [self.view addGestureRecognizer:editBlankTap];
+    } @catch (NSException *exception) {}
 }
 
 - (void)handleEditBlankTap {
@@ -1556,7 +1565,14 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
             [NSMutableDictionary dictionary];
         for (LCNPFolderModel *folder in self.folders) {
             NSMutableArray<NSString *> *members = [NSMutableArray array];
-            for (NSString *name in folder.memberFolderNames) {
+            NSArray *storedMembers =
+                [folder.memberFolderNames isKindOfClass:[NSArray class]]
+                    ? folder.memberFolderNames : @[];
+            for (id rawName in storedMembers) {
+                if (![rawName isKindOfClass:[NSString class]]) {
+                    continue;
+                }
+                NSString *name = (NSString *)rawName;
                 if ([visible containsObject:name] &&
                     ![claimed containsObject:name]) {
                     [members addObject:name];
@@ -1652,8 +1668,9 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         if (self.desktopItems == nil) {
             self.desktopItems = [NSMutableArray array];
         }
+    } @finally {
+        self.reconcilingFolders = NO;
     }
-    self.reconcilingFolders = NO;
 }
 
 /// Dock 桌面项：存过的令牌优先（拖空尊重）；没存过按最近打开/前几个
@@ -1709,11 +1726,16 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 }
 
 - (void)applyApps:(NSArray<LCNPAppModel *> *)apps {
-    self.apps = apps ?: @[];
-    // 已装版本喂角标重算：更新装好后版本对齐，角标自动消失。
-    [LCNPSettings noteInstalledAppsForBadges:self.apps];
-    // 文件夹对账：清理已卸载/隐藏成员、解散单成员、重建桌面项顺序。
-    [self reconcileFoldersAndItems];
+    self.apps = [apps isKindOfClass:[NSArray class]] ? apps : @[];
+    // 角标与文件夹对账分开 @try，任一失败不挡桌面刷新。
+    @try {
+        // 已装版本喂角标重算：更新装好后版本对齐，角标自动消失。
+        [LCNPSettings noteInstalledAppsForBadges:self.apps];
+    } @catch (NSException *exception) {}
+    @try {
+        // 文件夹对账：清理已卸载/隐藏成员、解散单成员、重建桌面项顺序。
+        [self reconcileFoldersAndItems];
+    } @catch (NSException *exception) {}
     if (self.dragCloneView != nil) {
         // 拖动进行中不重建网格打断手势，收尾时再重建。
         self.needsRebuild = YES;
@@ -4373,18 +4395,22 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
 }
 
 - (void)handleDidBecomeActive {
-    if (!self.installRequested) {
-        return;
+    @try {
+        if (!self.installRequested) {
+            return;
+        }
+        if (self.desktopWindow == nil) {
+            [self installDesktop];
+            return;
+        }
+        [self refreshApps];
+    } @catch (NSException *exception) {
     }
-    if (self.desktopWindow == nil) {
-        [self installDesktop];
-        return;
-    }
-    [self refreshApps];
 }
 
 - (void)refreshApps {
     dispatch_async(dispatch_get_main_queue(), ^{
+      @try {
         if (self.scanning) {
             self.pendingRefresh = YES;
             return;
@@ -4414,6 +4440,9 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
                 }
             });
         });
+      } @catch (NSException *exception) {
+        self.scanning = NO;
+      }
     });
 }
 

@@ -7,12 +7,13 @@
 #import "LCNPDesktop.h"
 #import "LCNPSettings.h"
 #import <objc/runtime.h>
-#include <stdatomic.h>
+#include <pthread.h>
+#include <stdlib.h>
 #import <QuartzCore/QuartzCore.h>
 
 static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
 
-// 上滑触发带：距屏幕/客体底边 0~72pt，含最底边。靠全链包裹
+// 上滑触发带：距屏幕/客体底边 0~72pt，含最底边。靠根 VC 类包裹
 // preferredScreenEdgesDeferringSystemGestures 让系统把第一次底部上滑
 // 延后给插件（见下方包裹逻辑），触发带因此从最底边起算；
 // 第二次上滑仍是系统手势回 iOS 桌面，这是延后机制本身的语义。
@@ -26,52 +27,88 @@ static const CGFloat LCNPHomeGestureBandMaxDistance = 72.0;
 // 发生在系统查询 preferredScreenEdges... 的当口——系统可能在启动早期、
 // 视图还没 load 完时就查，查询里再遍历客体/loadView/读 defaults 容易
 // 触发重入或踩到未就绪状态导致启动闪退。wrapper 与经典 home 条 VC
-// 只读这个缓存（原子读），不做任何遍历与 defaults 读取。
+// 只读这个缓存，不做任何遍历与 defaults 读取。
 // 缓存初值 NO：首轮轮询算好之前系统查到的是不延后，安全降级。
-static _Atomic BOOL LCNPDeferralGateCache = NO;
+// 普通静态 BOOL：只在主线程轮询里写、UIKit 系统查询（主线程）里读。
+// 不用 _Atomic/_Thread_local，彻底排除 dylib 里 TLS 原子变量的装载疑点。
+static BOOL LCNPDeferralGateCache = NO;
 
 static BOOL LCNPDeferralGateCached(void) {
-    return atomic_load_explicit(&LCNPDeferralGateCache,
-                                memory_order_relaxed);
+    return LCNPDeferralGateCache;
 }
 
 static void LCNPSetDeferralGateCache(BOOL gate) {
-    atomic_store_explicit(&LCNPDeferralGateCache, gate,
-                          memory_order_relaxed);
+    LCNPDeferralGateCache = gate;
 }
 
-// 同对象同 selector 线程局部重入守卫：原 IMP 内部若再调回同一
-// selector（例如调 super 时 super 已被包裹、或 SwiftUI 框架内部
-// 转发成环），第二次进入直接返回默认值断环，不再往下递归，
-// 防栈溢出硬崩（@try 救不了栈溢出）。只比指针不持有对象；
+// 同对象同 selector 重入守卫：用 pthread_key 存每线程守卫栈，不用
+// _Thread_local。原 IMP 内部若再调回同一 selector（例如调 super 时
+// super 已被包裹、或框架内部转发成环），第二次进入直接返回默认值
+// 断环，防栈溢出硬崩（@try 救不了栈溢出）。只比指针不持有对象；
 // 不同对象/不同 selector 的正常嵌套查询不受影响。栈满同样回默认值。
+// pthread_key 建不出来/内存分配失败时守卫降级为直接放行（根 VC 单类
+// 包裹本身已无 super 成环路径，守卫只是第二道保险）。
 #define LCNPWrapperGuardMaxDepth 32
-static _Thread_local struct {
+typedef struct {
     const void *object;
     SEL selector;
-} LCNPWrapperGuardStack[LCNPWrapperGuardMaxDepth];
-static _Thread_local NSUInteger LCNPWrapperGuardDepth = 0;
+} LCNPWrapperGuardEntry;
+typedef struct {
+    LCNPWrapperGuardEntry entries[LCNPWrapperGuardMaxDepth];
+    NSUInteger depth;
+} LCNPWrapperGuardState;
+
+static pthread_key_t LCNPWrapperGuardKey;
+static pthread_once_t LCNPWrapperGuardOnce = PTHREAD_ONCE_INIT;
+static BOOL LCNPWrapperGuardKeyReady = NO;
+
+static void LCNPWrapperGuardMakeKey(void) {
+    LCNPWrapperGuardKeyReady =
+        pthread_key_create(&LCNPWrapperGuardKey, free) == 0;
+}
+
+static LCNPWrapperGuardState *LCNPWrapperGuardStateForThread(void) {
+    pthread_once(&LCNPWrapperGuardOnce, LCNPWrapperGuardMakeKey);
+    if (!LCNPWrapperGuardKeyReady) {
+        return NULL;
+    }
+    LCNPWrapperGuardState *state =
+        (LCNPWrapperGuardState *)pthread_getspecific(LCNPWrapperGuardKey);
+    if (state == NULL) {
+        state = (LCNPWrapperGuardState *)calloc(1, sizeof(*state));
+        if (state == NULL ||
+            pthread_setspecific(LCNPWrapperGuardKey, state) != 0) {
+            free(state);
+            return NULL;
+        }
+    }
+    return state;
+}
 
 static BOOL LCNPWrapperGuardEnter(id object, SEL selector) {
-    for (NSUInteger i = 0; i < LCNPWrapperGuardDepth; i++) {
-        if (LCNPWrapperGuardStack[i].object == (__bridge const void *)object &&
-            LCNPWrapperGuardStack[i].selector == selector) {
+    LCNPWrapperGuardState *state = LCNPWrapperGuardStateForThread();
+    if (state == NULL) {
+        return YES; // 守卫不可用时放行，靠根 VC 单类包裹防环。
+    }
+    for (NSUInteger i = 0; i < state->depth; i++) {
+        if (state->entries[i].object == (__bridge const void *)object &&
+            state->entries[i].selector == selector) {
             return NO; // 重入：调用方直接返回默认值断环。
         }
     }
-    if (LCNPWrapperGuardDepth >= LCNPWrapperGuardMaxDepth) {
+    if (state->depth >= LCNPWrapperGuardMaxDepth) {
         return NO;
     }
-    LCNPWrapperGuardStack[LCNPWrapperGuardDepth].object =
-        (__bridge const void *)object;
-    LCNPWrapperGuardStack[LCNPWrapperGuardDepth].selector = selector;
-    LCNPWrapperGuardDepth++;
+    state->entries[state->depth].object = (__bridge const void *)object;
+    state->entries[state->depth].selector = selector;
+    state->depth++;
     return YES;
 }
 
 static void LCNPWrapperGuardExit(void) {
-    if (LCNPWrapperGuardDepth > 0) {
-        LCNPWrapperGuardDepth--;
+    LCNPWrapperGuardState *state = LCNPWrapperGuardStateForThread();
+    if (state != NULL && state->depth > 0) {
+        state->depth--;
     }
 }
 
@@ -158,7 +195,7 @@ static void LCNPStyleHomeIndicator(UIView *indicator) {
 
 // 延后 iOS 系统底部手势：第一次上滑先给插件回桌面，第二次才回 iOS 桌面。
 // 注意本窗口不是 key window（不抢客体键盘），系统查的是客体 key window
-// 根 VC 链——那条链由 LCNPGuestManager 全链包裹，这里只是本窗口自己的声明。
+// 根 VC 链——那条链由 LCNPGuestManager 包裹根 VC 类，这里只是本窗口自己的声明。
 // 系统查询只读轮询算好的门控缓存，不读 defaults（见上方缓存说明）。
 - (UIRectEdge)preferredScreenEdgesDeferringSystemGestures {
     return LCNPDeferralGateCached() ? UIRectEdgeBottom : UIRectEdgeNone;
@@ -541,7 +578,7 @@ static void LCNPSaveFloatingBallPosition(NSInteger side, CGFloat yRatio) {
 - (void)handleFloatingBallTap;
 @end
 
-#pragma mark - 系统手势延后全链包裹
+#pragma mark - 系统手势延后根 VC 类包裹
 
 // v1 没被系统采纳的根因（按可能性排序）：
 // 1) 旧实现只注入各窗口根 VC 类、且该类已重写时直接跳过——LC 根 VC 是
@@ -552,11 +589,13 @@ static void LCNPSaveFloatingBallPosition(NSInteger side, CGFloat yRatio) {
 // 4) setNeedsUpdate 只发给根 VC、且仅注入当轮/门控变化时，系统缓存旧值；
 // 5) 桌面窗口非 key（进客体后 key 在 LC 原生窗口），桌面 VC 的延后查不到，
 //    经典 home 条窗口非 key 同理。
-// 修法：遍历所有窗口 root VC 的 child/presented 全链（key window 优先），
-// 对每个非 LCNP 类包裹下面四个方法：门控开时 preferred 返回 Bottom、
-// childFor 返回 nil（不转发稀释）、home 指示条自动隐藏；门控关时调用
-// 保存的原 IMP，行为与未包裹一致。每类原 IMP 只存一份，防重复包裹；
-// 子类继承到包裹实现时不重复包（原 IMP 查找沿父类链上溯），防递归。
+// 修法（最稳版）：只包裹各窗口 root VC 的具体类（key window 优先），
+// 绝不包 UIViewController 基类、绝不下钻 child/presented 全链——
+// 运行 #7 仍打开就闪退，全链包裹嫌疑最大，先收窄到根类隔离。
+// 门控开时 preferred 返回 Bottom、childFor 返回 nil（不转发稀释）、
+// home 指示条自动隐藏；门控关时调用保存的原 IMP，行为与未包裹
+// 一致。每类原 IMP 只存一份（LCNPOriginalIMPs 按类+selector 记录），
+// 已包类不重复包；子类继承到包裹实现时不重复包，防递归。
 
 static NSMutableDictionary<NSString *, NSValue *> *LCNPOriginalIMPs(void) {
     static NSMutableDictionary<NSString *, NSValue *> *imps = nil;
@@ -690,7 +729,11 @@ static UIViewController *LCNPWrappedChildForHomeIndicator(id self, SEL _cmd) {
 // （已在类内直接实现同样语义）。
 static BOOL LCNPWrapSelector(Class cls, SEL selector, IMP wrapper) {
     @try {
-        if (cls == Nil ||
+        // 绝不包 UIViewController 基类本身（包了等于全进程每个 VC 都
+        // 中招，super 调用还会成环）；只包各窗口 root VC 的具体类。
+        // 非 VC 类、LCNP 自己的类同样不包。
+        if (cls == Nil || cls == [UIViewController class] ||
+            ![cls isSubclassOfClass:[UIViewController class]] ||
             [NSStringFromClass(cls) hasPrefix:@"LCNP"]) {
             return NO;
         }
@@ -1105,34 +1148,52 @@ static BOOL LCNPWrapViewControllerClass(Class cls) {
 
 - (void)startHostMonitoring {
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (self.monitoring) {
-            return;
+        @try {
+            if (self.monitoring) {
+                return;
+            }
+            self.monitoring = YES;
+            [self pollTick];
+            self.pollTimer = [NSTimer scheduledTimerWithTimeInterval:0.8
+                                                              target:self
+                                                            selector:@selector(pollTick)
+                                                            userInfo:nil
+                                                             repeats:YES];
+            [[NSRunLoop mainRunLoop] addTimer:self.pollTimer
+                                      forMode:NSRunLoopCommonModes];
+        } @catch (NSException *exception) {
+            // 轮询装不上不崩宿主，桌面仍可用。
+            self.monitoring = NO;
         }
-        self.monitoring = YES;
-        [self pollTick];
-        self.pollTimer = [NSTimer scheduledTimerWithTimeInterval:0.8
-                                                          target:self
-                                                        selector:@selector(pollTick)
-                                                        userInfo:nil
-                                                         repeats:YES];
-        [[NSRunLoop mainRunLoop] addTimer:self.pollTimer
-                                  forMode:NSRunLoopCommonModes];
     });
 }
 
 - (void)pollTick {
+    // 每步独立 @try：任一步抛异常不跳过其余步、不崩宿主，下一轮重试。
     @try {
         NSArray<UIViewController *> *guests = [self discoverGuestViewControllers];
         for (UIViewController *viewController in guests) {
             // 状态常建：关闭手势关着时 installState 只建状态不装 home 条，
             // 悬浮球点按回桌面仍能找到客体。
-            [self installStateForViewController:viewController];
+            @try {
+                [self installStateForViewController:viewController];
+            } @catch (NSException *exception) {
+                // 单个客体状态装失败跳过。
+            }
         }
+    } @catch (NSException *exception) {
+    }
+    @try {
         [self cleanupDeadStates];
+    } @catch (NSException *exception) {
+    }
+    @try {
         // 状态先建好再装延后：门控看「有客体状态存在」，顺序反了
         // 首轮门控为关、系统缓存 None，要等门控变化才重查。
         [self installGestureDeferralIfNeeded];
-
+    } @catch (NSException *exception) {
+    }
+    @try {
         BOOL anyVisible = NO;
         BOOL anyPanning = NO;
         for (LCNPGuestState *state in self.states) {
@@ -1146,13 +1207,15 @@ static BOOL LCNPWrapViewControllerClass(Class cls) {
         if (!anyPanning) {
             [[LCNPDesktopManager sharedManager] guestVisibilityChanged:anyVisible];
         }
+    } @catch (NSException *exception) {
+    }
+    @try {
         [self syncFloatingBallVisibility];
     } @catch (NSException *exception) {
-        // 轮询失败等下一轮。
     }
 }
 
-#pragma mark 系统手势延后（宿主多任务 + 经典客体全链包裹）
+#pragma mark 系统手势延后（宿主多任务 + 经典客体根 VC 类包裹）
 
 // 只在轮询（installGestureDeferralIfNeeded）里调用：这里读 defaults、
 // 遍历客体查可见性，算完写进 LCNPDeferralGateCache 供 wrapper 只读。
@@ -1173,52 +1236,13 @@ static BOOL LCNPWrapViewControllerClass(Class cls) {
         // 逃生回 LC 原生界面、客体已最小化/关闭时一律关，上滑走
         // iOS 系统手势直接回 iOS 桌面，不延后、不拦截。
         // 回到桌面后轮询当轮门控翻转，installGestureDeferralIfNeeded
-        // 检测到 gateChanged 会通知全链 setNeedsUpdate 让系统重查。
+        // 检测到 gateChanged 会通知各根 VC setNeedsUpdate 让系统重查。
         return [self hasVisibleGuestWindow];
     } @catch (NSException *exception) {
         return NO;
     }
 }
 
-- (void)collectChainFromViewController:(UIViewController *)viewController
-                                 depth:(NSInteger)depth
-                               visited:(NSMutableSet<NSValue *> *)visited
-                                  into:(NSMutableArray<UIViewController *> *)bucket {
-    // child/presented 链理论上可能成环：visited 去重 + 深度上限 +
-    // 总量上限三重防环，@try 救不了栈溢出。
-    if (viewController == nil || depth > 24 || bucket.count >= 512) {
-        return;
-    }
-    NSValue *identity = [NSValue valueWithPointer:(void *)viewController];
-    if ([visited containsObject:identity]) {
-        return;
-    }
-    [visited addObject:identity];
-    [bucket addObject:viewController];
-    @try {
-        for (UIViewController *child in viewController.childViewControllers) {
-            [self collectChainFromViewController:child
-                                           depth:depth + 1
-                                         visited:visited
-                                            into:bucket];
-        }
-        if (viewController.presentedViewController != nil) {
-            [self collectChainFromViewController:viewController.presentedViewController
-                                           depth:depth + 1
-                                         visited:visited
-                                            into:bucket];
-        }
-    } @catch (NSException *exception) {
-        // 跳过异常分支，已收集部分照常包裹。
-    }
-}
-
-/// 全链包裹：所有窗口（key window 优先）root VC 的 child/presented
-/// 链每个节点都包裹并 setNeedsUpdate。轮询重复调用幂等，新出现的
-/// VC 类在下一轮补包裹。通知策略：新包裹/门控变化/新 VC 时通知全链，
-/// 平时每轮只通知 key window 根 VC（系统从根 VC 开始查，childFor
-/// 返回 nil 后根 VC 的 Bottom 即决定结果），避免每 0.8 秒全链重查
-/// 让系统 home 条反复闪现。
 - (void)installGestureDeferralIfNeeded {
     @try {
         if ([LCNPEnv isLiveProcess] ||
@@ -1226,7 +1250,7 @@ static BOOL LCNPWrapViewControllerClass(Class cls) {
             LCNPSetDeferralGateCache(NO);
             return;
         }
-        // 轮询当口先算门控写缓存：之后的收集/包裹/setNeedsUpdate
+        // 轮询当口先算门控写缓存：之后的包裹/setNeedsUpdate
         // 触发系统查询时，wrapper 读到的已是本轮新值。
         BOOL gate = [self computeDeferralGateActive];
         LCNPSetDeferralGateCache(gate);
@@ -1241,42 +1265,66 @@ static BOOL LCNPWrapViewControllerClass(Class cls) {
             [windows removeObject:keyWindow];
             [windows insertObject:keyWindow atIndex:0];
         }
-        NSMutableArray<UIViewController *> *chain = [NSMutableArray array];
-        NSMutableSet<NSValue *> *visited = [NSMutableSet set];
+        // 只收各窗口 root VC 本人（按指针去重），绝不下钻
+        // child/presented 全链：全链包裹会包到 UIViewController
+        // 基类与框架内部类，super 调用成环/稀释都出在那里。
+        // 系统从根 VC 开始查，门控开时根 VC 的 childFor 返回 nil、
+        // preferred 返回 Bottom，结果即由根 VC 决定，不需要全链。
+        NSMutableArray<UIViewController *> *roots = [NSMutableArray array];
+        NSMutableSet<NSValue *> *seen = [NSMutableSet set];
         for (UIWindow *window in windows) {
-            [self collectChainFromViewController:window.rootViewController
-                                           depth:0
-                                         visited:visited
-                                            into:chain];
+            @try {
+                UIViewController *root = window.rootViewController;
+                if (root == nil) {
+                    continue;
+                }
+                NSValue *identity =
+                    [NSValue valueWithPointer:(void *)root];
+                if ([seen containsObject:identity]) {
+                    continue;
+                }
+                [seen addObject:identity];
+                [roots addObject:root];
+            } @catch (NSException *exception) {
+                // 单个窗口取根 VC 失败跳过，不影响其他窗口。
+            }
         }
+        // 门控关（桌面/回 LC 原生）时根本不改任何类：启动与桌面
+        // 阶段零类改动，把闪退嫌疑与包裹彻底隔离。进客体门控开的
+        // 当轮才包根类并 setNeedsUpdate，系统随即重查采纳 Bottom。
         BOOL newlyWrapped = NO;
-        for (UIViewController *viewController in chain) {
-            if (LCNPWrapViewControllerClass([viewController class])) {
-                newlyWrapped = YES;
+        if (gate) {
+            for (UIViewController *root in roots) {
+                @try {
+                    if (LCNPWrapViewControllerClass([root class])) {
+                        newlyWrapped = YES;
+                    }
+                } @catch (NSException *exception) {
+                    // 单个根类包裹失败跳过，下一轮再试。
+                }
             }
         }
         BOOL gateChanged = !self.hasLastDeferralGate ||
                            gate != self.lastDeferralGate;
         self.hasLastDeferralGate = YES;
         self.lastDeferralGate = gate;
-        for (UIViewController *viewController in chain) {
+        for (UIViewController *root in roots) {
             BOOL isNewViewController =
-                ![self.notifiedViewControllers containsObject:viewController];
+                ![self.notifiedViewControllers containsObject:root];
             if (isNewViewController) {
-                [self.notifiedViewControllers addObject:viewController];
+                [self.notifiedViewControllers addObject:root];
             }
             BOOL isKeyRoot = keyWindow != nil &&
-                viewController == keyWindow.rootViewController;
+                root == keyWindow.rootViewController;
             if (!newlyWrapped && !gateChanged && !isNewViewController &&
                 !isKeyRoot) {
                 continue;
             }
             @try {
-                [viewController
-                    setNeedsUpdateOfScreenEdgesDeferringSystemGestures];
-                [viewController setNeedsUpdateOfHomeIndicatorAutoHidden];
+                [root setNeedsUpdateOfScreenEdgesDeferringSystemGestures];
+                [root setNeedsUpdateOfHomeIndicatorAutoHidden];
             } @catch (NSException *exception) {
-                // 单个 VC 通知失败不影响全链。
+                // 单个根 VC 通知失败不影响其他窗口。
             }
         }
     } @catch (NSException *exception) {
@@ -1663,7 +1711,10 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:
 
 - (void)refreshFloatingBall {
     dispatch_async(dispatch_get_main_queue(), ^{
-        [self syncFloatingBallVisibility];
+        @try {
+            [self syncFloatingBallVisibility];
+        } @catch (NSException *exception) {
+        }
     });
 }
 
@@ -1811,7 +1862,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:
             // 但入口延迟 0.5 秒时客体可能已 active、或场景当时还不是
             // ForegroundActive，通知不会再来，home 条窗口永远建不起来
             // ——这是经典模式看不到 home 条的主因。轮询同时负责
-            // 同步开关显隐、窗口层级/位置与全链包裹补注入。
+            // 同步开关显隐、窗口层级/位置与根 VC 类包裹补注入。
             if (self.classicPollTimer == nil) {
                 self.classicPollTimer =
                     [NSTimer scheduledTimerWithTimeInterval:0.8
@@ -1865,7 +1916,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:
             // 私有类就绪后自动建。
             return;
         }
-        // 先全链包裹客体 VC 链，场景激活建条后延后已就位；
+        // 先包裹客体各窗口根 VC 类，场景激活建条后延后已就位；
         // 系统查的是客体 key window 根 VC 链，不是 home 条窗口。
         [self installGestureDeferralIfNeeded];
         UIWindowScene *scene = [LCNPEnv foregroundWindowScene];
@@ -1902,10 +1953,13 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:
 }
 
 - (void)handleClassicDidBecomeActive {
-    if (!self.classicInstallRequested) {
-        return;
+    @try {
+        if (!self.classicInstallRequested) {
+            return;
+        }
+        [self classicPollTick];
+    } @catch (NSException *exception) {
     }
-    [self classicPollTick];
 }
 
 - (void)classicReturnHome {

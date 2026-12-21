@@ -78,10 +78,18 @@ static NSString *const LCNPReleasesAPIURLString =
 + (nullable UIImage *)customWallpaperImage {
     @try {
         id data = [[LCNPEnv pluginDefaults] objectForKey:[self wallpaperDefaultsKey]];
-        if (![data isKindOfClass:[NSData class]] || [(NSData *)data length] == 0) {
+        // 长度上限防异常大图在首启解码时内存硬崩（正常存的是压过的 JPEG）。
+        if (![data isKindOfClass:[NSData class]] ||
+            [(NSData *)data length] == 0 ||
+            [(NSData *)data length] > 32 * 1024 * 1024) {
             return nil;
         }
-        return [UIImage imageWithData:(NSData *)data];
+        UIImage *image = [UIImage imageWithData:(NSData *)data];
+        if (image == nil || image.size.width <= 0 || image.size.height <= 0 ||
+            image.size.width > 8192.0 || image.size.height > 8192.0) {
+            return nil;
+        }
+        return image;
     } @catch (NSException *exception) {
         return nil;
     }
@@ -152,10 +160,17 @@ static NSMutableDictionary<NSString *, NSNumber *> *LCNPBadgeCounts;
             LCNPBadgeCounts = [NSMutableDictionary dictionary];
         }
         [LCNPBadgeCounts removeAllObjects];
-        for (NSDictionary *installed in LCNPInstalledBadgeSnapshot ?: @[]) {
-            NSString *bundleID = installed[@"bundleID"];
-            NSString *folderName = installed[@"folderName"];
-            NSString *version = installed[@"version"];
+        for (id rawInstalled in LCNPInstalledBadgeSnapshot ?: @[]) {
+            if (![rawInstalled isKindOfClass:[NSDictionary class]]) {
+                continue;
+            }
+            NSDictionary *installed = (NSDictionary *)rawInstalled;
+            NSString *bundleID = [installed[@"bundleID"]
+                isKindOfClass:[NSString class]] ? installed[@"bundleID"] : nil;
+            NSString *folderName = [installed[@"folderName"]
+                isKindOfClass:[NSString class]] ? installed[@"folderName"] : nil;
+            NSString *version = [installed[@"version"]
+                isKindOfClass:[NSString class]] ? installed[@"version"] : nil;
             NSString *sourceVersion = bundleID.length > 0
                 ? LCNPSourceVersionByBundleID[bundleID] : nil;
             if (folderName.length > 0 && sourceVersion.length > 0 &&
@@ -175,11 +190,18 @@ static NSMutableDictionary<NSString *, NSNumber *> *LCNPBadgeCounts;
 + (void)noteInstalledAppsForBadges:(NSArray<LCNPAppModel *> *)apps {
     @try {
         LCNPInstalledBadgeSnapshot = [NSMutableArray array];
-        for (LCNPAppModel *app in apps ?: @[]) {
+        for (id rawApp in [apps isKindOfClass:[NSArray class]] ? apps : @[]) {
+            if (![rawApp isKindOfClass:[LCNPAppModel class]]) {
+                continue;
+            }
+            LCNPAppModel *app = (LCNPAppModel *)rawApp;
             [LCNPInstalledBadgeSnapshot addObject:@{
-                @"folderName": app.folderName ?: @"",
-                @"bundleID": app.bundleId ?: @"",
-                @"version": app.versionString ?: @"",
+                @"folderName": [app.folderName isKindOfClass:[NSString class]]
+                    ? app.folderName : @"",
+                @"bundleID": [app.bundleId isKindOfClass:[NSString class]]
+                    ? app.bundleId : @"",
+                @"version": [app.versionString isKindOfClass:[NSString class]]
+                    ? app.versionString : @"",
             }];
         }
         [self recomputeBadges];
