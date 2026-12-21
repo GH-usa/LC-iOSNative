@@ -307,7 +307,14 @@ static NSInteger LCNPPreferredIconStyle(void) {
 }
 
 - (NSString *)iconCacheKey {
-    return [NSString stringWithFormat:@"%@|%ld", self.folderName ?: @"", (long)LCNPPreferredIconStyle()];
+    // 用应用包完整路径作键：同名/同 bundleId 多份拷贝也不能串图标，
+    // App 更新页曾全显示成同一个应用的图标。
+    NSString *identity = self.appURL.path.length > 0
+        ? self.appURL.path
+        : [NSString stringWithFormat:@"%@|%@",
+              self.folderName ?: @"", self.bundleId ?: @""];
+    return [NSString stringWithFormat:@"%@|%ld", identity,
+            (long)LCNPPreferredIconStyle()];
 }
 
 - (UIImage *)cachedIconImage {
@@ -638,16 +645,60 @@ void LCNPStoreSourceAppInfos(NSDictionary<NSString *, NSDictionary *> *infos) {
 }
 
 void LCNPReconcileInstalledAppsForUpdates(NSArray<LCNPAppModel *> *apps) {
+    // 桌面与 App 更新页可能同帧对账，串行化防读-改-写互相覆盖基线。
+    @synchronized ([LCNPEnv class]) {
     @try {
         NSMutableDictionary *known =
-            LCNPMutableDefaultsDictionary(@"knownInstalledVersions");
+            LCNPMutableDefaultsDictionary(@"knownInstalledVersionsV2");
         NSMutableDictionary *lastOpened =
-            LCNPMutableDefaultsDictionary(@"lastOpenedVersions");
+            LCNPMutableDefaultsDictionary(@"lastOpenedVersionsV2");
         NSMutableArray *records = LCNPMutableUpdateRecords();
         NSDictionary *sourceInfos = LCNPStoredSourceAppInfos();
         BOOL changed = NO;
-        for (LCNPAppModel *app in apps ?: @[]) {
-            if (app.isPluginPseudoApp || app.folderMemberNames.count > 1) {
+        // V2 基线迁移：旧版误亮蓝点/误记更新记录一次性清掉。
+        // known/lastOpened 已换 V2 键，存量应用首次见到重新记基线不亮点，
+        // 只有迁移之后版本再变化才亮。
+        if (![[LCNPEnv pluginDefaults] boolForKey:
+                LCNPUpdateDefaultsKey(@"blueDotBaselineV2")]) {
+            // 误记的最近更新整批清掉，不只标已打开（更新页仍会列出）。
+            [records removeAllObjects];
+            [[LCNPEnv pluginDefaults] setBool:YES forKey:
+                LCNPUpdateDefaultsKey(@"blueDotBaselineV2")];
+            changed = YES;
+        }
+        // 同 bundleId 多份拷贝只按最高版本对账一次，防新旧拷贝
+        // 交替处理把 known 版本来回改、蓝点反复误亮。
+        NSMutableDictionary<NSString *, LCNPAppModel *> *byKey =
+            [NSMutableDictionary dictionary];
+        NSMutableDictionary<NSString *, NSMutableArray<LCNPAppModel *> *>
+            *groupByKey = [NSMutableDictionary dictionary];
+        for (LCNPAppModel *candidate in apps ?: @[]) {
+            if (candidate.isPluginPseudoApp) {
+                candidate.hasUpdatedBlueDot = NO;
+                continue;
+            }
+            NSString *candidateKey = LCNPUpdateKeyForApp(candidate);
+            if (candidateKey.length == 0 ||
+                candidate.versionString.length == 0) {
+                candidate.hasUpdatedBlueDot = NO;
+                continue;
+            }
+            NSMutableArray<LCNPAppModel *> *group =
+                groupByKey[candidateKey];
+            if (group == nil) {
+                group = [NSMutableArray array];
+                groupByKey[candidateKey] = group;
+            }
+            [group addObject:candidate];
+            LCNPAppModel *existing = byKey[candidateKey];
+            if (existing == nil ||
+                LCNPVersionIsNewer(candidate.versionString,
+                                   existing.versionString)) {
+                byKey[candidateKey] = candidate;
+            }
+        }
+        for (LCNPAppModel *app in byKey.allValues) {
+            if (app.isPluginPseudoApp) {
                 app.hasUpdatedBlueDot = NO;
                 continue;
             }
@@ -717,18 +768,22 @@ void LCNPReconcileInstalledAppsForUpdates(NSArray<LCNPAppModel *> *apps) {
             app.hasUpdatedBlueDot =
                 openedVersion.length > 0 &&
                 LCNPVersionIsNewer(current, openedVersion);
+            for (LCNPAppModel *sameKeyApp in groupByKey[key] ?: @[]) {
+                sameKeyApp.hasUpdatedBlueDot = app.hasUpdatedBlueDot;
+            }
         }
         if (changed) {
             NSUserDefaults *defaults = [LCNPEnv pluginDefaults];
             [defaults setObject:known
-                         forKey:LCNPUpdateDefaultsKey(@"knownInstalledVersions")];
+                         forKey:LCNPUpdateDefaultsKey(@"knownInstalledVersionsV2")];
             [defaults setObject:lastOpened
-                         forKey:LCNPUpdateDefaultsKey(@"lastOpenedVersions")];
+                         forKey:LCNPUpdateDefaultsKey(@"lastOpenedVersionsV2")];
             [defaults synchronize];
             LCNPSaveUpdateRecords(records);
         }
     } @catch (NSException *exception) {
         // 对账失败不挡桌面显示。
+    }
     }
 }
 
@@ -739,19 +794,19 @@ void LCNPMarkAppOpenedForUpdates(LCNPAppModel *app) {
         NSString *current = app.versionString ?: @"";
         if (key.length == 0) return;
         NSMutableDictionary *lastOpened =
-            LCNPMutableDefaultsDictionary(@"lastOpenedVersions");
+            LCNPMutableDefaultsDictionary(@"lastOpenedVersionsV2");
         if (current.length > 0) lastOpened[key] = current;
         NSMutableDictionary *known =
-            LCNPMutableDefaultsDictionary(@"knownInstalledVersions");
+            LCNPMutableDefaultsDictionary(@"knownInstalledVersionsV2");
         if (current.length > 0 &&
             LCNPStringFromObject(known[key]).length == 0) {
             known[key] = current;
         }
         NSUserDefaults *defaults = [LCNPEnv pluginDefaults];
         [defaults setObject:lastOpened
-                     forKey:LCNPUpdateDefaultsKey(@"lastOpenedVersions")];
+                     forKey:LCNPUpdateDefaultsKey(@"lastOpenedVersionsV2")];
         [defaults setObject:known
-                     forKey:LCNPUpdateDefaultsKey(@"knownInstalledVersions")];
+                     forKey:LCNPUpdateDefaultsKey(@"knownInstalledVersionsV2")];
         [defaults synchronize];
         NSMutableArray *records = LCNPMutableUpdateRecords();
         BOOL changed = NO;

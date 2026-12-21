@@ -311,8 +311,9 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     longPress.minimumPressDuration = 0.45;
     // 非编辑时只允许小幅移动：左右滑翻页时手势及时失败，把滚动还给分页；
     // 进编辑后放宽到可拖动（见 setEditing）。
-    longPress.allowableMovement = 8.0;
+    longPress.allowableMovement = 12.0;
     longPress.cancelsTouchesInView = YES;
+    self.userInteractionEnabled = YES;
     // 长按图标直接进 iOS 抖动拖动（不用 LC 菜单）；左右滑超 8pt 先失败给分页。
     longPress.enabled = YES;
     self.editLongPress = longPress;
@@ -388,7 +389,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     self.minusButton.hidden = !editing || self.app.isPluginPseudoApp;
     self.dragPan.enabled = editing;
     self.editLongPress.enabled = YES;
-    self.editLongPress.allowableMovement = editing ? 1000.0 : 8.0;
+    self.editLongPress.allowableMovement = editing ? 1000.0 : 12.0;
     if (editing) {
         [self startJiggle];
     } else {
@@ -796,6 +797,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
 - (void)confirmDeleteApp:(LCNPAppModel *)app;
 - (void)confirmDeleteFolder:(LCNPAppModel *)app;
 - (void)showLongPressDeleteSheetForIconView:(LCNPAppIconView *)iconView;
+- (BOOL)safeIsGuestRunningForApp:(LCNPAppModel *)app;
 - (void)dismissLongPressMenuAnimated:(BOOL)animated;
 - (void)showGlassMenuForIconView:(LCNPAppIconView *)iconView
                          actions:(NSArray<NSDictionary *> *)actions;
@@ -804,7 +806,6 @@ oppositeMultitask:(BOOL)currentlyMultitask;
                                destructive:(BOOL)destructive
                                    handler:(void (^)(void))handler;
 - (LCNPAppModel *)pluginAppStoreAppModel;
-- (void)openSearchFromSwitcher;
 - (NSArray<LCNPAppModel *> *)dockDisplayApps;
 - (void)saveDockOrder;
 - (void)closeFolderOverlayAnimated:(BOOL)animated;
@@ -1538,12 +1539,12 @@ oppositeMultitask:(BOOL)currentlyMultitask;
 
     if (self.editDoneButton != nil && self.editDoneButton.superview != nil) {
         self.editDoneButton.frame = CGRectMake(
-            width - 16.0 - 92.0, safe.top + 8.0, 92.0, 44.0);
+            width - 16.0 - 72.0, safe.top + 8.0, 72.0, 40.0);
     }
     if (self.editCustomButton != nil &&
         self.editCustomButton.superview != nil) {
         self.editCustomButton.frame = CGRectMake(
-            16.0, safe.top + 8.0, 92.0, 44.0);
+            16.0, safe.top + 8.0, 72.0, 40.0);
     }
     if (self.longPressMenuOverlayView != nil) {
         self.longPressMenuOverlayView.frame = bounds;
@@ -3081,6 +3082,19 @@ oppositeMultitask:(BOOL)currentlyMultitask;
         }
     } @catch (NSException *exception) {
         [self cancelDrag];
+        if (recognizer.state == UIGestureRecognizerStateBegan &&
+            !self.editingDesktop && self.longPressMenuOverlayView == nil) {
+            // 菜单构建异常时给最小可用菜单，长按绝不无反应。
+            __weak typeof(self) weakSelf = self;
+            [self showGlassMenuForIconView:iconView actions:@[
+                [self glassMenuActionWithTitle:@"编辑主屏幕"
+                    symbol:@"apps.iphone" destructive:NO handler:^{
+                    [weakSelf enterEditMode];
+                }],
+                [self glassMenuActionWithTitle:@"取消"
+                    symbol:@"xmark" destructive:NO handler:^{}],
+            ]];
+        }
     }
 }
 
@@ -3094,6 +3108,15 @@ oppositeMultitask:(BOOL)currentlyMultitask;
         @"destructive": @(destructive),
         @"handler": handler ?: ^{},
     };
+}
+
+- (BOOL)safeIsGuestRunningForApp:(LCNPAppModel *)app {
+    // 客体管理器异常/方法缺失绝不能吞掉长按菜单（运行 #27 长按没反应根因）。
+    @try {
+        return [[LCNPGuestManager sharedManager] isGuestRunningForApp:app];
+    } @catch (NSException *exception) {
+        return NO;
+    }
 }
 
 - (void)showLongPressDeleteSheetForIconView:(LCNPAppIconView *)iconView {
@@ -3136,7 +3159,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
             [weakSelf selectTab:4];
         }]];
     } else {
-        if ([[LCNPGuestManager sharedManager] isGuestRunningForApp:app]) {
+        if ([self safeIsGuestRunningForApp:app]) {
             [actions addObject:[self glassMenuActionWithTitle:@"关闭应用"
                 symbol:@"xmark.circle" destructive:YES handler:^{
                 [weakSelf closeRunningApp:app];
@@ -3228,7 +3251,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
         NSMutableArray<UIMenuElement *> *children = [NSMutableArray array];
 
         // 运行中额外给关闭应用（LC 菜单没有，但桌面需要；放最前面单独一组）。
-        if ([[LCNPGuestManager sharedManager] isGuestRunningForApp:app]) {
+        if ([self safeIsGuestRunningForApp:app]) {
             UIAction *close = [UIAction
                 actionWithTitle:@"关闭应用"
                           image:[UIImage systemImageNamed:@"xmark.circle"]
@@ -3568,7 +3591,7 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     if (app.isPluginPseudoApp) return;
     if (app == nil) return;
     // 运行中先真关闭，再删文件，避免客体占着目录删一半。
-    if ([[LCNPGuestManager sharedManager] isGuestRunningForApp:app]) {
+    if ([self safeIsGuestRunningForApp:app]) {
         __weak typeof(self) weakSelf = self;
         BOOL handled = [[LCNPGuestManager sharedManager]
             closeGuestForApp:app
@@ -3755,12 +3778,16 @@ oppositeMultitask:(BOOL)currentlyMultitask {
                                        label:(NSString *)label
                                       action:(SEL)action {
     UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
-    UIVisualEffectView *glass = LCNPCreateLiquidGlassView(22.0);
-    glass.frame = CGRectMake(0.0, 0.0, 92.0, 44.0);
+    // 先定 72x40 再加玻璃层：按钮 frame 为零时给玻璃层开 flexible
+    // autoresizing，之后设 frame 会把增量叠加，玻璃层撑成两倍大。
+    button.frame = CGRectMake(0.0, 0.0, 72.0, 40.0);
+    button.backgroundColor = [UIColor clearColor];
+    UIVisualEffectView *glass = LCNPCreateLiquidGlassView(20.0);
+    glass.frame = button.bounds;
     glass.autoresizingMask = UIViewAutoresizingFlexibleWidth |
                              UIViewAutoresizingFlexibleHeight;
     glass.userInteractionEnabled = NO;
-    [button addSubview:glass];
+    [button insertSubview:glass atIndex:0];
     if (@available(iOS 13.0, *)) {
         UIImageSymbolConfiguration *configuration =
             [UIImageSymbolConfiguration configurationWithPointSize:19.0
@@ -3770,6 +3797,13 @@ oppositeMultitask:(BOOL)currentlyMultitask {
                 forState:UIControlStateNormal];
     }
     button.tintColor = [UIColor whiteColor];
+    button.imageView.layer.shadowColor = [UIColor blackColor].CGColor;
+    button.imageView.layer.shadowOpacity = 0.35;
+    button.imageView.layer.shadowRadius = 3.0;
+    button.imageView.layer.shadowOffset = CGSizeMake(0.0, 1.0);
+    if (button.imageView != nil) {
+        [button bringSubviewToFront:button.imageView];
+    }
     button.accessibilityLabel = label;
     if (action != NULL) {
         [button addTarget:self action:action
@@ -3846,12 +3880,13 @@ oppositeMultitask:(BOOL)currentlyMultitask {
         CGFloat width = CGRectGetWidth(self.view.bounds);
         CGFloat top = self.view.safeAreaInsets.top + 8.0;
         self.editDoneButton.frame = CGRectMake(
-            width - 16.0 - 92.0, top, 92.0, 44.0);
-        self.editCustomButton.frame = CGRectMake(16.0, top, 92.0, 44.0);
+            width - 16.0 - 72.0, top, 72.0, 40.0);
+        self.editCustomButton.frame = CGRectMake(16.0, top, 72.0, 40.0);
         for (UIButton *button in @[self.editDoneButton,
                                    self.editCustomButton]) {
             button.alpha = 0.0;
             [self.view addSubview:button];
+            [self.view bringSubviewToFront:button];
         }
         [UIView animateWithDuration:0.22 animations:^{
             self.editDoneButton.alpha = 1.0;
@@ -4992,11 +5027,6 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     [self.searchTextField becomeFirstResponder];
 }
 
-- (void)openSearchFromSwitcher {
-    [self selectTab:0];
-    [self handleSearchPillTap];
-}
-
 - (void)hideSearchOverlay {
     [self.searchTextField resignFirstResponder];
     if (self.searchOverlayView.hidden) {
@@ -5631,12 +5661,12 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
     });
 }
 
-- (NSArray<LCNPAppModel *> *)allAppsForAppSwitcher {
+- (NSArray<LCNPAppModel *> *)installedAppsForSwitcherIconLookup {
     @try {
         NSMutableArray<LCNPAppModel *> *result = [NSMutableArray array];
         for (LCNPAppModel *app in self.desktopViewController.allApps ?: @[]) {
-            // 全部真实应用含文件夹代表本身与成员，不含伪应用；
-            // 图标与桌面同源，切换器卡片不空白。
+            // 全部已安装真实应用只作图标/名称匹配表，不生成卡片；
+            // 卡片数据源只有已打开/运行中的客体状态。
             if (app.folderName.length > 0 && !app.isPluginPseudoApp) {
                 [result addObject:app];
             }
@@ -5645,11 +5675,6 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
     } @catch (NSException *exception) {
         return @[];
     }
-}
-
-- (void)showDesktopSearchFromAppSwitcher {
-    [self prepareDesktopForGuestReturn];
-    [self.desktopViewController openSearchFromSwitcher];
 }
 
 - (void)launchAppFromFloatingDock:(LCNPAppModel *)app {
@@ -5751,9 +5776,16 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
 
 - (void)hideDesktopToNativeInterface {
     self.homeDesktopPinned = NO;
-    [[LCNPGuestManager sharedManager] clearMinimizedMarks];
+    @try {
+        [[LCNPGuestManager sharedManager] clearMinimizedMarks];
+    } @catch (NSException *exception) {
+        // 客体状态清理失败也不能挡住回 LC 原生界面，更不能闪退。
+    }
     self.mode = LCNPDesktopModeHiddenToNative;
-    [self.desktopViewController resetLaunchVisualsAnimated:NO];
+    @try {
+        [self.desktopViewController resetLaunchVisualsAnimated:NO];
+    } @catch (NSException *exception) {
+    }
     self.desktopWindow.hidden = YES;
     [self showEscapeWindow];
     [self activateNativeWindow];

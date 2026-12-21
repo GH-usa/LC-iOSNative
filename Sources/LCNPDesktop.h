@@ -61,11 +61,10 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)showDesktopFromFloatingBall;
 /// 回插件桌面并打开设置页（桌面齿轮图标走桌面内入口，此为内部兜底）。
 - (void)showSettingsFromFloatingBall;
-/// 应用切换器匹配运行客体用：全部真实应用（含文件夹代表本身，
-/// 不含设置伪应用），图标与桌面同源。
-- (NSArray<LCNPAppModel *> *)allAppsForAppSwitcher;
-/// 切换器底部搜索：回插件桌面并打开搜索。
-- (void)showDesktopSearchFromAppSwitcher;
+/// 仅供切换器给已打开/运行客体匹配图标与名称：全部已安装真实应用
+/// （含文件夹代表本身，不含伪应用）。绝不作为切换器卡片数据源，
+/// 未打开的应用不会因此进卡片。
+- (NSArray<LCNPAppModel *> *)installedAppsForSwitcherIconLookup;
 /// 切换器点应用：切换/启动该应用（保活恢复不重启）。
 - (void)launchAppFromFloatingDock:(LCNPAppModel *)app;
 

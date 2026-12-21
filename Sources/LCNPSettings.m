@@ -454,7 +454,7 @@ static BOOL LCNPPluginVersionIsNewer(NSString *candidate, NSString *current) {
         @{@"title": @"进应用动画", @"detail": @"点图标放大进入应用；关掉直接打开",
           @"key": @"launchAnimation", @"symbol": @"arrow.up.left.and.arrow.down.right",
           @"color": [UIColor systemPurpleColor]},
-        @{@"title": @"悬浮球", @"detail": @"单击回应用页、双击应用切换器、长按进设置、拖动移动",
+        @{@"title": @"悬浮球", @"detail": @"单击回应用页、双击应用切换器、拖动移动",
           @"key": @"floatingBall", @"symbol": @"circle.circle.fill",
           @"color": [UIColor systemOrangeColor]},
         @{@"title": @"Dock", @"detail": @"桌面底部玻璃 Dock", @"key": @"dock",
@@ -943,7 +943,7 @@ titleForHeaderInSection:(NSInteger)section {
 - (NSString *)tableView:(UITableView *)tableView
 titleForFooterInSection:(NSInteger)section {
     if (section == 1) {
-        return @"桌面上双击打开应用切换器（有保活应用时）、长按进插件设置；单击在桌面保持插件桌面。三击无动作。";
+        return @"单击回应用页，双击打开应用切换器，拖动移动悬浮球。";
     }
     if (section == 5) {
         return @"所有改动即时生效并保存；经典模式里已打开的应用下次进入时套用。";
@@ -955,7 +955,7 @@ titleForFooterInSection:(NSInteger)section {
  numberOfRowsInSection:(NSInteger)section {
     switch (section) {
         case 0: return 1;
-        case 1: return 4;
+        case 1: return 3;
         case 2: return 2;
         case 3: return 3;
         case 4: return 2;
@@ -1014,11 +1014,8 @@ titleForFooterInSection:(NSInteger)section {
             @{@"title": @"单击", @"detail": @"回应用页（收起应用保活，回插件桌面）",
               @"symbol": @"hand.tap.fill", @"color": [UIColor systemBlueColor]},
             @{@"title": @"双击", @"detail": @"原生堆叠应用切换器",
-              @"symbol": @"rectangle.stack.fill",
+              @"symbol": @"square.stack.3d.up.fill",
               @"color": [UIColor systemPurpleColor]},
-            @{@"title": @"长按", @"detail": @"打开插件设置（静止长按）",
-              @"symbol": @"gearshape.fill",
-              @"color": [UIColor systemGrayColor]},
             @{@"title": @"拖动", @"detail": @"移动悬浮球",
               @"symbol": @"arrow.up.and.down.and.arrow.left.and.right",
               @"color": [UIColor systemTealColor]},
@@ -2284,144 +2281,42 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
 @property (nonatomic, copy) void (^onMore)(void);
 @property (nonatomic, assign) BOOL expanded;
 @property (nonatomic, assign) BOOL showsSeparator;
+@property (nonatomic, assign) BOOL needsMore;
+/// 0 单行整卡 1 首行 2 中间行 3 末行：一张白卡多行，只首末圆角。
+@property (nonatomic, assign) NSInteger cardPosition;
 - (void)configureWithIcon:(UIImage *)icon
                      name:(NSString *)name
                      date:(NSString *)date
               description:(NSString *)description
               actionTitle:(NSString *)actionTitle
                  expanded:(BOOL)expanded
-           showsSeparator:(BOOL)showsSeparator;
-+ (CGFloat)heightForName:(NSString *)name
-             description:(NSString *)description
-                expanded:(BOOL)expanded
-                   width:(CGFloat)width;
-@end
-
-@implementation LCNPAppUpdateCell
-
-- (instancetype)initWithStyle:(UITableViewCellStyle)style
-              reuseIdentifier:(NSString *)reuseIdentifier {
-    self = [super initWithStyle:style reuseIdentifier:reuseIdentifier];
-    if (self) {
-        self.backgroundColor = [UIColor clearColor];
-        self.contentView.backgroundColor = [UIColor clearColor];
-        self.selectionStyle = UITableViewCellSelectionStyleNone;
-        self.cardView = [[UIView alloc] initWithFrame:CGRectZero];
-        self.cardView.backgroundColor =
-            [UIColor secondarySystemGroupedBackgroundColor];
-        self.cardView.layer.cornerRadius = 28.0;
-        self.cardView.layer.cornerCurve = kCACornerCurveContinuous;
-        [self.contentView addSubview:self.cardView];
-
-        self.iconView = [[UIImageView alloc] initWithFrame:CGRectZero];
-        self.iconView.contentMode = UIViewContentModeScaleAspectFill;
-        self.iconView.clipsToBounds = YES;
-        self.iconView.layer.cornerRadius = 16.0;
-        self.iconView.layer.cornerCurve = kCACornerCurveContinuous;
-        [self.cardView addSubview:self.iconView];
-
-        self.nameLabel = [[UILabel alloc] initWithFrame:CGRectZero];
-        self.nameLabel.font =
-            [UIFont systemFontOfSize:19.0 weight:UIFontWeightSemibold];
-        self.nameLabel.textColor = [UIColor labelColor];
-        self.nameLabel.numberOfLines = 2;
-        [self.cardView addSubview:self.nameLabel];
-
-        self.dateLabel = [[UILabel alloc] initWithFrame:CGRectZero];
-        self.dateLabel.font = [UIFont systemFontOfSize:15.0];
-        self.dateLabel.textColor = [UIColor secondaryLabelColor];
-        [self.cardView addSubview:self.dateLabel];
-
-        self.actionButton = [UIButton buttonWithType:UIButtonTypeSystem];
-        [self.actionButton setTitleColor:[UIColor systemBlueColor]
-                                forState:UIControlStateNormal];
-        self.actionButton.titleLabel.font =
-            [UIFont systemFontOfSize:16.0 weight:UIFontWeightSemibold];
-        self.actionButton.backgroundColor =
-            [UIColor tertiarySystemFillColor];
-        self.actionButton.layer.cornerRadius = 17.0;
-        [self.actionButton addTarget:self
-                              action:@selector(handleAction)
-                    forControlEvents:UIControlEventTouchUpInside];
-        [self.cardView addSubview:self.actionButton];
-
-        self.descriptionLabel = [[UILabel alloc] initWithFrame:CGRectZero];
-        self.descriptionLabel.font = [UIFont systemFontOfSize:16.0];
-        self.descriptionLabel.textColor = [UIColor labelColor];
-        self.descriptionLabel.numberOfLines = 2;
-        [self.cardView addSubview:self.descriptionLabel];
-
-        self.moreButton = [UIButton buttonWithType:UIButtonTypeSystem];
-        [self.moreButton setTitle:@"更多" forState:UIControlStateNormal];
-        [self.moreButton setTitleColor:[UIColor systemBlueColor]
-                              forState:UIControlStateNormal];
-        self.moreButton.titleLabel.font = [UIFont systemFontOfSize:16.0];
-        [self.moreButton addTarget:self
-                            action:@selector(handleMore)
-                  forControlEvents:UIControlEventTouchUpInside];
-        [self.cardView addSubview:self.moreButton];
-
-        self.separatorView = [[UIView alloc] initWithFrame:CGRectZero];
-        self.separatorView.backgroundColor = [UIColor separatorColor];
-        [self.cardView addSubview:self.separatorView];
-    }
-    return self;
-}
-
-- (void)handleAction {
-    if (self.onAction != nil) self.onAction();
-}
-
-- (void)handleMore {
-    if (self.onMore != nil) self.onMore();
-}
-
-- (void)configureWithIcon:(UIImage *)icon
-                     name:(NSString *)name
-                     date:(NSString *)date
-              description:(NSString *)description
-              actionTitle:(NSString *)actionTitle
-                 expanded:(BOOL)expanded
-           showsSeparator:(BOOL)showsSeparator {
-    self.iconView.image = icon;
-    self.nameLabel.text = name;
-    self.dateLabel.text = date;
-    self.descriptionLabel.text = description;
-    self.descriptionLabel.numberOfLines = expanded ? 0 : 2;
-    [self.actionButton setTitle:actionTitle forState:UIControlStateNormal];
-    [self.moreButton setTitle:expanded ? @"收起" : @"更多"
-                     forState:UIControlStateNormal];
-    self.expanded = expanded;
-    self.showsSeparator = showsSeparator;
-    self.separatorView.hidden = !showsSeparator;
-    [self setNeedsLayout];
-}
-
+           showsSeparator:(BOOL)showsSeparator
+             cardPosition:(NSInteger)cardPosition;
 + (CGFloat)heightForName:(NSString *)name
              description:(NSString *)description
                 expanded:(BOOL)expanded
                    width:(CGFloat)width {
     CGFloat cardWidth = MAX(200.0, width - 32.0);
-    CGFloat textWidth = cardWidth - 40.0 - 72.0 - 14.0 - 76.0 - 8.0;
+    CGFloat textWidth = cardWidth - 16.0 - 60.0 - 12.0 - 72.0 - 8.0;
     CGRect nameRect = [name ?: @""
-        boundingRectWithSize:CGSizeMake(MAX(80.0, textWidth), 52.0)
+        boundingRectWithSize:CGSizeMake(MAX(80.0, textWidth), 48.0)
                      options:NSStringDrawingUsesLineFragmentOrigin
                   attributes:@{NSFontAttributeName:
-                      [UIFont systemFontOfSize:19.0
+                      [UIFont systemFontOfSize:18.0
                                         weight:UIFontWeightSemibold]}
                      context:nil];
-    CGFloat headerHeight = MAX(72.0, ceil(CGRectGetHeight(nameRect)) + 24.0);
-    CGFloat descriptionWidth = cardWidth - 40.0 - 52.0;
+    CGFloat headerHeight = MAX(60.0, ceil(CGRectGetHeight(nameRect)) + 22.0);
+    CGFloat descriptionWidth = cardWidth - 32.0 - 52.0;
     CGRect descriptionRect = [description ?: @""
         boundingRectWithSize:CGSizeMake(MAX(120.0, descriptionWidth),
-                                        expanded ? 10000.0 : 46.0)
+                                        expanded ? 10000.0 : 42.0)
                      options:NSStringDrawingUsesLineFragmentOrigin
                   attributes:@{NSFontAttributeName:
-                      [UIFont systemFontOfSize:16.0]}
+                      [UIFont systemFontOfSize:15.0]}
                      context:nil];
     CGFloat descriptionHeight =
-        MIN(expanded ? 10000.0 : 46.0, ceil(CGRectGetHeight(descriptionRect)));
-    return 20.0 + headerHeight + 14.0 + MAX(22.0, descriptionHeight) + 20.0;
+        MIN(expanded ? 10000.0 : 42.0, ceil(CGRectGetHeight(descriptionRect)));
+    return 16.0 + headerHeight + 10.0 + MAX(20.0, descriptionHeight) + 16.0;
 }
 
 - (void)layoutSubviews {
@@ -2429,32 +2324,44 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
     CGRect bounds = self.contentView.bounds;
     self.cardView.frame = CGRectMake(16.0, 0.0,
         MAX(0.0, CGRectGetWidth(bounds) - 32.0), CGRectGetHeight(bounds));
+    // 一张白卡多行：只有首行上圆角、末行下圆角，中间行直角相连。
+    self.cardView.layer.cornerRadius = 24.0;
+    CACornerMask corners = 0;
+    if (self.cardPosition == 0 || self.cardPosition == 1) {
+        corners |= kCALayerMinXMinYCorner | kCALayerMaxXMinYCorner;
+    }
+    if (self.cardPosition == 0 || self.cardPosition == 3) {
+        corners |= kCALayerMinXMaxYCorner | kCALayerMaxXMaxYCorner;
+    }
+    self.cardView.layer.maskedCorners = corners;
+    self.cardView.clipsToBounds = YES;
     CGFloat cardWidth = CGRectGetWidth(self.cardView.bounds);
-    self.iconView.frame = CGRectMake(20.0, 20.0, 72.0, 72.0);
+    self.iconView.frame = CGRectMake(16.0, 16.0, 60.0, 60.0);
     self.actionButton.frame =
-        CGRectMake(cardWidth - 20.0 - 76.0, 38.0, 76.0, 34.0);
-    CGFloat nameX = 106.0;
-    CGFloat nameWidth = MAX(80.0, cardWidth - nameX - 76.0 - 28.0);
+        CGRectMake(cardWidth - 16.0 - 72.0, 29.0, 72.0, 34.0);
+    CGFloat nameX = 88.0;
+    CGFloat nameWidth = MAX(80.0, cardWidth - nameX - 72.0 - 24.0);
     CGSize nameSize = [self.nameLabel sizeThatFits:
-        CGSizeMake(nameWidth, 52.0)];
-    CGFloat nameHeight = MIN(52.0, MAX(24.0, ceil(nameSize.height)));
-    self.nameLabel.frame = CGRectMake(nameX, 20.0, nameWidth, nameHeight);
+        CGSizeMake(nameWidth, 48.0)];
+    CGFloat nameHeight = MIN(48.0, MAX(23.0, ceil(nameSize.height)));
+    self.nameLabel.frame = CGRectMake(nameX, 16.0, nameWidth, nameHeight);
     self.dateLabel.frame =
-        CGRectMake(nameX, 20.0 + nameHeight + 2.0, nameWidth, 20.0);
-    CGFloat headerBottom = MAX(92.0, 20.0 + nameHeight + 24.0);
-    CGFloat descriptionY = headerBottom + 14.0;
-    CGFloat descriptionWidth = MAX(120.0, cardWidth - 40.0 - 52.0);
+        CGRectMake(nameX, 16.0 + nameHeight + 1.0, nameWidth, 20.0);
+    CGFloat headerBottom = MAX(76.0, 16.0 + nameHeight + 22.0);
+    CGFloat descriptionY = headerBottom + 10.0;
+    CGFloat descriptionWidth = MAX(120.0,
+        cardWidth - 32.0 - (self.needsMore ? 52.0 : 0.0));
     CGSize descriptionSize = [self.descriptionLabel sizeThatFits:
-        CGSizeMake(descriptionWidth, self.expanded ? 10000.0 : 46.0)];
-    CGFloat descriptionHeight = MIN(self.expanded ? 10000.0 : 46.0,
-                                    MAX(22.0, ceil(descriptionSize.height)));
-    self.descriptionLabel.frame = CGRectMake(20.0, descriptionY,
+        CGSizeMake(descriptionWidth, self.expanded ? 10000.0 : 42.0)];
+    CGFloat descriptionHeight = MIN(self.expanded ? 10000.0 : 42.0,
+                                    MAX(20.0, ceil(descriptionSize.height)));
+    self.descriptionLabel.frame = CGRectMake(16.0, descriptionY,
                                              descriptionWidth,
                                              descriptionHeight);
-    self.moreButton.frame = CGRectMake(cardWidth - 20.0 - 48.0,
-        descriptionY + descriptionHeight - 24.0, 48.0, 24.0);
-    self.separatorView.frame = CGRectMake(20.0,
-        CGRectGetHeight(bounds) - 0.5, cardWidth - 40.0, 0.5);
+    self.moreButton.frame = CGRectMake(cardWidth - 16.0 - 48.0,
+        descriptionY + descriptionHeight - 22.0, 48.0, 22.0);
+    self.separatorView.frame = CGRectMake(16.0,
+        CGRectGetHeight(bounds) - 0.5, cardWidth - 32.0, 0.5);
 }
 
 @end
@@ -2545,7 +2452,11 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
                                  withConfiguration:configuration]
                 forState:UIControlStateNormal];
     }
-    button.tintColor = [UIColor labelColor];
+    // 玻璃层是子视图会盖住按钮图标：图标置顶并用深色，浅底才看得见。
+    button.tintColor = [UIColor colorWithWhite:0.15 alpha:1.0];
+    if (button.imageView != nil) {
+        [button bringSubviewToFront:button.imageView];
+    }
     button.accessibilityLabel = label;
     return button;
 }
@@ -2612,15 +2523,32 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
     NSString *key = LCNPStringFromObject(record[@"key"]);
     NSString *bundleId = LCNPStringFromObject(record[@"bundleId"]);
     NSString *folderName = LCNPStringFromObject(record[@"folderName"]);
-    for (LCNPAppModel *app in self.installedApps ?: @[]) {
-        if (app.isPluginPseudoApp) continue;
-        if ((key.length > 0 &&
-             [LCNPUpdateKeyForApp(app) isEqualToString:key]) ||
-            (bundleId.length > 0 &&
-             [app.bundleId isEqualToString:bundleId]) ||
-            (folderName.length > 0 &&
-             [app.folderName isEqualToString:folderName])) {
-            return app;
+    NSString *toVersion = LCNPStringFromObject(record[@"toVersion"]);
+    // 严格按唯一性匹配：先文件夹名（唯一），再 bundleId+版本，
+    // 最后才 key。旧版三条件 OR 会跨字段误配到别的应用，
+    // 图标和打开目标都串成同一个。
+    if (folderName.length > 0) {
+        for (LCNPAppModel *app in self.installedApps ?: @[]) {
+            if (!app.isPluginPseudoApp &&
+                [app.folderName isEqualToString:folderName]) return app;
+        }
+    }
+    if (bundleId.length > 0) {
+        LCNPAppModel *fallback = nil;
+        for (LCNPAppModel *app in self.installedApps ?: @[]) {
+            if (app.isPluginPseudoApp ||
+                ![app.bundleId isEqualToString:bundleId]) continue;
+            if (toVersion.length == 0 ||
+                LCNPCompareVersions(app.versionString, toVersion) ==
+                    NSOrderedSame) return app;
+            if (fallback == nil) fallback = app;
+        }
+        if (fallback != nil) return fallback;
+    }
+    if (key.length > 0) {
+        for (LCNPAppModel *app in self.installedApps ?: @[]) {
+            if (!app.isPluginPseudoApp &&
+                [LCNPUpdateKeyForApp(app) isEqualToString:key]) return app;
         }
     }
     return nil;
@@ -2767,17 +2695,27 @@ heightForRowAtIndexPath:(NSIndexPath *)indexPath {
         UITableViewCell *cell = [[UITableViewCell alloc]
             initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
         cell.backgroundColor = [UIColor clearColor];
-        cell.contentView.backgroundColor =
-            [UIColor secondarySystemGroupedBackgroundColor];
-        cell.contentView.layer.cornerRadius = 28.0;
-        cell.contentView.layer.cornerCurve = kCACornerCurveContinuous;
+        cell.contentView.backgroundColor = [UIColor clearColor];
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
-        cell.textLabel.text = indexPath.section == 0
+        // 空卡也留 16 边距，不贴边裁切。
+        UIView *card = [[UIView alloc] initWithFrame:CGRectMake(16.0, 0.0,
+            MAX(0.0, CGRectGetWidth(tableView.bounds) - 32.0), 64.0)];
+        card.backgroundColor =
+            [UIColor secondarySystemGroupedBackgroundColor];
+        card.layer.cornerRadius = 24.0;
+        card.layer.cornerCurve = kCACornerCurveContinuous;
+        card.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+        [cell.contentView addSubview:card];
+        UILabel *emptyLabel = [[UILabel alloc] initWithFrame:
+            CGRectMake(16.0, 0.0, CGRectGetWidth(card.bounds) - 32.0, 64.0)];
+        emptyLabel.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+        emptyLabel.text = indexPath.section == 0
             ? (self.refreshing ? @"正在检查更新…"
                 : (self.didRefreshOnce ? @"已是最新" : @"暂无可用更新，下拉刷新检查"))
             : @"暂无最近更新记录";
-        cell.textLabel.textColor = [UIColor secondaryLabelColor];
-        cell.textLabel.font = [UIFont systemFontOfSize:16.0];
+        emptyLabel.textColor = [UIColor secondaryLabelColor];
+        emptyLabel.font = [UIFont systemFontOfSize:16.0];
+        [card addSubview:emptyLabel];
         return cell;
     }
     NSDictionary *row = rows[indexPath.row];
@@ -2792,7 +2730,10 @@ heightForRowAtIndexPath:(NSIndexPath *)indexPath {
                 description:row[@"description"]
                 actionTitle:row[@"action"]
                    expanded:expanded
-             showsSeparator:indexPath.row < (NSInteger)rows.count - 1];
+             showsSeparator:indexPath.row < (NSInteger)rows.count - 1
+             cardPosition:rows.count == 1 ? 0
+                 : (indexPath.row == 0 ? 1
+                 : (indexPath.row == (NSInteger)rows.count - 1 ? 3 : 2))];
     __weak typeof(self) weakSelf = self;
     NSString *key = row[@"key"];
     cell.onMore = ^{

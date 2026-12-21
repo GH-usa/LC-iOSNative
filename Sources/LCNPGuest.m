@@ -77,9 +77,319 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
 - (void)installStateForViewController:(UIViewController *)viewController;
 - (void)cleanupDeadStates;
 - (void)updateIdentifiersForState:(LCNPGuestState *)state;
+- (void)pollTick;
+- (void)captureSnapshotForState:(LCNPGuestState *)state;
+- (void)activateStateDirectly:(LCNPGuestState *)state;
 @end
 
 @implementation LCNPGuestManager
+
++ (instancetype)sharedManager {
+    static LCNPGuestManager *manager = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        manager = [[LCNPGuestManager alloc] init];
+        manager.states = [NSMutableArray array];
+        manager.transitionWindows = [NSMutableSet set];
+    });
+    return manager;
+}
+
+#pragma mark 多任务客体发现与轮询
+
+- (Class)decoratedViewControllerClass {
+    return NSClassFromString(@"DecoratedAppSceneViewController");
+}
+
+- (void)collectFromView:(UIView *)view
+                  depth:(NSInteger)depth
+                   into:(NSMutableArray<UIViewController *> *)bucket {
+    if (view == nil || depth > 12) return;
+    Class decoratedClass = [self decoratedViewControllerClass];
+    if (decoratedClass == Nil) return;
+    @try {
+        UIResponder *responder = view.nextResponder;
+        if ([responder isKindOfClass:decoratedClass]) {
+            UIViewController *viewController = (UIViewController *)responder;
+            if (![bucket containsObject:viewController]) {
+                [bucket addObject:viewController];
+            }
+        }
+        for (UIView *subview in view.subviews) {
+            [self collectFromView:subview depth:depth + 1 into:bucket];
+        }
+    } @catch (NSException *exception) {
+    }
+}
+
+- (void)collectFromViewController:(UIViewController *)viewController
+                             into:(NSMutableArray<UIViewController *> *)bucket
+                            depth:(NSInteger)depth {
+    if (viewController == nil || depth > 16) return;
+    Class decoratedClass = [self decoratedViewControllerClass];
+    if (decoratedClass == Nil) return;
+    @try {
+        if ([viewController isKindOfClass:decoratedClass] &&
+            ![bucket containsObject:viewController]) {
+            [bucket addObject:viewController];
+        }
+        for (UIViewController *child in viewController.childViewControllers) {
+            [self collectFromViewController:child into:bucket depth:depth + 1];
+        }
+        if (viewController.presentedViewController != nil) {
+            [self collectFromViewController:viewController.presentedViewController
+                                       into:bucket
+                                      depth:depth + 1];
+        }
+    } @catch (NSException *exception) {
+    }
+}
+
+- (NSArray<UIViewController *> *)discoverGuestViewControllers {
+    NSMutableArray<UIViewController *> *bucket = [NSMutableArray array];
+    if ([self decoratedViewControllerClass] == Nil) return bucket;
+    @try {
+        for (UIWindow *window in [LCNPEnv allWindows]) {
+            [self collectFromViewController:window.rootViewController
+                                       into:bucket depth:0];
+            [self collectFromView:window depth:0 into:bucket];
+        }
+    } @catch (NSException *exception) {
+    }
+    return bucket;
+}
+
+- (BOOL)isGuestViewVisible:(UIView *)view {
+    @try {
+        if (view == nil || view.hidden || view.alpha <= 0.01 ||
+            view.window == nil) {
+            return NO;
+        }
+        UIWindow *window = view.window;
+        if (window.hidden || window.alpha <= 0.01) return NO;
+        CGRect frameInWindow = [view convertRect:view.bounds toView:nil];
+        return !CGRectIsEmpty(frameInWindow) &&
+               CGRectIntersectsRect(frameInWindow, window.bounds);
+    } @catch (NSException *exception) {
+        return NO;
+    }
+}
+
+- (BOOL)isStateForegroundVisible:(LCNPGuestState *)state {
+    if (state == nil || state.minimizedByPlugin || state.hiddenFallback) {
+        return NO;
+    }
+    if ([self isGuestViewVisible:state.guestView]) return YES;
+    UIView *loadedView = state.guestViewController.isViewLoaded
+        ? state.guestViewController.view : nil;
+    return loadedView != state.guestView &&
+           [self isGuestViewVisible:loadedView];
+}
+
+- (void)noteVisibleState:(LCNPGuestState *)state {
+    if (state == nil || state == self.lastVisibleState) return;
+    self.previousState = self.lastVisibleState;
+    self.lastVisibleState = state;
+}
+
+- (void)markStateForeground:(LCNPGuestState *)state {
+    if (state == nil) return;
+    state.minimizedByPlugin = NO;
+    state.hiddenFallback = NO;
+    [self noteVisibleState:state];
+}
+
+- (BOOL)hasVisibleGuestWindow {
+    @try {
+        for (LCNPGuestState *state in self.states) {
+            if ([self isStateForegroundVisible:state]) return YES;
+        }
+        if (self.states.count == 0) {
+            for (UIViewController *viewController in
+                 [self discoverGuestViewControllers]) {
+                UIView *loadedView = viewController.isViewLoaded
+                    ? viewController.view : nil;
+                if ([self isGuestViewVisible:loadedView]) return YES;
+            }
+        }
+    } @catch (NSException *exception) {
+    }
+    return NO;
+}
+
+- (BOOL)hasRunningGuest {
+    @try {
+        for (UIViewController *viewController in
+             [self discoverGuestViewControllers]) {
+            [self installStateForViewController:viewController];
+        }
+        [self cleanupDeadStates];
+        for (LCNPGuestState *state in self.states) {
+            if (state.guestViewController != nil || state.guestView != nil) {
+                return YES;
+            }
+        }
+    } @catch (NSException *exception) {
+    }
+    return NO;
+}
+
+- (BOOL)switchToPreviousGuest {
+    @try {
+        [self cleanupDeadStates];
+        LCNPGuestState *target = self.previousState;
+        if (target == nil || target.guestView == nil) {
+            for (LCNPGuestState *state in self.states) {
+                if (state != self.lastVisibleState &&
+                    state.guestView != nil) {
+                    target = state;
+                    break;
+                }
+            }
+        }
+        if (target == nil || target.guestView == nil) return NO;
+        [self activateStateDirectly:target];
+        return YES;
+    } @catch (NSException *exception) {
+        return NO;
+    }
+}
+
+- (void)updateIdentifiersForState:(LCNPGuestState *)state {
+    UIViewController *viewController = state.guestViewController;
+    if (viewController == nil) return;
+    @try {
+        NSString *title = LCNPStringFromObject(viewController.title);
+        if (title.length > 0) state.title = title;
+        NSString *dataUUID = LCNPStringFromObject(
+            LCNPValueForKeySafe(viewController, @"dataUUID"));
+        id appSceneViewController =
+            LCNPCallObjectInstanceMethod(viewController, @"appSceneVC");
+        if (appSceneViewController == nil) {
+            appSceneViewController =
+                LCNPValueForKeySafe(viewController, @"appSceneVC");
+        }
+        if (appSceneViewController != nil) {
+            NSString *bundleId = LCNPStringFromObject(
+                LCNPCallObjectInstanceMethod(appSceneViewController,
+                                             @"bundleId"));
+            if (bundleId.length == 0) {
+                bundleId = LCNPStringFromObject(
+                    LCNPValueForKeySafe(appSceneViewController, @"bundleId"));
+            }
+            if (bundleId.length > 0) state.bundleId = bundleId;
+            if (dataUUID.length == 0) {
+                dataUUID = LCNPStringFromObject(
+                    LCNPValueForKeySafe(appSceneViewController, @"dataUUID"));
+            }
+        }
+        if (dataUUID.length > 0) state.dataUUID = dataUUID;
+    } @catch (NSException *exception) {
+    }
+}
+
+- (void)installStateForViewController:(UIViewController *)viewController {
+    if (viewController == nil || !viewController.isViewLoaded) return;
+    UIView *guestView = viewController.view;
+    if (guestView == nil) return;
+    if (self.states == nil) self.states = [NSMutableArray array];
+    LCNPGuestState *state = nil;
+    for (LCNPGuestState *candidate in self.states) {
+        if (candidate.guestViewController == viewController ||
+            candidate.guestView == guestView) {
+            state = candidate;
+            break;
+        }
+    }
+    if (state == nil) {
+        id associated = objc_getAssociatedObject(guestView, LCNPGuestStateKey);
+        if ([associated isKindOfClass:[LCNPGuestState class]]) {
+            state = (LCNPGuestState *)associated;
+        }
+    }
+    if (state == nil) {
+        state = [[LCNPGuestState alloc] init];
+        state.originalTransform = CGAffineTransformIdentity;
+        state.originalAlpha = 1.0;
+        objc_setAssociatedObject(guestView, LCNPGuestStateKey, state,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    state.guestView = guestView;
+    state.guestViewController = viewController;
+    if (![self.states containsObject:state]) {
+        [self.states addObject:state];
+    }
+    [self updateIdentifiersForState:state];
+}
+
+- (void)cleanupDeadStates {
+    NSMutableArray<LCNPGuestState *> *alive = [NSMutableArray array];
+    for (LCNPGuestState *state in self.states ?: @[]) {
+        if (state.guestView != nil && state.guestViewController != nil) {
+            [alive addObject:state];
+        }
+    }
+    self.states = alive;
+    if (self.lastVisibleState != nil &&
+        ![alive containsObject:self.lastVisibleState]) {
+        self.lastVisibleState = nil;
+    }
+    if (self.previousState != nil &&
+        ![alive containsObject:self.previousState]) {
+        self.previousState = nil;
+    }
+}
+
+- (void)startHostMonitoring {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @try {
+            if (self.monitoring) return;
+            self.monitoring = YES;
+            [self pollTick];
+            self.pollTimer = [NSTimer scheduledTimerWithTimeInterval:0.8
+                                                              target:self
+                                                            selector:@selector(pollTick)
+                                                            userInfo:nil
+                                                             repeats:YES];
+            [[NSRunLoop mainRunLoop] addTimer:self.pollTimer
+                                      forMode:NSRunLoopCommonModes];
+        } @catch (NSException *exception) {
+            self.monitoring = NO;
+        }
+    });
+}
+
+- (void)pollTick {
+    @try {
+        for (UIViewController *viewController in
+             [self discoverGuestViewControllers]) {
+            @try {
+                [self installStateForViewController:viewController];
+            } @catch (NSException *exception) {
+            }
+        }
+        [self cleanupDeadStates];
+    } @catch (NSException *exception) {
+    }
+    @try {
+        BOOL anyVisible = NO;
+        NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+        for (LCNPGuestState *state in self.states) {
+            if (![self isStateForegroundVisible:state]) continue;
+            anyVisible = YES;
+            [self noteVisibleState:state];
+            if (!state.transitioning &&
+                now - state.lastSnapshotAt > 5.0) {
+                [self captureSnapshotForState:state];
+            }
+        }
+        [[LCNPDesktopManager sharedManager]
+            guestVisibilityChanged:anyVisible];
+        [[LCNPFloatingBallManager sharedManager]
+            syncHostGuestVisible:anyVisible];
+    } @catch (NSException *exception) {
+    }
+}
 
 - (UIImage *)renderedImageFromView:(UIView *)view {
     if (view == nil || CGRectIsEmpty(view.bounds)) return nil;
@@ -479,12 +789,51 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
     }
 }
 
-#pragma mark 原生堆叠应用切换器（双击）
+#pragma mark 原生堆叠应用切换器
 
-// 原生 iOS 上滑停留式切换器：横向堆叠卡，当前卡居中、左右露出相邻卡，
-// 顶部图标 + 名称，底部搜索胶囊 + 应用坞。横滑吸附切换、点卡进入、
-// 上滑卡关闭、点空白回应用页。预览用客体快照（前台定期保存、
-// 最小化前再截），没有快照用桌面同源图标海报，绝不空白蓝块。
+// 原生 iOS 上滑停留式切换器：壁纸强模糊背景，近全高大圆角卡左右
+// 重叠堆叠，当前卡居中、邻卡露边，每卡上方小图标 + 应用名，底部只留
+// 模糊 Dock 图标影。横滑吸附切换、点卡进入、上滑卡关闭、点空白回
+// 应用页。只列已打开/运行中的客体（含最小化保活），未打开的已安装
+// 应用绝不进卡片；已安装列表仅用于给运行客体匹配图标/名称。
+// 预览用客体快照（前台定期保存、最小化前再截），没有快照用桌面
+// 同源图标海报，绝不空白蓝块。
+
+- (BOOL)isStateOpenedForSwitcher:(LCNPGuestState *)state {
+    @try {
+        UIView *guestView = state.guestView;
+        UIViewController *guestViewController = state.guestViewController;
+        // DecoratedAppSceneViewController 只在应用启动时创建并挂进
+        // LC 的窗口宿主视图；未打开应用没有客体视图。关闭/退出后
+        // 视图会从宿主摘除，这类残留状态也不能再进切换器。
+        if (guestView == nil || guestViewController == nil ||
+            guestView.superview == nil) {
+            return NO;
+        }
+        id appSceneViewController =
+            LCNPCallObjectInstanceMethod(guestViewController, @"appSceneVC");
+        if (appSceneViewController == nil) {
+            appSceneViewController =
+                LCNPValueForKeySafe(guestViewController, @"appSceneVC");
+        }
+        if (appSceneViewController != nil &&
+            [appSceneViewController respondsToSelector:
+                NSSelectorFromString(@"isAppRunning")]) {
+            id running = LCNPValueForKeySafe(appSceneViewController,
+                                             @"isAppRunning");
+            if ([running isKindOfClass:[NSNumber class]] &&
+                ![running boolValue] &&
+                ![self isStateForegroundVisible:state]) {
+                // 刚启动、进程号还没回填时客体在前台，上面已放行；
+                // 非前台且进程已不在，就是已退出/已关闭，不留卡。
+                return NO;
+            }
+        }
+        return YES;
+    } @catch (NSException *exception) {
+        return NO;
+    }
+}
 
 - (NSArray<LCNPGuestState *> *)orderedSwitcherStates {
     for (UIViewController *viewController in [self discoverGuestViewControllers]) {
@@ -493,17 +842,17 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
     [self cleanupDeadStates];
     NSMutableArray<LCNPGuestState *> *ordered = [NSMutableArray array];
     // 当前可见在前，上一个其次，其余按发现顺序；隐藏保活的也算运行中。
+    // 数据源只有已打开客体状态，绝不拿全部已安装应用补卡。
     for (LCNPGuestState *candidate in @[self.lastVisibleState ?: [NSNull null],
                                         self.previousState ?: [NSNull null]]) {
         if ([candidate isKindOfClass:[LCNPGuestState class]] &&
-            (candidate.guestViewController != nil ||
-             candidate.guestView != nil) &&
+            [self isStateOpenedForSwitcher:candidate] &&
             ![ordered containsObject:candidate]) {
             [ordered addObject:candidate];
         }
     }
     for (LCNPGuestState *state in self.states) {
-        if ((state.guestViewController != nil || state.guestView != nil) &&
+        if ([self isStateOpenedForSwitcher:state] &&
             ![ordered containsObject:state]) {
             [ordered addObject:state];
         }
@@ -513,7 +862,7 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
 
 - (LCNPAppModel *)appForSwitcherState:(LCNPGuestState *)state {
     NSArray<LCNPAppModel *> *apps =
-        [[LCNPDesktopManager sharedManager] allAppsForAppSwitcher];
+        [[LCNPDesktopManager sharedManager] installedAppsForSwitcherIconLookup];
     for (LCNPAppModel *app in apps) {
         if ([self state:state matchesApp:app]) return app;
     }
@@ -625,13 +974,46 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
     return [placeholder placeholderIconImage];
 }
 
+- (UIImage *)switcherWallpaperImage {
+    static UIImage *cachedImage = nil;
+    static NSUInteger cachedLength = 0;
+    static NSUInteger cachedHash = 0;
+    @try {
+        NSData *data = [LCNPSettings customWallpaperData];
+        if (data.length == 0 || data.length > 16 * 1024 * 1024) {
+            cachedImage = nil;
+            cachedLength = 0;
+            cachedHash = 0;
+            return nil;
+        }
+        NSUInteger hash = data.hash;
+        if (cachedImage != nil && cachedLength == data.length &&
+            cachedHash == hash) {
+            return cachedImage;
+        }
+        UIImage *image = [UIImage imageWithData:data];
+        if (image == nil || image.size.width <= 0 ||
+            image.size.height <= 0) {
+            return nil;
+        }
+        cachedImage = image;
+        cachedLength = data.length;
+        cachedHash = hash;
+        return image;
+    } @catch (NSException *exception) {
+        return nil;
+    }
+}
+
 - (UIView *)switcherPreviewForState:(LCNPGuestState *)state
                                 app:(LCNPAppModel *)app
                               frame:(CGRect)frame {
     UIView *preview = [[UIView alloc] initWithFrame:frame];
-    preview.layer.cornerRadius = 28.0;
+    preview.layer.cornerRadius =
+        MIN(38.0, MAX(28.0, CGRectGetWidth(frame) * 0.13));
     preview.layer.cornerCurve = kCACornerCurveContinuous;
-    preview.clipsToBounds = YES;
+    // 预览本体不裁剪，卡片阴影才能露出来；快照/玻璃子层各自圆角裁剪。
+    preview.clipsToBounds = NO;
     preview.userInteractionEnabled = NO;
     preview.layer.borderWidth = 0.5;
     preview.layer.borderColor =
@@ -643,11 +1025,15 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
         imageView.autoresizingMask =
             UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         imageView.contentMode = UIViewContentModeScaleAspectFill;
+        imageView.layer.cornerRadius = preview.layer.cornerRadius;
+        imageView.layer.cornerCurve = kCACornerCurveContinuous;
+        imageView.clipsToBounds = YES;
         [preview addSubview:imageView];
         return preview;
     }
     // 保活客体没快照：液态玻璃海报 + 大图标 + 名称，不许空白。
-    UIVisualEffectView *glass = LCNPCreateLiquidGlassView(28.0);
+    UIVisualEffectView *glass =
+        LCNPCreateLiquidGlassView(preview.layer.cornerRadius);
     glass.frame = preview.bounds;
     glass.autoresizingMask =
         UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
@@ -705,28 +1091,80 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
                                                 (NSInteger)count - 1));
     }
 
-    // 背景：液态玻璃强模糊透色，壁纸/应用色彩透出来，不压深色块。
-    UIVisualEffectView *backdrop = LCNPCreateLiquidGlassBackdropView();
+    // 背景：插件桌面壁纸本身强模糊（自定义壁纸优先，没有就用桌面
+    // 同款渐变），色彩透出来；底部压一层暗渐变托住模糊 Dock 图标影，
+    // 照原生上滑停留时壁纸虚化、Dock 只剩影子的样子。
+    UIImage *wallpaper = [self switcherWallpaperImage];
+    if (wallpaper != nil) {
+        UIImageView *wallpaperView =
+            [[UIImageView alloc] initWithImage:wallpaper];
+        wallpaperView.frame = CGRectInset(bounds, -24.0, -24.0);
+        wallpaperView.contentMode = UIViewContentModeScaleAspectFill;
+        wallpaperView.clipsToBounds = YES;
+        wallpaperView.userInteractionEnabled = NO;
+        [rootView addSubview:wallpaperView];
+    } else {
+        UIView *gradientView = [[UIView alloc] initWithFrame:bounds];
+        gradientView.userInteractionEnabled = NO;
+        CAGradientLayer *gradient = [CAGradientLayer layer];
+        gradient.frame = bounds;
+        gradient.colors = @[
+            (id)[UIColor colorWithRed:0.08 green:0.10 blue:0.34
+                                alpha:1.0].CGColor,
+            (id)[UIColor colorWithRed:0.24 green:0.16 blue:0.52
+                                alpha:1.0].CGColor,
+            (id)[UIColor colorWithRed:0.04 green:0.42 blue:0.54
+                                alpha:1.0].CGColor,
+        ];
+        gradient.locations = @[@0.0, @0.55, @1.0];
+        gradient.startPoint = CGPointMake(0.0, 0.0);
+        gradient.endPoint = CGPointMake(1.0, 1.0);
+        [gradientView.layer addSublayer:gradient];
+        [rootView addSubview:gradientView];
+    }
+    UIVisualEffectView *backdrop = [[UIVisualEffectView alloc]
+        initWithEffect:[UIBlurEffect
+            effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark]];
     backdrop.frame = bounds;
     backdrop.autoresizingMask =
         UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    backdrop.userInteractionEnabled = NO;
     [rootView addSubview:backdrop];
+    UIView *shade = [[UIView alloc] initWithFrame:bounds];
+    shade.userInteractionEnabled = NO;
+    shade.backgroundColor =
+        [UIColor colorWithWhite:0.0 alpha:0.16];
+    [rootView addSubview:shade];
+    UIView *bottomShadeView = [[UIView alloc] initWithFrame:CGRectMake(
+        0.0, height * 0.62, width, height * 0.38)];
+    bottomShadeView.userInteractionEnabled = NO;
+    CAGradientLayer *bottomShade = [CAGradientLayer layer];
+    bottomShade.frame = bottomShadeView.bounds;
+    bottomShade.colors = @[
+        (id)[UIColor colorWithWhite:0.0 alpha:0.0].CGColor,
+        (id)[UIColor colorWithWhite:0.0 alpha:0.42].CGColor,
+    ];
+    bottomShade.locations = @[@0.0, @1.0];
+    [bottomShadeView.layer addSublayer:bottomShade];
+    [rootView addSubview:bottomShadeView];
     UITapGestureRecognizer *backdropTap = [[UITapGestureRecognizer alloc]
         initWithTarget:self action:@selector(handleSwitcherBackdropTap)];
     backdropTap.delegate = self;
     backdropTap.name = @"LCNPSwitcherBackdropTap";
     [rootView addGestureRecognizer:backdropTap];
 
-    CGFloat dockHeight = 74.0;
-    CGFloat dockTop = height - safe.bottom - dockHeight - 10.0;
-    CGFloat searchHeight = 36.0;
-    CGFloat searchTop = dockTop - searchHeight - 12.0;
-    CGFloat cardTop = safe.top + 54.0;
-    CGFloat cardBottom = searchTop - 18.0;
-    CGFloat cardWidth = landscape ? MIN(width * 0.52, 520.0) : width * 0.74;
+    // 照参考图比例：图标+名称在卡上方，预览近全高；底部只留一排
+    // 模糊 Dock 图标影，不再放搜索胶囊和玻璃 Dock 容器。
+    CGFloat dockHeight = 76.0;
+    CGFloat dockTop = height - safe.bottom - dockHeight - 12.0;
+    CGFloat cardTop = safe.top + (landscape ? 18.0 : 30.0);
+    CGFloat cardBottom = dockTop - (landscape ? 14.0 : 26.0);
+    CGFloat cardWidth = landscape
+        ? MIN(width * 0.42, height * 0.62)
+        : MIN(width * 0.60, 300.0);
     CGFloat cardHeight = MAX(240.0, cardBottom - cardTop);
-    // 步距小于卡宽形成堆叠，左右相邻卡各露出一截。
-    CGFloat stride = cardWidth * 0.82;
+    // 步距明显小于卡宽形成左右重叠堆叠，邻卡只露边和上方标题。
+    CGFloat stride = cardWidth * 0.88;
     self.switcherCardStride = stride;
 
     UIScrollView *scroll = [[UIScrollView alloc] initWithFrame:bounds];
@@ -749,66 +1187,34 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
                                                size:CGSizeMake(cardWidth,
                                                                cardHeight)
                                              scroll:scroll];
-        // 后面的卡压在前面之下，堆叠感；选中卡在 refresh 里抬到最前。
-        card.layer.zPosition = -(CGFloat)index;
+        // 当前卡最前，越远的邻卡越靠后，左右都形成堆叠。
+        card.layer.zPosition =
+            100.0 - fabs((CGFloat)index -
+                         (CGFloat)self.switcherSelectedIndex) * 10.0;
     }
     [scroll setContentOffset:CGPointMake(
         self.switcherSelectedIndex * stride, 0.0) animated:NO];
 
-    // 底部搜索胶囊（液态玻璃）：点按回应用页并打开搜索。
-    UIButton *search = [UIButton buttonWithType:UIButtonTypeCustom];
-    CGFloat searchWidth = MIN(180.0, width - 80.0);
-    search.frame = CGRectMake((width - searchWidth) / 2.0, searchTop,
-                              searchWidth, searchHeight);
-    UIVisualEffectView *searchGlass =
-        LCNPCreateLiquidGlassView(searchHeight / 2.0);
-    searchGlass.frame = search.bounds;
-    searchGlass.autoresizingMask =
-        UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    searchGlass.userInteractionEnabled = NO;
-    [search addSubview:searchGlass];
-    if (@available(iOS 13.0, *)) {
-        [search setImage:[UIImage systemImageNamed:@"magnifyingglass"]
-                forState:UIControlStateNormal];
-        search.tintColor = [UIColor whiteColor];
-        search.imageEdgeInsets = UIEdgeInsetsMake(0, -6, 0, 6);
-    }
-    [search setTitle:@"搜索" forState:UIControlStateNormal];
-    [search setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    search.titleLabel.font =
-        [UIFont systemFontOfSize:15.0 weight:UIFontWeightMedium];
-    search.layer.shadowColor = [UIColor blackColor].CGColor;
-    search.layer.shadowOpacity = 0.18;
-    search.layer.shadowRadius = 12.0;
-    search.layer.shadowOffset = CGSizeMake(0, 4);
-    search.accessibilityLabel = @"搜索应用";
-    [search addTarget:self action:@selector(handleSwitcherSearchTap)
-        forControlEvents:UIControlEventTouchUpInside];
-    [rootView addSubview:search];
-
-    // 底部应用坞（液态玻璃）：全部运行应用图标，选中放大 + 亮环。
-    CGFloat dockWidth = MIN(width - safe.left - safe.right - 28.0,
-                            MAX(120.0, count * 62.0 + 24.0));
-    UIVisualEffectView *dock = LCNPCreateLiquidGlassView(28.0);
-    dock.frame = CGRectMake((width - dockWidth) / 2.0, dockTop,
-                            dockWidth, dockHeight);
-    dock.layer.shadowColor = [UIColor blackColor].CGColor;
-    dock.layer.shadowOpacity = 0.20;
-    dock.layer.shadowRadius = 18.0;
-    dock.layer.shadowOffset = CGSizeMake(0, 6);
+    // 底部 Dock 只剩模糊图标影：无玻璃容器、无搜索胶囊，图标仍可点
+    // 选/进入，但视觉上像原生切换器底下虚化的 Dock。
+    CGFloat dockWidth = MIN(width - safe.left - safe.right - 20.0,
+                            MAX(120.0, count * 72.0 + 16.0));
+    UIView *dock = [[UIView alloc] initWithFrame:CGRectMake(
+        (width - dockWidth) / 2.0, dockTop, dockWidth, dockHeight)];
+    dock.backgroundColor = [UIColor clearColor];
     [rootView addSubview:dock];
 
     UIScrollView *dockScroll = [[UIScrollView alloc]
-        initWithFrame:CGRectMake(12.0, 0.0, MAX(0.0, dockWidth - 24.0),
+        initWithFrame:CGRectMake(8.0, 0.0, MAX(0.0, dockWidth - 16.0),
                                  dockHeight)];
     dockScroll.showsHorizontalScrollIndicator = NO;
     dockScroll.showsVerticalScrollIndicator = NO;
     dockScroll.backgroundColor = [UIColor clearColor];
-    [dock.contentView addSubview:dockScroll];
+    [dock addSubview:dockScroll];
     self.switcherDockScrollView = dockScroll;
 
     CGFloat viewportWidth = CGRectGetWidth(dockScroll.bounds);
-    CGFloat fixedSlotWidth = 62.0;
+    CGFloat fixedSlotWidth = 72.0;
     BOOL fits = count * fixedSlotWidth <= viewportWidth;
     CGFloat slotWidth = fits && count > 0
         ? viewportWidth / count : fixedSlotWidth;
@@ -827,12 +1233,13 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
         item.accessibilityTraits = UIAccessibilityTraitButton;
         item.accessibilityLabel = name;
         item.accessibilityHint = @"点按切换到此应用";
-        CGFloat iconSize = 50.0;
+        CGFloat iconSize = 56.0;
         UIImageView *icon = [[UIImageView alloc]
             initWithImage:[self iconForSwitcherState:state app:app]];
         icon.tag = 9202;
-        icon.frame = CGRectMake((slotWidth - iconSize) / 2.0, 8.0,
+        icon.frame = CGRectMake((slotWidth - iconSize) / 2.0, 10.0,
                                 iconSize, iconSize);
+        icon.alpha = 0.58;
         icon.layer.cornerRadius = iconSize * 0.24;
         icon.layer.cornerCurve = kCACornerCurveContinuous;
         icon.clipsToBounds = YES;
@@ -856,6 +1263,27 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
         [item addGestureRecognizer:tap];
         [dockScroll addSubview:item];
     }
+
+    UIVisualEffectView *dockBlur = [[UIVisualEffectView alloc]
+        initWithEffect:[UIBlurEffect
+            effectWithStyle:UIBlurEffectStyleRegular]];
+    dockBlur.frame = dock.bounds;
+    dockBlur.autoresizingMask =
+        UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    dockBlur.userInteractionEnabled = NO;
+    dockBlur.alpha = 0.62;
+    // 上下边缘渐隐，避免模糊层露出矩形容器边。
+    CAGradientLayer *dockBlurMask = [CAGradientLayer layer];
+    dockBlurMask.frame = dockBlur.bounds;
+    dockBlurMask.colors = @[
+        (id)[UIColor colorWithWhite:1.0 alpha:0.0].CGColor,
+        (id)[UIColor colorWithWhite:1.0 alpha:1.0].CGColor,
+        (id)[UIColor colorWithWhite:1.0 alpha:1.0].CGColor,
+        (id)[UIColor colorWithWhite:1.0 alpha:0.0].CGColor,
+    ];
+    dockBlurMask.locations = @[@0.0, @0.22, @0.78, @1.0];
+    dockBlur.layer.mask = dockBlurMask;
+    [dock addSubview:dockBlur];
 
     [self refreshSwitcherSelectionAnimated:NO];
     if (animated && !UIAccessibilityIsReduceMotionEnabled()) {
@@ -896,8 +1324,8 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
     // 顶部图标 + 名称（原生切换器式）。
     UIImageView *icon = [[UIImageView alloc]
         initWithImage:[self iconForSwitcherState:state app:app]];
-    icon.frame = CGRectMake(2.0, 0.0, 30.0, 30.0);
-    icon.layer.cornerRadius = 7.0;
+    icon.frame = CGRectMake(2.0, 0.0, 34.0, 34.0);
+    icon.layer.cornerRadius = 8.0;
     icon.layer.cornerCurve = kCACornerCurveContinuous;
     icon.clipsToBounds = YES;
     icon.contentMode = UIViewContentModeScaleAspectFill;
@@ -905,9 +1333,9 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
     [card addSubview:icon];
 
     UILabel *nameLabel = [[UILabel alloc] initWithFrame:CGRectMake(
-        40.0, 0.0, MAX(40.0, size.width - 48.0), 30.0)];
+        44.0, 0.0, MAX(40.0, size.width - 52.0), 34.0)];
     nameLabel.text = name;
-    nameLabel.font = [UIFont systemFontOfSize:16.0 weight:UIFontWeightSemibold];
+    nameLabel.font = [UIFont systemFontOfSize:19.0 weight:UIFontWeightSemibold];
     nameLabel.textColor = [UIColor whiteColor];
     nameLabel.lineBreakMode = NSLineBreakByTruncatingTail;
     nameLabel.layer.shadowColor = [UIColor blackColor].CGColor;
@@ -918,12 +1346,12 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
     [card addSubview:nameLabel];
 
     UIView *preview = [self switcherPreviewForState:state app:app
-        frame:CGRectMake(0.0, 42.0, size.width,
-                         MAX(120.0, size.height - 42.0))];
+        frame:CGRectMake(0.0, 46.0, size.width,
+                         MAX(120.0, size.height - 46.0))];
     preview.layer.shadowColor = [UIColor blackColor].CGColor;
-    preview.layer.shadowOpacity = 0.30;
-    preview.layer.shadowRadius = 22.0;
-    preview.layer.shadowOffset = CGSizeMake(0.0, 10.0);
+    preview.layer.shadowOpacity = 0.34;
+    preview.layer.shadowRadius = 26.0;
+    preview.layer.shadowOffset = CGSizeMake(0.0, 12.0);
     [card addSubview:preview];
 
     UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc]
@@ -947,9 +1375,10 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
     for (UIView *card in self.switcherScrollView.subviews) {
         if (![card.layer.name isEqualToString:@"LCNPSwitcherCard"]) continue;
         BOOL isSelected = card.tag == selected;
-        card.layer.zPosition = isSelected ? 10.0 : -(CGFloat)card.tag;
-        CGFloat scale = isSelected ? 1.0 : 0.94;
-        CGFloat alpha = isSelected ? 1.0 : 0.82;
+        card.layer.zPosition =
+            100.0 - fabs((CGFloat)card.tag - (CGFloat)selected) * 10.0;
+        CGFloat scale = isSelected ? 1.0 : 0.965;
+        CGFloat alpha = isSelected ? 1.0 : 0.88;
         void (^changes)(void) = ^{
             card.transform = CGAffineTransformMakeScale(scale, scale);
             card.alpha = alpha;
@@ -970,11 +1399,10 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
         UIView *ring = [item viewWithTag:9203];
         void (^changes)(void) = ^{
             icon.transform = isSelected
-                ? CGAffineTransformMakeScale(1.10, 1.10)
+                ? CGAffineTransformMakeScale(1.06, 1.06)
                 : CGAffineTransformIdentity;
-            ring.layer.borderColor = isSelected
-                ? [UIColor colorWithWhite:1.0 alpha:0.85].CGColor
-                : [UIColor clearColor].CGColor;
+            icon.alpha = isSelected ? 0.72 : 0.52;
+            ring.layer.borderColor = [UIColor clearColor].CGColor;
         };
         if (animated && !UIAccessibilityIsReduceMotionEnabled()) {
             [UIView animateWithDuration:0.22 animations:changes];
@@ -1004,17 +1432,6 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
     if (![self returnVisibleGuestToDesktop]) {
         [[LCNPDesktopManager sharedManager] showDesktopFromFloatingBall];
     }
-}
-
-- (void)handleSwitcherSearchTap {
-    [self dismissAppSwitcher];
-    if ([self returnVisibleGuestToDesktopWithCompletion:^{
-            [[LCNPDesktopManager sharedManager]
-                showDesktopSearchFromAppSwitcher];
-        }]) {
-        return;
-    }
-    [[LCNPDesktopManager sharedManager] showDesktopSearchFromAppSwitcher];
 }
 
 - (void)activateSwitcherStateAtIndex:(NSInteger)index {
@@ -1090,15 +1507,9 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
     if ([gestureRecognizer.name isEqualToString:@"LCNPSwitcherBackdropTap"]) {
         UIView *rootView = self.switcherRootViewController.view;
         CGPoint rootPoint = [touch locationInView:rootView];
-        // 搜索胶囊/应用坞在根视图上层，点它们不算点空白。
-        for (UIView *subview in rootView.subviews) {
-            if ([subview isKindOfClass:[UIButton class]] &&
-                CGRectContainsPoint(subview.frame, rootPoint)) {
-                return NO;
-            }
-        }
+        // 底部模糊 Dock 图标在根视图上层，点它们不算点空白。
         if (self.switcherDockScrollView != nil) {
-            UIView *dock = self.switcherDockScrollView.superview.superview;
+            UIView *dock = self.switcherDockScrollView.superview;
             if (dock != nil && CGRectContainsPoint(dock.frame, rootPoint)) {
                 return NO;
             }
