@@ -1,11 +1,11 @@
 // LCNPCommon.m
-// LC原生插件（LC-iOSNative）v0.1
+// LC原生插件（LC-iOSNative）v0.2
 
 #import "LCNPCommon.h"
 #import <objc/message.h>
 #import <objc/runtime.h>
 
-NSString *const LCNPVersion = @"0.1";
+NSString *const LCNPVersion = @"0.2";
 NSString *const LCNPDisplayName = @"LC原生插件（LC-iOSNative）";
 NSString *const LCNPDefaultsPrefix = @"LCNP.";
 
@@ -470,15 +470,19 @@ static NSInteger LCNPPreferredIconStyle(void) {
 
 + (NSString *)currentAppURLScheme {
     @try {
+        // 收集全部候选 scheme：二合一里 CFBundleURLTypes[0] 可能是 sidestore，
+        // LCUtils appUrlScheme 只取第一个，拿 sidestore 拼 livecontainer-launch
+        // 会被 LC 当 SideStore 入口处理（切走/报错），全部应用都开不了。
+        NSMutableArray<NSString *> *candidates = [NSMutableArray array];
         NSString *scheme = LCNPStringFromObject(
             LCNPCallObjectClassMethod(@"LCUtils", @"appUrlScheme"));
         if (scheme.length > 0) {
-            return scheme;
+            [candidates addObject:scheme];
         }
         scheme = LCNPStringFromObject(
             LCNPCallObjectClassMethod(@"NSUserDefaults", @"lcAppUrlScheme"));
-        if (scheme.length > 0) {
-            return scheme;
+        if (scheme.length > 0 && ![candidates containsObject:scheme]) {
+            [candidates addObject:scheme];
         }
         NSDictionary *info = [[NSBundle mainBundle] infoDictionary];
         id urlTypes = info[@"CFBundleURLTypes"];
@@ -493,10 +497,24 @@ static NSInteger LCNPPreferredIconStyle(void) {
                 }
                 for (id item in (NSArray *)schemes) {
                     if ([item isKindOfClass:[NSString class]] &&
-                        [(NSString *)item length] > 0) {
-                        return (NSString *)item;
+                        [(NSString *)item length] > 0 &&
+                        ![candidates containsObject:(NSString *)item]) {
+                        [candidates addObject:(NSString *)item];
                     }
                 }
+            }
+        }
+        // 优先含 livecontainer 的；其次避开 sidestore/altstore 的第一个。
+        for (NSString *candidate in candidates) {
+            if ([candidate.lowercaseString containsString:@"livecontainer"]) {
+                return candidate;
+            }
+        }
+        for (NSString *candidate in candidates) {
+            NSString *lower = candidate.lowercaseString;
+            if (![lower isEqualToString:@"sidestore"] &&
+                ![lower isEqualToString:@"altstore"]) {
+                return candidate;
             }
         }
         return nil;
@@ -566,6 +584,18 @@ static NSInteger LCNPPreferredIconStyle(void) {
     } @catch (NSException *exception) {
         return NO;
     }
+}
+
++ (NSUserDefaults *)pluginDefaults {
+    @try {
+        NSUserDefaults *defaults = [self hostGroupDefaults];
+        if (defaults != nil) {
+            return defaults;
+        }
+    } @catch (NSException *exception) {
+        // 落到 standard。
+    }
+    return [NSUserDefaults standardUserDefaults];
 }
 
 + (NSUserDefaults *)hostGroupDefaults {

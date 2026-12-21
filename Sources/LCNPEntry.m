@@ -1,5 +1,5 @@
 // LCNPEntry.m
-// LC原生插件（LC-iOSNative）v0.1
+// LC原生插件（LC-iOSNative）v0.2
 // 入口：延迟后按宿主 / 经典客体 / 其他分流，全程防御，绝不闪退。
 
 #import <Foundation/Foundation.h>

@@ -1,5 +1,5 @@
 // LCNPCommon.h
-// LC原生插件（LC-iOSNative）v0.1
+// LC原生插件（LC-iOSNative）v0.2
 // 宿主判定、私有 API 防御调用、应用模型与扫描、启动与回首页。
 // 只用公开 UIKit/Foundation API；私有 API 一律运行时防御调用。
 
@@ -83,6 +83,10 @@ extern NSString *const LCNPDefaultsPrefix;
                                      sharedApplicationsURL:(nullable NSURL *)sharedURL;
 /// 便利入口：当场解析目录再扫描（解析目录涉及私有 API，调用方应在主线程；桌面刷新走上面的分工版）。
 + (NSArray<LCNPAppModel *> *)scanApps;
+
+/// 插件自己的 defaults（优先 LC 应用组，宿主与经典客体进程能读到同一份开关；
+/// 取不到应用组时退回 standardUserDefaults）。永不返回 nil。
++ (NSUserDefaults *)pluginDefaults;
 
 /// 前台 UIWindowScene，取不到返回 nil。
 + (nullable UIWindowScene *)foregroundWindowScene;

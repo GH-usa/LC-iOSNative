@@ -1,5 +1,5 @@
 // LCNPDesktop.h
-// LC原生插件（LC-iOSNative）v0.1
+// LC原生插件（LC-iOSNative）v0.2
 // 桌面：分页图标、Dock、搜索、进应用放大动画、回原生界面逃生口。
 
 #import <Foundation/Foundation.h>
@@ -42,6 +42,14 @@ NS_ASSUME_NONNULL_BEGIN
 - (CGRect)dockFrame;
 /// 记一次最近打开（更新 Dock 顺序）。
 - (void)noteAppLaunched:(LCNPAppModel *)app;
+/// 启动应用前把 key window 还给 LC 原生窗口（桌面窗口仍盖在上面显示动画）。
+/// LC 多任务启动取 keyWindow.rootViewController 当客体父 VC，桌面若是 key window
+/// 会把客体挂到桌面 VC 下，容器不一致可致闪退。
+- (void)resignKeyToNativeWindow;
+/// 启动失败回桌面时把 key window 拿回来（桌面弹窗/搜索键盘需要）。
+- (void)reclaimKeyWindow;
+/// 设置里改了模块开关后即时生效（桌面显隐、Dock、搜索）。
+- (void)applyModuleSettings;
 
 @end
 

@@ -1,9 +1,10 @@
 // LCNPDesktop.m
-// LC原生插件（LC-iOSNative）v0.1
+// LC原生插件（LC-iOSNative）v0.2
 // 桌面：分页图标、Dock、搜索、进应用放大动画、回原生界面逃生口。
 
 #import "LCNPDesktop.h"
 #import "LCNPGuest.h"
+#import "LCNPSettings.h"
 #import <QuartzCore/QuartzCore.h>
 
 #pragma mark - 最近打开记录
@@ -38,6 +39,33 @@ static void LCNPRecordRecentFolderName(NSString *folderName) {
     [defaults setObject:names
                  forKey:[LCNPDefaultsPrefix stringByAppendingString:@"recentApps"]];
     [defaults synchronize];
+}
+
+/// 打开动画的底色：取图标平均色（无启动快照时的兜底），取不到用深色。
+static UIColor *LCNPLaunchBackgroundColor(UIImage *icon) {
+    @try {
+        if (icon == nil || icon.size.width <= 0 || icon.size.height <= 0) {
+            return [UIColor blackColor];
+        }
+        unsigned char pixel[4] = {0, 0, 0, 0};
+        CGColorSpaceRef colorSpace = CGColorSpaceCreateDeviceRGB();
+        CGContextRef context = CGBitmapContextCreate(
+            pixel, 1, 1, 8, 4, colorSpace,
+            kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+        CGColorSpaceRelease(colorSpace);
+        if (context == NULL) {
+            return [UIColor blackColor];
+        }
+        CGContextDrawImage(context, CGRectMake(0, 0, 1, 1), icon.CGImage);
+        CGContextRelease(context);
+        // 压暗一点，接近系统打开时启动图的沉稳感。
+        return [UIColor colorWithRed:pixel[0] / 255.0 * 0.55
+                               green:pixel[1] / 255.0 * 0.55
+                                blue:pixel[2] / 255.0 * 0.55
+                               alpha:1.0];
+    } @catch (NSException *exception) {
+        return [UIColor blackColor];
+    }
 }
 
 #pragma mark - 图标格
@@ -250,6 +278,14 @@ typedef void (^LCNPAppIconViewHandler)(LCNPAppIconView *iconView);
 @property (nonatomic, assign) CGSize lastLayoutSize;
 @property (nonatomic, assign) BOOL needsRebuild;
 @property (nonatomic, assign) NSUInteger iconLoadToken;
+@property (nonatomic, strong) UIVisualEffectView *tabBarView;
+@property (nonatomic, strong) NSMutableArray<UIButton *> *tabButtons;
+@property (nonatomic, assign) NSInteger selectedTab;
+@property (nonatomic, strong) LCNPSourcesViewController *sourcesViewController;
+@property (nonatomic, strong) LCNPModulesViewController *modulesViewController;
+@property (nonatomic, strong) LCNPSettingsViewController *settingsViewController;
+- (void)selectTab:(NSInteger)tab;
+- (void)applyModuleSettings;
 - (void)scheduleIconLoading;
 - (void)loadNextIconBatchWithToken:(NSUInteger)token
                              queue:(NSMutableArray<LCNPAppModel *> *)queue;
@@ -285,6 +321,7 @@ typedef void (^LCNPAppIconViewHandler)(LCNPAppIconView *iconView);
     [self setupWallpaper];
     [self setupContent];
     [self setupSearchOverlay];
+    [self setupTabBar];
 
     UILongPressGestureRecognizer *blankLongPress =
         [[UILongPressGestureRecognizer alloc] initWithTarget:self
@@ -439,6 +476,169 @@ typedef void (^LCNPAppIconViewHandler)(LCNPAppIconView *iconView);
     label.frame = CGRectMake(32.0, 0.0, CGRectGetWidth(pill.bounds) - 36.0, height);
 }
 
+#pragma mark 底部玻璃标签栏（桌面 / 源 / 模块 / 设置）
+
+// iOS 原生风：悬浮液态玻璃胶囊标签栏，SF Symbols + 系统字体。
+// Dock 放在标签栏上方，两者不重叠；进应用后整个桌面窗口藏起，标签栏不挡客体。
+- (void)setupTabBar {
+    UIBlurEffect *blur =
+        [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark];
+    self.tabBarView = [[UIVisualEffectView alloc] initWithEffect:blur];
+    self.tabBarView.layer.cornerRadius = 29.0;
+    self.tabBarView.clipsToBounds = YES;
+    self.tabBarView.layer.borderWidth = 0.5;
+    self.tabBarView.layer.borderColor =
+        [UIColor colorWithWhite:1.0 alpha:0.22].CGColor;
+    [self.view addSubview:self.tabBarView];
+
+    NSArray<NSDictionary *> *tabs = @[
+        @{@"title": @"桌面", @"symbol": @"square.grid.2x2.fill"},
+        @{@"title": @"源", @"symbol": @"tray.full.fill"},
+        @{@"title": @"模块", @"symbol": @"puzzlepiece.extension.fill"},
+        @{@"title": @"设置", @"symbol": @"gearshape.fill"},
+    ];
+    self.tabButtons = [NSMutableArray array];
+    for (NSUInteger index = 0; index < tabs.count; index++) {
+        UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+        button.tag = (NSInteger)index;
+        [button setTitle:tabs[index][@"title"] forState:UIControlStateNormal];
+        button.titleLabel.font = [UIFont systemFontOfSize:11.0
+                                                   weight:UIFontWeightMedium];
+        if (@available(iOS 13.0, *)) {
+            UIImageSymbolConfiguration *configuration =
+                [UIImageSymbolConfiguration configurationWithPointSize:20.0
+                                                                weight:UIImageSymbolWeightRegular];
+            [button setImage:[UIImage systemImageNamed:tabs[index][@"symbol"]
+                                     withConfiguration:configuration]
+                    forState:UIControlStateNormal];
+        }
+        button.imageView.contentMode = UIViewContentModeScaleAspectFit;
+        [button addTarget:self
+                   action:@selector(handleTabButton:)
+         forControlEvents:UIControlEventTouchUpInside];
+        [self.tabBarView.contentView addSubview:button];
+        [self.tabButtons addObject:button];
+    }
+    self.selectedTab = 0;
+    [self updateTabButtonColors];
+}
+
+- (void)layoutTabBarInBounds:(CGRect)bounds safeArea:(UIEdgeInsets)safe {
+    CGFloat width = CGRectGetWidth(bounds);
+    CGFloat height = CGRectGetHeight(bounds);
+    CGFloat tabBarHeight = 58.0;
+    CGFloat tabBarWidth = MIN(width - 32.0, 380.0);
+    CGFloat tabBarY = height - safe.bottom - 8.0 - tabBarHeight;
+    self.tabBarView.frame = CGRectMake((width - tabBarWidth) / 2.0, tabBarY,
+                                       tabBarWidth, tabBarHeight);
+    CGFloat slotWidth = tabBarWidth / 4.0;
+    for (NSUInteger index = 0; index < self.tabButtons.count; index++) {
+        UIButton *button = self.tabButtons[index];
+        button.frame = CGRectMake(index * slotWidth, 0.0, slotWidth, tabBarHeight);
+        // 图标在上、文字在下（原生标签栏排布）。
+        CGFloat imageHeight = 24.0;
+        button.imageEdgeInsets = UIEdgeInsetsMake(-14.0, 0.0, 0.0, -button.titleLabel.intrinsicContentSize.width);
+        button.titleEdgeInsets = UIEdgeInsetsMake(imageHeight + 2.0,
+                                                  -button.imageView.intrinsicContentSize.width,
+                                                  0.0, 0.0);
+    }
+    [self.view bringSubviewToFront:self.tabBarView];
+}
+
+- (CGFloat)tabBarTopInBounds:(CGRect)bounds safeArea:(UIEdgeInsets)safe {
+    return CGRectGetHeight(bounds) - safe.bottom - 8.0 - 58.0;
+}
+
+- (void)updateTabButtonColors {
+    for (UIButton *button in self.tabButtons) {
+        BOOL selected = button.tag == self.selectedTab;
+        button.tintColor = selected
+            ? [UIColor whiteColor]
+            : [UIColor colorWithWhite:1.0 alpha:0.55];
+        [button setTitleColor:button.tintColor forState:UIControlStateNormal];
+    }
+}
+
+- (void)handleTabButton:(UIButton *)sender {
+    [self selectTab:sender.tag];
+}
+
+- (UIViewController *)pageViewControllerForTab:(NSInteger)tab {
+    if (tab == 1) {
+        if (self.sourcesViewController == nil) {
+            self.sourcesViewController = [[LCNPSourcesViewController alloc] init];
+        }
+        return self.sourcesViewController;
+    }
+    if (tab == 2) {
+        if (self.modulesViewController == nil) {
+            self.modulesViewController = [[LCNPModulesViewController alloc] init];
+        }
+        return self.modulesViewController;
+    }
+    if (tab == 3) {
+        if (self.settingsViewController == nil) {
+            self.settingsViewController = [[LCNPSettingsViewController alloc] init];
+        }
+        return self.settingsViewController;
+    }
+    return nil;
+}
+
+- (void)selectTab:(NSInteger)tab {
+    @try {
+        if (tab < 0 || tab > 3 || self.launching) {
+            return;
+        }
+        self.selectedTab = tab;
+        [self updateTabButtonColors];
+        BOOL isDesktopPage = tab == 0;
+        self.contentView.hidden = !isDesktopPage;
+        if (!isDesktopPage) {
+            [self hideSearchOverlay];
+        }
+        for (NSInteger index = 1; index <= 3; index++) {
+            UIViewController *page = [self pageViewControllerForTab:index];
+            if (index == tab) {
+                if (page.parentViewController != self) {
+                    [self addChildViewController:page];
+                    [self.view addSubview:page.view];
+                    [page didMoveToParentViewController:self];
+                }
+                page.view.hidden = NO;
+                page.view.alpha = 0.0;
+                [self.view bringSubviewToFront:page.view];
+                [self.view bringSubviewToFront:self.tabBarView];
+                [self.view setNeedsLayout];
+                [UIView animateWithDuration:0.22 animations:^{
+                    page.view.alpha = 1.0;
+                }];
+            } else if (page.parentViewController == self) {
+                page.view.hidden = YES;
+            }
+        }
+        if (isDesktopPage) {
+            [self.view setNeedsLayout];
+        }
+    } @catch (NSException *exception) {
+        // 切页异常不崩，留在当前页。
+    }
+}
+
+- (void)applyModuleSettings {
+    @try {
+        self.dockView.hidden = ![LCNPSettings dockEnabled];
+        self.searchPillView.hidden = ![LCNPSettings searchEnabled];
+        if (![LCNPSettings searchEnabled]) {
+            [self hideSearchOverlay];
+        }
+        [self rebuildDock];
+        [self.view setNeedsLayout];
+    } @catch (NSException *exception) {
+        // 开关生效异常不崩。
+    }
+}
+
 #pragma mark 布局
 
 - (void)viewDidLayoutSubviews {
@@ -461,14 +661,32 @@ typedef void (^LCNPAppIconViewHandler)(LCNPAppIconView *iconView);
     CGFloat hintHeight = self.hintLabel.hidden ? 0.0 : 22.0;
     self.hintLabel.frame = CGRectMake(16.0, safe.top + 2.0, width - 32.0, hintHeight);
 
-    CGFloat dockHeight = 84.0;
+    [self layoutTabBarInBounds:bounds safeArea:safe];
+    CGFloat tabBarTop = [self tabBarTopInBounds:bounds safeArea:safe];
+    // 源/模块/设置页占满标签栏上方区域（原生列表自己处理安全区）。
+    CGRect pageFrame = CGRectMake(0.0, 0.0, width, tabBarTop - 6.0);
+    for (UIViewController *page in @[self.sourcesViewController ?: [NSNull null],
+                                     self.modulesViewController ?: [NSNull null],
+                                     self.settingsViewController ?: [NSNull null]]) {
+        if ([page isKindOfClass:[UIViewController class]] &&
+            page.parentViewController == self) {
+            page.view.frame = pageFrame;
+        }
+    }
+
+    // Dock 在标签栏上方，两者不打架；Dock 关掉时不占高度。
+    BOOL dockEnabled = [LCNPSettings dockEnabled];
+    self.dockView.hidden = !dockEnabled;
+    CGFloat dockHeight = dockEnabled ? 84.0 : 0.0;
     CGFloat dockWidth = MIN(width - 24.0, 360.0);
-    CGFloat dockY = height - safe.bottom - 10.0 - dockHeight;
+    CGFloat dockY = tabBarTop - 10.0 - dockHeight;
     self.dockView.frame = CGRectMake((width - dockWidth) / 2.0, dockY,
                                      dockWidth, dockHeight);
 
+    BOOL searchEnabled = [LCNPSettings searchEnabled];
+    self.searchPillView.hidden = !searchEnabled;
     CGFloat pillWidth = 76.0;
-    CGFloat pillHeight = 30.0;
+    CGFloat pillHeight = searchEnabled ? 30.0 : 0.0;
     CGFloat pillY = dockY - 8.0 - pillHeight;
     self.searchPillView.frame = CGRectMake((width - pillWidth) / 2.0, pillY,
                                            pillWidth, pillHeight);
@@ -857,7 +1075,7 @@ typedef void (^LCNPAppIconViewHandler)(LCNPAppIconView *iconView);
 
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
        shouldReceiveTouch:(UITouch *)touch {
-    if (!self.searchOverlayView.hidden) {
+    if (!self.searchOverlayView.hidden || self.selectedTab != 0) {
         return NO;
     }
     UIView *view = touch.view;
@@ -938,6 +1156,12 @@ typedef void (^LCNPAppIconViewHandler)(LCNPAppIconView *iconView);
         [UIAlertController alertControllerWithTitle:LCNPDisplayName
                                             message:message
                                      preferredStyle:UIAlertControllerStyleActionSheet];
+    __weak typeof(self) weakSelf = self;
+    [sheet addAction:[UIAlertAction actionWithTitle:@"插件设置"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *action) {
+        [weakSelf selectTab:3];
+    }]];
     [sheet addAction:[UIAlertAction actionWithTitle:@"回到 LC 原生界面"
                                               style:UIAlertActionStyleDefault
                                             handler:^(UIAlertAction *action) {
@@ -982,14 +1206,20 @@ typedef void (^LCNPAppIconViewHandler)(LCNPAppIconView *iconView);
 #pragma mark 进应用放大动画
 
 - (void)handleIconTap:(LCNPAppIconView *)iconView {
-    if (iconView.app == nil) {
-        return;
+    @try {
+        if (iconView.app == nil) {
+            return;
+        }
+        CGRect frame = [self frameInWindowForIconView:iconView];
+        if (CGRectIsEmpty(frame)) {
+            frame = [iconView convertRect:[iconView iconImageFrameInBounds] toView:nil];
+        }
+        [self launchApp:iconView.app fromRect:frame];
+    } @catch (NSException *exception) {
+        // 点图标异常绝不带崩宿主，复位启动状态回桌面。
+        [self resetLaunchVisualsAnimated:YES];
+        [[LCNPDesktopManager sharedManager] reclaimKeyWindow];
     }
-    CGRect frame = [self frameInWindowForIconView:iconView];
-    if (CGRectIsEmpty(frame)) {
-        frame = [iconView convertRect:[iconView iconImageFrameInBounds] toView:nil];
-    }
-    [self launchApp:iconView.app fromRect:frame];
 }
 
 - (void)launchApp:(LCNPAppModel *)app fromRect:(CGRect)iconFrame {
@@ -1024,6 +1254,23 @@ typedef void (^LCNPAppIconViewHandler)(LCNPAppIconView *iconView);
         return;
     }
 
+    if (![LCNPSettings launchAnimationEnabled]) {
+        // 进应用动画关掉：不做放大克隆，直接启动（仍先把 key 还给 LC 原生窗口）。
+        [self saveCurrentPage];
+        [[LCNPDesktopManager sharedManager] resignKeyToNativeWindow];
+        __weak typeof(self) weakSelf = self;
+        [LCNPEnv launchAppWithFolderName:app.folderName
+                              completion:^(BOOL success) {
+            if (success) {
+                [[LCNPDesktopManager sharedManager] noteAppLaunched:app];
+            } else {
+                [[LCNPDesktopManager sharedManager] reclaimKeyWindow];
+                [weakSelf showMessage:@"启动失败，请回 LC 原生界面重试"];
+            }
+        }];
+        return;
+    }
+
     self.launching = YES;
     self.launchToken += 1;
     NSUInteger token = self.launchToken;
@@ -1042,28 +1289,49 @@ typedef void (^LCNPAppIconViewHandler)(LCNPAppIconView *iconView);
             [[LCNPDesktopManager sharedManager] isDesktopVisible]];
     });
 
+    // iOS 原生打开动画：不是把图标图片线性放大，而是图标位置的圆角矩形
+    // 以弹簧曲线展开到全屏；图标图在展开初期快速淡出，露出应用主色底
+    // （无启动快照时的兜底），桌面壁纸与图标同步轻微放大+淡出，
+    // 圆角从图标圆角渐变到屏幕圆角。
     [self.launchCloneView removeFromSuperview];
-    UIImageView *clone = [[UIImageView alloc] initWithFrame:iconFrame];
-    clone.image = [app iconImage];
-    clone.contentMode = UIViewContentModeScaleAspectFill;
+    UIView *clone = [[UIView alloc] initWithFrame:iconFrame];
+    clone.backgroundColor = LCNPLaunchBackgroundColor([app iconImage]);
     clone.clipsToBounds = YES;
     clone.layer.cornerRadius = 13.2;
     clone.userInteractionEnabled = NO;
+    UIImageView *cloneIcon = [[UIImageView alloc] initWithFrame:clone.bounds];
+    cloneIcon.image = [app iconImage];
+    cloneIcon.contentMode = UIViewContentModeScaleAspectFill;
+    cloneIcon.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                                 UIViewAutoresizingFlexibleHeight;
+    cloneIcon.tag = 2001;
+    [clone addSubview:cloneIcon];
     [window addSubview:clone];
     self.launchCloneView = clone;
+
+    // 图标图初期快速淡出（不跟着矩形一起放大到全屏）。
+    [UIView animateWithDuration:0.18
+                          delay:0.02
+                        options:UIViewAnimationOptionCurveEaseOut
+                     animations:^{
+        cloneIcon.alpha = 0.0;
+        cloneIcon.transform = CGAffineTransformMakeScale(1.35, 1.35);
+    } completion:nil];
 
     __weak typeof(self) weakSelf = self;
     [UIView animateWithDuration:0.45
                           delay:0.0
-         usingSpringWithDamping:0.85
-          initialSpringVelocity:0.2
+         usingSpringWithDamping:0.86
+          initialSpringVelocity:0.15
                         options:UIViewAnimationOptionBeginFromCurrentState
                      animations:^{
         clone.frame = window.bounds;
-        clone.layer.cornerRadius = 12.0;
-        weakSelf.contentView.transform = CGAffineTransformMakeScale(1.08, 1.08);
+        clone.layer.cornerRadius = 48.0;
+        weakSelf.contentView.transform = CGAffineTransformMakeScale(1.06, 1.06);
         weakSelf.contentView.alpha = 0.0;
-        weakSelf.wallpaperView.transform = CGAffineTransformMakeScale(1.05, 1.05);
+        weakSelf.tabBarView.transform = CGAffineTransformMakeScale(1.05, 1.05);
+        weakSelf.tabBarView.alpha = 0.0;
+        weakSelf.wallpaperView.transform = CGAffineTransformMakeScale(1.04, 1.04);
     } completion:^(BOOL finished) {
         __strong typeof(weakSelf) animationSelf = weakSelf;
         if (animationSelf == nil || animationSelf.launchToken != token) {
@@ -1074,6 +1342,11 @@ typedef void (^LCNPAppIconViewHandler)(LCNPAppIconView *iconView);
             [animationSelf resetLaunchVisualsAnimated:YES];
             return;
         }
+        // 启动前把 key window 还给 LC 原生窗口：LC 多任务启动取
+        // keyWindow.rootViewController 当客体父 VC，桌面是 key window 时
+        // 客体会挂到桌面 VC 下（视图却在 LC 的 hosting 层），容器不一致闪退。
+        // 桌面窗口层级更高仍盖在上面，放大动画不受影响。
+        [[LCNPDesktopManager sharedManager] resignKeyToNativeWindow];
         [LCNPEnv launchAppWithFolderName:app.folderName
                               completion:^(BOOL success) {
             __strong typeof(weakSelf) strongSelf = weakSelf;
@@ -1081,6 +1354,7 @@ typedef void (^LCNPAppIconViewHandler)(LCNPAppIconView *iconView);
                 return;
             }
             if (!success) {
+                [[LCNPDesktopManager sharedManager] reclaimKeyWindow];
                 [strongSelf reverseLaunchAnimationToRect:iconFrame];
                 [strongSelf showMessage:@"启动失败，请回 LC 原生界面重试"];
                 return;
@@ -1093,18 +1367,28 @@ typedef void (^LCNPAppIconViewHandler)(LCNPAppIconView *iconView);
 
 - (void)reverseLaunchAnimationToRect:(CGRect)iconFrame {
     UIView *clone = self.launchCloneView;
+    UIView *cloneIcon = [clone viewWithTag:2001];
+    [UIView animateWithDuration:0.18
+                          delay:0.20
+                        options:UIViewAnimationOptionCurveEaseOut
+                     animations:^{
+        cloneIcon.alpha = 1.0;
+        cloneIcon.transform = CGAffineTransformIdentity;
+    } completion:nil];
     __weak typeof(self) weakSelf = self;
-    [UIView animateWithDuration:0.35
+    // 反向同款：圆角矩形弹簧缩回图标位置，图标图在末段淡回，桌面同步恢复。
+    [UIView animateWithDuration:0.42
                           delay:0.0
-         usingSpringWithDamping:0.88
+         usingSpringWithDamping:0.86
           initialSpringVelocity:0.0
                         options:UIViewAnimationOptionBeginFromCurrentState
                      animations:^{
         clone.frame = iconFrame;
         clone.layer.cornerRadius = 13.2;
-        clone.alpha = 0.0;
         weakSelf.contentView.transform = CGAffineTransformIdentity;
         weakSelf.contentView.alpha = 1.0;
+        weakSelf.tabBarView.transform = CGAffineTransformIdentity;
+        weakSelf.tabBarView.alpha = 1.0;
         weakSelf.wallpaperView.transform = CGAffineTransformIdentity;
     } completion:^(BOOL finished) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
@@ -1125,6 +1409,8 @@ typedef void (^LCNPAppIconViewHandler)(LCNPAppIconView *iconView);
         [clone removeFromSuperview];
         self.contentView.transform = CGAffineTransformIdentity;
         self.contentView.alpha = 1.0;
+        self.tabBarView.transform = CGAffineTransformIdentity;
+        self.tabBarView.alpha = 1.0;
         self.wallpaperView.transform = CGAffineTransformIdentity;
         return;
     }
@@ -1136,6 +1422,8 @@ typedef void (^LCNPAppIconViewHandler)(LCNPAppIconView *iconView);
         clone.alpha = 0.0;
         weakSelf.contentView.transform = CGAffineTransformIdentity;
         weakSelf.contentView.alpha = 1.0;
+        weakSelf.tabBarView.transform = CGAffineTransformIdentity;
+        weakSelf.tabBarView.alpha = 1.0;
         weakSelf.wallpaperView.transform = CGAffineTransformIdentity;
     } completion:^(BOOL finished) {
         [clone removeFromSuperview];
@@ -1544,6 +1832,10 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
             self.mode = LCNPDesktopModeVisible;
             [window makeKeyAndVisible];
             [self refreshApps];
+            if (![LCNPSettings desktopEnabled]) {
+                // 桌面模块关着：装好但立刻回原生界面，浮动按钮可临时回来改设置。
+                [self hideDesktopToNativeInterface];
+            }
         } @catch (NSException *exception) {
             // 桌面装不上也不能影响宿主。
         }
@@ -1607,9 +1899,35 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
     });
 }
 
+- (void)applyModuleSettings {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @try {
+            [self.desktopViewController applyModuleSettings];
+            if (![LCNPSettings desktopEnabled]) {
+                if (self.mode == LCNPDesktopModeVisible ||
+                    self.mode == LCNPDesktopModeUnderGuest) {
+                    [self hideDesktopToNativeInterface];
+                }
+            } else if (self.mode == LCNPDesktopModeHiddenToNative &&
+                       self.desktopWindow != nil && !self.desktopWindow.hidden) {
+                // 桌面开关重新打开且桌面正临时显示（逃生按钮进来改的）：收起逃生按钮。
+                self.mode = LCNPDesktopModeVisible;
+                self.escapeWindow.hidden = YES;
+                [self.desktopWindow makeKeyWindow];
+            }
+        } @catch (NSException *exception) {
+            // 开关生效异常不崩。
+        }
+    });
+}
+
 - (void)noteAppLaunched:(LCNPAppModel *)app {
-    LCNPRecordRecentFolderName(app.folderName);
-    [self.desktopViewController rebuildDock];
+    @try {
+        LCNPRecordRecentFolderName(app.folderName);
+        [self.desktopViewController rebuildDock];
+    } @catch (NSException *exception) {
+        // 记最近打开失败不影响已启动的应用。
+    }
 }
 
 - (CGRect)iconFrameForApp:(LCNPAppModel *)app {
@@ -1688,7 +2006,8 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
 }
 
 - (void)showDesktopAfterGuestDismissed {
-    if (self.mode == LCNPDesktopModeHiddenToNative) {
+    if (self.mode == LCNPDesktopModeHiddenToNative ||
+        ![LCNPSettings desktopEnabled]) {
         self.escapeWindow.hidden = NO;
         return;
     }
@@ -1728,17 +2047,44 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
     [self refreshApps];
 }
 
+- (void)resignKeyToNativeWindow {
+    [self activateNativeWindow];
+}
+
+- (void)reclaimKeyWindow {
+    @try {
+        if (self.desktopWindow != nil && !self.desktopWindow.hidden &&
+            self.mode == LCNPDesktopModeVisible) {
+            [self.desktopWindow makeKeyWindow];
+        }
+    } @catch (NSException *exception) {
+        // 拿不回 key 也不影响桌面显示。
+    }
+}
+
 - (void)activateNativeWindow {
     @try {
+        UIWindow *fallback = nil;
         for (UIWindow *window in [LCNPEnv allWindows]) {
             if (window == self.desktopWindow || window == self.escapeWindow) {
                 continue;
             }
-            if (!window.hidden && window.alpha > 0.01) {
+            if (window.hidden || window.alpha <= 0.01 ||
+                window.rootViewController == nil) {
+                continue;
+            }
+            // 优先 LC 原生主窗口（normal 层级、全屏），别把 key 给客体/浮窗。
+            if (window.windowLevel == UIWindowLevelNormal &&
+                CGRectGetWidth(window.bounds) >=
+                    CGRectGetWidth([UIScreen mainScreen].bounds) - 1.0) {
                 [window makeKeyWindow];
                 return;
             }
+            if (fallback == nil) {
+                fallback = window;
+            }
         }
+        [fallback makeKeyWindow];
     } @catch (NSException *exception) {
         // 找不到就让系统自己切。
     }

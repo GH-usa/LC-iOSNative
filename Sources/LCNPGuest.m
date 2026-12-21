@@ -1,10 +1,11 @@
 // LCNPGuest.m
-// LC原生插件（LC-iOSNative）v0.1
+// LC原生插件（LC-iOSNative）v0.2
 // 关闭/回桌面：多任务客体底部上滑手势 + home 指示条、经典客体 home 条。
 // 私有类与方法全部运行时防御调用，失败降级，绝不崩宿主/客体。
 
 #import "LCNPGuest.h"
 #import "LCNPDesktop.h"
+#import "LCNPSettings.h"
 #import <objc/runtime.h>
 #import <QuartzCore/QuartzCore.h>
 
@@ -219,7 +220,14 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:
 
 - (void)collectFromViewController:(UIViewController *)viewController
                              into:(NSMutableArray<UIViewController *> *)bucket {
-    if (viewController == nil) {
+    [self collectFromViewController:viewController into:bucket depth:0];
+}
+
+- (void)collectFromViewController:(UIViewController *)viewController
+                             into:(NSMutableArray<UIViewController *> *)bucket
+                            depth:(NSInteger)depth {
+    // presented 链理论上可能成环，无深度上限会栈溢出硬崩（@try 救不了）。
+    if (viewController == nil || depth > 16) {
         return;
     }
     Class decoratedClass = [self decoratedViewControllerClass];
@@ -232,11 +240,12 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:
             [bucket addObject:viewController];
         }
         for (UIViewController *child in viewController.childViewControllers) {
-            [self collectFromViewController:child into:bucket];
+            [self collectFromViewController:child into:bucket depth:depth + 1];
         }
         if (viewController.presentedViewController != nil) {
             [self collectFromViewController:viewController.presentedViewController
-                                       into:bucket];
+                                       into:bucket
+                                      depth:depth + 1];
         }
     } @catch (NSException *exception) {
         // 跳过异常分支。
@@ -403,16 +412,26 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:
                                      UIViewAutoresizingFlexibleTopMargin;
         state.homeIndicator = indicator;
     }
-    if (state.homeIndicator.superview != guestView) {
+    // DecoratedAppSceneViewController.view 是 UIStackView：直接 addSubview 会被
+    // 当成 arranged subview 参与 LC 自己的布局（挤压内容/约束冲突可致闪退）。
+    // home 条改挂到客体视图的父视图上，位置按客体 frame 换算；轮询每轮会重设 frame。
+    UIView *indicatorHost = guestView;
+    if ([guestView isKindOfClass:[UIStackView class]] &&
+        guestView.superview != nil) {
+        indicatorHost = guestView.superview;
+    }
+    if (state.homeIndicator.superview != indicatorHost) {
         [state.homeIndicator removeFromSuperview];
-        [guestView addSubview:state.homeIndicator];
+        [indicatorHost addSubview:state.homeIndicator];
     }
     CGFloat indicatorWidth = 134.0;
+    CGRect guestFrameInHost = [guestView convertRect:guestView.bounds
+                                              toView:indicatorHost];
     state.homeIndicator.frame = CGRectMake(
-        (CGRectGetWidth(guestView.bounds) - indicatorWidth) / 2.0,
-        CGRectGetHeight(guestView.bounds) - 13.0, indicatorWidth, 5.0);
+        CGRectGetMidX(guestFrameInHost) - indicatorWidth / 2.0,
+        CGRectGetMaxY(guestFrameInHost) - 13.0, indicatorWidth, 5.0);
     if (!state.hiddenFallback) {
-        [guestView bringSubviewToFront:state.homeIndicator];
+        [indicatorHost bringSubviewToFront:state.homeIndicator];
     }
 
     if (state.panGesture == nil) {
@@ -461,9 +480,21 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:
 
 - (void)pollTick {
     @try {
+        BOOL closeGestureEnabled = [LCNPSettings closeGestureEnabled];
         NSArray<UIViewController *> *guests = [self discoverGuestViewControllers];
         for (UIViewController *viewController in guests) {
-            [self installStateForViewController:viewController];
+            if (closeGestureEnabled) {
+                [self installStateForViewController:viewController];
+            }
+        }
+        if (!closeGestureEnabled) {
+            // 开关关掉即时生效：撤掉已装的 home 条与上滑手势（桌面显隐照常同步）。
+            for (LCNPGuestState *state in self.states) {
+                [state.homeIndicator removeFromSuperview];
+                if (state.panGesture.view != nil) {
+                    [state.panGesture.view removeGestureRecognizer:state.panGesture];
+                }
+            }
         }
         [self cleanupDeadStates];
 
@@ -533,7 +564,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:
         state.originalAlpha = guestView.alpha;
         [[LCNPDesktopManager sharedManager]
             showDesktopUnderGuestWindow:guestView.window];
-        [guestView bringSubviewToFront:state.homeIndicator];
+        [state.homeIndicator.superview bringSubviewToFront:state.homeIndicator];
     } else if (recognizer.state == UIGestureRecognizerStateChanged) {
         if (!state.panning) {
             return;
@@ -661,16 +692,17 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:
     }
     CGAffineTransform targetTransform =
         [self transformForGuestView:guestView toTargetFrame:targetFrame];
-    [UIView animateWithDuration:0.38
+    // 回桌面反向同款：圆角矩形弹簧缩回图标位置，圆角渐变回图标圆角，
+    // 末段淡出（alpha 动画延迟一点，不一开始就糊掉）。
+    [UIView animateWithDuration:0.42
                           delay:0.0
-         usingSpringWithDamping:0.88
+         usingSpringWithDamping:0.86
           initialSpringVelocity:0.1
                         options:UIViewAnimationOptionBeginFromCurrentState
                      animations:^{
         guestView.transform = targetTransform;
-        guestView.alpha = 0.0;
         guestView.clipsToBounds = YES;
-        guestView.layer.cornerRadius = 20.0;
+        guestView.layer.cornerRadius = 13.2;
     } completion:^(BOOL finished) {
         if (completion != nil) {
             completion();
@@ -733,27 +765,37 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:
 }
 
 - (LCNPGuestState *)stateForApp:(LCNPAppModel *)app {
-    [self cleanupDeadStates];
-    for (LCNPGuestState *state in self.states) {
-        if ([self state:state matchesApp:app]) {
-            return state;
+    // 点图标/长按路径会直接调到这里（不在轮询的 @try 里），异常必须在此吞掉，
+    // 否则一次发现/安装异常就带崩宿主，看起来像「点应用闪退」。
+    @try {
+        [self cleanupDeadStates];
+        for (LCNPGuestState *state in self.states) {
+            if ([self state:state matchesApp:app]) {
+                return state;
+            }
         }
-    }
-    // 状态可能还没轮询到，现发现一遍再找。
-    for (UIViewController *viewController in [self discoverGuestViewControllers]) {
-        [self installStateForViewController:viewController];
-    }
-    for (LCNPGuestState *state in self.states) {
-        if ([self state:state matchesApp:app]) {
-            return state;
+        // 状态可能还没轮询到，现发现一遍再找。
+        for (UIViewController *viewController in [self discoverGuestViewControllers]) {
+            [self installStateForViewController:viewController];
         }
+        for (LCNPGuestState *state in self.states) {
+            if ([self state:state matchesApp:app]) {
+                return state;
+            }
+        }
+    } @catch (NSException *exception) {
+        return nil;
     }
     return nil;
 }
 
 - (BOOL)isGuestRunningForApp:(LCNPAppModel *)app {
-    LCNPGuestState *state = [self stateForApp:app];
-    return state != nil && state.guestView != nil;
+    @try {
+        LCNPGuestState *state = [self stateForApp:app];
+        return state != nil && state.guestView != nil;
+    } @catch (NSException *exception) {
+        return NO;
+    }
 }
 
 - (void)syncDesktopAfterGuestRemoval {
@@ -877,15 +919,19 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:
                          object:nil];
             }
             if (self.classicHomeWindow != nil) {
-                // 已装成功不重复装，只恢复显示。
-                self.classicHomeWindow.hidden = NO;
+                // 已装成功不重复装，只恢复显示（关闭手势关掉时保持隐藏）。
+                self.classicHomeWindow.hidden = ![LCNPSettings closeGestureEnabled];
                 return;
             }
-            if (![LCNPEnv canReturnToHostHome]) {
+            if (![LCNPSettings closeGestureEnabled] ||
+                ![LCNPEnv canReturnToHostHome]) {
                 return;
             }
             UIWindowScene *scene = [LCNPEnv foregroundWindowScene];
-            if (scene == nil) {
+            if (scene == nil ||
+                scene.activationState != UISceneActivationStateForegroundActive) {
+                // 客体刚启动场景还没激活时先不建窗口，等 DidBecomeActive 重试，
+                // 避免在客体启动早期插窗口干扰其场景建立。
                 return;
             }
             CGRect screenBounds = scene.coordinateSpace.bounds;
@@ -910,9 +956,14 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:
 }
 
 - (void)handleClassicDidBecomeActive {
-    if (self.classicInstallRequested && self.classicHomeWindow == nil) {
-        [self installClassicHomeBar];
+    if (!self.classicInstallRequested) {
+        return;
     }
+    if (self.classicHomeWindow != nil) {
+        self.classicHomeWindow.hidden = ![LCNPSettings closeGestureEnabled];
+        return;
+    }
+    [self installClassicHomeBar];
 }
 
 - (void)classicReturnHome {
@@ -994,7 +1045,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:
                 0.0, CGRectGetHeight(screenBounds) * 0.38);
             snapshot.transform = CGAffineTransformConcat(scale, move);
             snapshot.alpha = 0.0;
-            snapshot.layer.cornerRadius = 36.0;
+            snapshot.layer.cornerRadius = 13.2;
         } completion:^(BOOL finished) {
             __strong typeof(weakSelf) strongSelf = weakSelf;
             if (strongSelf == nil) {
