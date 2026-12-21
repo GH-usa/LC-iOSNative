@@ -26,7 +26,8 @@ static NSString *const LCNPSBIgnoredKey = @"sourceBox.ignoredApps.v1";
 static NSString *const LCNPSBSkippedKey = @"sourceBox.skippedVersions.v1";
 static NSString *const LCNPSBShowFilteredKey = @"sourceBox.showFiltered.v1";
 static NSString *const LCNPSBLayoutKey = @"sourceBox.layoutMode.v1";
-static NSString *const LCNPSBSortKey = @"sourceBox.sortMode.v1";
+static NSString *const LCNPSBSortKey = @"sourceBox.sortMode.v2";
+static NSString *const LCNPSBLegacySortKey = @"sourceBox.sortMode.v1";
 static NSString *const LCNPSBSortAscendingKey = @"sourceBox.sortAscending.v1";
 static NSString *const LCNPSBUDIDKey = @"sourceBox.deviceUDID.v1";
 static NSString *const LCNPSBBIDAliasKey = @"sourceBox.bundleIDAliases.v1";
@@ -1418,6 +1419,7 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
 - (void)setSortAscending:(BOOL)ascending;
 - (NSString *)sortTitle;
 - (NSArray<NSString *> *)sortModeNames;
+- (UIMenu *)sortMenu;
 - (NSArray<NSDictionary *> *)catalogEntries;
 - (NSArray<NSDictionary *> *)entriesForRecord:(NSDictionary *)record;
 - (void)queueDispatchForJob:(NSDictionary *)job;
@@ -2239,8 +2241,8 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         NSComparisonResult primary = NSOrderedSame;
         if (mode == 0) {
             primary = [a[@"flatIndex"] compare:b[@"flatIndex"]];
-        } else if (mode == 1 || mode == 3) {
-            // 最新发布 / 更新时间：按最新版本日期。
+        } else if (mode == 1) {
+            // 最新发布：按最新版本日期。
             NSTimeInterval da = [bestA[@"latestDate"] doubleValue];
             NSTimeInterval db = [bestB[@"latestDate"] doubleValue];
             if (da != db) primary = da < db ? NSOrderedAscending
@@ -2248,23 +2250,6 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         } else if (mode == 2) {
             primary = [(a[@"app"][@"name"] ?: @"")
                 localizedStandardCompare:(b[@"app"][@"name"] ?: @"")];
-        } else if (mode == 4) {
-            long long sa = [[bestA[@"app"][@"versions"] firstObject][@"size"]
-                longLongValue];
-            long long sb = [[bestB[@"app"][@"versions"] firstObject][@"size"]
-                longLongValue];
-            if (sa != sb) primary = sa < sb ? NSOrderedAscending
-                                            : NSOrderedDescending;
-        } else if (mode == 5) {
-            primary = LCNPCompareVersions(
-                [bestA[@"app"][@"versions"] firstObject][@"version"],
-                [bestB[@"app"][@"versions"] firstObject][@"version"]);
-        } else if (mode == 6) {
-            primary = [(bestA[@"sourceName"] ?: @"")
-                localizedStandardCompare:(bestB[@"sourceName"] ?: @"")];
-            if (primary == NSOrderedSame) {
-                primary = [bestA[@"sourceRank"] compare:bestB[@"sourceRank"]];
-            }
         }
         if (primary != NSOrderedSame) {
             return ascending ? primary
@@ -3465,41 +3450,116 @@ didCompleteWithError:(NSError *)error {
     LCNPSBPostChanged();
 }
 - (NSArray<NSString *> *)sortModeNames {
-    return @[@"默认顺序", @"最新发布", @"名称", @"更新时间",
-             @"大小", @"版本", @"来源"];
+    // 精简三种：默认顺序 / 最新发布 / 名称 A-Z。
+    return @[@"默认顺序", @"最新发布", @"名称 A-Z"];
+}
+/// 旧七种存值（v1）映射：0/1/2 原样；
+/// 已删的 3 更新时间 / 4 大小 / 5 版本 / 6 来源一律映射默认顺序。
+- (NSInteger)legacySortMode {
+    NSNumber *stored =
+        LCNPSBNumber([self storedObjectForKey:LCNPSBLegacySortKey]);
+    if (stored == nil) return 0;
+    NSInteger legacy = stored.integerValue;
+    return (legacy >= 0 && legacy <= 2) ? legacy : 0;
+}
+- (BOOL)legacySortWasRemoved {
+    NSNumber *stored =
+        LCNPSBNumber([self storedObjectForKey:LCNPSBLegacySortKey]);
+    if (stored == nil) return NO;
+    NSInteger legacy = stored.integerValue;
+    return legacy == 3 || legacy == 4 || legacy == 5 || legacy == 6;
 }
 - (NSInteger)sortMode {
-    NSInteger mode =
-        [LCNPSBNumber([self storedObjectForKey:LCNPSBSortKey]) integerValue];
+    NSNumber *stored =
+        LCNPSBNumber([self storedObjectForKey:LCNPSBSortKey]);
+    if (stored == nil) return [self legacySortMode];
+    NSInteger mode = stored.integerValue;
     return (mode >= 0 && mode < (NSInteger)[self sortModeNames].count)
         ? mode : 0;
 }
 - (BOOL)sortAscending {
-    id stored = [self storedObjectForKey:LCNPSBSortAscendingKey];
-    if ([stored isKindOfClass:[NSNumber class]]) return [stored boolValue];
-    // 没存过方向时按各排序的自然方向：名称/来源/默认升序，
-    // 最新/更新时间/大小/版本降序（新/大/高在前）。
+    // 旧存值是已删方式（含 v1 大小、v2 的 3 大小）且还没选过
+    // 现有方式：映射默认并回到自然方向，不沿用旧方式的升降序
+    // （免得出现「默认顺序 ↓」）。
+    NSNumber *storedMode =
+        LCNPSBNumber([self storedObjectForKey:LCNPSBSortKey]);
+    BOOL storedModeRemoved = storedMode != nil &&
+        (storedMode.integerValue < 0 ||
+         storedMode.integerValue >= (NSInteger)[self sortModeNames].count);
+    BOOL migratedToDefault = storedModeRemoved ||
+        (storedMode == nil && [self legacySortWasRemoved]);
+    if (!migratedToDefault) {
+        id stored = [self storedObjectForKey:LCNPSBSortAscendingKey];
+        if ([stored isKindOfClass:[NSNumber class]]) return [stored boolValue];
+    }
+    // 没存过方向时按各排序的自然方向：默认/名称升序，
+    // 最新发布降序（新在前）。
     NSInteger mode = [self sortMode];
-    return mode == 0 || mode == 2 || mode == 6;
+    return mode == 0 || mode == 2;
 }
 - (void)setSortMode:(NSInteger)mode {
     if (mode < 0 || mode >= (NSInteger)[self sortModeNames].count) mode = 0;
-    BOOL changed = mode != [self sortMode];
+    // 还没写过新键（含旧存值映射中）、或新键存的是已删的大小（3）
+    // 也算切换，方向回到自然方向并把存值改写成现有方式。
+    NSNumber *storedMode =
+        LCNPSBNumber([self storedObjectForKey:LCNPSBSortKey]);
+    BOOL changed = storedMode == nil ||
+        storedMode.integerValue < 0 ||
+        storedMode.integerValue >= (NSInteger)[self sortModeNames].count ||
+        mode != storedMode.integerValue;
     [self storeObject:@(mode) forKey:LCNPSBSortKey];
     if (changed) {
         // 换排序方式先回到该方式的自然方向，之后可再切换升降序。
-        [self storeObject:@(mode == 0 || mode == 2 || mode == 6)
+        [self storeObject:@(mode == 0 || mode == 2)
                    forKey:LCNPSBSortAscendingKey];
     }
     LCNPSBPostChanged();
 }
+/// 紧凑原生小菜单（UIMenu）：三种排序 + 分隔组一个升降序切换项
+/// （显示当前方向，点一下切换），选中排序系统勾选，
+/// 行高/宽度由系统菜单决定，不再用大弹窗。
+- (UIMenu *)sortMenu {
+    __weak typeof(self) weakSelf = self;
+    NSMutableArray<UIMenuElement *> *children = [NSMutableArray array];
+    NSArray<NSString *> *names = [self sortModeNames];
+    for (NSInteger mode = 0; mode < (NSInteger)names.count; mode++) {
+        UIAction *action = [UIAction actionWithTitle:names[mode]
+            image:nil identifier:nil
+            handler:^(__kindof UIAction *action) {
+                [weakSelf setSortMode:mode];
+            }];
+        action.state = [self sortMode] == mode
+            ? UIMenuElementStateOn : UIMenuElementStateOff;
+        [children addObject:action];
+    }
+    BOOL ascending = [self sortAscending];
+    UIAction *direction = [UIAction
+        actionWithTitle:ascending ? @"升降序 ↑" : @"升降序 ↓"
+        image:nil identifier:nil
+        handler:^(__kindof UIAction *action) {
+            [weakSelf setSortAscending:![weakSelf sortAscending]];
+        }];
+    [children addObject:[UIMenu menuWithTitle:@""
+        image:nil identifier:nil
+        options:UIMenuOptionsDisplayInline children:@[direction]]];
+    return [UIMenu menuWithTitle:@"" children:children];
+}
 - (void)setSortAscending:(BOOL)ascending {
+    // 旧存值映射中（还没写新键、或新键是已删的大小）先把映射后
+    // 的方式落盘，否则方向存了也会被映射逻辑忽略、切换不生效。
+    NSNumber *storedMode =
+        LCNPSBNumber([self storedObjectForKey:LCNPSBSortKey]);
+    if (storedMode == nil || storedMode.integerValue < 0 ||
+        storedMode.integerValue >= (NSInteger)[self sortModeNames].count) {
+        [self storeObject:@([self sortMode]) forKey:LCNPSBSortKey];
+    }
     [self storeObject:@(ascending) forKey:LCNPSBSortAscendingKey];
     LCNPSBPostChanged();
 }
 - (NSString *)sortTitle {
     NSString *name = [self sortModeNames][[self sortMode]];
-    if ([self sortMode] == 0 && [self sortAscending]) return name;
+    // 默认顺序升序、名称 A-Z 本身即升序，按钮不带箭头。
+    if ([self sortAscending] && ([self sortMode] == 0 || [self sortMode] == 2)) return name;
     return [NSString stringWithFormat:@"%@ %@",
         name, [self sortAscending] ? @"↑" : @"↓"];
 }
@@ -4063,7 +4123,9 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
     } else if (page == 1 || page == 2 || page == 3) {
         if (page == 1) {
             UIButton *sort = [self glassCapsuleButton:@"默认顺序"
-                                               action:@selector(showSortMenu:)];
+                                               action:NULL];
+            sort.showsMenuAsPrimaryAction = YES;
+            sort.menu = [_store sortMenu];
             sort.frame = CGRectMake(0, top, 96.0, 38.0);
             sort.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
             [pageView addSubview:sort];
@@ -4550,6 +4612,7 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
     NSString *sortTitle = [_store sortTitle];
     for (UIButton *sort in _sortButtons) {
         [sort setTitle:sortTitle forState:UIControlStateNormal];
+        sort.menu = [_store sortMenu];
     }
     NSString *layoutSymbol = [_store layoutMode] == 1
         ? @"rectangle.grid.1x2" : @"square.grid.2x2";
@@ -5570,40 +5633,6 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
         [_store applyRecordOrder:ids];
     }
     [self reloadAll];
-}
-
-- (void)showSortMenu:(UIButton *)sender {
-    __weak typeof(self) weakSelf = self;
-    UIAlertController *alert = [UIAlertController
-        alertControllerWithTitle:@"排序" message:nil
-                  preferredStyle:UIAlertControllerStyleActionSheet];
-    NSArray<NSString *> *names = [_store sortModeNames];
-    for (NSInteger mode = 0; mode < (NSInteger)names.count; mode++) {
-        NSString *title = names[mode];
-        if ([_store sortMode] == mode) {
-            title = [@"✓ " stringByAppendingString:title];
-        }
-        [alert addAction:[UIAlertAction actionWithTitle:title
-            style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-                [weakSelf.store setSortMode:mode];
-            }]];
-    }
-    for (NSNumber *value in @[@YES, @NO]) {
-        BOOL ascending = value.boolValue;
-        NSString *title = ascending ? @"升序 ↑" : @"降序 ↓";
-        if ([_store sortAscending] == ascending) {
-            title = [@"✓ " stringByAppendingString:title];
-        }
-        [alert addAction:[UIAlertAction actionWithTitle:title
-            style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-                [weakSelf.store setSortAscending:ascending];
-            }]];
-    }
-    [alert addAction:[UIAlertAction actionWithTitle:@"取消"
-        style:UIAlertActionStyleCancel handler:nil]];
-    alert.popoverPresentationController.sourceView = sender;
-    alert.popoverPresentationController.sourceRect = sender.bounds;
-    [self presentViewController:alert animated:YES completion:nil];
 }
 
 - (void)toggleLayout {
@@ -6725,8 +6754,8 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     sort.titleLabel.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightSemibold];
     sort.frame = CGRectMake(width - 16.0 - 38.0 - 8.0 - 96.0, 54.0, 96.0, 38.0);
     sort.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
-    [sort addTarget:self action:@selector(sortTapped:)
-   forControlEvents:UIControlEventTouchUpInside];
+    sort.showsMenuAsPrimaryAction = YES;
+    sort.menu = [_store sortMenu];
     [self.view addSubview:sort];
     UIButton *layout = [UIButton buttonWithType:UIButtonTypeCustom];
     layout.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
@@ -6779,45 +6808,6 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     [self.navigationController popViewControllerAnimated:YES];
 }
 
-- (void)sortTapped:(UIButton *)sender {
-    // 与软件页同一套排序菜单：七种方式 + 升降序，选择记住。
-    __weak typeof(self) weakSelf = self;
-    UIAlertController *alert = [UIAlertController
-        alertControllerWithTitle:@"排序" message:nil
-                  preferredStyle:UIAlertControllerStyleActionSheet];
-    NSArray<NSString *> *names = [_store sortModeNames];
-    for (NSInteger mode = 0; mode < (NSInteger)names.count; mode++) {
-        NSString *title = names[mode];
-        if ([_store sortMode] == mode) {
-            title = [@"✓ " stringByAppendingString:title];
-        }
-        [alert addAction:[UIAlertAction actionWithTitle:title
-            style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-                [weakSelf.store setSortMode:mode];
-                [weakSelf.sortButton setTitle:[weakSelf.store sortTitle]
-                                     forState:UIControlStateNormal];
-            }]];
-    }
-    for (NSNumber *value in @[@YES, @NO]) {
-        BOOL ascending = value.boolValue;
-        NSString *title = ascending ? @"升序 ↑" : @"降序 ↓";
-        if ([_store sortAscending] == ascending) {
-            title = [@"✓ " stringByAppendingString:title];
-        }
-        [alert addAction:[UIAlertAction actionWithTitle:title
-            style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-                [weakSelf.store setSortAscending:ascending];
-                [weakSelf.sortButton setTitle:[weakSelf.store sortTitle]
-                                     forState:UIControlStateNormal];
-            }]];
-    }
-    [alert addAction:[UIAlertAction actionWithTitle:@"取消"
-        style:UIAlertActionStyleCancel handler:nil]];
-    alert.popoverPresentationController.sourceView = sender;
-    alert.popoverPresentationController.sourceRect = sender.bounds;
-    [self presentViewController:alert animated:YES completion:nil];
-}
-
 - (void)layoutTapped:(UIButton *)sender {
     NSInteger next = [_store layoutMode] == 1 ? 0 : 1;
     [_store setLayoutMode:next];
@@ -6835,6 +6825,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
 - (void)rebuild {
     [_sortButton setTitle:[_store sortTitle]
                  forState:UIControlStateNormal];
+    _sortButton.menu = [_store sortMenu];
     NSMutableArray *rows = [NSMutableArray array];
     NSDictionary *payload = _store.payloads[_record[@"id"]];
     if ([_store.refreshing containsObject:_record[@"id"]]) {

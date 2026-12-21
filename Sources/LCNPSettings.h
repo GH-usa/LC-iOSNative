@@ -38,7 +38,7 @@ typedef NS_ENUM(NSInteger, LCNPDesktopLayoutMode) {
 
 + (void)setLaunchAnimationEnabled:(BOOL)enabled;
 + (void)setFloatingBallEnabled:(BOOL)enabled;
-/// 原悬浮球外观/闲置设置（旧键名，尊重旧存值）：大小默认 72（48–96）、
+/// 原悬浮球外观/闲置设置（旧键名，尊重旧存值）：大小默认 44（36–72，与竖列图标同大）、
 /// 不透明度默认 72%（62%–100%）、闲置淡化默认开（等待 3 秒、淡到 65%）、
 /// 贴边露半默认开（等待 5 秒）、红点闪烁默认开。
 + (CGFloat)floatingBallDiameter;
@@ -62,7 +62,7 @@ typedef NS_ENUM(NSInteger, LCNPDesktopLayoutMode) {
 + (void)setDesktopLayoutMode:(LCNPDesktopLayoutMode)mode;
 + (void)setDesktopLayoutDensity:(NSInteger)density;
 
-/// 内置渐变主题（自定义背景页网格）：每项含 id / name / colors(UIColor 数组)。
+/// 内置风景主题六套（程序绘制，无纯色）：每项含 id / name / colors(天空渐变)。
 + (NSArray<NSDictionary *> *)wallpaperThemes;
 /// 已选主题 id（没选过或已恢复默认返回 nil）；选择双写 defaults 记住。
 + (nullable NSString *)selectedWallpaperThemeID;
@@ -70,6 +70,10 @@ typedef NS_ENUM(NSInteger, LCNPDesktopLayoutMode) {
 /// 当前主题渐变色（未选主题返回 nil，桌面用默认渐变）。
 + (nullable NSArray<UIColor *> *)selectedWallpaperThemeColors;
 + (void)setSelectedWallpaperThemeID:(nullable NSString *)themeID;
+/// 程序绘制的风景主题图（旧主题 id 自动映射）；未选/无效返回 nil。
++ (nullable UIImage *)wallpaperThemeImageForID:(nullable NSString *)themeID
+                                           size:(CGSize)size;
++ (nullable UIImage *)selectedWallpaperThemeImageWithSize:(CGSize)size;
 
 + (nullable NSData *)customWallpaperData;
 /// 保存/清除自定义背景。图片写文件（不塞 NSUserDefaults，避免大图同步失败），

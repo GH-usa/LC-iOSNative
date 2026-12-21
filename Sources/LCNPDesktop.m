@@ -1184,12 +1184,17 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     [self reloadCustomWallpaper];
 }
 
-/// 无相册图时铺已选渐变主题；未选主题回默认渐变+光斑。
-/// 选了主题（含纯黑/纯白）藏光斑，主题色原样呈现。
+/// 无相册图时铺已选风景主题图；未选主题回默认渐变+光斑。
 - (void)applyWallpaperThemeOrDefault {
     NSArray<UIColor *> *themeColors =
         [LCNPSettings selectedWallpaperThemeColors];
-    if (themeColors.count > 0) {
+    CGSize themeSize = self.wallpaperView.bounds.size;
+    if (themeSize.width < 8 || themeSize.height < 8) {
+        themeSize = [UIScreen mainScreen].bounds.size;
+    }
+    UIImage *themeImage =
+        [LCNPSettings selectedWallpaperThemeImageWithSize:themeSize];
+    if (themeColors.count > 0 && themeImage != nil) {
         NSMutableArray *cgColors = [NSMutableArray array];
         for (UIColor *color in themeColors) {
             [cgColors addObject:(id)color.CGColor];
@@ -1198,12 +1203,18 @@ oppositeMultitask:(BOOL)currentlyMultitask;
         for (CAGradientLayer *blob in self.blobLayers) {
             blob.hidden = YES;
         }
+        self.wallpaperImageView.image = themeImage;
+        self.wallpaperImageView.frame = self.wallpaperView.bounds;
+        self.wallpaperImageView.hidden = NO;
+        [self.wallpaperView bringSubviewToFront:self.wallpaperImageView];
     } else {
         self.wallpaperGradient.colors =
             LCNPDefaultWallpaperGradientColors();
         for (CAGradientLayer *blob in self.blobLayers) {
             blob.hidden = NO;
         }
+        self.wallpaperImageView.image = nil;
+        self.wallpaperImageView.hidden = YES;
     }
 }
 

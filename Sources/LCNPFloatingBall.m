@@ -1,6 +1,7 @@
 // LCNPFloatingBall.m
 // LC原生插件（LC-iOSNative）v1
-// 悬浮球：原液态玻璃白环红点外观（默认 72pt，大小/不透明度/闲置淡化/
+// 悬浮球：原液态玻璃白环红点外观（照三合一原球：内圈白环+中心红点，
+// 默认 44pt 与竖列图标同大，大小/不透明度/闲置淡化/
 // 贴边露半/红点闪烁设置恢复，旧键名尊重旧存值）+ 新功能：
 // - 单击展开/收起竖列（44pt 圆图标贴边排在球下方/上方，不盖球不遮桌面），
 //   点图标切换应用、加号开切换卡、首页回插件桌面保活；
@@ -14,11 +15,46 @@
 #import "LCNPGuest.h"
 #import "LCNPSettings.h"
 #import <QuartzCore/QuartzCore.h>
+#import <objc/message.h>
 #import <objc/runtime.h>
 
 static const CGFloat LCNPFloatingButtonEdgeMargin = 8.0;
 static const NSTimeInterval LCNPFloatingButtonIdleHideDelay = 5.0;
 static const NSTimeInterval LCNPFloatingButtonLongPressDelay = 0.5;
+
+/// 三合一原球的玻璃壳：原生 UIGlassEffect（Regular）无额外高光/描边/
+/// 白底装饰；旧系统退薄材质。通用液态玻璃助手带的高光渐变+边缘描边
+/// 不是原球样式，球本体不用。
+static UIVisualEffectView *LCNPCreateOriginalBallGlassView(CGFloat diameter) {
+    UIVisualEffect *effect = nil;
+    @try {
+        Class glassClass = NSClassFromString(@"UIGlassEffect");
+        SEL factory = NSSelectorFromString(@"effectWithStyle:");
+        if (glassClass != Nil && [glassClass respondsToSelector:factory]) {
+            // UIGlassEffectStyleRegular = 0
+            id glassEffect = ((id (*)(id, SEL, NSInteger))objc_msgSend)(
+                glassClass, factory, 0);
+            if ([glassEffect isKindOfClass:[UIVisualEffect class]]) {
+                @try {
+                    [glassEffect setValue:@NO forKey:@"interactive"];
+                } @catch (NSException *exception) {
+                }
+                effect = (UIVisualEffect *)glassEffect;
+            }
+        }
+    } @catch (NSException *exception) {
+    }
+    if (effect == nil) {
+        effect = [UIBlurEffect
+            effectWithStyle:UIBlurEffectStyleSystemThinMaterial];
+    }
+    UIVisualEffectView *view =
+        [[UIVisualEffectView alloc] initWithEffect:effect];
+    view.backgroundColor = [UIColor clearColor];
+    view.layer.cornerRadius = diameter / 2.0;
+    view.clipsToBounds = YES;
+    return view;
+}
 
 typedef NS_ENUM(NSInteger, LCNPFloatingBallIdleStage) {
     LCNPFloatingBallIdleStageNormal = 0,
@@ -469,12 +505,14 @@ typedef NS_ENUM(NSInteger, LCNPFloatingButtonEdge) {
     ball.accessibilityHint =
         @"单击展开竖列，双击应用切换卡，长按关闭全部应用，拖动移动";
     ball.layer.shadowColor = [UIColor blackColor].CGColor;
-    ball.layer.shadowOpacity = 0.24;
+    ball.layer.shadowOpacity =
+        ball.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark
+            ? 0.30 : 0.18;
     ball.layer.shadowRadius = 10.0;
     ball.layer.shadowOffset = CGSizeMake(0, 3);
 
-    // 原球：清透液态玻璃圆 + 白环 + 中心红点，不用深色材质。
-    UIVisualEffectView *glass = LCNPCreateLiquidGlassView(diameter / 2.0);
+    // 原球（照三合一）：玻璃壳 + 内圈白环 + 中心红点。
+    UIVisualEffectView *glass = LCNPCreateOriginalBallGlassView(diameter);
     glass.frame = ball.bounds;
     glass.userInteractionEnabled = NO;
     [ball addSubview:glass];
@@ -482,18 +520,25 @@ typedef NS_ENUM(NSInteger, LCNPFloatingButtonEdge) {
 
     CAShapeLayer *ring = [CAShapeLayer layer];
     ring.fillColor = [UIColor clearColor].CGColor;
-    ring.strokeColor = [UIColor colorWithWhite:1.0 alpha:0.92].CGColor;
-    ring.lineWidth = 2.0;
+    // 白环在球内圈（直径 40%），不是贴外缘；半透明白、细线。
+    ring.strokeColor = [UIColor colorWithWhite:1.0 alpha:0.5].CGColor;
+    ring.lineWidth = MAX(1.2, diameter * 0.03);
     [ball.layer addSublayer:ring];
     self.ballRingLayer = ring;
 
     UIView *redDot = [[UIView alloc] initWithFrame:CGRectZero];
-    redDot.backgroundColor = [UIColor systemRedColor];
+    redDot.backgroundColor = [[UIColor colorWithRed:1.0
+                                               green:0.23
+                                                blue:0.19
+                                               alpha:1.0]
+        colorWithAlphaComponent:0.95];
     redDot.userInteractionEnabled = NO;
-    redDot.layer.shadowColor = [UIColor systemRedColor].CGColor;
-    redDot.layer.shadowOpacity = 0.45;
-    redDot.layer.shadowRadius = 4.0;
-    redDot.layer.shadowOffset = CGSizeZero;
+    redDot.layer.shadowColor = [UIColor blackColor].CGColor;
+    redDot.layer.shadowOpacity =
+        ball.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark
+            ? 0.25 : 0.18;
+    redDot.layer.shadowRadius = 1.5;
+    redDot.layer.shadowOffset = CGSizeMake(0, 0.5);
     [ball addSubview:redDot];
     self.ballRedDotView = redDot;
 
@@ -530,12 +575,13 @@ typedef NS_ENUM(NSInteger, LCNPFloatingButtonEdge) {
             self.ball.center = center;
         }
         self.ballGlassView.frame = self.ball.bounds;
-        LCNPSetLiquidGlassCornerRadius(self.ballGlassView, diameter / 2.0);
-        CGFloat ringInset = 3.0;
+        self.ballGlassView.layer.cornerRadius = diameter / 2.0;
+        CGFloat ringInset = diameter * 0.30; // 内圈白环直径 = 球的 40%
         self.ballRingLayer.frame = self.ball.bounds;
         self.ballRingLayer.path = [UIBezierPath bezierPathWithOvalInRect:
             CGRectInset(self.ball.bounds, ringInset, ringInset)].CGPath;
-        CGFloat dotDiameter = MAX(8.0, diameter * 0.15);
+        self.ballRingLayer.lineWidth = MAX(1.2, diameter * 0.03);
+        CGFloat dotDiameter = diameter * 0.15; // 中心红点 = 球的 15%
         self.ballRedDotView.frame = CGRectMake(
             (diameter - dotDiameter) / 2.0,
             (diameter - dotDiameter) / 2.0, dotDiameter, dotDiameter);
@@ -588,8 +634,8 @@ typedef NS_ENUM(NSInteger, LCNPFloatingButtonEdge) {
     CABasicAnimation *blink =
         [CABasicAnimation animationWithKeyPath:@"opacity"];
     blink.fromValue = @1.0;
-    blink.toValue = @0.25;
-    blink.duration = 0.5;
+    blink.toValue = @0.18;
+    blink.duration = 0.75;
     blink.autoreverses = YES;
     blink.repeatCount = HUGE_VALF;
     blink.timingFunction = [CAMediaTimingFunction
