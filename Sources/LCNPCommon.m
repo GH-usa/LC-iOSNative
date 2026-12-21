@@ -242,8 +242,6 @@ void LCNPApplyLiquidGlassEdge(UIView *view, CGFloat cornerRadius) {
     highlight.cornerRadius = cornerRadius;
     highlight.cornerCurve = kCACornerCurveContinuous;
     highlight.masksToBounds = YES;
-    highlight.autoresizingMask =
-        kCALayerWidthSizable | kCALayerHeightSizable;
     [view.layer insertSublayer:highlight atIndex:0];
 }
 

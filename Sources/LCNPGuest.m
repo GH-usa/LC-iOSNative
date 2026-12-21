@@ -73,6 +73,10 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
 - (LCNPGuestState *)stateForApp:(LCNPAppModel *)app;
 - (void)syncDesktopAfterGuestRemoval;
 - (void)noteVisibleState:(LCNPGuestState *)state;
+@end
+
+@implementation LCNPGuestManager
+
 - (UIImage *)renderedImageFromView:(UIView *)view {
     if (view == nil || CGRectIsEmpty(view.bounds)) return nil;
     // 客体是远程场景视图：drawViewHierarchy 经常只得到空白/纯色。
