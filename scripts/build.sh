@@ -45,12 +45,18 @@ build() {
     -install_name "@rpath/LC-iOSNative.dylib" \
     -framework UIKit \
     -framework Foundation \
+    -framework CoreGraphics \
     -framework QuartzCore \
     -Wl,-needed_framework,Security \
     -I Sources \
     "${sources[@]}" \
     -o "$OUTPUT"
+  local clang_status=$?
   set +x
+  if [[ $clang_status -ne 0 || ! -f "$OUTPUT" ]]; then
+    echo "error: clang link failed (exit ${clang_status}), no dylib produced" >&2
+    return 1
+  fi
 
   # 去掉本地符号表，减小体积；失败不阻断构建。
   strip -x "$OUTPUT" || true
