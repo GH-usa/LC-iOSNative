@@ -73,6 +73,10 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
 - (LCNPGuestState *)stateForApp:(LCNPAppModel *)app;
 - (void)syncDesktopAfterGuestRemoval;
 - (void)noteVisibleState:(LCNPGuestState *)state;
+- (NSArray<UIViewController *> *)discoverGuestViewControllers;
+- (void)installStateForViewController:(UIViewController *)viewController;
+- (void)cleanupDeadStates;
+- (void)updateIdentifiersForState:(LCNPGuestState *)state;
 @end
 
 @implementation LCNPGuestManager
