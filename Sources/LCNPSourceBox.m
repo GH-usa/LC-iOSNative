@@ -6431,9 +6431,15 @@ static void LCNPSBAddCloseButton(UIViewController *viewController) {
     <AVCaptureMetadataOutputObjectsDelegate>
 @property (nonatomic, copy) void (^onScanned)(NSString *text);
 @property (nonatomic, strong) AVCaptureSession *session;
+@property (nonatomic, strong) AVCaptureVideoPreviewLayer *previewLayer;
 @end
 
 @implementation LCNPSBQRScannerViewController
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    self.previewLayer.frame = self.view.bounds;
+}
 
 - (void)viewDidLoad {
     [super viewDidLoad];
@@ -6467,7 +6473,7 @@ static void LCNPSBAddCloseButton(UIViewController *viewController) {
         [AVCaptureVideoPreviewLayer layerWithSession:_session];
     preview.videoGravity = AVLayerVideoGravityResizeAspectFill;
     preview.frame = self.view.bounds;
-    preview.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
+    self.previewLayer = preview;
     [self.view.layer addSublayer:preview];
     UILabel *hint = LCNPSBLabel(@"把源地址二维码对准画面", 15.0,
                                 UIFontWeightMedium, [UIColor whiteColor]);
