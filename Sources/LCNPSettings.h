@@ -31,12 +31,17 @@ typedef NS_ENUM(NSInteger, LCNPDesktopLayoutMode) {
 + (BOOL)searchEnabled;
 + (LCNPDesktopLayoutMode)desktopLayoutMode;
 + (NSString *)nameForDesktopLayoutMode:(LCNPDesktopLayoutMode)mode;
+/// 布局密度（三合一式）：0 标准 / 1 舒适 / 2 紧凑 / 3 超紧凑。
++ (NSInteger)desktopLayoutDensity;
++ (NSString *)nameForDesktopLayoutDensity:(NSInteger)density;
++ (CGFloat)desktopLayoutDensityFactor;
 
 + (void)setLaunchAnimationEnabled:(BOOL)enabled;
 + (void)setFloatingBallEnabled:(BOOL)enabled;
 + (void)setDockEnabled:(BOOL)enabled;
 + (void)setSearchEnabled:(BOOL)enabled;
 + (void)setDesktopLayoutMode:(LCNPDesktopLayoutMode)mode;
++ (void)setDesktopLayoutDensity:(NSInteger)density;
 
 /// 悬浮球可调项（插件 defaults 持久化，改完由悬浮球管理器即时套用）。
 + (CGFloat)floatingBallDiameter;

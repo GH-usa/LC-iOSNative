@@ -532,11 +532,11 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         CGFloat width = CGRectGetWidth(self.bounds);
         switch (self.layoutMode) {
             case LCNPDesktopLayoutModeAnimeCard: {
-                CGFloat side = 72.0;
+                CGFloat side = MIN(72.0, MAX(44.0, height - 64.0));
                 return CGRectMake((width - side) / 2.0, 16.0, side, side);
             }
             case LCNPDesktopLayoutModeLargePoster: {
-                CGFloat side = MIN(110.0, width - 40.0);
+                CGFloat side = MIN(110.0, MIN(width - 40.0, MAX(56.0, height - 72.0)));
                 return CGRectMake((width - side) / 2.0, 18.0, side, side);
             }
             case LCNPDesktopLayoutModeHorizontalCover: {
@@ -1576,7 +1576,12 @@ oppositeMultitask:(BOOL)currentlyMultitask;
                 updatesPage.view.hidden = YES;
             }
             [self reloadCustomWallpaper];
+            // 回桌面当下按当前布局重建（设置里选布局时桌面被盖住，
+            // 不能只靠那次重建，回来再建一次保证新布局上屏）。
+            self.needsRebuild = NO;
+            [self rebuildGridAndDock];
             [self.view setNeedsLayout];
+            [self.view layoutIfNeeded];
             [self updateDesktopScrollEnabled];
         }
     } @catch (NSException *exception) {
@@ -1584,22 +1589,29 @@ oppositeMultitask:(BOOL)currentlyMultitask;
 }
 
 - (void)applyModuleSettings {
-    @try {
-        [self reloadCustomWallpaper];
+    // 每步隔离：壁纸/蓝点异常不能挡住布局重建（此前整段一个 @try，
+    // 前面抛错后面重建就不跑，表现为选布局桌面无效）。
+    @try { [self reloadCustomWallpaper]; } @catch (NSException *e) {}
 #if LCNP_IS_FULL
-        [self refreshBlueDots];
+    @try { [self refreshBlueDots]; } @catch (NSException *e) {}
 #endif
+    @try {
         self.dockView.hidden = ![LCNPSettings dockEnabled];
         self.searchPillView.hidden = ![LCNPSettings searchEnabled];
         if (![LCNPSettings searchEnabled]) {
             [self hideSearchOverlay];
         }
-        // 布局切换/开关变化都要按新每页数量重建网格与分页圆点。
+    } @catch (NSException *e) {}
+    // 布局切换/开关变化都要按新每页数量重建网格与分页圆点，立即上屏。
+    @try {
+        self.needsRebuild = NO;
         [self rebuildGridAndDock];
         [self updateSearchPillAndPageDotsAnimated:NO];
         [self.view setNeedsLayout];
-    } @catch (NSException *exception) {
-        // 开关生效异常不崩。
+        [self.view layoutIfNeeded];
+    } @catch (NSException *e) {
+        self.needsRebuild = YES;
+        [self.view setNeedsLayout];
     }
 }
 
@@ -2690,11 +2702,12 @@ oppositeMultitask:(BOOL)currentlyMultitask;
 }
 #endif
 - (NSInteger)rowCountForScrollHeight:(CGFloat)scrollHeight {
-    NSInteger rows = (NSInteger)floor(scrollHeight / 92.0);
+    CGFloat factor = [LCNPSettings desktopLayoutDensityFactor];
+    NSInteger rows = (NSInteger)floor(scrollHeight / (92.0 * factor));
     if (rows < 3) {
         rows = 3;
     }
-    NSInteger maximum = scrollHeight > 760.0 ? 8 : 6;
+    NSInteger maximum = (scrollHeight > 760.0 ? 8 : 6) + (factor < 0.9 ? 2 : (factor < 1.0 ? 1 : 0));
     if (rows > maximum) {
         rows = maximum;
     }
@@ -2740,13 +2753,22 @@ oppositeMultitask:(BOOL)currentlyMultitask;
                 // iOS 桌面网格：2 列、图标 58、间距 14、行距 16、卡高 92。
                 columns = 2; itemHeight = 92.0; break;
         }
+        // 布局密度：缩放卡高与间距，紧凑档一屏多放几行；
+        // 行距再均摊填满可用高度，桌面下方不留一大块空位。
+        CGFloat factor = [LCNPSettings desktopLayoutDensityFactor];
+        spacing = MAX(6.0, spacing * factor);
+        itemHeight = MAX(48.0, floor(itemHeight * factor));
+        CGFloat rowSpacing = MAX(8.0, 16.0 * factor);
         originX = 16.0; originY = 12.0;
         itemWidth = floor((pageWidth - 32.0 -
                            spacing * (columns - 1)) / columns);
         pitchX = itemWidth + spacing;
-        pitchY = itemHeight + 16.0;
-        rows = (NSInteger)floor((pageHeight - originY - 22.0 + 16.0) / pitchY);
-        rows = MAX(1, MIN(10, rows));
+        CGFloat basePitchY = itemHeight + rowSpacing;
+        CGFloat availableHeight = MAX(basePitchY, pageHeight - originY - 22.0);
+        rows = (NSInteger)floor((availableHeight + rowSpacing) / basePitchY);
+        rows = MAX(1, MIN(12, rows));
+        pitchY = availableHeight / (CGFloat)rows;
+        if (pitchY < basePitchY) pitchY = basePitchY;
     } else {
         columns = 4;
         rows = [self rowCountForScrollHeight:pageHeight];
@@ -5980,14 +6002,17 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
 }
 
 - (void)applyModuleSettings {
-    dispatch_async(dispatch_get_main_queue(), ^{
+    void (^apply)(void) = ^{
         @try {
             [self.desktopViewController applyModuleSettings];
             [[LCNPFloatingBallManager sharedManager] applyEnabledSetting];
         } @catch (NSException *exception) {
             // 开关生效异常不崩。
         }
-    });
+    };
+    // 主线程选布局就同步重建，不 async 拖到下一轮 runloop。
+    if ([NSThread isMainThread]) apply();
+    else dispatch_async(dispatch_get_main_queue(), apply);
 }
 
 - (void)noteAppLaunched:(LCNPAppModel *)app {

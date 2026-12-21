@@ -140,30 +140,105 @@ static NSString *const LCNPReleasesAPIURLString =
 + (void)setFloatingBallRedDotBlinkEnabled:(BOOL)enabled {
     [self setBool:enabled forKey:@"floatingBall.redDotBlinkEnabled"];
 }
+// 布局模式内存缓存：选完立即以缓存为准重建桌面，不等 defaults
+// 跨 suite 同步（宿主 appGroup 与 standard 可能读到旧值，表现为选了无效）。
+static NSInteger LCNPDesktopLayoutModeCache = -1;
 + (LCNPDesktopLayoutMode)desktopLayoutMode {
+    if (LCNPDesktopLayoutModeCache >= LCNPDesktopLayoutModeNative &&
+        LCNPDesktopLayoutModeCache <= LCNPDesktopLayoutModeNativeList) {
+        return (LCNPDesktopLayoutMode)LCNPDesktopLayoutModeCache;
+    }
     @try {
-        id value = [[LCNPEnv pluginDefaults] objectForKey:
-            [LCNPDefaultsPrefix stringByAppendingString:@"desktop.layoutMode"]];
-        if ([value isKindOfClass:[NSNumber class]]) {
-            NSInteger mode = [value integerValue];
-            if (mode >= LCNPDesktopLayoutModeNative &&
-                mode <= LCNPDesktopLayoutModeNativeList) {
-                return (LCNPDesktopLayoutMode)mode;
+        NSString *key = [LCNPDefaultsPrefix
+            stringByAppendingString:@"desktop.layoutMode"];
+        for (NSUserDefaults *defaults in
+             @[[LCNPEnv pluginDefaults],
+               [NSUserDefaults standardUserDefaults]]) {
+            id value = [defaults objectForKey:key];
+            if ([value isKindOfClass:[NSNumber class]]) {
+                NSInteger mode = [value integerValue];
+                if (mode >= LCNPDesktopLayoutModeNative &&
+                    mode <= LCNPDesktopLayoutModeNativeList) {
+                    LCNPDesktopLayoutModeCache = mode;
+                    return (LCNPDesktopLayoutMode)mode;
+                }
             }
         }
     } @catch (NSException *exception) {}
+    LCNPDesktopLayoutModeCache = LCNPDesktopLayoutModeNative;
     return LCNPDesktopLayoutModeNative;
 }
 + (void)setDesktopLayoutMode:(LCNPDesktopLayoutMode)mode {
+    LCNPDesktopLayoutMode valid =
+        (mode >= LCNPDesktopLayoutModeNative &&
+         mode <= LCNPDesktopLayoutModeNativeList)
+            ? mode : LCNPDesktopLayoutModeNative;
+    LCNPDesktopLayoutModeCache = valid;
     @try {
-        NSUserDefaults *defaults = [LCNPEnv pluginDefaults];
-        [defaults setInteger:(mode >= LCNPDesktopLayoutModeNative &&
-                              mode <= LCNPDesktopLayoutModeNativeList
-            ? mode : LCNPDesktopLayoutModeNative)
-                      forKey:[LCNPDefaultsPrefix
-                          stringByAppendingString:@"desktop.layoutMode"]];
-        [defaults synchronize];
+        NSString *key = [LCNPDefaultsPrefix
+            stringByAppendingString:@"desktop.layoutMode"];
+        // 双写：appGroup 与 standard 都存，任一读路径都拿到新值。
+        for (NSUserDefaults *defaults in
+             @[[LCNPEnv pluginDefaults],
+               [NSUserDefaults standardUserDefaults]]) {
+            [defaults setInteger:valid forKey:key];
+            [defaults synchronize];
+        }
     } @catch (NSException *exception) {}
+}
+static NSInteger LCNPDesktopLayoutDensityCache = -1;
++ (NSInteger)desktopLayoutDensity {
+    if (LCNPDesktopLayoutDensityCache >= 0 && LCNPDesktopLayoutDensityCache <= 3) {
+        return LCNPDesktopLayoutDensityCache;
+    }
+    @try {
+        NSString *key = [LCNPDefaultsPrefix
+            stringByAppendingString:@"desktop.layoutDensity"];
+        for (NSUserDefaults *defaults in
+             @[[LCNPEnv pluginDefaults],
+               [NSUserDefaults standardUserDefaults]]) {
+            id value = [defaults objectForKey:key];
+            if ([value isKindOfClass:[NSNumber class]]) {
+                NSInteger density = [value integerValue];
+                if (density >= 0 && density <= 3) {
+                    LCNPDesktopLayoutDensityCache = density;
+                    return density;
+                }
+            }
+        }
+    } @catch (NSException *exception) {}
+    LCNPDesktopLayoutDensityCache = 0;
+    return 0;
+}
++ (void)setDesktopLayoutDensity:(NSInteger)density {
+    NSInteger valid = (density >= 0 && density <= 3) ? density : 0;
+    LCNPDesktopLayoutDensityCache = valid;
+    @try {
+        NSString *key = [LCNPDefaultsPrefix
+            stringByAppendingString:@"desktop.layoutDensity"];
+        for (NSUserDefaults *defaults in
+             @[[LCNPEnv pluginDefaults],
+               [NSUserDefaults standardUserDefaults]]) {
+            [defaults setInteger:valid forKey:key];
+            [defaults synchronize];
+        }
+    } @catch (NSException *exception) {}
+}
++ (NSString *)nameForDesktopLayoutDensity:(NSInteger)density {
+    switch (density) {
+        case 1: return @"舒适";
+        case 2: return @"紧凑";
+        case 3: return @"超紧凑";
+        default: return @"标准";
+    }
+}
++ (CGFloat)desktopLayoutDensityFactor {
+    switch ([self desktopLayoutDensity]) {
+        case 1: return 1.12;
+        case 2: return 0.88;
+        case 3: return 0.76;
+        default: return 1.0;
+    }
 }
 + (NSString *)nameForDesktopLayoutMode:(LCNPDesktopLayoutMode)mode {
     switch (mode) {
@@ -523,7 +598,7 @@ titleForFooterInSection:(NSInteger)section {
  numberOfRowsInSection:(NSInteger)section {
     if (section == 0) return 3;
     if (section == 1) return (NSInteger)[self switchRows].count;
-    if (section == 2) return 3;
+    if (section == 2) return 4;
     if (section == 3) return 3;
     return 2;
 }
@@ -573,6 +648,13 @@ titleForFooterInSection:(NSInteger)section {
                 [LCNPSettings nameForDesktopLayoutMode:[LCNPSettings desktopLayoutMode]]);
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         } else if (indexPath.row == 1) {
+            LCNPConfigureNativeCell(cell,
+                LCNPSymbolSquareImage(@"rectangle.grid.1x2.fill", [UIColor systemIndigoColor]),
+                @"布局密度",
+                [LCNPSettings nameForDesktopLayoutDensity:
+                    [LCNPSettings desktopLayoutDensity]]);
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        } else if (indexPath.row == 2) {
             LCNPConfigureNativeCell(cell,
                 LCNPSymbolSquareImage(@"photo.fill", [UIColor systemPinkColor]),
                 @"自定义背景",
@@ -673,6 +755,33 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
             return;
         }
         if (indexPath.section == 2 && indexPath.row == 1) {
+            UIAlertController *sheet = [UIAlertController
+                alertControllerWithTitle:@"布局密度" message:@"紧凑档一屏放更多，桌面下方空位会被利用起来"
+                          preferredStyle:UIAlertControllerStyleActionSheet];
+            __weak typeof(self) weakSelf = self;
+            for (NSNumber *value in @[@1, @0, @2, @3]) {
+                NSInteger density = value.integerValue;
+                NSString *title = [LCNPSettings nameForDesktopLayoutDensity:density];
+                if ([LCNPSettings desktopLayoutDensity] == density) {
+                    title = [@"✓ " stringByAppendingString:title];
+                }
+                [sheet addAction:[UIAlertAction actionWithTitle:title
+                    style:UIAlertActionStyleDefault
+                    handler:^(UIAlertAction *action) {
+                        [LCNPSettings setDesktopLayoutDensity:density];
+                        [[LCNPDesktopManager sharedManager] applyModuleSettings];
+                        [weakSelf.tableView reloadData];
+                    }]];
+            }
+            [sheet addAction:[UIAlertAction actionWithTitle:@"取消"
+                style:UIAlertActionStyleCancel handler:nil]];
+            sheet.popoverPresentationController.sourceView = tableView;
+            sheet.popoverPresentationController.sourceRect =
+                [tableView rectForRowAtIndexPath:indexPath];
+            [self presentViewController:sheet animated:YES completion:nil];
+            return;
+        }
+        if (indexPath.section == 2 && indexPath.row == 2) {
             if (![UIImagePickerController isSourceTypeAvailable:
                     UIImagePickerControllerSourceTypePhotoLibrary]) {
                 LCNPShowAlert(self, @"打不开相册", @"这台设备暂时打不开相册。");
@@ -684,7 +793,7 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
             [self presentViewController:picker animated:YES completion:nil];
             return;
         }
-        if (indexPath.section == 2 && indexPath.row == 2) {
+        if (indexPath.section == 2 && indexPath.row == 3) {
             if ([LCNPSettings customWallpaperData].length == 0) return;
             if ([LCNPSettings setCustomWallpaperData:nil]) {
                 [[LCNPDesktopManager sharedManager] applyModuleSettings];
@@ -1816,6 +1925,7 @@ static UIImage *LCNPSideStoreIconImage(void) {
 - (void)reloadModules;
 - (NSArray<NSURL *> *)tweakDirectoryURLs;
 - (void)installModuleBarButtons;
+- (void)handleModuleBack;
 - (void)handleOpenSideStore;
 - (void)handleSignAllModules;
 - (NSArray<NSURL *> *)moduleFilesToSign;
@@ -1849,30 +1959,72 @@ static UIImage *LCNPSideStoreIconImage(void) {
     [self reloadModules];
 }
 
+- (void)handleModuleBack {
+    if (self.navigationController.viewControllers.count > 1) {
+        [self.navigationController popViewControllerAnimated:YES];
+    } else {
+        [self dismissViewControllerAnimated:YES completion:nil];
+    }
+}
+
 - (void)installModuleBarButtons {
-    // 照 LC 原生模块页只三个按钮：左上 SideStore，右上签名 + 加号。
+    // 左上：返回设置 + SideStore 小圆图标并排；右上签名 + 加号小胶囊。
     // 不放更多/刷新。签名必须常驻（没证书点按给中文提示），签名中转圈。
-    // 左上照原版：内置 SideStore 真图标（约正文字高，圆角），不是双箭头。
+    // 图标必须预缩放并锁尺寸：真图标原图很大，只设 frame 时 iOS 26
+    // 导航栏会按原图固有尺寸把胶囊撑成巨大长条并拉伸图标。
+    UIImageSymbolConfiguration *barSymbol =
+        [UIImageSymbolConfiguration configurationWithPointSize:17.0
+                                                       weight:UIImageSymbolWeightSemibold];
+    UIBarButtonItem *back = [[UIBarButtonItem alloc]
+        initWithImage:[[UIImage systemImageNamed:@"chevron.backward"]
+                          imageByApplyingSymbolConfiguration:barSymbol]
+                style:UIBarButtonItemStylePlain
+               target:self
+               action:@selector(handleModuleBack)];
+    back.accessibilityLabel = @"返回设置";
+
     UIButton *sideStoreButton = [UIButton buttonWithType:UIButtonTypeCustom];
-    sideStoreButton.frame = CGRectMake(0.0, 0.0, 30.0, 30.0);
+    sideStoreButton.frame = CGRectMake(0.0, 0.0, 34.0, 34.0);
+    sideStoreButton.translatesAutoresizingMaskIntoConstraints = NO;
+    [NSLayoutConstraint activateConstraints:@[
+        [sideStoreButton.widthAnchor constraintEqualToConstant:34.0],
+        [sideStoreButton.heightAnchor constraintEqualToConstant:34.0],
+    ]];
+    sideStoreButton.clipsToBounds = YES;
+    sideStoreButton.layer.cornerRadius = 8.0;
     UIImage *sideStoreIcon = LCNPSideStoreIconImage();
     if (sideStoreIcon != nil) {
-        [sideStoreButton setImage:sideStoreIcon
+        // 预缩到 34×34 再上按钮，aspect fit 不拉伸。
+        UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc]
+            initWithSize:CGSizeMake(34.0, 34.0)];
+        UIImage *smallIcon = [renderer
+            imageWithActions:^(UIGraphicsImageRendererContext *context) {
+                CGSize size = sideStoreIcon.size;
+                CGFloat scale = MIN(34.0 / MAX(size.width, 1.0),
+                                    34.0 / MAX(size.height, 1.0));
+                CGSize drawSize = CGSizeMake(size.width * scale,
+                                             size.height * scale);
+                CGRect drawRect = CGRectMake((34.0 - drawSize.width) / 2.0,
+                                             (34.0 - drawSize.height) / 2.0,
+                                             drawSize.width, drawSize.height);
+                [sideStoreIcon drawInRect:drawRect];
+            }];
+        [sideStoreButton setImage:smallIcon
                          forState:UIControlStateNormal];
         sideStoreButton.imageView.contentMode =
-            UIViewContentModeScaleAspectFill;
-        sideStoreButton.imageView.layer.cornerRadius = 7.0;
+            UIViewContentModeScaleAspectFit;
+        sideStoreButton.imageView.clipsToBounds = YES;
+        sideStoreButton.imageView.layer.cornerRadius = 8.0;
         sideStoreButton.imageView.layer.masksToBounds = YES;
     } else {
         // 读不到真图标（无二合一）时蓝底白 S，不用双箭头冒充。
         sideStoreButton.backgroundColor = [UIColor systemBlueColor];
-        sideStoreButton.layer.cornerRadius = 7.0;
         sideStoreButton.layer.masksToBounds = YES;
         [sideStoreButton setTitle:@"S" forState:UIControlStateNormal];
         [sideStoreButton setTitleColor:[UIColor whiteColor]
                               forState:UIControlStateNormal];
         sideStoreButton.titleLabel.font =
-            [UIFont boldSystemFontOfSize:18.0];
+            [UIFont boldSystemFontOfSize:17.0];
     }
     [sideStoreButton addTarget:self
                         action:@selector(handleOpenSideStore)
@@ -1880,7 +2032,7 @@ static UIImage *LCNPSideStoreIconImage(void) {
     sideStoreButton.accessibilityLabel = @"SideStore";
     UIBarButtonItem *sideStore =
         [[UIBarButtonItem alloc] initWithCustomView:sideStoreButton];
-    self.navigationItem.leftBarButtonItem = sideStore;
+    self.navigationItem.leftBarButtonItems = @[back, sideStore];
     self.navigationItem.hidesBackButton = YES;
 
     UIBarButtonItem *sign = nil;
@@ -1890,8 +2042,13 @@ static UIImage *LCNPSideStoreIconImage(void) {
         [spinner startAnimating];
         sign = [[UIBarButtonItem alloc] initWithCustomView:spinner];
     } else {
+        // 原版签名符号 signature，但锁小尺寸，别在胶囊里糊成乱涂。
         sign = [[UIBarButtonItem alloc]
-            initWithImage:[UIImage systemImageNamed:@"signature"]
+            initWithImage:[[UIImage systemImageNamed:@"signature"]
+                              imageByApplyingSymbolConfiguration:
+                                  [UIImageSymbolConfiguration
+                                      configurationWithPointSize:16.0
+                                                          weight:UIImageSymbolWeightRegular]]
                     style:UIBarButtonItemStylePlain
                    target:self
                    action:@selector(handleSignAllModules)];
@@ -1917,8 +2074,10 @@ static UIImage *LCNPSideStoreIconImage(void) {
             }],
         ]];
         add = [[UIBarButtonItem alloc]
-            initWithBarButtonSystemItem:UIBarButtonSystemItemAdd
-                                 target:nil action:nil];
+            initWithImage:[[UIImage systemImageNamed:@"plus"]
+                              imageByApplyingSymbolConfiguration:barSymbol]
+                    style:UIBarButtonItemStylePlain
+                   target:nil action:nil];
         add.menu = addMenu;
         add.accessibilityLabel = @"添加模块";
     } else {
@@ -2446,7 +2605,15 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     if (indexPath.row < (NSInteger)self.modules.count &&
         [self.modules[indexPath.row][@"isFolder"] boolValue]) {
-        [[LCNPDesktopManager sharedManager] hideDesktopToNativeInterface];
+        // 点文件夹只看里面有什么，绝不跳回 LC 原生模块页；
+        // 关闭/启用用行右开关（开关点按不触发行选中跳转）。
+        NSDictionary *folder = self.modules[indexPath.row];
+        NSArray<NSString *> *contents = [[NSFileManager defaultManager]
+            contentsOfDirectoryAtPath:folder[@"path"] error:NULL] ?: @[];
+        NSString *message = contents.count > 0
+            ? [contents componentsJoinedByString:@"\n"]
+            : @"文件夹是空的。";
+        LCNPShowAlert(self, folder[@"name"] ?: @"文件夹", message);
     }
 }
 
@@ -2562,7 +2729,7 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
         [self renameModuleAtPath:path toPath:newPath switch:sender];
     } @catch (NSException *exception) {
         sender.on = !sender.isOn;
-        LCNPShowAlert(self, @"改不了", @"启用/停用时出错，请回 LC 原生 Tweaks 页操作。");
+        LCNPShowAlert(self, @"改不了", @"启用/停用时出错，请重试。");
     }
 }
 
@@ -2570,22 +2737,70 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
                     toPath:(NSString *)newPath
                     switch:(UISwitch *)sender {
     @try {
-        NSError *error = nil;
-        BOOL success = [[NSFileManager defaultManager] moveItemAtPath:path
-                                                               toPath:newPath
-                                                                error:&error];
-        if (!success) {
+        // 同名模块可能在应用组与私有 Tweaks 各有一份（列表去重只露一行），
+        // 只改一份另一份还开着，刷新又变回启用=关闭没生效。
+        // 这里把两个目录里的同名副本（启用/停用两种后缀）一起改到目标状态，
+        // 目标已存在先删目标再改名，最后核实真改成了才刷新。
+        BOOL wantEnabled = ![newPath hasSuffix:@".disabled"];
+        NSString *fileName = path.lastPathComponent;
+        NSString *baseName = [fileName hasSuffix:@".disabled"]
+            ? [fileName substringToIndex:fileName.length - @".disabled".length]
+            : fileName;
+        NSFileManager *fileManager = [NSFileManager defaultManager];
+        NSMutableArray<NSString *> *sources = [NSMutableArray array];
+        for (NSURL *directory in [self tweakDirectoryURLs]) {
+            for (NSString *candidate in @[baseName,
+                                          [baseName stringByAppendingString:@".disabled"]]) {
+                NSString *candidatePath =
+                    [directory.path stringByAppendingPathComponent:candidate];
+                if ([fileManager fileExistsAtPath:candidatePath] &&
+                    ![sources containsObject:candidatePath]) {
+                    [sources addObject:candidatePath];
+                }
+            }
+        }
+        if (sources.count == 0 && path.length > 0) [sources addObject:path];
+        NSString *targetName = wantEnabled
+            ? baseName : [baseName stringByAppendingString:@".disabled"];
+        BOOL anyMoved = NO;
+        NSError *lastError = nil;
+        for (NSString *source in sources) {
+            NSString *target = [[source stringByDeletingLastPathComponent]
+                stringByAppendingPathComponent:targetName];
+            if ([source isEqualToString:target]) { anyMoved = YES; continue; }
+            if ([fileManager fileExistsAtPath:target]) {
+                [fileManager removeItemAtPath:target error:NULL];
+            }
+            NSError *error = nil;
+            if ([fileManager moveItemAtPath:source toPath:target error:&error]) {
+                anyMoved = YES;
+            } else {
+                lastError = error;
+            }
+        }
+        // 核实：目标状态文件存在、相反状态不再残留，才算真生效。
+        BOOL verified = anyMoved;
+        for (NSURL *directory in [self tweakDirectoryURLs]) {
+            NSString *wrongName = wantEnabled
+                ? [baseName stringByAppendingString:@".disabled"] : baseName;
+            NSString *wrongPath =
+                [directory.path stringByAppendingPathComponent:wrongName];
+            if ([fileManager fileExistsAtPath:wrongPath]) verified = NO;
+        }
+        if (!verified) {
             sender.on = !sender.isOn;
             LCNPShowAlert(self, @"改不了",
-                          error.localizedDescription.length > 0
-                              ? error.localizedDescription
-                              : @"改名失败，请回 LC 原生 Tweaks 页操作。");
+                          lastError.localizedDescription.length > 0
+                              ? lastError.localizedDescription
+                              : @"启用/停用没改成，请重试。");
+            [self reloadModules];
             return;
         }
         [self reloadModules];
     } @catch (NSException *exception) {
         sender.on = !sender.isOn;
-        LCNPShowAlert(self, @"改不了", @"启用/停用时出错，请回 LC 原生 Tweaks 页操作。");
+        LCNPShowAlert(self, @"改不了", @"启用/停用时出错，请重试。");
+        [self reloadModules];
     }
 }
 
