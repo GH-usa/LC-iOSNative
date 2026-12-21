@@ -1390,7 +1390,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     [self.contentView addSubview:self.appCountView];
     [self updateAppCountLabel];
 
-    self.dockView = LCNPCreateLiquidGlassView(32.0);
+    self.dockView = LCNPCreateLiquidGlassViewWithoutBorder(32.0);
     [self.contentView addSubview:self.dockView];
 }
 

@@ -114,6 +114,111 @@ NSString *LCNPStringFromObject(id object) {
     }
 }
 
+#pragma mark - 插件页面左边缘右滑返回
+
+static char LCNPEdgeSwipeBackGestureKey;
+static char LCNPEdgeSwipeBackTargetKey;
+static char LCNPEdgeSwipeBackActionKey;
+static char LCNPEdgeSwipeBackTriggeredKey;
+
+@implementation UIViewController (LCNPEdgeSwipeBack)
+
+- (void)lcnp_performEdgeSwipeBack {
+    // 只让当前最上层页面响应：被子页盖住、已弹弹窗或转场中都不动。
+    if (self.presentedViewController != nil ||
+        self.transitionCoordinator != nil) {
+        return;
+    }
+    UINavigationController *navigation = self.navigationController;
+    if (navigation != nil && navigation.topViewController != self) return;
+
+    NSValue *targetValue =
+        objc_getAssociatedObject(self, &LCNPEdgeSwipeBackTargetKey);
+    NSString *actionName =
+        objc_getAssociatedObject(self, &LCNPEdgeSwipeBackActionKey);
+    id target = targetValue.nonretainedObjectValue;
+    SEL action = actionName.length > 0
+        ? NSSelectorFromString(actionName) : NULL;
+    if (target != nil && action != NULL &&
+        [target respondsToSelector:action]) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+        [target performSelector:action];
+#pragma clang diagnostic pop
+        return;
+    }
+    if (navigation.viewControllers.count > 1) {
+        [navigation popViewControllerAnimated:YES];
+    } else if (self.presentingViewController != nil ||
+               navigation.presentingViewController != nil) {
+        [self dismissViewControllerAnimated:YES completion:nil];
+    }
+}
+
+- (void)lcnp_handleEdgeSwipeBack:(UIScreenEdgePanGestureRecognizer *)gesture {
+    if (gesture.state == UIGestureRecognizerStateBegan) {
+        objc_setAssociatedObject(self, &LCNPEdgeSwipeBackTriggeredKey, @NO,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return;
+    }
+    if ([objc_getAssociatedObject(self, &LCNPEdgeSwipeBackTriggeredKey)
+            boolValue]) {
+        return;
+    }
+    CGPoint translation = [gesture translationInView:self.view];
+    CGPoint velocity = [gesture velocityInView:self.view];
+    BOOL horizontal = translation.x > fabs(translation.y) * 1.2;
+    BOOL shouldReturn = NO;
+    if (gesture.state == UIGestureRecognizerStateChanged) {
+        // 滑够距离立即返回，不必等手指抬起。
+        shouldReturn = horizontal && translation.x >= 72.0;
+    } else if (gesture.state == UIGestureRecognizerStateEnded) {
+        shouldReturn = horizontal &&
+            (translation.x >= 44.0 ||
+             (translation.x >= 24.0 && velocity.x >= 650.0));
+    }
+    if (!shouldReturn) return;
+    objc_setAssociatedObject(self, &LCNPEdgeSwipeBackTriggeredKey, @YES,
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [self lcnp_performEdgeSwipeBack];
+}
+
+- (void)lcnp_installEdgeSwipeBackWithTarget:(id)target action:(SEL)action {
+    // 自定义返回与系统 interactive pop 只留一套：设置根页、软件源、
+    // 模块等页面返回去向是桌面而非导航栈上一级，两套同开会双重返回。
+    self.navigationController.interactivePopGestureRecognizer.enabled = NO;
+    objc_setAssociatedObject(self, &LCNPEdgeSwipeBackTargetKey,
+        target != nil ? [NSValue valueWithNonretainedObject:target] : nil,
+        OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(self, &LCNPEdgeSwipeBackActionKey,
+        action != NULL ? NSStringFromSelector(action) : nil,
+        OBJC_ASSOCIATION_COPY_NONATOMIC);
+
+    UIScreenEdgePanGestureRecognizer *gesture =
+        objc_getAssociatedObject(self, &LCNPEdgeSwipeBackGestureKey);
+    if (gesture != nil) {
+        if (gesture.view != self.view) {
+            [gesture.view removeGestureRecognizer:gesture];
+            [self.view addGestureRecognizer:gesture];
+        }
+        return;
+    }
+    gesture = [[UIScreenEdgePanGestureRecognizer alloc]
+        initWithTarget:self action:@selector(lcnp_handleEdgeSwipeBack:)];
+    gesture.edges = UIRectEdgeLeft;
+    gesture.maximumNumberOfTouches = 1;
+    // 不吞页面原有触摸：列表滚动、按钮点按照常；只有从左边缘明显
+    // 向右滑才返回。边缘手势本身已把触发范围限制在屏幕左缘。
+    gesture.cancelsTouchesInView = NO;
+    gesture.delaysTouchesBegan = NO;
+    gesture.delaysTouchesEnded = NO;
+    [self.view addGestureRecognizer:gesture];
+    objc_setAssociatedObject(self, &LCNPEdgeSwipeBackGestureKey, gesture,
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+@end
+
 #pragma mark - 液态玻璃材质
 
 /// 液态玻璃视图：UIVisualEffectView + 内侧折射高光渐变层。
@@ -171,14 +276,17 @@ static UIVisualEffect *LCNPLiquidGlassEffect(BOOL backdrop) {
 }
 
 static void LCNPDecorateLiquidGlassView(LCNPLiquidGlassView *view,
-                                        CGFloat cornerRadius) {
+                                        CGFloat cornerRadius,
+                                        BOOL withBorder) {
     view.glassCornerRadius = cornerRadius;
     view.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.05];
     view.layer.cornerRadius = cornerRadius;
     view.layer.cornerCurve = kCACornerCurveContinuous;
     view.clipsToBounds = YES;
-    view.layer.borderWidth = 0.5;
-    view.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.42].CGColor;
+    if (withBorder) {
+        view.layer.borderWidth = 0.5;
+        view.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.42].CGColor;
+    }
 
     CAGradientLayer *highlight = [CAGradientLayer layer];
     highlight.colors = @[
@@ -195,18 +303,27 @@ static void LCNPDecorateLiquidGlassView(LCNPLiquidGlassView *view,
     [view.contentView.layer insertSublayer:highlight atIndex:0];
     view.highlightLayer = highlight;
 
-    CAShapeLayer *edge = [CAShapeLayer layer];
-    edge.fillColor = [UIColor clearColor].CGColor;
-    edge.strokeColor = [UIColor colorWithWhite:1.0 alpha:0.58].CGColor;
-    edge.lineWidth = 1.0;
-    [view.contentView.layer addSublayer:edge];
-    view.edgeLayer = edge;
+    if (withBorder) {
+        CAShapeLayer *edge = [CAShapeLayer layer];
+        edge.fillColor = [UIColor clearColor].CGColor;
+        edge.strokeColor = [UIColor colorWithWhite:1.0 alpha:0.58].CGColor;
+        edge.lineWidth = 1.0;
+        [view.contentView.layer addSublayer:edge];
+        view.edgeLayer = edge;
+    }
 }
 
 UIVisualEffectView *LCNPCreateLiquidGlassView(CGFloat cornerRadius) {
     LCNPLiquidGlassView *view = [[LCNPLiquidGlassView alloc]
         initWithEffect:LCNPLiquidGlassEffect(NO)];
-    LCNPDecorateLiquidGlassView(view, cornerRadius);
+    LCNPDecorateLiquidGlassView(view, cornerRadius, YES);
+    return view;
+}
+
+UIVisualEffectView *LCNPCreateLiquidGlassViewWithoutBorder(CGFloat cornerRadius) {
+    LCNPLiquidGlassView *view = [[LCNPLiquidGlassView alloc]
+        initWithEffect:LCNPLiquidGlassEffect(NO)];
+    LCNPDecorateLiquidGlassView(view, cornerRadius, NO);
     return view;
 }
 

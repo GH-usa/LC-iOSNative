@@ -3952,6 +3952,8 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
 
 - (void)viewDidLoad {
     [super viewDidLoad];
+    [self lcnp_installEdgeSwipeBackWithTarget:self
+                                       action:@selector(backToDesktop)];
     _store = [LCNPSBStore sharedStore];
     [_store loadIfNeeded];
     _page = 0;
@@ -3993,7 +3995,8 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     [self.navigationController setNavigationBarHidden:YES animated:animated];
-    self.navigationController.interactivePopGestureRecognizer.enabled = YES;
+    [self lcnp_installEdgeSwipeBackWithTarget:self
+                                       action:@selector(backToDesktop)];
     [_store refreshInstalled];
     [_store autoRefreshIfNeeded];
     [self reloadAll];
@@ -5845,6 +5848,7 @@ static void LCNPSBAddCloseButton(UIViewController *viewController) {
 
 - (void)viewDidLoad {
     [super viewDidLoad];
+    [self lcnp_installEdgeSwipeBackWithTarget:nil action:NULL];
     self.title = @"扫码添加";
     self.view.backgroundColor = [UIColor blackColor];
     LCNPSBAddCloseButton(self);
@@ -5926,6 +5930,7 @@ didOutputMetadataObjects:(NSArray<__kindof AVMetadataObject *> *)metadataObjects
 
 - (void)viewDidLoad {
     [super viewDidLoad];
+    [self lcnp_installEdgeSwipeBackWithTarget:nil action:NULL];
     self.title = @"添加软件源";
     self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
     LCNPSBAddCloseButton(self);
@@ -6094,6 +6099,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
 
 - (void)viewDidLoad {
     [super viewDidLoad];
+    [self lcnp_installEdgeSwipeBackWithTarget:nil action:NULL];
     self.title = @"编辑软件源";
     self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
     LCNPSBAddCloseButton(self);
@@ -6160,6 +6166,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
 
 - (void)viewDidLoad {
     [super viewDidLoad];
+    [self lcnp_installEdgeSwipeBackWithTarget:nil action:NULL];
     self.title = @"解锁软件源";
     self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
     LCNPSBAddCloseButton(self);
@@ -6278,6 +6285,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
 
 - (void)viewDidLoad {
     [super viewDidLoad];
+    [self lcnp_installEdgeSwipeBackWithTarget:nil action:NULL];
     self.title = @"链接下载";
     self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
     LCNPSBAddCloseButton(self);
@@ -6426,6 +6434,8 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
 
 - (void)viewDidLoad {
     [super viewDidLoad];
+    [self lcnp_installEdgeSwipeBackWithTarget:self
+                                       action:@selector(backTapped)];
     self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
     _scrollView = [[UIScrollView alloc] initWithFrame:self.view.bounds];
     _scrollView.autoresizingMask = UIViewAutoresizingFlexibleWidth |
@@ -6733,6 +6743,8 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
 
 - (void)viewDidLoad {
     [super viewDidLoad];
+    [self lcnp_installEdgeSwipeBackWithTarget:self
+                                       action:@selector(backTapped)];
     self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
     _revealLimit = 240;
     CGFloat width = self.view.bounds.size.width;

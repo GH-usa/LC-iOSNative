@@ -1054,6 +1054,8 @@ didCompleteWithError:(NSError *)error {
 - (void)viewDidLoad {
     [super viewDidLoad];
     LCNPApplyNativeTableStyle(self, @"设置", @"LC原生插件");
+    [self lcnp_installEdgeSwipeBackWithTarget:self
+                                       action:@selector(handleBackToDesktop)];
     UIBarButtonItem *back = [[UIBarButtonItem alloc]
         initWithTitle:@"桌面" style:UIBarButtonItemStylePlain
                target:self action:@selector(handleBackToDesktop)];
@@ -2467,6 +2469,7 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
 - (void)viewDidLoad {
     [super viewDidLoad];
     LCNPApplyNativeTableStyle(self, @"自定义背景", nil);
+    [self lcnp_installEdgeSwipeBackWithTarget:nil action:NULL];
 }
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -2740,6 +2743,7 @@ didFinishPickingMediaWithInfo:(NSDictionary *)info {
 - (void)viewDidLoad {
     [super viewDidLoad];
     LCNPApplyNativeTableStyle(self, @"悬浮球", nil);
+    [self lcnp_installEdgeSwipeBackWithTarget:nil action:NULL];
     self.navigationItem.largeTitleDisplayMode =
         UINavigationItemLargeTitleDisplayModeAlways;
 }
@@ -2907,6 +2911,7 @@ didFinishPickingMediaWithInfo:(NSDictionary *)info {
 - (void)viewDidLoad {
     [super viewDidLoad];
     LCNPApplyNativeTableStyle(self, @"原生设置", nil);
+    [self lcnp_installEdgeSwipeBackWithTarget:nil action:NULL];
     self.navigationItem.largeTitleDisplayMode =
         UINavigationItemLargeTitleDisplayModeNever;
 }
@@ -3799,6 +3804,8 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
 
 - (void)viewDidLoad {
     [super viewDidLoad];
+    [self lcnp_installEdgeSwipeBackWithTarget:self
+                                       action:@selector(handleBack)];
     self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
     self.expandedKeys = [NSMutableSet set];
     self.availableRows = @[];
@@ -4400,6 +4407,8 @@ static UIImage *LCNPSideStoreIconImage(void) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     LCNPApplyNativeTableStyle(self, @"模块", @"Tweaks 插件");
+    [self lcnp_installEdgeSwipeBackWithTarget:self
+                                       action:@selector(handleModuleBack)];
     UIRefreshControl *refresh = [[UIRefreshControl alloc] init];
     [refresh addTarget:self
                 action:@selector(handlePullRefresh:)
@@ -4639,12 +4648,17 @@ static UIImage *LCNPSideStoreIconImage(void) {
 }
 
 - (NSArray<NSURL *> *)moduleFilesToSign {
-    // 照 LCUtils.signTweaks 收集：全局 Tweaks 目录顶层 .dylib 与
-    // .framework 主二进制（含 .disabled 的，force 全签）。
+    // 照 LCUtils.signTweaks 收集顶层 .dylib 与 .framework 主二进制
+    // （含 .disabled 的，force 全签），但只签原生目录已知模块的
+    // 双份副本；应用组独有的陌生模块不签、不显形。
     NSMutableArray<NSURL *> *files = [NSMutableArray array];
     NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    NSMutableSet<NSString *> *nativeBases = [NSMutableSet set];
     NSFileManager *fileManager = [NSFileManager defaultManager];
-    for (NSURL *directory in [self tweakDirectoryURLs]) {
+    NSArray<NSURL *> *directories = [self tweakDirectoryURLs];
+    for (NSUInteger directoryIndex = 0;
+         directoryIndex < directories.count; directoryIndex++) {
+        NSURL *directory = directories[directoryIndex];
         NSArray<NSURL *> *entries = [fileManager
             contentsOfDirectoryAtURL:directory
           includingPropertiesForKeys:@[NSURLIsDirectoryKey]
@@ -4655,6 +4669,11 @@ static UIImage *LCNPSideStoreIconImage(void) {
             NSString *base = [name hasSuffix:@".disabled"]
                 ? [name substringToIndex:name.length - @".disabled".length]
                 : name;
+            if (directoryIndex == 0) {
+                [nativeBases addObject:base];
+            } else if (![nativeBases containsObject:base]) {
+                continue;
+            }
             NSNumber *isDirectory = nil;
             [entry getResourceValue:&isDirectory
                              forKey:NSURLIsDirectoryKey error:NULL];
@@ -4773,7 +4792,8 @@ static UIImage *LCNPSideStoreIconImage(void) {
 
 - (void)handleSignAllModules {
     if (self.signingModules) return;
-    // 签名前先双目录镜像补齐，两份一起签，重启哪份都在。
+    // 签名前先把原生目录模块同步到应用组，两份一起签；应用组里
+    // 原生目录没有的陌生模块不回同步、不参与签名。
     [self syncModuleMirrors];
     NSArray<NSURL *> *files = [self moduleFilesToSign];
     if (files.count == 0) {
@@ -5022,8 +5042,11 @@ static UIImage *LCNPSideStoreIconImage(void) {
 /// Documents/Tweaks（LCPath.tweakPath），宿主自加载也走这里；但共享
 /// 客体的全局模块目录是应用组那份，且 LC 容器重签/重装后 Documents
 /// 可能换新、应用组还在。只落一份就会出现「添加签名成功、重启模块
-/// 没了/不加载」：导入必须双写、打开模块页双向镜像同步（见
-/// syncModuleMirrors），列表/签名/启停/删除双目录一起处理。
+/// 没了/不加载」：导入必须双写，打开模块页只把原生目录同步到
+/// 应用组（见 syncModuleMirrors）。应用组里原生目录没有的陌生模块
+/// 不回同步、不进列表/签名，避免别的 LC/插件留在应用组的文件
+/// 被镜像回原生目录后突然显形；已在原生目录的模块启停/删除仍
+/// 双目录一起处理。
 - (NSArray<NSURL *> *)tweakDirectoryURLs {
     NSMutableArray<NSURL *> *urls = [NSMutableArray array];
     NSMutableSet<NSString *> *seen = [NSMutableSet set];
@@ -5091,11 +5114,15 @@ static UIImage *LCNPSideStoreIconImage(void) {
 }
 
 /// 双目录镜像同步（顶层 .dylib/.framework，文件夹与 TweakLoader 不动）：
-/// - 只有一份的补齐另一份（原样复制保留签名，不改 Mach-O）；
-/// - 两份启停状态不一致时以原生 Documents 那份为准改应用组那份
-///   （原生页开关只改 Documents，不同步应用组就会共享客体仍加载/
-///   列表显示与实际不一致）。
-/// 这样添加后重启、LC 容器变化、共享客体进应用都还在且能加载。
+/// 只单向以原生 Documents 为准同步到应用组：
+/// - 原生有、应用组缺失就补齐（原样复制保留签名，不改 Mach-O）；
+/// - 两份启停状态不一致时以原生那份为准改应用组那份（原生页开关
+///   只改 Documents，不同步应用组就会共享客体仍加载/列表显示与
+///   实际不一致）；
+/// - 应用组独有、原生没有的陌生模块绝不复制回原生目录。它们可能
+///   是别的 LC/插件留在共享应用组的文件，回同步会让原生模块列表
+///   突然多出用户没导入的模块（如 CZFKeychainBridge）。
+/// 本插件导入仍在导入时明确双写两份，重启后原生目录那份可见。
 - (void)syncModuleMirrors {
     @try {
         NSArray<NSURL *> *directories = [self tweakDirectoryURLs];
@@ -5133,38 +5160,28 @@ static UIImage *LCNPSideStoreIconImage(void) {
                 maps[index][base] = name;
             }
         }
-        NSMutableSet<NSString *> *bases =
-            [NSMutableSet setWithArray:nativeByBase.allKeys];
-        [bases addObjectsFromArray:sharedByBase.allKeys];
-        for (NSString *base in bases) {
+        // 只遍历原生目录已有的模块。sharedByBase 仅用于判断应用组
+        // 副本是否缺失/启停状态是否一致，绝不反向复制陌生模块。
+        for (NSString *base in nativeByBase) {
             NSString *nativeName = nativeByBase[base];
             NSString *sharedName = sharedByBase[base];
-            if (nativeName != nil && sharedName != nil &&
+            if (sharedName != nil &&
                 [nativeName isEqualToString:sharedName]) {
                 continue;
             }
-            if (nativeName != nil) {
-                // 原生为准：应用组缺失就补，状态不一致就换成原生那份。
-                NSURL *source =
-                    [nativeDirectory URLByAppendingPathComponent:nativeName];
-                NSURL *destination =
-                    [sharedDirectory URLByAppendingPathComponent:nativeName];
-                if (sharedName != nil) {
-                    [fileManager removeItemAtURL:
-                        [sharedDirectory
-                            URLByAppendingPathComponent:sharedName]
-                                           error:NULL];
-                }
-                [fileManager copyItemAtURL:source
-                                     toURL:destination error:NULL];
-            } else if (sharedName != nil) {
-                NSURL *source =
-                    [sharedDirectory URLByAppendingPathComponent:sharedName];
-                NSURL *destination =
-                    [nativeDirectory URLByAppendingPathComponent:sharedName];
-                [fileManager copyItemAtURL:source
-                                     toURL:destination error:NULL];
+            // 原生为准：应用组缺失就补，状态不一致就换成原生那份。
+            NSURL *source =
+                [nativeDirectory URLByAppendingPathComponent:nativeName];
+            NSURL *destination =
+                [sharedDirectory URLByAppendingPathComponent:nativeName];
+            if (sharedName != nil) {
+                [fileManager removeItemAtURL:
+                    [sharedDirectory
+                        URLByAppendingPathComponent:sharedName]
+                                       error:NULL];
             }
+            [fileManager copyItemAtURL:source
+                                 toURL:destination error:NULL];
         }
     } @catch (NSException *exception) {
     }
@@ -5174,15 +5191,19 @@ static UIImage *LCNPSideStoreIconImage(void) {
     NSMutableArray<NSDictionary *> *modules = [NSMutableArray array];
     @try {
         NSFileManager *fileManager = [NSFileManager defaultManager];
-        // 同名模块可能在应用组与私有 Tweaks 各有一份、一开一关。
-        // 不能先到先得去重（先扫到的停用副本会盖住另一份启用的）；
-        // 按名聚合文件状态：任一副本启用就显示开，双目录都停用才显示关。
-        // 开关只认文件启停（下次打开 LC 是否加载），不认当前进程是否
-        // 已加载——已加载的关掉后本次运行还在，但开关必须显示关，
-        // 否则点了关又弹回开、像没关掉。路径/签名优先取启用那份。
+        // 列表只认原生 Documents/Tweaks，与 LC 原生模块页一致。
+        // 应用组独有、原生没有的陌生模块不显示，也不会被同步回来；
+        // 本插件导入时已双写，原生那份足够保证重启可见。启停/删除
+        // 已显示模块时仍双目录一起处理。
+        // 开关只认原生文件启停（下次打开 LC 是否加载），不认当前进程
+        // 是否已加载——已加载的关掉后本次运行还在，但开关必须显示关，
+        // 否则点了关又弹回开、像没关掉。
         NSMutableDictionary<NSString *, NSMutableDictionary *> *byName =
             [NSMutableDictionary dictionary];
-        for (NSURL *directory in [self tweakDirectoryURLs]) {
+        NSURL *nativeDirectory = [self tweakDirectoryURLs].firstObject;
+        NSArray<NSURL *> *directories = nativeDirectory != nil
+            ? @[nativeDirectory] : @[];
+        for (NSURL *directory in directories) {
             NSArray<NSURL *> *entries = [fileManager
                 contentsOfDirectoryAtURL:directory
               includingPropertiesForKeys:@[NSURLFileSizeKey, NSURLIsDirectoryKey]
@@ -5559,8 +5580,8 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
             [self reloadModules];
             return;
         }
-        // 双目录都落到目标状态：只有一份的补齐另一份（文件夹不镜像，
-        // syncModuleMirrors 只管顶层 dylib/framework），再刷新开关。
+        // 双目录都落到目标状态；应用组副本缺失时由单向同步从原生
+        // 目录补齐（文件夹不镜像），再刷新开关。
         [self syncModuleMirrors];
         sender.on = wantEnabled;
         [self reloadModules];
@@ -5765,6 +5786,7 @@ static NSArray<NSDictionary *> *LCNPRawContainers(LCNPAppModel *app) {
 
 - (void)viewDidLoad {
     [super viewDidLoad];
+    [self lcnp_installEdgeSwipeBackWithTarget:nil action:NULL];
     self.title = @"容器设置";
     NSDictionary *dict = LCNPReadPlistDict(_plistURL);
     _stringsTable = LCNPStringFromObject(dict[@"StringsTable"]);
@@ -5995,6 +6017,7 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
 @implementation LCNPPickerListViewController
 - (void)viewDidLoad {
     [super viewDidLoad];
+    [self lcnp_installEdgeSwipeBackWithTarget:nil action:NULL];
     self.tableView.backgroundColor = [UIColor systemGroupedBackgroundColor];
 }
 - (NSInteger)tableView:(UITableView *)tableView
@@ -6158,6 +6181,7 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
 
 - (void)viewDidLoad {
     [super viewDidLoad];
+    [self lcnp_installEdgeSwipeBackWithTarget:nil action:NULL];
     self.tableView.backgroundColor = [UIColor systemGroupedBackgroundColor];
     [self rebuild];
 }
@@ -6437,6 +6461,8 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = self.app.displayName ?: @"应用设置";
+    [self lcnp_installEdgeSwipeBackWithTarget:self
+                                       action:@selector(handleDone)];
     self.tableView.backgroundColor = [UIColor systemGroupedBackgroundColor];
     self.navigationItem.rightBarButtonItem =
         [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone

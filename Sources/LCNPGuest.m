@@ -18,14 +18,19 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
 static NSInteger LCNPPluginGuestDismissalDepth = 0;
 static BOOL LCNPNativeChromeHooksInstalled[3] = {NO, NO, NO};
 static BOOL LCNPNativeDockHookInstalled = NO;
+static BOOL LCNPNativeUpdateConstraintsHookInstalled = NO;
+static BOOL LCNPNativeDecoratedInitHookInstalled = NO;
 /// 原生方法原始 IMP（钩子内直调，绝不与超类分类方法交换实现：
 /// 与 UIViewController/NSObject 分类交换会把原始 IMP 塞进超类，
 /// 污染全部 VC/NSObject，且重装载时易递归）。
 typedef void (*LCNPVoidIMP)(id, SEL);
 typedef void (*LCNPVoidObjectIMP)(id, SEL, id);
+typedef id (*LCNPDecoratedInitIMP)(id, SEL, id, id, id, id);
 static LCNPVoidIMP LCNPNativeMinimizeIMP = NULL;
 static LCNPVoidIMP LCNPNativeCloseIMP = NULL;
 static LCNPVoidObjectIMP LCNPNativeExitIMP = NULL;
+static LCNPVoidIMP LCNPNativeUpdateConstraintsIMP = NULL;
+static LCNPDecoratedInitIMP LCNPNativeDecoratedInitIMP = NULL;
 static BOOL LCNPSuppressingNativeChrome = NO;
 
 #pragma mark - 客体状态
@@ -97,6 +102,10 @@ static BOOL LCNPSuppressingNativeChrome = NO;
 - (void)captureSnapshotForState:(LCNPGuestState *)state;
 - (void)installNativeChromeHooksIfNeeded;
 - (void)suppressNativeMultitaskChrome;
+- (void)setNativeDockCollapsed:(id)dockManager;
+- (void)forceNativeDockCollapsed;
+- (void)hideNativeChromeViewsForViewController:(UIViewController *)viewController;
+- (void)noteDecoratedViewControllerCreated:(UIViewController *)viewController;
 - (void)noteNativeGuestDismissalForViewController:(UIViewController *)viewController
                                          minimize:(BOOL)minimize;
 - (BOOL)callPluginGuestDismissalSelector:(NSString *)selectorName
@@ -109,15 +118,25 @@ static BOOL LCNPSuppressingNativeChrome = NO;
 
 // 官方 DecoratedAppSceneViewController.updateVerticalConstraints:
 // hideWindowBar = MultitaskDockManager.isCollapsed && isMaximized，
-// 成立时标题栏高度归 0 并重算客体安全区。客体出现后置 isCollapsed=YES，
-// 让官方自己收标题栏，不直接拆视图、不影响 closeWindow/minimizeWindow
-// 保活。灰坞是 MultitaskDockManager 的独立 SwiftUI hosting view，
-// showDock 钩子直接不展示（apps 列表照常维护，切换/保活不受影响），
-// 轮询再兜底藏已挂上的 hosting view，防旧版类名/钩子没装上时露出。
+// 成立时标题栏高度归 0 并重算客体安全区。只靠轮询置 isCollapsed 太晚：
+// 客体创建时 setupDecoratedView 已按未折叠算出 44 高标题栏，且官方
+// updateVerticalConstraints 带 0.3 秒动画，进应用原生窗口栏要露约一秒
+// 才消失。改首帧拦截：钩 Decorated 创建（init 返回前同步藏，还没回
+// runloop 渲染）与 updateVerticalConstraints（原方法前先置折叠、预藏
+// 标题栏/缩放手柄，原方法无动画执行，约束首帧即归 0）。不直接拆视图、
+// 不影响 closeWindow/minimizeWindow 保活。灰坞是 MultitaskDockManager
+// 的独立 SwiftUI hosting view，showDock 钩子直接不展示（apps 列表照常
+// 维护，切换/保活不受影响），轮询只兜底藏已挂上的 hosting view，
+// 防旧版类名/钩子没装上时露出。
 @interface UIViewController (LCNPGuestChromeHooks)
 - (void)lcnp_minimizeWindow;
 - (void)lcnp_closeWindow;
 - (void)lcnp_appSceneVCAppDidExit:(id)viewController;
+- (void)lcnp_updateVerticalConstraints;
+- (id)lcnp_initWindowName:(id)windowName
+                bundleId:(id)bundleId
+                dataUUID:(id)dataUUID
+                  rootVC:(id)rootVC;
 @end
 
 @implementation UIViewController (LCNPGuestChromeHooks)
@@ -144,6 +163,49 @@ static BOOL LCNPSuppressingNativeChrome = NO;
                           viewController);
     }
 }
+- (void)lcnp_updateVerticalConstraints {
+    LCNPGuestManager *manager = [LCNPGuestManager sharedManager];
+    // self 已存在且 view 已挂上 superview，说明官方 init 已访问过
+    // MultitaskDockManager.shared.windowHostingView（init 第二句，
+    // setupDecoratedView 在其后），shared 必已创建，此时取它不触发
+    // 强解包 init。view 无 superview 时不碰 shared，只藏视图本身。
+    if (self.isViewLoaded && self.view.superview != nil) {
+        [manager forceNativeDockCollapsed];
+    }
+    [manager hideNativeChromeViewsForViewController:self];
+    if (LCNPNativeUpdateConstraintsIMP != NULL) {
+        // 官方原方法把标题栏 alpha/高度放进 0.3 秒动画，首帧会露着
+        // 淡出；无动画执行让约束与安全区当帧归位。
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        [UIView performWithoutAnimation:^{
+            LCNPNativeUpdateConstraintsIMP(
+                self, NSSelectorFromString(@"updateVerticalConstraints"));
+        }];
+        [CATransaction commit];
+    }
+    [manager hideNativeChromeViewsForViewController:self];
+}
+- (id)lcnp_initWindowName:(id)windowName
+                bundleId:(id)bundleId
+                dataUUID:(id)dataUUID
+                  rootVC:(id)rootVC {
+    id result = self;
+    if (LCNPNativeDecoratedInitIMP != NULL) {
+        result = LCNPNativeDecoratedInitIMP(
+            self,
+            NSSelectorFromString(@"initWindowName:bundleId:dataUUID:rootVC:"),
+            windowName, bundleId, dataUUID, rootVC);
+    }
+    // 还在 init 调用栈内、未回 runloop 渲染：同步置折叠并藏标题栏/
+    // 缩放手柄、重算约束，首帧就不露原生窗口栏。addRunningApp 异步
+    // 触发的 showDock 随后被钩子拦下，灰坞同样不露。
+    if ([result isKindOfClass:[UIViewController class]]) {
+        [[LCNPGuestManager sharedManager]
+            noteDecoratedViewControllerCreated:(UIViewController *)result];
+    }
+    return result;
+}
 @end
 
 @interface NSObject (LCNPNativeDockHooks)
@@ -152,7 +214,9 @@ static BOOL LCNPSuppressingNativeChrome = NO;
 
 @implementation NSObject (LCNPNativeDockHooks)
 - (void)lcnp_showDock {
-    // 不调用原 showDock：灰坞不出现、不抢边缘手势；只重申抑制状态。
+    // 不调用原 showDock：灰坞不出现、不抢边缘手势。self 就是坞管理器
+    // 实例，直接置折叠不经 shared；再重申抑制状态兜底。
+    [[LCNPGuestManager sharedManager] setNativeDockCollapsed:self];
     [[LCNPGuestManager sharedManager] suppressNativeMultitaskChrome];
 }
 @end
@@ -211,6 +275,83 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
     return YES;
 }
 
+- (void)setNativeDockCollapsed:(id)dockManager {
+    if (dockManager == nil) return;
+    // isCollapsed 是 @objc 属性才设；isDockHidden 非 @objc，
+    // KVC 必抛未知键，绝不碰。
+    SEL setCollapsed = NSSelectorFromString(@"setIsCollapsed:");
+    if (![dockManager respondsToSelector:setCollapsed]) return;
+    @try {
+        void (*setter)(id, SEL, BOOL) =
+            (void (*)(id, SEL, BOOL))objc_msgSend;
+        setter(dockManager, setCollapsed, YES);
+    } @catch (NSException *exception) {
+    }
+}
+
+- (void)forceNativeDockCollapsed {
+    // 只在 Decorated 客体已创建后调用（创建/updateVerticalConstraints
+    // 钩子、已有客体状态的轮询）：官方 init 已先访问 shared 并把客体
+    // view 挂到 windowHostingView，shared 必已存在，取它不触发 init。
+    // 没客体时绝不调用——抢先碰 shared 会踩官方 init 的强解包崩溃。
+    @try {
+        id dockManager = LCNPCallObjectClassMethod(
+            @"MultitaskDockManager", @"shared");
+        if (dockManager == nil) {
+            dockManager = LCNPCallObjectClassMethod(
+                @"LiveContainerSwiftUI.MultitaskDockManager", @"shared");
+        }
+        [self setNativeDockCollapsed:dockManager];
+    } @catch (NSException *exception) {
+    }
+}
+
+- (void)hideNativeChromeViewsForViewController:(UIViewController *)viewController {
+    @try {
+        if (viewController == nil || !viewController.isViewLoaded) return;
+        id maximizedValue =
+            LCNPValueForKeySafe(viewController, @"isMaximized");
+        BOOL isMaximized =
+            [maximizedValue isKindOfClass:[NSNumber class]] &&
+            [maximizedValue boolValue];
+        if (!isMaximized) return;
+        id navigationBarObject =
+            LCNPValueForKeySafe(viewController, @"navigationBar");
+        if ([navigationBarObject isKindOfClass:[UIView class]]) {
+            UIView *navigationBar = (UIView *)navigationBarObject;
+            navigationBar.hidden = YES;
+            navigationBar.alpha = 0.0;
+        }
+        id resizeHandleObject =
+            LCNPValueForKeySafe(viewController, @"resizeHandle");
+        if ([resizeHandleObject isKindOfClass:[UIView class]]) {
+            UIView *resizeHandle = (UIView *)resizeHandleObject;
+            resizeHandle.hidden = YES;
+            resizeHandle.alpha = 0.0;
+        }
+        viewController.view.layer.borderWidth = 0.0;
+    } @catch (NSException *exception) {
+    }
+}
+
+- (void)noteDecoratedViewControllerCreated:(UIViewController *)viewController {
+    @try {
+        if (viewController == nil) return;
+        [self forceNativeDockCollapsed];
+        [self hideNativeChromeViewsForViewController:viewController];
+        // 提前登记客体状态：addRunningApp 异步 showDock 被拦时轮询
+        // 兜底已有客体可依，不等 0.8 秒轮询发现。
+        [self installStateForViewController:viewController];
+        // setupDecoratedView 里那次 updateVerticalConstraints 是在
+        // 未折叠状态下算的（标题栏 44 高）；现已置折叠，同步无动画
+        // 重算，首帧标题栏高度与安全区即归位。钩子内不递归。
+        LCNPCallVoidInstanceMethod(viewController,
+                                   @"updateVerticalConstraints");
+        [self hideNativeChromeViewsForViewController:viewController];
+    } @catch (NSException *exception) {
+    }
+}
+
 - (void)installNativeChromeHooksIfNeeded {
     @try {
         Class decoratedClass = [self decoratedViewControllerClass];
@@ -234,6 +375,35 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
                 LCNPNativeChromeHooksInstalled[i] = LCNPInstallNativeHook(
                     decoratedClass, pairs[i].original,
                     method_getImplementation(hooked), pairs[i].originalIMP);
+            }
+            // 首帧拦截：创建与约束更新。只钩 Decorated 直接实现的方法，
+            // 旧版缺任一方法时该钩子跳过，轮询兜底照常。
+            if (!LCNPNativeUpdateConstraintsHookInstalled) {
+                Method hooked = class_getInstanceMethod(
+                    [UIViewController class],
+                    @selector(lcnp_updateVerticalConstraints));
+                if (hooked != NULL) {
+                    LCNPNativeUpdateConstraintsHookInstalled =
+                        LCNPInstallNativeHook(
+                            decoratedClass,
+                            NSSelectorFromString(@"updateVerticalConstraints"),
+                            method_getImplementation(hooked),
+                            (IMP *)&LCNPNativeUpdateConstraintsIMP);
+                }
+            }
+            if (!LCNPNativeDecoratedInitHookInstalled) {
+                Method hooked = class_getInstanceMethod(
+                    [UIViewController class],
+                    @selector(lcnp_initWindowName:bundleId:dataUUID:rootVC:));
+                if (hooked != NULL) {
+                    LCNPNativeDecoratedInitHookInstalled =
+                        LCNPInstallNativeHook(
+                            decoratedClass,
+                            NSSelectorFromString(
+                                @"initWindowName:bundleId:dataUUID:rootVC:"),
+                            method_getImplementation(hooked),
+                            (IMP *)&LCNPNativeDecoratedInitIMP);
+                }
             }
         }
         if (!LCNPNativeDockHookInstalled) {
@@ -302,8 +472,9 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
         // keyWindow!.rootViewController!.view.subviews.first! 全是强解包，
         // Swift trap 抓不住；且首个窗口可能是插件桌面窗，windowHostingView
         // 会挂错窗口。已有客体状态说明官方已在 Decorated init 里创建过
-        // shared，此时取它只是拿现成单例，不触发 init。没客体时只装钩子
-        // （showDock 钩子拦灰坞），标题栏等客体出现后下一轮轮询再收。
+        // shared，此时取它只是拿现成单例，不触发 init。没客体时只装钩子：
+        // 创建/updateVerticalConstraints 钩子首帧藏标题栏，showDock
+        // 钩子拦灰坞；本轮询只兜底（旧版钩子没装上、状态被外部改回）。
         BOOL hasGuest = self.states.count > 0;
         id dockManager = nil;
         BOOL dockCollapsed = NO;
@@ -316,17 +487,7 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
             }
         }
         if (dockManager != nil) {
-            // isCollapsed 是 @objc 属性才设；isDockHidden 非 @objc，
-            // KVC 必抛未知键，绝不碰。
-            SEL setCollapsed = NSSelectorFromString(@"setIsCollapsed:");
-            if ([dockManager respondsToSelector:setCollapsed]) {
-                @try {
-                    void (*setter)(id, SEL, BOOL) =
-                        (void (*)(id, SEL, BOOL))objc_msgSend;
-                    setter(dockManager, setCollapsed, YES);
-                } @catch (NSException *exception) {
-                }
-            }
+            [self setNativeDockCollapsed:dockManager];
             id collapsed = LCNPValueForKeySafe(dockManager, @"isCollapsed");
             dockCollapsed = [collapsed isKindOfClass:[NSNumber class]] &&
                             [collapsed boolValue];
@@ -619,6 +780,11 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
 }
 
 - (void)startHostMonitoring {
+    // 同步先装钩子：客体可能在 LC 启动恢复/点图标时立刻创建，
+    // 等 dispatch_async 的 pollTick 再装就晚一帧露原生窗口栏/灰坞。
+    if ([NSThread isMainThread]) {
+        [self installNativeChromeHooksIfNeeded];
+    }
     dispatch_async(dispatch_get_main_queue(), ^{
         @try {
             if (self.monitoring) return;

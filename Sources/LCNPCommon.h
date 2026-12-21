@@ -150,6 +150,19 @@ extern NSString *const LCNPDefaultsPrefix;
 
 @end
 
+#pragma mark - 插件页面左边缘右滑返回
+
+@interface UIViewController (LCNPEdgeSwipeBack)
+
+/// 给插件页面装左边缘右滑返回。target/action 为空时：导航栈有上一级就
+/// pop，根页面是弹窗就 dismiss；根页面回桌面等自定义去向传原返回按钮
+/// 同一 target/action。重复调用只更新去向，不叠加手势；同时关掉导航
+/// 控制器自带 interactive pop，避免自定义返回与系统 pop 双重触发。
+- (void)lcnp_installEdgeSwipeBackWithTarget:(nullable id)target
+                                     action:(nullable SEL)action;
+
+@end
+
 #pragma mark - 更新蓝点 / 更新记录 / 源应用信息
 
 /// 版本比较：点分数字逐段比，后缀（-beta 等）只作次序兜底。
@@ -179,6 +192,8 @@ NSString *LCNPUpdateKeyForApp(LCNPAppModel *_Nullable app);
 /// + 折射高光、大圆角。iOS 26+ 优先系统 UIGlassEffect（运行时取类，
 /// 旧 SDK/旧系统退回超薄材质 + 清透 tint + 高光层），不用深色毛玻璃块。
 UIVisualEffectView *LCNPCreateLiquidGlassView(CGFloat cornerRadius);
+/// 同上但不加白色描边（桌面 Dock 用，只保留玻璃底）。
+UIVisualEffectView *LCNPCreateLiquidGlassViewWithoutBorder(CGFloat cornerRadius);
 /// 全屏/大面积背景玻璃（文件夹、切换器、搜索）：强模糊透色，不压灰。
 UIVisualEffectView *LCNPCreateLiquidGlassBackdropView(void);
 /// 给普通视图套同一套细亮边/折射高光（按钮、胶囊、卡片用）。
