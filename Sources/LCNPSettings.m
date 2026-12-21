@@ -9,6 +9,10 @@
 // LC 的 Info.plist 缺 NSPhotoLibraryUsageDescription 也不影响。
 #import <PhotosUI/PhotosUI.h>
 
+NSString *const LCNPBadgeCountsChangedNotification =
+    @"LCNPBadgeCountsChangedNotification";
+static BOOL LCNPVersionIsNewer(NSString *candidate, NSString *current);
+
 static NSString *const LCNPRepoURLString = @"https://github.com/boshao1996/LC-iOSNative";
 static NSString *const LCNPReleasesAPIURLString =
     @"https://api.github.com/repos/boshao1996/LC-iOSNative/releases/latest";
@@ -130,6 +134,105 @@ static NSString *const LCNPReleasesAPIURLString =
         [defaults synchronize];
     } @catch (NSException *exception) {
         // 清不掉也不崩，桌面下次仍读旧图。
+    }
+}
+
+#pragma mark 更新角标（源可更新替代，LC 不存客体通知角标）
+
+static NSMutableDictionary<NSString *, NSString *> *LCNPSourceVersionByBundleID;
+static NSMutableArray<NSDictionary *> *LCNPInstalledBadgeSnapshot;
+static NSMutableDictionary<NSString *, NSNumber *> *LCNPBadgeCounts;
+
++ (void)recomputeBadges {
+    @try {
+        if (LCNPBadgeCounts == nil) {
+            LCNPBadgeCounts = [NSMutableDictionary dictionary];
+        }
+        [LCNPBadgeCounts removeAllObjects];
+        for (NSDictionary *installed in LCNPInstalledBadgeSnapshot ?: @[]) {
+            NSString *bundleID = installed[@"bundleID"];
+            NSString *folderName = installed[@"folderName"];
+            NSString *version = installed[@"version"];
+            NSString *sourceVersion = bundleID.length > 0
+                ? LCNPSourceVersionByBundleID[bundleID] : nil;
+            if (folderName.length > 0 && sourceVersion.length > 0 &&
+                version.length > 0 &&
+                LCNPVersionIsNewer(sourceVersion, version)) {
+                LCNPBadgeCounts[folderName] = @1;
+            }
+        }
+        [[NSNotificationCenter defaultCenter]
+            postNotificationName:LCNPBadgeCountsChangedNotification
+                          object:nil];
+    } @catch (NSException *exception) {
+        // 角标重算异常不崩，保留旧角标下次再算。
+    }
+}
+
++ (void)noteInstalledAppsForBadges:(NSArray<LCNPAppModel *> *)apps {
+    @try {
+        LCNPInstalledBadgeSnapshot = [NSMutableArray array];
+        for (LCNPAppModel *app in apps ?: @[]) {
+            [LCNPInstalledBadgeSnapshot addObject:@{
+                @"folderName": app.folderName ?: @"",
+                @"bundleID": app.bundleId ?: @"",
+                @"version": app.versionString ?: @"",
+            }];
+        }
+        [self recomputeBadges];
+    } @catch (NSException *exception) {
+    }
+}
+
++ (void)resetSourceVersionsForBadges {
+    @try {
+        LCNPSourceVersionByBundleID = [NSMutableDictionary dictionary];
+        [self recomputeBadges];
+    } @catch (NSException *exception) {
+    }
+}
+
++ (void)noteSourceAppsForBadges:(NSArray<NSDictionary *> *)apps {
+    @try {
+        if (LCNPSourceVersionByBundleID == nil) {
+            LCNPSourceVersionByBundleID = [NSMutableDictionary dictionary];
+        }
+        for (NSDictionary *app in apps ?: @[]) {
+            NSString *bundleID = app[@"bundleID"];
+            NSString *version = app[@"version"];
+            if (![bundleID isKindOfClass:[NSString class]] ||
+                ![version isKindOfClass:[NSString class]] ||
+                bundleID.length == 0 || version.length == 0) {
+                continue;
+            }
+            NSString *existing = LCNPSourceVersionByBundleID[bundleID];
+            if (existing == nil || LCNPVersionIsNewer(version, existing)) {
+                LCNPSourceVersionByBundleID[bundleID] = version;
+            }
+        }
+        [self recomputeBadges];
+    } @catch (NSException *exception) {
+    }
+}
+
++ (NSInteger)badgeCountForAppFolderName:(NSString *)folderName {
+    @try {
+        return folderName.length > 0
+            ? [LCNPBadgeCounts[folderName] integerValue] : 0;
+    } @catch (NSException *exception) {
+        return 0;
+    }
+}
+
++ (NSInteger)totalUpdateBadgeCount {
+    @try {
+        NSInteger total = 0;
+        for (NSNumber *count in LCNPBadgeCounts.allValues) {
+            total += count.integerValue;
+        }
+        return total;
+    } @catch (NSException *exception) {
+        return 0;
     }
 }
 
@@ -966,6 +1069,8 @@ static NSDictionary *LCNPParseSourceJSON(NSData *data, NSURL *sourceURL,
               @"localizedDescription"]);
         NSString *iconURL = LCNPFirstString(appDict,
             @[@"iconURL", @"iconUrl", @"icon"]);
+        NSString *bundleID = LCNPFirstString(appDict,
+            @[@"bundleIdentifier", @"bundleId", @"bundleID"]);
         id versions = appDict[@"versions"];
         if ([versions isKindOfClass:[NSArray class]] &&
             [(NSArray *)versions count] > 0) {
@@ -989,6 +1094,7 @@ static NSDictionary *LCNPParseSourceJSON(NSData *data, NSURL *sourceURL,
             @"subtitle": subtitle,
             @"downloadURL": LCNPAbsoluteURLString(downloadURL, sourceURL),
             @"iconURL": LCNPAbsoluteURLString(iconURL, sourceURL),
+            @"bundleID": bundleID,
         }];
     }
     return @{
@@ -1130,6 +1236,14 @@ static void LCNPFetchSource(NSString *urlString,
 }
 
 - (void)reloadSources {
+    // 源刷新重算角标：先清旧源版本，再用缓存/新拉取逐个喂回，
+    // 源被删/应用已更新时旧角标不残留。
+    [LCNPSettings resetSourceVersionsForBadges];
+    for (NSDictionary *meta in self.sourceMeta.allValues) {
+        if ([meta[@"apps"] isKindOfClass:[NSArray class]]) {
+            [LCNPSettings noteSourceAppsForBadges:meta[@"apps"]];
+        }
+    }
     self.sourceURLs = LCNPStoredSourceURLStrings();
     [self.tableView reloadData];
     [self prefetchSourceMeta];
@@ -1154,7 +1268,9 @@ static void LCNPFetchSource(NSString *urlString,
                     @"name": parsed[@"name"] ?: @"",
                     @"count": @([(NSArray *)parsed[@"apps"] count]),
                     @"iconURL": parsed[@"iconURL"] ?: @"",
+                    @"apps": parsed[@"apps"] ?: @[],
                 };
+                [LCNPSettings noteSourceAppsForBadges:parsed[@"apps"]];
             } else {
                 strongSelf.sourceMeta[url] = @{
                     @"error": errorMessage ?: @"加载失败",
@@ -1439,7 +1555,9 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
             @"name": parsed[@"name"] ?: @"",
             @"count": @(strongSelf.openedApps.count),
             @"iconURL": parsed[@"iconURL"] ?: @"",
+            @"apps": strongSelf.openedApps ?: @[],
         };
+        [LCNPSettings noteSourceAppsForBadges:strongSelf.openedApps];
         [strongSelf.tableView reloadData];
     });
 }

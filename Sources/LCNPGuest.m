@@ -109,7 +109,7 @@ static void LCNPStyleHomeIndicator(UIView *indicator) {
 - (UIViewController *)childForScreenEdgesDeferringSystemGestures {
     // 门控开时不转给子 VC，避免延后被子 VC 的默认 None 稀释。
     return [LCNPSettings closeGestureEnabled]
-        ? nil : [super childForScreenEdgesDeferringSystemGestures];
+        ? nil : nil;
 }
 
 - (BOOL)prefersHomeIndicatorAutoHidden {
@@ -118,7 +118,7 @@ static void LCNPStyleHomeIndicator(UIView *indicator) {
 
 - (UIViewController *)childForHomeIndicatorAutoHidden {
     return [LCNPSettings closeGestureEnabled]
-        ? nil : [super childForHomeIndicatorAutoHidden];
+        ? nil : nil;
 }
 
 - (void)viewDidAppear:(BOOL)animated {
@@ -785,7 +785,14 @@ static BOOL LCNPWrapViewControllerClass(Class cls) {
 
 - (BOOL)hasVisibleGuestWindow {
     for (LCNPGuestState *state in self.states) {
-        if (!state.hiddenFallback && [self isGuestViewVisible:state.guestView]) {
+        if (state.hiddenFallback) {
+            continue;
+        }
+        // 上滑进行中客体仍算前台（门控不能中途关）；其余认客体视图
+        // 或客体 VC 视图任一可见，避免单点判定偶发失败误关门控。
+        if (state.panning ||
+            [self isGuestViewVisible:state.guestView] ||
+            [self isGuestViewVisible:state.guestViewController.view]) {
             return YES;
         }
     }
@@ -1066,19 +1073,12 @@ static BOOL LCNPWrapViewControllerClass(Class cls) {
         if (![LCNPEnv isHostProcess] || ![LCNPSettings desktopEnabled]) {
             return NO;
         }
-        // 逃生回 LC 原生界面时关门控：原生界面上滑应是系统手势，
-        // 不能被插件延后。桌面被客体自动盖住（AutoHiddenByGuest）
-        // 不是逃生，不在此列。
-        if ([[LCNPDesktopManager sharedManager] isHiddenToNativeInterface]) {
-            return NO;
-        }
-        if ([[LCNPDesktopManager sharedManager] isDesktopVisible]) {
-            return YES;
-        }
-        // 放宽：只要有客体状态存在就延后，不再要求 isGuestViewVisible
-        // 判定成功——客体在前台但 frame/window 判定偶发失败时，
-        // v1 门控会误关，系统直接把 LC 滑走。
-        return self.states.count > 0;
+        // 延后只在客体应用前台可见时开：桌面（含源/模块/设置页）、
+        // 逃生回 LC 原生界面、客体已最小化/关闭时一律关，上滑走
+        // iOS 系统手势直接回 iOS 桌面，不延后、不拦截。
+        // 回到桌面后轮询当轮门控翻转，installGestureDeferralIfNeeded
+        // 检测到 gateChanged 会通知全链 setNeedsUpdate 让系统重查。
+        return [self hasVisibleGuestWindow];
     } @catch (NSException *exception) {
         return NO;
     }

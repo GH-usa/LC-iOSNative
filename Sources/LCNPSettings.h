@@ -8,6 +8,9 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+/// 角标重算后发此通知，桌面刷新图标/文件夹/源标签角标。
+extern NSString *const LCNPBadgeCountsChangedNotification;
+
 /// 模块开关。全部默认开；读取防御性，任何异常按开处理，绝不因开关判断闪退。
 @interface LCNPSettings : NSObject
 
@@ -32,6 +35,16 @@ NS_ASSUME_NONNULL_BEGIN
 + (BOOL)hasCustomWallpaper;
 + (BOOL)setCustomWallpaperImage:(UIImage *)image;
 + (void)clearCustomWallpaper;
+
+/// 更新角标（替代数据）：lc-src 核实 LC 不存客体通知角标数，
+/// 角标改用「源里有更高版本可更新」：该应用角标 1，文件夹合计，
+/// 源标签显示可更新总数。桌面扫描/源拉取后喂数据进来重算，
+/// 更新装好后版本对齐角标自动消失，不残留。
++ (void)noteInstalledAppsForBadges:(NSArray<LCNPAppModel *> *)apps;
++ (void)resetSourceVersionsForBadges;
++ (void)noteSourceAppsForBadges:(NSArray<NSDictionary *> *)apps;
++ (NSInteger)badgeCountForAppFolderName:(NSString *)folderName;
++ (NSInteger)totalUpdateBadgeCount;
 
 @end
 

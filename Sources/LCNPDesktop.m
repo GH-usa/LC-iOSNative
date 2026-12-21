@@ -67,59 +67,6 @@ static NSArray<NSString *> *LCNPCustomOrderFolderNames(void) {
     }
 }
 
-static void LCNPSaveCustomOrder(NSArray<LCNPAppModel *> *apps) {
-    @try {
-        NSMutableArray<NSString *> *names = [NSMutableArray array];
-        for (LCNPAppModel *app in apps) {
-            if (app.folderName.length > 0 &&
-                ![names containsObject:app.folderName]) {
-                [names addObject:app.folderName];
-            }
-        }
-        NSUserDefaults *defaults = [LCNPEnv pluginDefaults];
-        [defaults setObject:names forKey:LCNPCustomOrderKey()];
-        [defaults synchronize];
-    } @catch (NSException *exception) {
-        // 排序保存失败不崩，下次仍按扫描顺序。
-    }
-}
-
-/// 按自定义排序重排：存过的按存的顺序（已隐藏/已卸载的跳过但保留记录），
-/// 没存过的新应用按扫描顺序追加末尾。没存过任何排序时原样返回。
-static NSArray<LCNPAppModel *> *LCNPAppsInCustomOrder(
-    NSArray<LCNPAppModel *> *apps) {
-    NSArray<NSString *> *order = LCNPCustomOrderFolderNames();
-    if (order.count == 0 || apps.count == 0) {
-        return apps ?: @[];
-    }
-    NSMutableDictionary<NSString *, LCNPAppModel *> *byFolder =
-        [NSMutableDictionary dictionary];
-    for (LCNPAppModel *app in apps) {
-        if (app.folderName.length > 0 && byFolder[app.folderName] == nil) {
-            byFolder[app.folderName] = app;
-        }
-    }
-    NSMutableArray<LCNPAppModel *> *result = [NSMutableArray array];
-    NSMutableSet<NSString *> *used = [NSMutableSet set];
-    for (NSString *folderName in order) {
-        LCNPAppModel *app = byFolder[folderName];
-        if (app != nil && ![used containsObject:folderName]) {
-            [result addObject:app];
-            [used addObject:folderName];
-        }
-    }
-    for (LCNPAppModel *app in apps) {
-        if (app.folderName.length == 0 ||
-            ![used containsObject:app.folderName]) {
-            [result addObject:app];
-            if (app.folderName.length > 0) {
-                [used addObject:app.folderName];
-            }
-        }
-    }
-    return result;
-}
-
 #pragma mark - Dock 顺序（拖进/拖出/换位持久化）
 
 static NSString *LCNPDockOrderKey(void) {
@@ -176,6 +123,146 @@ static void LCNPClearDockOrder(void) {
     }
 }
 
+#pragma mark - 文件夹模型与持久化（iOS 原生文件夹）
+
+/// 文件夹：名称 + 成员应用 folderName 顺序。结构存插件 defaults，
+/// 网格/Dock 顺序里以 LCNPFolder:<id> 令牌占位，重开 LC 还在。
+@interface LCNPFolderModel : NSObject
+@property (nonatomic, copy) NSString *folderID;
+@property (nonatomic, copy) NSString *name;
+@property (nonatomic, strong) NSMutableArray<NSString *> *memberFolderNames;
+- (instancetype)copyModel;
+@end
+
+@implementation LCNPFolderModel
+- (instancetype)copyModel {
+    LCNPFolderModel *copy = [[LCNPFolderModel alloc] init];
+    copy.folderID = self.folderID;
+    copy.name = self.name;
+    copy.memberFolderNames =
+        [NSMutableArray arrayWithArray:self.memberFolderNames ?: @[]];
+    return copy;
+}
+@end
+
+/// 桌面项：应用或文件夹（二选一）。网格与 Dock 都按桌面项排布。
+@interface LCNPDesktopItem : NSObject
+@property (nonatomic, strong, nullable) LCNPAppModel *app;
+@property (nonatomic, strong, nullable) LCNPFolderModel *folder;
++ (instancetype)itemWithApp:(LCNPAppModel *)app;
++ (instancetype)itemWithFolder:(LCNPFolderModel *)folder;
+/// 顺序令牌：应用用 folderName，文件夹用 LCNPFolder:<id>。
+- (NSString *)orderToken;
+- (BOOL)isFolder;
+@end
+
+@implementation LCNPDesktopItem
++ (instancetype)itemWithApp:(LCNPAppModel *)app {
+    LCNPDesktopItem *item = [[LCNPDesktopItem alloc] init];
+    item.app = app;
+    return item;
+}
++ (instancetype)itemWithFolder:(LCNPFolderModel *)folder {
+    LCNPDesktopItem *item = [[LCNPDesktopItem alloc] init];
+    item.folder = folder;
+    return item;
+}
+- (NSString *)orderToken {
+    if (self.folder != nil) {
+        return [@"LCNPFolder:" stringByAppendingString:self.folder.folderID ?: @""];
+    }
+    return self.app.folderName ?: @"";
+}
+- (BOOL)isFolder {
+    return self.folder != nil;
+}
+@end
+
+static NSString *LCNPFoldersKey(void) {
+    return [LCNPDefaultsPrefix stringByAppendingString:@"folders"];
+}
+
+static NSMutableArray<LCNPFolderModel *> *LCNPLoadFolders(void) {
+    NSMutableArray<LCNPFolderModel *> *folders = [NSMutableArray array];
+    @try {
+        id stored = [[LCNPEnv pluginDefaults] objectForKey:LCNPFoldersKey()];
+        if (![stored isKindOfClass:[NSArray class]]) {
+            return folders;
+        }
+        NSMutableSet<NSString *> *seenIDs = [NSMutableSet set];
+        for (id entry in (NSArray *)stored) {
+            if (![entry isKindOfClass:[NSDictionary class]]) {
+                continue;
+            }
+            NSDictionary *dict = (NSDictionary *)entry;
+            NSString *folderID = dict[@"id"];
+            if (![folderID isKindOfClass:[NSString class]] ||
+                folderID.length == 0 || [seenIDs containsObject:folderID]) {
+                continue;
+            }
+            [seenIDs addObject:folderID];
+            LCNPFolderModel *folder = [[LCNPFolderModel alloc] init];
+            folder.folderID = folderID;
+            NSString *name = dict[@"name"];
+            folder.name = [name isKindOfClass:[NSString class]] &&
+                    name.length > 0 ? name : @"文件夹";
+            folder.memberFolderNames = [NSMutableArray array];
+            id members = dict[@"members"];
+            if ([members isKindOfClass:[NSArray class]]) {
+                for (id member in (NSArray *)members) {
+                    if ([member isKindOfClass:[NSString class]] &&
+                        [(NSString *)member length] > 0 &&
+                        ![folder.memberFolderNames containsObject:(NSString *)member]) {
+                        [folder.memberFolderNames addObject:(NSString *)member];
+                    }
+                }
+            }
+            [folders addObject:folder];
+        }
+    } @catch (NSException *exception) {
+        return [NSMutableArray array];
+    }
+    return folders;
+}
+
+static void LCNPSaveFolders(NSArray<LCNPFolderModel *> *folders) {
+    @try {
+        NSMutableArray<NSDictionary *> *entries = [NSMutableArray array];
+        for (LCNPFolderModel *folder in folders) {
+            if (folder.folderID.length == 0) {
+                continue;
+            }
+            [entries addObject:@{
+                @"id": folder.folderID,
+                @"name": folder.name.length > 0 ? folder.name : @"文件夹",
+                @"members": [NSArray arrayWithArray:
+                    folder.memberFolderNames ?: @[]],
+            }];
+        }
+        NSUserDefaults *defaults = [LCNPEnv pluginDefaults];
+        [defaults setObject:entries forKey:LCNPFoldersKey()];
+        [defaults synchronize];
+    } @catch (NSException *exception) {
+        // 文件夹保存失败不崩，下次仍按旧结构。
+    }
+}
+
+static void LCNPSaveDesktopItemOrder(NSArray<LCNPDesktopItem *> *items) {
+    @try {
+        NSMutableArray<NSString *> *tokens = [NSMutableArray array];
+        for (LCNPDesktopItem *item in items) {
+            NSString *token = [item orderToken];
+            if (token.length > 0 && ![tokens containsObject:token]) {
+                [tokens addObject:token];
+            }
+        }
+        NSUserDefaults *defaults = [LCNPEnv pluginDefaults];
+        [defaults setObject:tokens forKey:LCNPCustomOrderKey()];
+        [defaults synchronize];
+    } @catch (NSException *exception) {
+    }
+}
+
 /// 打开动画的底色：取图标平均色（无启动快照时的兜底），取不到用深色。
 static UIColor *LCNPLaunchBackgroundColor(UIImage *icon) {
     @try {
@@ -212,6 +299,9 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 
 @interface LCNPAppIconView : UIView
 @property (nonatomic, strong) LCNPAppModel *app;
+/// 文件夹格（app 为 nil 时有效）：玻璃底 + 内含应用小图标九宫格预览。
+@property (nonatomic, strong, nullable) LCNPFolderModel *folder;
+@property (nonatomic, strong) NSArray<LCNPAppModel *> *folderApps;
 @property (nonatomic, assign) BOOL showsLabel;
 /// 是否 Dock 里的图标（长按同样进抖动编辑并可拖动；没有减号徽标，
 /// 拖出 Dock 即从 Dock 移除，桌面网格里仍在）。
@@ -227,15 +317,24 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 /// 编辑模式点左上角减号徽标。
 @property (nonatomic, copy) LCNPAppIconViewHandler onMinusTap;
 - (void)configureWithApp:(LCNPAppModel *)app showsLabel:(BOOL)showsLabel;
+- (void)configureWithFolder:(LCNPFolderModel *)folder
+                       apps:(NSArray<LCNPAppModel *> *)apps
+                  showsLabel:(BOOL)showsLabel;
 /// 缓存里已有真图标就换上（占位图阶段用）。返回是否已是真图标。
 - (BOOL)refreshIconFromCache;
 - (CGRect)iconImageFrameInBounds;
+/// 右上角红色角标（iOS 原生样式，>99 显示 99+，0 隐藏）。
+- (void)setBadgeCount:(NSInteger)count;
 @end
 
 @interface LCNPAppIconView () <UIGestureRecognizerDelegate>
 @property (nonatomic, strong) UIImageView *iconImageView;
+@property (nonatomic, strong) UIVisualEffectView *folderBackgroundView;
+@property (nonatomic, strong) NSMutableArray<UIImageView *> *folderMiniIconViews;
 @property (nonatomic, strong) UILabel *nameLabel;
 @property (nonatomic, strong) UIButton *minusButton;
+@property (nonatomic, strong) UILabel *badgeLabel;
+@property (nonatomic, assign) NSInteger badgeCount;
 @property (nonatomic, strong) UIPanGestureRecognizer *dragPan;
 @property (nonatomic, strong) UILongPressGestureRecognizer *iconLongPress;
 @property (nonatomic, assign) BOOL longPressFired;
@@ -262,6 +361,31 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         [UIColor colorWithWhite:1.0 alpha:0.18].CGColor;
     self.iconImageView.userInteractionEnabled = NO;
     [self addSubview:self.iconImageView];
+
+    // 文件夹图标：玻璃圆角底 + 最多 9 个成员小图标九宫格（iOS 原生）。
+    UIBlurEffect *folderBlur =
+        [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark];
+    self.folderBackgroundView =
+        [[UIVisualEffectView alloc] initWithEffect:folderBlur];
+    self.folderBackgroundView.layer.cornerRadius = 13.2;
+    self.folderBackgroundView.clipsToBounds = YES;
+    self.folderBackgroundView.layer.borderWidth = 0.5;
+    self.folderBackgroundView.layer.borderColor =
+        [UIColor colorWithWhite:1.0 alpha:0.22].CGColor;
+    self.folderBackgroundView.userInteractionEnabled = NO;
+    self.folderBackgroundView.hidden = YES;
+    [self addSubview:self.folderBackgroundView];
+    self.folderMiniIconViews = [NSMutableArray array];
+    for (NSInteger index = 0; index < 9; index++) {
+        UIImageView *mini = [[UIImageView alloc] initWithFrame:CGRectZero];
+        mini.contentMode = UIViewContentModeScaleAspectFill;
+        mini.clipsToBounds = YES;
+        mini.layer.cornerRadius = 3.5;
+        mini.userInteractionEnabled = NO;
+        mini.hidden = YES;
+        [self.folderBackgroundView.contentView addSubview:mini];
+        [self.folderMiniIconViews addObject:mini];
+    }
 
     self.nameLabel = [[UILabel alloc] initWithFrame:CGRectZero];
     self.nameLabel.font = [UIFont systemFontOfSize:12.0];
@@ -299,6 +423,23 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
                forControlEvents:UIControlEventTouchUpInside];
     [self addSubview:self.minusButton];
 
+    // iOS 原生角标：红底白字、圆角胶囊，压在图标右上角。
+    self.badgeLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    self.badgeLabel.backgroundColor =
+        [UIColor colorWithRed:1.0 green:0.23 blue:0.19 alpha:1.0];
+    self.badgeLabel.textColor = [UIColor whiteColor];
+    self.badgeLabel.font =
+        [UIFont systemFontOfSize:13.0 weight:UIFontWeightSemibold];
+    self.badgeLabel.textAlignment = NSTextAlignmentCenter;
+    self.badgeLabel.layer.cornerRadius = 9.5;
+    self.badgeLabel.clipsToBounds = YES;
+    self.badgeLabel.layer.borderWidth = 1.5;
+    self.badgeLabel.layer.borderColor =
+        [UIColor colorWithWhite:1.0 alpha:0.9].CGColor;
+    self.badgeLabel.userInteractionEnabled = NO;
+    self.badgeLabel.hidden = YES;
+    [self addSubview:self.badgeLabel];
+
     UILongPressGestureRecognizer *longPress =
         [[UILongPressGestureRecognizer alloc] initWithTarget:self
                                                       action:@selector(handleLongPress:)];
@@ -328,6 +469,15 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     return YES;
 }
 
+- (void)setBadgeCount:(NSInteger)count {
+    [self setupIfNeeded];
+    self.badgeCount = count;
+    self.badgeLabel.hidden = count <= 0;
+    self.badgeLabel.text = count > 99 ? @"99+"
+        : [NSString stringWithFormat:@"%ld", (long)count];
+    [self setNeedsLayout];
+}
+
 - (void)handleMinusTap {
     if (self.onMinusTap != nil) {
         self.onMinusTap(self);
@@ -343,7 +493,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 - (void)setEditing:(BOOL)editing {
     [self setupIfNeeded];
     _editing = editing;
-    self.minusButton.hidden = !(editing && !self.isDockIcon);
+    self.minusButton.hidden = !(editing && !self.isDockIcon && self.folder == nil);
     self.dragPan.enabled = editing;
     self.iconLongPress.enabled = YES;
     if (editing) {
@@ -379,6 +529,10 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 
 - (void)configureWithApp:(LCNPAppModel *)app showsLabel:(BOOL)showsLabel {
     [self setupIfNeeded];
+    self.folder = nil;
+    self.folderApps = @[];
+    self.folderBackgroundView.hidden = YES;
+    self.iconImageView.hidden = NO;
     self.app = app;
     self.showsLabel = showsLabel;
     // 只查缓存：没加载完先占位，真图标由主线程分片加载后 refreshIconFromCache 换上，
@@ -387,11 +541,54 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     self.nameLabel.text = app.displayName;
     self.nameLabel.hidden = !showsLabel;
     self.accessibilityLabel = app.displayName;
+    [self setBadgeCount:[LCNPSettings badgeCountForAppFolderName:app.folderName]];
+    [self setNeedsLayout];
+}
+
+- (void)configureWithFolder:(LCNPFolderModel *)folder
+                       apps:(NSArray<LCNPAppModel *> *)apps
+                  showsLabel:(BOOL)showsLabel {
+    [self setupIfNeeded];
+    self.app = nil;
+    self.folder = folder;
+    self.folderApps = apps ?: @[];
+    self.showsLabel = showsLabel;
+    self.iconImageView.hidden = YES;
+    self.folderBackgroundView.hidden = NO;
+    self.nameLabel.text = folder.name.length > 0 ? folder.name : @"文件夹";
+    self.nameLabel.hidden = !showsLabel;
+    self.accessibilityLabel = self.nameLabel.text;
+    NSInteger badgeTotal = 0;
+    for (LCNPAppModel *member in self.folderApps) {
+        badgeTotal += [LCNPSettings badgeCountForAppFolderName:member.folderName];
+    }
+    [self setBadgeCount:badgeTotal];
+    [self refreshIconFromCache];
     [self setNeedsLayout];
 }
 
 - (BOOL)refreshIconFromCache {
     [self setupIfNeeded];
+    if (self.folder != nil) {
+        BOOL allCached = YES;
+        for (NSUInteger index = 0;
+             index < self.folderMiniIconViews.count; index++) {
+            UIImageView *mini = self.folderMiniIconViews[index];
+            if (index >= self.folderApps.count) {
+                mini.hidden = YES;
+                mini.image = nil;
+                continue;
+            }
+            LCNPAppModel *member = self.folderApps[index];
+            UIImage *cached = [member cachedIconImage];
+            mini.image = cached ?: [member placeholderIconImage];
+            mini.hidden = NO;
+            if (cached == nil) {
+                allCached = NO;
+            }
+        }
+        return allCached;
+    }
     UIImage *cached = [self.app cachedIconImage];
     if (cached == nil) {
         return NO;
@@ -414,6 +611,22 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     [super layoutSubviews];
     [self setupIfNeeded];
     self.iconImageView.frame = [self iconImageFrameInBounds];
+    self.folderBackgroundView.frame = [self iconImageFrameInBounds];
+    {
+        CGRect folderFrame = self.folderBackgroundView.bounds;
+        CGFloat inset = 6.0;
+        CGFloat gap = 3.0;
+        CGFloat miniSide = (CGRectGetWidth(folderFrame) - inset * 2.0 -
+                            gap * 2.0) / 3.0;
+        for (NSUInteger index = 0;
+             index < self.folderMiniIconViews.count; index++) {
+            NSInteger row = (NSInteger)index / 3;
+            NSInteger column = (NSInteger)index % 3;
+            self.folderMiniIconViews[index].frame = CGRectMake(
+                inset + column * (miniSide + gap),
+                inset + row * (miniSide + gap), miniSide, miniSide);
+        }
+    }
     CGFloat labelY = CGRectGetMaxY(self.iconImageView.frame) + 3.0;
     CGFloat labelHeight = MAX(0.0, CGRectGetHeight(self.bounds) - labelY);
     self.nameLabel.frame = CGRectMake(2.0, labelY,
@@ -422,6 +635,17 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     self.minusButton.frame = CGRectMake(CGRectGetMinX(iconFrame) - 8.0,
                                         CGRectGetMinY(iconFrame) - 8.0,
                                         22.0, 22.0);
+    if (!self.badgeLabel.hidden) {
+        CGSize textSize = [self.badgeLabel.text
+            sizeWithAttributes:@{NSFontAttributeName: self.badgeLabel.font}];
+        CGFloat badgeWidth = MAX(19.0, ceil(textSize.width) + 11.0);
+        CGFloat badgeHeight = 19.0;
+        self.badgeLabel.frame = CGRectMake(
+            CGRectGetMaxX(iconFrame) - badgeWidth / 2.0 - 2.0,
+            CGRectGetMinY(iconFrame) - badgeHeight / 2.0 + 2.0,
+            badgeWidth, badgeHeight);
+        [self bringSubviewToFront:self.badgeLabel];
+    }
 }
 
 - (void)setPressedVisual:(BOOL)pressed {
@@ -464,8 +688,9 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     if (wasLongPress) {
         return;
     }
-    if (self.editing) {
-        // 编辑模式点图标不打开应用（拖动换位 / 点减号隐藏 / 点空白退出）。
+    if (self.editing && self.folder == nil) {
+        // 编辑模式点应用不打开（拖动换位 / 点减号隐藏 / 点空白退出）；
+        // 点文件夹照常打开（同 iOS，进去还能拖出应用）。
         return;
     }
     UITouch *touch = touches.anyObject;
@@ -501,6 +726,11 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     <UIScrollViewDelegate, UITableViewDataSource, UITableViewDelegate,
      UITextFieldDelegate, UIGestureRecognizerDelegate>
 @property (nonatomic, strong) NSArray<LCNPAppModel *> *apps;
+/// 全部文件夹（成员应用仍在 apps 里，只是不单独占桌面格）。
+@property (nonatomic, strong) NSMutableArray<LCNPFolderModel *> *folders;
+/// 网格桌面项（应用/文件夹混合顺序，与 pageIconViews 一一对应）。
+@property (nonatomic, strong) NSMutableArray<LCNPDesktopItem *> *desktopItems;
+@property (nonatomic, assign) BOOL reconcilingFolders;
 - (void)applyApps:(NSArray<LCNPAppModel *> *)apps;
 - (void)rebuildDock;
 - (CGRect)iconFrameForApp:(LCNPAppModel *)app;
@@ -517,6 +747,12 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 @property (nonatomic, strong) UIScrollView *scrollView;
 @property (nonatomic, strong) UIPageControl *pageControl;
 @property (nonatomic, strong) UIView *searchPillView;
+/// 底部指示槽当前是否显示圆点（否则显示搜索胶囊），同 iOS 原生桌面。
+@property (nonatomic, assign) BOOL pageDotsShowing;
+/// 翻页活动/停稳等待期间保持圆点；停稳一小会儿后变回搜索胶囊。
+@property (nonatomic, assign) BOOL pageDotsHeld;
+/// 延时变回搜索的令牌，新翻页/进编辑时作废旧的延时。
+@property (nonatomic, assign) NSUInteger pageIndicatorToken;
 @property (nonatomic, strong) UIVisualEffectView *dockView;
 @property (nonatomic, strong) UILabel *hintLabel;
 @property (nonatomic, strong) UILabel *emptyLabel;
@@ -538,6 +774,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 @property (nonatomic, assign) NSUInteger iconLoadToken;
 @property (nonatomic, strong) UIView *tabBarView;
 @property (nonatomic, strong) NSMutableArray<UIButton *> *tabButtons;
+@property (nonatomic, strong) UILabel *sourceTabBadgeLabel;
 @property (nonatomic, assign) NSInteger selectedTab;
 @property (nonatomic, strong) LCNPSourcesViewController *sourcesViewController;
 @property (nonatomic, strong) LCNPModulesViewController *modulesViewController;
@@ -551,6 +788,14 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 @property (nonatomic, strong) UIView *dragCloneView;
 @property (nonatomic, weak) LCNPAppIconView *dragSourceIconView;
 @property (nonatomic, strong) LCNPAppModel *draggingApp;
+@property (nonatomic, strong) LCNPDesktopItem *draggingItem;
+@property (nonatomic, strong) NSArray<LCNPDesktopItem *> *dragOriginalItems;
+@property (nonatomic, strong) NSArray<LCNPFolderModel *> *dragOriginalFolders;
+/// 拖应用悬停目标（停留片刻武装建夹/入夹，目标放大成文件夹预览）。
+@property (nonatomic, weak) LCNPAppIconView *folderHoverTargetView;
+@property (nonatomic, assign) BOOL folderHoverArmed;
+@property (nonatomic, assign) NSUInteger folderHoverToken;
+@property (nonatomic, assign) CGPoint folderHoverPoint;
 /// 本次拖动源是否 Dock 图标（拖出 Dock 移除、拖回 Dock 换位）。
 @property (nonatomic, assign) BOOL dragFromDock;
 /// 拖动开始时的网格顺序/Dock 顺序快照，取消拖动时还原。
@@ -565,6 +810,19 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 @property (nonatomic, assign) CGFloat gridCellWidth;
 @property (nonatomic, assign) CGFloat gridCellHeight;
 @property (nonatomic, strong) UILongPressGestureRecognizer *blankLongPressGesture;
+#pragma mark 文件夹打开面板
+@property (nonatomic, strong) UIView *folderOverlayView;
+@property (nonatomic, strong) UIVisualEffectView *folderPanelView;
+@property (nonatomic, strong) UITextField *folderTitleField;
+@property (nonatomic, strong) UIScrollView *folderScrollView;
+@property (nonatomic, strong) UIPageControl *folderPageControl;
+@property (nonatomic, strong) NSMutableArray<LCNPAppIconView *> *folderIconViews;
+@property (nonatomic, copy) NSString *openFolderID;
+/// 文件夹内拖出：拖动中的应用与是否已逃出面板转桌面拖动。
+@property (nonatomic, strong) LCNPAppModel *folderDragApp;
+@property (nonatomic, strong) UIView *folderDragCloneView;
+@property (nonatomic, assign) BOOL folderDragEscaped;
+@property (nonatomic, assign) CGPoint folderDragTouchOffset;
 @property (nonatomic, strong) UITapGestureRecognizer *editBlankTapGesture;
 - (void)selectTab:(NSInteger)tab;
 - (void)applyModuleSettings;
@@ -576,8 +834,33 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 - (void)handleIconDrag:(LCNPAppIconView *)iconView
             recognizer:(UIGestureRecognizer *)recognizer;
 - (void)handleMinusTapForIconView:(LCNPAppIconView *)iconView;
+- (LCNPFolderModel *)folderWithID:(NSString *)folderID;
+- (NSArray<LCNPAppModel *> *)appsForFolder:(LCNPFolderModel *)folder;
+- (BOOL)isFolderMember:(NSString *)folderName;
+- (NSArray<LCNPDesktopItem *> *)dockItems;
+- (void)reconcileFoldersAndItems;
+- (void)openFolder:(LCNPFolderModel *)folder fromIconView:(LCNPAppIconView *)iconView;
+- (void)closeFolderAnimated:(BOOL)animated;
+- (void)rebuildFolderContents;
+- (void)refreshBadges;
+- (void)setupFolderOverlay;
+- (void)layoutFolderOverlay;
+- (void)layoutFolderIconViewsAnimated:(BOOL)animated;
+- (void)handleFolderIconTap:(LCNPAppIconView *)iconView;
+- (void)handleFolderIconGesture:(LCNPAppIconView *)iconView
+                     recognizer:(UIGestureRecognizer *)recognizer;
+- (void)escapeFolderDragAtPoint:(CGPoint)point
+                       iconView:(LCNPAppIconView *)iconView;
+- (void)handleFolderRenameEnd;
+- (LCNPAppIconView *)folderHoverTargetAtPoint:(CGPoint)point;
+- (void)clearFolderHover;
+- (void)updateFolderHoverAtPoint:(CGPoint)point;
 - (void)enterEditMode;
 - (void)exitEditMode;
+/// 搜索胶囊 <-> 页面圆点切换（翻页/编辑显示圆点，停稳变回搜索）。
+- (void)refreshPageIndicatorAnimated:(BOOL)animated;
+- (void)holdPageDots;
+- (void)schedulePageDotsReturnToSearch;
 - (UIButton *)makeEditPillButtonWithTitle:(NSString *)title
                                    action:(SEL)action;
 - (void)handleEditSettingsTap;
@@ -599,36 +882,28 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 }
 
 - (BOOL)prefersHomeIndicatorAutoHidden {
-    // 与客体全链包裹同一口径：桌面+关闭手势都开时隐藏系统 home 条。
-    return [LCNPSettings desktopEnabled] &&
-           [LCNPSettings closeGestureEnabled];
+    // 桌面（含源/模块/设置页）不延后、不隐藏系统 home 条：
+    // 上滑就是 iOS 系统手势直接回 iOS 桌面。延后只在客体应用前台时开。
+    return NO;
 }
 
 - (UIViewController *)childForHomeIndicatorAutoHidden {
-    return ([LCNPSettings desktopEnabled] &&
-            [LCNPSettings closeGestureEnabled])
-        ? nil : [super childForHomeIndicatorAutoHidden];
+    return nil;
 }
 
-// 延后 iOS 系统底部手势：桌面在前台时第一次上滑先给插件，第二次才回 iOS 桌面，
-// 避免在应用/桌面里上滑把 LC 本身滑走。桌面/关闭手势模块任一关掉时不延后。
-// 进客体后桌面窗口非 key，系统查的是 LC 原生窗口根 VC 链，那条链由
-// LCNPGuestManager 全链包裹；本实现只管桌面在前台且为 key 时。
+// 桌面不延后系统底部手势（见上）。进客体后系统查 LC 原生窗口根 VC 链，
+// 那条链由 LCNPGuestManager 全链包裹，门控仅客体前台可见时开。
 - (UIRectEdge)preferredScreenEdgesDeferringSystemGestures {
-    return ([LCNPSettings desktopEnabled] &&
-            [LCNPSettings closeGestureEnabled])
-        ? UIRectEdgeBottom : UIRectEdgeNone;
+    return UIRectEdgeNone;
 }
 
 - (UIViewController *)childForScreenEdgesDeferringSystemGestures {
-    // 不转给子 VC（源/模块/设置页），避免延后被子 VC 默认 None 稀释。
-    return ([LCNPSettings desktopEnabled] &&
-            [LCNPSettings closeGestureEnabled])
-        ? nil : [super childForScreenEdgesDeferringSystemGestures];
+    return nil;
 }
 
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
+    [self refreshBadges];
     [self setNeedsUpdateOfScreenEdgesDeferringSystemGestures];
     [self setNeedsUpdateOfHomeIndicatorAutoHidden];
 }
@@ -639,6 +914,9 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     self.apps = self.apps ?: @[];
     self.pageIconViews = [NSMutableArray array];
     self.dockIconViews = [NSMutableArray array];
+    self.folders = self.folders ?: LCNPLoadFolders();
+    self.desktopItems = self.desktopItems ?: [NSMutableArray array];
+    self.folderIconViews = [NSMutableArray array];
     self.blobLayers = [NSMutableArray array];
     self.searchResults = @[];
     self.thumbnailCache = [NSMutableDictionary dictionary];
@@ -648,7 +926,13 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     [self setupWallpaper];
     [self setupContent];
     [self setupSearchOverlay];
+    [self setupFolderOverlay];
     [self setupTabBar];
+    [[NSNotificationCenter defaultCenter]
+        addObserver:self
+           selector:@selector(refreshBadges)
+               name:LCNPBadgeCountsChangedNotification
+             object:nil];
 
     UILongPressGestureRecognizer *blankLongPress =
         [[UILongPressGestureRecognizer alloc] initWithTarget:self
@@ -770,6 +1054,15 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     self.pageControl.pageIndicatorTintColor =
         [UIColor colorWithWhite:1.0 alpha:0.38];
     self.pageControl.hidesForSinglePage = YES;
+    // 与搜索胶囊共用 Dock 上方同一槽位：平时藏圆点只露搜索，
+    // 翻页/编辑时圆点淡入、搜索淡出收缩（见 refreshPageIndicatorAnimated:）。
+    self.pageControl.alpha = 0.0;
+    self.pageControl.userInteractionEnabled = NO;
+    self.pageControl.layer.shadowColor =
+        [UIColor colorWithWhite:0.0 alpha:0.55].CGColor;
+    self.pageControl.layer.shadowOffset = CGSizeMake(0.0, 1.0);
+    self.pageControl.layer.shadowRadius = 2.0;
+    self.pageControl.layer.shadowOpacity = 1.0;
     [self.pageControl addTarget:self
                          action:@selector(handlePageControlChanged:)
                forControlEvents:UIControlEventValueChanged];
@@ -777,6 +1070,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 
     self.searchPillView = [self makeSearchPillView];
     [self.contentView addSubview:self.searchPillView];
+    [self.contentView bringSubviewToFront:self.pageControl];
 
     UIBlurEffect *dockBlur =
         [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark];
@@ -888,8 +1182,51 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         [self.tabBarView addSubview:button];
         [self.tabButtons addObject:button];
     }
+    // 源标签可更新总数角标（红底白字，同图标角标样式）。
+    self.sourceTabBadgeLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    self.sourceTabBadgeLabel.backgroundColor =
+        [UIColor colorWithRed:1.0 green:0.23 blue:0.19 alpha:1.0];
+    self.sourceTabBadgeLabel.textColor = [UIColor whiteColor];
+    self.sourceTabBadgeLabel.font =
+        [UIFont systemFontOfSize:11.0 weight:UIFontWeightSemibold];
+    self.sourceTabBadgeLabel.textAlignment = NSTextAlignmentCenter;
+    self.sourceTabBadgeLabel.layer.cornerRadius = 8.0;
+    self.sourceTabBadgeLabel.clipsToBounds = YES;
+    self.sourceTabBadgeLabel.userInteractionEnabled = NO;
+    self.sourceTabBadgeLabel.hidden = YES;
+    [self.tabBarView addSubview:self.sourceTabBadgeLabel];
     self.selectedTab = 0;
     [self updateTabButtonColors];
+    [self refreshBadges];
+}
+
+- (void)refreshBadges {
+    @try {
+        NSMutableArray<LCNPAppIconView *> *all = [NSMutableArray array];
+        [all addObjectsFromArray:self.pageIconViews ?: @[]];
+        [all addObjectsFromArray:self.dockIconViews ?: @[]];
+        [all addObjectsFromArray:self.folderIconViews ?: @[]];
+        for (LCNPAppIconView *iconView in all) {
+            if (iconView.folder != nil) {
+                NSInteger total = 0;
+                for (NSString *name in iconView.folder.memberFolderNames) {
+                    total += [LCNPSettings badgeCountForAppFolderName:name];
+                }
+                [iconView setBadgeCount:total];
+            } else if (iconView.app != nil) {
+                [iconView setBadgeCount:
+                    [LCNPSettings badgeCountForAppFolderName:
+                        iconView.app.folderName]];
+            }
+        }
+        NSInteger total = [LCNPSettings totalUpdateBadgeCount];
+        self.sourceTabBadgeLabel.hidden = total <= 0;
+        self.sourceTabBadgeLabel.text = total > 99 ? @"99+"
+            : [NSString stringWithFormat:@"%ld", (long)total];
+        [self.view setNeedsLayout];
+    } @catch (NSException *exception) {
+        // 角标刷新异常不崩。
+    }
 }
 
 - (void)layoutTabBarInBounds:(CGRect)bounds safeArea:(UIEdgeInsets)safe {
@@ -911,6 +1248,19 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         button.titleEdgeInsets = UIEdgeInsetsMake(imageHeight + 2.0,
                                                   -button.imageView.intrinsicContentSize.width,
                                                   0.0, 0.0);
+    }
+    if (self.sourceTabBadgeLabel != nil &&
+        !self.sourceTabBadgeLabel.hidden && self.tabButtons.count > 1) {
+        UIButton *sourceButton = self.tabButtons[1];
+        CGSize textSize = [self.sourceTabBadgeLabel.text
+            sizeWithAttributes:@{NSFontAttributeName:
+                self.sourceTabBadgeLabel.font}];
+        CGFloat badgeWidth = MAX(16.0, ceil(textSize.width) + 9.0);
+        self.sourceTabBadgeLabel.frame = CGRectMake(
+            CGRectGetMidX(sourceButton.frame) + 6.0,
+            CGRectGetMinY(sourceButton.frame) - 2.0,
+            badgeWidth, 16.0);
+        [self.tabBarView bringSubviewToFront:self.sourceTabBadgeLabel];
     }
     [self.view bringSubviewToFront:self.tabBarView];
 }
@@ -965,6 +1315,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
             return;
         }
         if (tab != 0) {
+            [self closeFolderAnimated:NO];
             [self exitEditMode];
         }
         self.selectedTab = tab;
@@ -1015,6 +1366,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
             [self hideSearchOverlay];
         }
         [self rebuildDock];
+        [self refreshPageIndicatorAnimated:YES];
         [self.view setNeedsLayout];
         // 关闭手势开关变化后让系统重查底部手势延后。
         [self setNeedsUpdateOfScreenEdgesDeferringSystemGestures];
@@ -1037,6 +1389,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     [self layoutBlobsInBounds:bounds];
     self.contentView.frame = bounds;
     self.searchOverlayView.frame = bounds;
+    [self layoutFolderOverlay];
     [self layoutSearchOverlay];
 
     UIEdgeInsets safe = self.view.safeAreaInsets;
@@ -1068,21 +1421,29 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     self.dockView.frame = CGRectMake((width - dockWidth) / 2.0, dockY,
                                      dockWidth, dockHeight);
 
+    // 搜索胶囊与页面圆点共用 Dock 上方同一槽位（标签栏在 Dock 下方，
+    // 三者不打架）：槽高恒定，切换只动透明度/缩放，网格不跳。
+    // 搜索关掉时槽位保留给翻页圆点，停稳后槽位空着。
     BOOL searchEnabled = [LCNPSettings searchEnabled];
     self.searchPillView.hidden = !searchEnabled;
     CGFloat pillWidth = 76.0;
-    CGFloat pillHeight = searchEnabled ? 30.0 : 0.0;
-    CGFloat pillY = dockY - 8.0 - pillHeight;
-    self.searchPillView.frame = CGRectMake((width - pillWidth) / 2.0, pillY,
-                                           pillWidth, pillHeight);
+    CGFloat slotHeight = 30.0;
+    CGFloat slotY = dockY - 8.0 - slotHeight;
+    // 切换动画带缩放 transform，布局用 bounds+center（transform 下设
+    // frame 是未定义行为，会把胶囊/圆点位置弄漂）。
+    self.searchPillView.bounds = CGRectMake(0.0, 0.0, pillWidth, slotHeight);
+    self.searchPillView.center = CGPointMake(width / 2.0,
+                                             slotY + slotHeight / 2.0);
     [self layoutSearchPillSubviews];
 
     CGFloat pageControlHeight = 18.0;
-    CGFloat pageControlY = pillY - 2.0 - pageControlHeight;
-    self.pageControl.frame = CGRectMake(0.0, pageControlY, width, pageControlHeight);
+    self.pageControl.bounds = CGRectMake(0.0, 0.0, width, pageControlHeight);
+    self.pageControl.center = CGPointMake(width / 2.0,
+                                          slotY + slotHeight / 2.0);
+    [self refreshPageIndicatorAnimated:NO];
 
     CGFloat scrollTop = safe.top + hintHeight + 10.0;
-    CGFloat scrollHeight = MAX(120.0, pageControlY - scrollTop);
+    CGFloat scrollHeight = MAX(120.0, slotY - scrollTop);
     self.scrollView.frame = CGRectMake(0.0, scrollTop, width, scrollHeight);
     self.emptyLabel.frame = CGRectMake(32.0, scrollTop + scrollHeight / 2.0 - 30.0,
                                        width - 64.0, 60.0);
@@ -1125,9 +1486,234 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 
 #pragma mark 网格与 Dock
 
+
+#pragma mark 文件夹结构对账（清理失效成员 / 解散 / 重建桌面项）
+
+- (LCNPFolderModel *)folderWithID:(NSString *)folderID {
+    for (LCNPFolderModel *folder in self.folders) {
+        if ([folder.folderID isEqualToString:folderID]) {
+            return folder;
+        }
+    }
+    return nil;
+}
+
+- (LCNPAppModel *)appWithFolderName:(NSString *)folderName {
+    for (LCNPAppModel *app in self.apps) {
+        if ([app.folderName isEqualToString:folderName]) {
+            return app;
+        }
+    }
+    return nil;
+}
+
+- (NSArray<LCNPAppModel *> *)appsForFolder:(LCNPFolderModel *)folder {
+    NSMutableArray<LCNPAppModel *> *result = [NSMutableArray array];
+    for (NSString *name in folder.memberFolderNames) {
+        LCNPAppModel *app = [self appWithFolderName:name];
+        if (app != nil) {
+            [result addObject:app];
+        }
+    }
+    return result;
+}
+
+- (BOOL)isFolderMember:(NSString *)folderName {
+    if (folderName.length == 0) {
+        return NO;
+    }
+    for (LCNPFolderModel *folder in self.folders) {
+        if ([folder.memberFolderNames containsObject:folderName]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+/// 按当前 apps 对账文件夹与桌面项：
+/// 成员已卸载/隐藏（不在扫描结果）自动清理；只剩 1 个自动解散
+/// （剩余应用回到文件夹原位置，网格/Dock 都算）；空文件夹删除；
+/// 同一应用只归第一个文件夹。桌面项按存过的令牌顺序重建，
+/// 新应用/新文件夹追加末尾。结果持久化。
+- (void)reconcileFoldersAndItems {
+    if (self.reconcilingFolders) {
+        return;
+    }
+    self.reconcilingFolders = YES;
+    @try {
+        if (self.folders == nil) {
+            self.folders = LCNPLoadFolders();
+        }
+        NSMutableSet<NSString *> *visible = [NSMutableSet set];
+        for (LCNPAppModel *app in self.apps) {
+            if (app.folderName.length > 0) {
+                [visible addObject:app.folderName];
+            }
+        }
+        NSMutableSet<NSString *> *claimed = [NSMutableSet set];
+        NSMutableArray<LCNPFolderModel *> *keptFolders = [NSMutableArray array];
+        NSMutableDictionary<NSString *, NSString *> *dissolvedToApp =
+            [NSMutableDictionary dictionary];
+        for (LCNPFolderModel *folder in self.folders) {
+            NSMutableArray<NSString *> *members = [NSMutableArray array];
+            for (NSString *name in folder.memberFolderNames) {
+                if ([visible containsObject:name] &&
+                    ![claimed containsObject:name]) {
+                    [members addObject:name];
+                    [claimed addObject:name];
+                }
+            }
+            folder.memberFolderNames = members;
+            if (members.count >= 2) {
+                [keptFolders addObject:folder];
+            } else if (members.count == 1) {
+                // 解散：令牌位置换成剩余应用；成员释放回桌面。
+                dissolvedToApp[[@"LCNPFolder:" stringByAppendingString:
+                    folder.folderID ?: @""]] = members.firstObject;
+                [claimed removeObject:members.firstObject];
+            }
+        }
+        self.folders = keptFolders;
+
+        // 网格顺序：令牌 -> 桌面项；解散令牌换剩余应用；成员应用不占格。
+        NSMutableArray<LCNPDesktopItem *> *items = [NSMutableArray array];
+        NSMutableSet<NSString *> *usedTokens = [NSMutableSet set];
+        for (NSString *token in LCNPCustomOrderFolderNames()) {
+            NSString *effective = dissolvedToApp[token] ?: token;
+            if ([usedTokens containsObject:effective]) {
+                continue;
+            }
+            if ([effective hasPrefix:@"LCNPFolder:"]) {
+                LCNPFolderModel *folder = [self folderWithID:
+                    [effective substringFromIndex:@"LCNPFolder:".length]];
+                if (folder != nil) {
+                    [items addObject:[LCNPDesktopItem itemWithFolder:folder]];
+                    [usedTokens addObject:effective];
+                }
+            } else {
+                LCNPAppModel *app = [self appWithFolderName:effective];
+                if (app != nil && ![claimed containsObject:effective]) {
+                    [items addObject:[LCNPDesktopItem itemWithApp:app]];
+                    [usedTokens addObject:effective];
+                }
+            }
+        }
+        for (LCNPFolderModel *folder in self.folders) {
+            NSString *token = [@"LCNPFolder:" stringByAppendingString:
+                folder.folderID ?: @""];
+            // 文件夹在 Dock 里就不重复占网格格。
+            NSArray<NSString *> *dockTokens = LCNPDockOrderFolderNames();
+            if (![usedTokens containsObject:token] &&
+                !(dockTokens != nil && [dockTokens containsObject:token])) {
+                [items addObject:[LCNPDesktopItem itemWithFolder:folder]];
+                [usedTokens addObject:token];
+            }
+        }
+        for (LCNPAppModel *app in self.apps) {
+            if (app.folderName.length == 0 ||
+                [claimed containsObject:app.folderName] ||
+                [usedTokens containsObject:app.folderName]) {
+                continue;
+            }
+            [items addObject:[LCNPDesktopItem itemWithApp:app]];
+            [usedTokens addObject:app.folderName];
+        }
+        self.desktopItems = items;
+
+        // Dock 令牌同样对账：解散换剩余应用，成员/失效令牌清掉。
+        NSArray<NSString *> *dockTokens = LCNPDockOrderFolderNames();
+        if (dockTokens != nil) {
+            NSMutableArray<NSString *> *cleanDock = [NSMutableArray array];
+            for (NSString *token in dockTokens) {
+                NSString *effective = dissolvedToApp[token] ?: token;
+                BOOL valid = NO;
+                if ([effective hasPrefix:@"LCNPFolder:"]) {
+                    valid = [self folderWithID:
+                        [effective substringFromIndex:
+                            @"LCNPFolder:".length]] != nil;
+                } else {
+                    valid = [visible containsObject:effective] &&
+                        ![claimed containsObject:effective];
+                }
+                if (valid && ![cleanDock containsObject:effective] &&
+                    cleanDock.count < 4) {
+                    [cleanDock addObject:effective];
+                }
+            }
+            LCNPSaveDockOrder(cleanDock);
+        }
+        LCNPSaveFolders(self.folders);
+        if (self.openFolderID != nil &&
+            [self folderWithID:self.openFolderID] == nil) {
+            [self closeFolderAnimated:NO];
+        }
+    } @catch (NSException *exception) {
+        // 对账异常不崩，保留现有桌面项。
+        if (self.desktopItems == nil) {
+            self.desktopItems = [NSMutableArray array];
+        }
+    }
+    self.reconcilingFolders = NO;
+}
+
+/// Dock 桌面项：存过的令牌优先（拖空尊重）；没存过按最近打开/前几个
+/// 非文件夹成员应用自动排（文件夹只在拖进 Dock 后出现）。
+- (NSArray<LCNPDesktopItem *> *)dockItems {
+    NSArray<NSString *> *tokens = LCNPDockOrderFolderNames();
+    NSMutableArray<LCNPDesktopItem *> *result = [NSMutableArray array];
+    if (tokens != nil) {
+        for (NSString *token in tokens) {
+            if (result.count >= 4) {
+                break;
+            }
+            if ([token hasPrefix:@"LCNPFolder:"]) {
+                LCNPFolderModel *folder = [self folderWithID:
+                    [token substringFromIndex:@"LCNPFolder:".length]];
+                if (folder != nil) {
+                    [result addObject:[LCNPDesktopItem itemWithFolder:folder]];
+                }
+            } else {
+                LCNPAppModel *app = [self appWithFolderName:token];
+                if (app != nil && ![self isFolderMember:token]) {
+                    [result addObject:[LCNPDesktopItem itemWithApp:app]];
+                }
+            }
+        }
+        return result;
+    }
+    NSMutableSet<NSString *> *used = [NSMutableSet set];
+    for (NSString *folderName in LCNPRecentFolderNames()) {
+        if (result.count >= 4) {
+            break;
+        }
+        LCNPAppModel *app = [self appWithFolderName:folderName];
+        if (app != nil && ![used containsObject:folderName] &&
+            ![self isFolderMember:folderName]) {
+            [result addObject:[LCNPDesktopItem itemWithApp:app]];
+            [used addObject:folderName];
+        }
+    }
+    for (LCNPAppModel *app in self.apps) {
+        if (result.count >= 4) {
+            break;
+        }
+        if (app.folderName.length == 0 ||
+            [used containsObject:app.folderName] ||
+            [self isFolderMember:app.folderName]) {
+            continue;
+        }
+        [result addObject:[LCNPDesktopItem itemWithApp:app]];
+        [used addObject:app.folderName];
+    }
+    return result;
+}
+
 - (void)applyApps:(NSArray<LCNPAppModel *> *)apps {
-    // 自定义排序优先（编辑桌面拖出来的顺序），新应用追加末尾。
-    self.apps = LCNPAppsInCustomOrder(apps ?: @[]);
+    self.apps = apps ?: @[];
+    // 已装版本喂角标重算：更新装好后版本对齐，角标自动消失。
+    [LCNPSettings noteInstalledAppsForBadges:self.apps];
+    // 文件夹对账：清理已卸载/隐藏成员、解散单成员、重建桌面项顺序。
+    [self reconcileFoldersAndItems];
     if (self.dragCloneView != nil) {
         // 拖动进行中不重建网格打断手势，收尾时再重建。
         self.needsRebuild = YES;
@@ -1165,6 +1751,9 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 }
 
 - (void)rebuildGridAndDock {
+    if (self.dragCloneView == nil && self.folderDragCloneView == nil) {
+        [self reconcileFoldersAndItems];
+    }
     if (!self.isViewLoaded || CGRectIsEmpty(self.scrollView.frame)) {
         self.needsRebuild = YES;
         return;
@@ -1183,14 +1772,14 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     self.gridRows = rows;
     self.gridCellWidth = pageWidth / (CGFloat)columns;
     self.gridCellHeight = pageHeight / (CGFloat)rows;
-    NSInteger pageCount = self.apps.count == 0
-        ? 1 : (NSInteger)ceil((double)self.apps.count / (double)perPage);
+    NSInteger pageCount = self.desktopItems.count == 0
+        ? 1 : (NSInteger)ceil((double)self.desktopItems.count / (double)perPage);
     CGFloat cellWidth = pageWidth / (CGFloat)columns;
     CGFloat cellHeight = pageHeight / (CGFloat)rows;
 
     __weak typeof(self) weakSelf = self;
-    for (NSInteger index = 0; index < (NSInteger)self.apps.count; index++) {
-        LCNPAppModel *app = self.apps[index];
+    for (NSInteger index = 0; index < (NSInteger)self.desktopItems.count; index++) {
+        LCNPDesktopItem *item = self.desktopItems[index];
         NSInteger page = index / perPage;
         NSInteger position = index % perPage;
         NSInteger row = position / columns;
@@ -1198,7 +1787,13 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         LCNPAppIconView *iconView = [[LCNPAppIconView alloc] initWithFrame:
             CGRectMake(page * pageWidth + column * cellWidth, row * cellHeight,
                        cellWidth, cellHeight)];
-        [iconView configureWithApp:app showsLabel:YES];
+        if (item.isFolder) {
+            [iconView configureWithFolder:item.folder
+                                     apps:[self appsForFolder:item.folder]
+                                showsLabel:YES];
+        } else {
+            [iconView configureWithApp:item.app showsLabel:YES];
+        }
         iconView.isDockIcon = NO;
         iconView.onTap = ^(LCNPAppIconView *tapped) {
             [weakSelf handleIconTap:tapped];
@@ -1221,7 +1816,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 
     self.scrollView.contentSize = CGSizeMake(pageWidth * pageCount, pageHeight);
     self.pageControl.numberOfPages = pageCount;
-    self.emptyLabel.hidden = self.apps.count > 0;
+    self.emptyLabel.hidden = self.desktopItems.count > 0;
 
     if (!self.didRestorePage) {
         self.didRestorePage = YES;
@@ -1236,6 +1831,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         self.currentPage = pageCount - 1;
     }
     self.pageControl.currentPage = self.currentPage;
+    [self refreshPageIndicatorAnimated:NO];
     [self.scrollView setContentOffset:CGPointMake(self.currentPage * pageWidth, 0.0)
                              animated:NO];
 
@@ -1266,20 +1862,35 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         [queue addObject:app];
     };
 
-    for (LCNPAppModel *app in [self dockApps]) {
-        enqueue(app);
+    for (LCNPDesktopItem *item in [self dockItems]) {
+        if (item.isFolder) {
+            for (LCNPAppModel *member in [self appsForFolder:item.folder]) {
+                enqueue(member);
+            }
+        } else {
+            enqueue(item.app);
+        }
     }
     NSInteger perPage = 4 * [self rowCountForScrollHeight:
         CGRectGetHeight(self.scrollView.bounds)];
-    if (perPage > 0 && self.apps.count > 0) {
+    if (perPage > 0 && self.desktopItems.count > 0) {
         NSInteger start = self.currentPage * perPage;
         if (start < 0) {
             start = 0;
         }
-        if (start < (NSInteger)self.apps.count) {
-            NSInteger end = MIN(start + perPage, (NSInteger)self.apps.count);
+        if (start < (NSInteger)self.desktopItems.count) {
+            NSInteger end = MIN(start + perPage,
+                                (NSInteger)self.desktopItems.count);
             for (NSInteger index = start; index < end; index++) {
-                enqueue(self.apps[index]);
+                LCNPDesktopItem *item = self.desktopItems[index];
+                if (item.isFolder) {
+                    for (LCNPAppModel *member in
+                         [self appsForFolder:item.folder]) {
+                        enqueue(member);
+                    }
+                } else {
+                    enqueue(item.app);
+                }
             }
         }
     }
@@ -1334,51 +1945,16 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     for (LCNPAppIconView *iconView in self.dockIconViews) {
         [iconView refreshIconFromCache];
     }
+    for (LCNPAppIconView *iconView in self.folderIconViews) {
+        [iconView refreshIconFromCache];
+    }
 }
 
 - (NSArray<LCNPAppModel *> *)dockApps {
-    // 用户拖过的 Dock 顺序优先（拖空也尊重）；已隐藏/已卸载的跳过但保留记录。
-    NSArray<NSString *> *customDock = LCNPDockOrderFolderNames();
-    if (customDock != nil) {
-        NSMutableArray<LCNPAppModel *> *custom = [NSMutableArray array];
-        for (NSString *folderName in customDock) {
-            if (custom.count >= 4) {
-                break;
-            }
-            for (LCNPAppModel *app in self.apps) {
-                if ([app.folderName isEqualToString:folderName]) {
-                    [custom addObject:app];
-                    break;
-                }
-            }
-        }
-        return custom;
-    }
     NSMutableArray<LCNPAppModel *> *result = [NSMutableArray array];
-    NSMutableSet<NSString *> *used = [NSMutableSet set];
-    for (NSString *folderName in LCNPRecentFolderNames()) {
-        if (result.count >= 4) {
-            break;
-        }
-        for (LCNPAppModel *app in self.apps) {
-            if ([app.folderName isEqualToString:folderName] &&
-                ![used containsObject:folderName]) {
-                [result addObject:app];
-                [used addObject:folderName];
-                break;
-            }
-        }
-    }
-    for (LCNPAppModel *app in self.apps) {
-        if (result.count >= 4) {
-            break;
-        }
-        if (app.folderName.length == 0) {
-            continue;
-        }
-        if (![used containsObject:app.folderName]) {
-            [result addObject:app];
-            [used addObject:app.folderName];
+    for (LCNPDesktopItem *item in [self dockItems]) {
+        if (!item.isFolder && item.app != nil) {
+            [result addObject:item.app];
         }
     }
     return result;
@@ -1393,18 +1969,25 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     }
     [self.dockIconViews removeAllObjects];
 
-    NSArray<LCNPAppModel *> *dockApps = [self dockApps];
+    NSArray<LCNPDesktopItem *> *dockItems = [self dockItems];
     CGFloat dockWidth = CGRectGetWidth(self.dockView.bounds);
     CGFloat dockHeight = CGRectGetHeight(self.dockView.bounds);
-    if (dockWidth <= 0 || dockApps.count == 0) {
+    if (dockWidth <= 0 || dockItems.count == 0) {
         return;
     }
     CGFloat slotWidth = dockWidth / 4.0;
     __weak typeof(self) weakSelf = self;
-    for (NSUInteger index = 0; index < dockApps.count; index++) {
+    for (NSUInteger index = 0; index < dockItems.count; index++) {
         LCNPAppIconView *iconView = [[LCNPAppIconView alloc] initWithFrame:
             CGRectMake(index * slotWidth, 0.0, slotWidth, dockHeight)];
-        [iconView configureWithApp:dockApps[index] showsLabel:NO];
+        LCNPDesktopItem *dockItem = dockItems[index];
+        if (dockItem.isFolder) {
+            [iconView configureWithFolder:dockItem.folder
+                                     apps:[self appsForFolder:dockItem.folder]
+                                showsLabel:NO];
+        } else {
+            [iconView configureWithApp:dockItem.app showsLabel:NO];
+        }
         iconView.isDockIcon = YES;
         iconView.onTap = ^(LCNPAppIconView *tapped) {
             [weakSelf handleIconTap:tapped];
@@ -1443,8 +2026,94 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     self.pageControl.currentPage = page;
 }
 
-- (void)scrollViewDidScroll:(UIScrollView *)scrollView {
+#pragma mark 搜索胶囊 <-> 页面圆点（iOS 原生节奏）
+
+/// 圆点该不该露：多屏且（翻页活动/停稳等待中 或 抖动编辑中）。
+/// 单屏永远不露圆点，只留搜索胶囊（搜索关掉则槽位空着）。
+- (BOOL)shouldShowPageDots {
+    return self.pageControl.numberOfPages > 1 &&
+           (self.editingDesktop || self.pageDotsHeld);
+}
+
+- (void)refreshPageIndicatorAnimated:(BOOL)animated {
+    if (self.pageControl == nil || self.searchPillView == nil) {
+        return;
+    }
+    BOOL showDots = [self shouldShowPageDots];
+    if (showDots == self.pageDotsShowing && !animated) {
+        // 状态没变别打断正在跑的切换动画（布局会频繁进来）。
+        // 但搜索开关刚拨动时胶囊 hidden 已在布局/设置处处理。
+        return;
+    }
+    self.pageDotsShowing = showDots;
+    self.pageControl.userInteractionEnabled = showDots;
+    self.searchPillView.userInteractionEnabled = !showDots;
+    void (^changes)(void) = ^{
+        self.pageControl.alpha = showDots ? 1.0 : 0.0;
+        self.pageControl.transform = showDots
+            ? CGAffineTransformIdentity
+            : CGAffineTransformMakeScale(0.85, 0.85);
+        self.searchPillView.alpha = showDots ? 0.0 : 1.0;
+        self.searchPillView.transform = showDots
+            ? CGAffineTransformMakeScale(0.80, 0.80)
+            : CGAffineTransformIdentity;
+    };
+    if (animated) {
+        [UIView animateWithDuration:0.25
+                              delay:0.0
+                            options:UIViewAnimationOptionBeginFromCurrentState |
+                                    UIViewAnimationOptionCurveEaseOut
+                         animations:changes
+                         completion:nil];
+    } else {
+        changes();
+    }
+}
+
+/// 翻页开始（拖动/点圆点跳页）：圆点立即接管槽位，作废待执行的变回。
+- (void)holdPageDots {
+    self.pageIndicatorToken += 1;
+    self.pageDotsHeld = YES;
+    [self refreshPageIndicatorAnimated:YES];
+}
+
+/// 停稳后按 iOS 原生节奏等一小会儿再变回搜索胶囊；
+/// 期间再翻页或进编辑，旧的延时作废、圆点常驻。
+- (void)schedulePageDotsReturnToSearch {
+    NSUInteger token = ++self.pageIndicatorToken;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(0.6 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        typeof(self) strongSelf = weakSelf;
+        if (strongSelf == nil || token != strongSelf.pageIndicatorToken ||
+            strongSelf.editingDesktop ||
+            strongSelf.scrollView.isDragging ||
+            strongSelf.scrollView.isDecelerating) {
+            return;
+        }
+        strongSelf.pageDotsHeld = NO;
+        [strongSelf refreshPageIndicatorAnimated:YES];
+    });
+}
+
+- (void)scrollViewWillBeginDragging:(UIScrollView *)scrollView {
     if (scrollView == self.scrollView) {
+        [self holdPageDots];
+    }
+}
+
+- (void)scrollViewDidScroll:(UIScrollView *)scrollView {
+    if (scrollView == self.folderScrollView) {
+        CGFloat pageWidth = CGRectGetWidth(scrollView.bounds);
+        if (pageWidth > 0) {
+            self.folderPageControl.currentPage =
+                (NSInteger)lround(scrollView.contentOffset.x / pageWidth);
+        }
+        return;
+    }
+    if (scrollView == self.scrollView) {
+        // 当前页亮点实时跟手（updateCurrentPageFromScroll 按偏移取整）。
         [self updateCurrentPageFromScroll];
     }
 }
@@ -1453,6 +2122,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     if (scrollView == self.scrollView) {
         [self updateCurrentPageFromScroll];
         [self saveCurrentPage];
+        [self schedulePageDotsReturnToSearch];
     }
 }
 
@@ -1461,12 +2131,23 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     if (scrollView == self.scrollView && !decelerate) {
         [self updateCurrentPageFromScroll];
         [self saveCurrentPage];
+        [self schedulePageDotsReturnToSearch];
+    }
+}
+
+- (void)scrollViewDidEndScrollingAnimation:(UIScrollView *)scrollView {
+    if (scrollView == self.scrollView) {
+        // 点圆点跳页/编辑拖到边缘翻页的动画停稳后同样走变回节奏
+        // （编辑中 schedule 里会拦住，圆点常驻）。
+        [self updateCurrentPageFromScroll];
+        [self schedulePageDotsReturnToSearch];
     }
 }
 
 - (void)handlePageControlChanged:(UIPageControl *)sender {
     CGFloat pageWidth = CGRectGetWidth(self.scrollView.bounds);
     self.currentPage = sender.currentPage;
+    [self holdPageDots];
     [self.scrollView setContentOffset:CGPointMake(sender.currentPage * pageWidth, 0.0)
                              animated:YES];
     [self saveCurrentPage];
@@ -1502,6 +2183,25 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
             return [self frameInWindowForIconView:iconView];
         }
     }
+    // 文件夹成员：落点用所在文件夹图标（网格或 Dock）。
+    for (LCNPFolderModel *folder in self.folders) {
+        if (![folder.memberFolderNames containsObject:app.folderName]) {
+            continue;
+        }
+        for (LCNPAppIconView *iconView in self.pageIconViews) {
+            if ([iconView.folder.folderID isEqualToString:folder.folderID]) {
+                CGRect frame = [self frameInWindowForIconView:iconView];
+                if (!CGRectIsEmpty(frame)) {
+                    return frame;
+                }
+            }
+        }
+        for (LCNPAppIconView *iconView in self.dockIconViews) {
+            if ([iconView.folder.folderID isEqualToString:folder.folderID]) {
+                return [self frameInWindowForIconView:iconView];
+            }
+        }
+    }
     return CGRectZero;
 }
 
@@ -1516,7 +2216,23 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
        shouldReceiveTouch:(UITouch *)touch {
-    if (!self.searchOverlayView.hidden || self.selectedTab != 0) {
+    BOOL isFolderGesture = gestureRecognizer.view == self.folderOverlayView;
+    if (isFolderGesture) {
+        // 点空白/上滑关文件夹：触点在面板/图标/改名框上不接收。
+        UIView *view = touch.view;
+        while (view != nil && view != self.folderOverlayView) {
+            if (view == self.folderPanelView ||
+                [view isKindOfClass:[LCNPAppIconView class]] ||
+                [view isKindOfClass:[UITextField class]] ||
+                [view isKindOfClass:[UIControl class]]) {
+                return NO;
+            }
+            view = view.superview;
+        }
+        return self.openFolderID != nil;
+    }
+    if (!self.searchOverlayView.hidden || self.selectedTab != 0 ||
+        self.openFolderID != nil) {
         return NO;
     }
     if (gestureRecognizer == self.editBlankTapGesture) {
@@ -1549,7 +2265,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 - (void)handleIconLongPress:(LCNPAppIconView *)iconView
                  recognizer:(UIGestureRecognizer *)recognizer {
     @try {
-        if (iconView == nil || iconView.app == nil || self.launching ||
+        if (iconView == nil || (iconView.app == nil && iconView.folder == nil) || self.launching ||
             self.selectedTab != 0 || !self.searchOverlayView.hidden) {
             return;
         }
@@ -1612,9 +2328,12 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     }
     @try {
         self.editingDesktop = YES;
+        // 抖动编辑中圆点常驻（同 iOS），搜索胶囊让位。
+        self.pageIndicatorToken += 1;
+        [self refreshPageIndicatorAnimated:YES];
         // 首次进编辑就把当前顺序冻成自定义排序，之后新应用追加末尾。
         if (LCNPCustomOrderFolderNames().count == 0) {
-            LCNPSaveCustomOrder(self.apps);
+            LCNPSaveDesktopItemOrder(self.desktopItems);
         }
         if (@available(iOS 10.0, *)) {
             UIImpactFeedbackGenerator *feedback =
@@ -1626,6 +2345,9 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
             iconView.editing = YES;
         }
         for (LCNPAppIconView *iconView in self.dockIconViews) {
+            iconView.editing = YES;
+        }
+        for (LCNPAppIconView *iconView in self.folderIconViews) {
             iconView.editing = YES;
         }
         // 右上角「完成」玻璃胶囊，同 iOS 原生。
@@ -1684,11 +2406,21 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     }
     [self cancelDrag];
     self.editingDesktop = NO;
+    // 退出编辑：圆点按停稳节奏变回搜索胶囊（还在翻页则等停稳）。
+    if (self.scrollView.isDragging || self.scrollView.isDecelerating) {
+        [self holdPageDots];
+    } else {
+        [self schedulePageDotsReturnToSearch];
+    }
     for (LCNPAppIconView *iconView in self.pageIconViews) {
         iconView.editing = NO;
         iconView.alpha = 1.0;
     }
     for (LCNPAppIconView *iconView in self.dockIconViews) {
+        iconView.editing = NO;
+        iconView.alpha = 1.0;
+    }
+    for (LCNPAppIconView *iconView in self.folderIconViews) {
         iconView.editing = NO;
         iconView.alpha = 1.0;
     }
@@ -1708,7 +2440,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
             }
         }
     }];
-    LCNPSaveCustomOrder(self.apps);
+    LCNPSaveDesktopItemOrder(self.desktopItems);
     if (self.needsRebuild) {
         self.needsRebuild = NO;
         [self rebuildGridAndDock];
@@ -1754,8 +2486,12 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
             [NSMutableArray arrayWithArray:self.apps];
         [apps removeObject:app];
         self.apps = apps;
-        // 自定义排序记录保留该应用位置，取消隐藏后回到原位。
+        // 文件夹成员同步清理（只剩 1 个自动解散、空夹删除）。
+        [self reconcileFoldersAndItems];
         [self rebuildGridAndDock];
+        if (self.openFolderID != nil) {
+            [self rebuildFolderContents];
+        }
     } @catch (NSException *exception) {
         [self showMessage:@"隐藏失败，请回 LC 原生界面操作"];
     }
@@ -1791,7 +2527,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 }
 
 - (void)beginDragForIconView:(LCNPAppIconView *)iconView atPoint:(CGPoint)point {
-    if (self.dragCloneView != nil || iconView.app == nil) {
+    if (self.dragCloneView != nil || (iconView.app == nil && iconView.folder == nil)) {
         return;
     }
     // 拖动期间锁住翻页滚动，边缘翻页由插件自己控制。
@@ -1812,12 +2548,35 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     self.dragCloneView = clone;
     self.dragSourceIconView = iconView;
     self.draggingApp = iconView.app;
+    self.draggingItem = iconView.folder != nil
+        ? [LCNPDesktopItem itemWithFolder:iconView.folder]
+        : [LCNPDesktopItem itemWithApp:iconView.app];
+    // 网格拖动用 desktopItems 里的同一对象，换位才对得上。
+    if (!iconView.isDockIcon) {
+        for (LCNPDesktopItem *item in self.desktopItems) {
+            if ([[item orderToken] isEqualToString:
+                    [self.draggingItem orderToken]]) {
+                self.draggingItem = item;
+                break;
+            }
+        }
+    }
     self.dragFromDock = iconView.isDockIcon;
     self.dragOriginalApps = [self.apps copy];
+    self.dragOriginalItems = [self.desktopItems copy];
+    NSMutableArray<LCNPFolderModel *> *folderCopies = [NSMutableArray array];
+    for (LCNPFolderModel *folder in self.folders) {
+        [folderCopies addObject:[folder copyModel]];
+    }
+    self.dragOriginalFolders = folderCopies;
+    self.folderHoverTargetView = nil;
+    self.folderHoverArmed = NO;
+    self.folderHoverToken += 1;
     NSMutableArray<NSString *> *dockNames = [NSMutableArray array];
-    for (LCNPAppModel *dockApp in [self dockApps]) {
-        if (dockApp.folderName.length > 0) {
-            [dockNames addObject:dockApp.folderName];
+    for (LCNPDesktopItem *dockItem in [self dockItems]) {
+        NSString *token = [dockItem orderToken];
+        if (token.length > 0) {
+            [dockNames addObject:token];
         }
     }
     self.dragOriginalDockNames = dockNames;
@@ -1870,7 +2629,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     }
     NSInteger index = (NSInteger)floor(
         (point.x - CGRectGetMinX(dockFrame)) / slotWidth + 0.5);
-    NSInteger count = (NSInteger)[self dockApps].count;
+    NSInteger count = (NSInteger)[self dockItems].count;
     return MAX(0, MIN(index, count));
 }
 
@@ -1903,10 +2662,10 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     column = MAX(0, MIN(column, columns - 1));
     row = MAX(0, MIN(row, rows - 1));
     NSInteger index = page * columns * rows + row * columns + column;
-    if (self.apps.count == 0) {
-        return -1;
+    if (self.desktopItems.count == 0) {
+        return 0;
     }
-    return MAX(0, MIN(index, (NSInteger)self.apps.count - 1));
+    return MAX(0, MIN(index, (NSInteger)self.desktopItems.count - 1));
 }
 
 - (CGRect)cellFrameInScrollForIndex:(NSInteger)index {
@@ -1943,19 +2702,115 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
             if (iconView == strongSelf.dragSourceIconView) {
                 continue;
             }
-            // pageIconViews 顺序与 apps 对应关系在换位时同步维护（见 updateDrag）。
+            // pageIconViews 顺序与 desktopItems 对应关系在换位时同步维护。
             iconView.frame = [strongSelf cellFrameInScrollForIndex:index];
         }
     } completion:nil];
 }
 
+/// 拖应用悬停在另一个应用/文件夹图标中心时，停留片刻武装建夹/入夹：
+/// 目标放大成文件夹预览，松手建夹/加入；移开即解除并恢复换位。
+/// 快速划过只换位（同 iOS 原生节奏）。
+- (LCNPAppIconView *)folderHoverTargetAtPoint:(CGPoint)point {
+    if (self.draggingApp == nil) {
+        return nil;
+    }
+    NSMutableArray<LCNPAppIconView *> *candidates = [NSMutableArray array];
+    [candidates addObjectsFromArray:self.pageIconViews];
+    [candidates addObjectsFromArray:self.dockIconViews];
+    for (LCNPAppIconView *iconView in candidates) {
+        if (iconView == self.dragSourceIconView || iconView.alpha < 0.5 ||
+            (iconView.app == nil && iconView.folder == nil)) {
+            continue;
+        }
+        if (iconView.app != nil &&
+            [iconView.app.folderName isEqualToString:
+                self.draggingApp.folderName]) {
+            continue;
+        }
+        CGRect iconFrame = [iconView convertRect:[iconView iconImageFrameInBounds]
+                                          toView:self.view];
+        // 只认当前可见区域内的图标（其他页的格子坐标在屏外）。
+        if (!CGRectIntersectsRect(iconFrame, self.view.bounds)) {
+            continue;
+        }
+        if (CGRectContainsPoint(CGRectInset(iconFrame, 6.0, 6.0), point)) {
+            return iconView;
+        }
+    }
+    return nil;
+}
+
+- (void)clearFolderHover {
+    if (self.folderHoverTargetView != nil) {
+        LCNPAppIconView *target = self.folderHoverTargetView;
+        [UIView animateWithDuration:0.2 animations:^{
+            target.transform = CGAffineTransformIdentity;
+        }];
+    }
+    self.folderHoverTargetView = nil;
+    self.folderHoverArmed = NO;
+    self.folderHoverToken += 1;
+}
+
+- (void)updateFolderHoverAtPoint:(CGPoint)point {
+    LCNPAppIconView *target = [self folderHoverTargetAtPoint:point];
+    self.folderHoverPoint = point;
+    if (target == nil) {
+        if (self.folderHoverTargetView != nil) {
+            [self clearFolderHover];
+        }
+        return;
+    }
+    if (target == self.folderHoverTargetView) {
+        return;
+    }
+    [self clearFolderHover];
+    self.folderHoverTargetView = target;
+    NSUInteger token = ++self.folderHoverToken;
+    __weak typeof(self) weakSelf = self;
+    __weak LCNPAppIconView *weakTarget = target;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(0.45 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        typeof(self) strongSelf = weakSelf;
+        if (strongSelf == nil || token != strongSelf.folderHoverToken ||
+            strongSelf.folderHoverTargetView != weakTarget ||
+            strongSelf.dragCloneView == nil) {
+            return;
+        }
+        // 停留够久：武装，目标放大成文件夹预览（同 iOS）。
+        strongSelf.folderHoverArmed = YES;
+        if (@available(iOS 10.0, *)) {
+            UIImpactFeedbackGenerator *feedback =
+                [[UIImpactFeedbackGenerator alloc]
+                    initWithStyle:UIImpactFeedbackStyleLight];
+            [feedback impactOccurred];
+        }
+        [UIView animateWithDuration:0.25
+                              delay:0.0
+             usingSpringWithDamping:0.75
+              initialSpringVelocity:0.3
+                            options:UIViewAnimationOptionBeginFromCurrentState
+                         animations:^{
+            weakTarget.transform = CGAffineTransformMakeScale(1.18, 1.18);
+        } completion:nil];
+    });
+}
+
 - (void)updateDragAtPoint:(CGPoint)point {
     UIView *clone = self.dragCloneView;
-    if (clone == nil || self.draggingApp == nil) {
+    if (clone == nil || self.draggingItem == nil) {
         return;
     }
     clone.center = CGPointMake(point.x - self.dragTouchOffset.x,
                                point.y - self.dragTouchOffset.y);
+
+    // 拖应用悬停目标图标中心：先停留判定建夹，不搅网格顺序。
+    [self updateFolderHoverAtPoint:point];
+    if (self.folderHoverTargetView != nil) {
+        return;
+    }
 
     // 悬在 Dock 上时不搅网格顺序，松手才决定进 Dock/换位；
     // 不在网格区（搜索栏、页码点、标签栏一带）也不换位。
@@ -1993,18 +2848,15 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     }
 
     NSInteger targetIndex = [self dragTargetIndexAtPoint:point];
-    NSInteger currentIndex = (NSInteger)[self.apps indexOfObject:self.draggingApp];
+    NSInteger currentIndex =
+        (NSInteger)[self.desktopItems indexOfObject:self.draggingItem];
     if (targetIndex < 0 || currentIndex == NSNotFound ||
         targetIndex == currentIndex) {
         return;
     }
-    NSMutableArray<LCNPAppModel *> *apps =
-        [NSMutableArray arrayWithArray:self.apps];
-    LCNPAppModel *moving = apps[currentIndex];
-    [apps removeObjectAtIndex:(NSUInteger)currentIndex];
-    [apps insertObject:moving atIndex:(NSUInteger)targetIndex];
-    self.apps = apps;
-    // pageIconViews 与 apps 同步换位，动画布局才对得上。
+    LCNPDesktopItem *moving = self.desktopItems[currentIndex];
+    [self.desktopItems removeObjectAtIndex:(NSUInteger)currentIndex];
+    [self.desktopItems insertObject:moving atIndex:(NSUInteger)targetIndex];
     if (currentIndex < (NSInteger)self.pageIconViews.count &&
         targetIndex < (NSInteger)self.pageIconViews.count) {
         LCNPAppIconView *movingView = self.pageIconViews[currentIndex];
@@ -2012,7 +2864,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         [self.pageIconViews insertObject:movingView
                                  atIndex:(NSUInteger)targetIndex];
     }
-    LCNPSaveCustomOrder(self.apps);
+    LCNPSaveDesktopItemOrder(self.desktopItems);
     [self layoutPageIconViewsAnimated];
     if (@available(iOS 10.0, *)) {
         UISelectionFeedbackGenerator *feedback =
@@ -2021,38 +2873,126 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     }
 }
 
-/// 还原拖动开始时的网格/Dock 顺序（取消拖动用），并重建格子对齐。
+/// 还原拖动开始时的网格/Dock/文件夹结构（取消拖动用），并重建对齐。
 - (void)restoreDragSnapshot {
-    if (self.dragOriginalApps != nil) {
-        self.apps = self.dragOriginalApps;
-        LCNPSaveCustomOrder(self.apps);
+    if (self.dragOriginalFolders != nil) {
+        NSMutableArray<LCNPFolderModel *> *copies = [NSMutableArray array];
+        for (LCNPFolderModel *folder in self.dragOriginalFolders) {
+            [copies addObject:[folder copyModel]];
+        }
+        self.folders = copies;
+        LCNPSaveFolders(self.folders);
+    }
+    if (self.dragOriginalItems != nil) {
+        self.desktopItems =
+            [NSMutableArray arrayWithArray:self.dragOriginalItems];
+        LCNPSaveDesktopItemOrder(self.desktopItems);
     }
     if (self.dragDockOrderWasCustom) {
         LCNPSaveDockOrder(self.dragOriginalDockNames ?: @[]);
     } else {
-        // 原本没存过 Dock 顺序就清掉，继续按最近打开自动排。
         LCNPClearDockOrder();
     }
     [self rebuildGridAndDock];
+}
+
+/// 松手建夹/入夹。target 为悬停武装的目标图标（网格或 Dock）。
+- (CGRect)performFolderDropOnTarget:(LCNPAppIconView *)target
+                        draggedApp:(LCNPAppModel *)draggedApp {
+    CGRect targetFrame = [target convertRect:target.bounds toView:self.view];
+    NSMutableArray<NSString *> *dockTokens = [NSMutableArray array];
+    for (LCNPDesktopItem *dockItem in [self dockItems]) {
+        [dockTokens addObject:[dockItem orderToken]];
+    }
+    // 被拖应用从网格与 Dock 单独占位里都撤下（进文件夹后只在夹里）。
+    for (NSInteger index = (NSInteger)self.desktopItems.count - 1;
+         index >= 0; index--) {
+        LCNPDesktopItem *item = self.desktopItems[index];
+        if (!item.isFolder &&
+            [item.app.folderName isEqualToString:draggedApp.folderName]) {
+            [self.desktopItems removeObjectAtIndex:(NSUInteger)index];
+        }
+    }
+    [dockTokens removeObject:draggedApp.folderName];
+
+    if (target.folder != nil) {
+        if (![target.folder.memberFolderNames
+                containsObject:draggedApp.folderName]) {
+            [target.folder.memberFolderNames addObject:draggedApp.folderName];
+        }
+    } else {
+        LCNPFolderModel *folder = [[LCNPFolderModel alloc] init];
+        folder.folderID = [[NSUUID UUID] UUIDString];
+        folder.name = @"文件夹";
+        folder.memberFolderNames = [NSMutableArray arrayWithObjects:
+            target.app.folderName, draggedApp.folderName, nil];
+        [self.folders addObject:folder];
+        if (target.isDockIcon) {
+            NSInteger dockIndex =
+                (NSInteger)[dockTokens indexOfObject:target.app.folderName];
+            NSString *token = [@"LCNPFolder:" stringByAppendingString:
+                folder.folderID];
+            if (dockIndex != NSNotFound) {
+                dockTokens[dockIndex] = token;
+            } else if (dockTokens.count < 4) {
+                [dockTokens addObject:token];
+            }
+            // 目标应用的网格格撤下，文件夹只在 Dock 占位。
+            for (NSInteger index = (NSInteger)self.desktopItems.count - 1;
+                 index >= 0; index--) {
+                LCNPDesktopItem *item = self.desktopItems[index];
+                if (!item.isFolder &&
+                    [item.app.folderName isEqualToString:
+                        target.app.folderName]) {
+                    [self.desktopItems removeObjectAtIndex:(NSUInteger)index];
+                }
+            }
+        } else {
+            for (NSInteger index = 0;
+                 index < (NSInteger)self.desktopItems.count; index++) {
+                LCNPDesktopItem *item = self.desktopItems[index];
+                if (!item.isFolder &&
+                    [item.app.folderName isEqualToString:
+                        target.app.folderName]) {
+                    self.desktopItems[index] =
+                        [LCNPDesktopItem itemWithFolder:folder];
+                    break;
+                }
+            }
+            [dockTokens removeObject:target.app.folderName];
+        }
+    }
+    LCNPSaveFolders(self.folders);
+    LCNPSaveDesktopItemOrder(self.desktopItems);
+    LCNPSaveDockOrder(dockTokens);
+    return targetFrame;
 }
 
 - (void)endDragAtPoint:(CGPoint)point cancelled:(BOOL)cancelled {
     UIView *clone = self.dragCloneView;
     LCNPAppIconView *source = self.dragSourceIconView;
     LCNPAppModel *app = self.draggingApp;
+    LCNPDesktopItem *item = self.draggingItem;
+    NSString *token = [item orderToken];
     BOOL fromDock = self.dragFromDock;
+    LCNPAppIconView *hoverTarget = self.folderHoverTargetView;
+    BOOL folderDrop = !cancelled && self.folderHoverArmed &&
+        hoverTarget != nil && app != nil &&
+        [self folderHoverTargetAtPoint:point] == hoverTarget;
     if (clone == nil) {
         return;
     }
     self.dragCloneView = nil;
     self.dragSourceIconView = nil;
     self.draggingApp = nil;
+    self.draggingItem = nil;
     self.dragFromDock = NO;
     self.scrollView.scrollEnabled = YES;
+    [self clearFolderHover];
 
-    BOOL dropOnDock = !cancelled && app.folderName.length > 0 &&
+    BOOL dropOnDock = !cancelled && token.length > 0 &&
         [self isPointOverDock:point];
-    BOOL dropOnGrid = !cancelled && app.folderName.length > 0 &&
+    BOOL dropOnGrid = !cancelled && token.length > 0 &&
         CGRectContainsPoint(self.scrollView.frame, point);
     BOOL dockChanged = NO;
     CGRect targetFrame = clone.frame;
@@ -2060,12 +3000,19 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     if (cancelled) {
         if (fromDock) {
             NSInteger index = (NSInteger)[self.dragOriginalDockNames
-                indexOfObject:app.folderName];
+                indexOfObject:token];
             targetFrame = [self dockSlotFrameInDesktopView:
                 index == NSNotFound ? 0 : index];
         } else {
-            NSInteger index = (NSInteger)[self.dragOriginalApps
-                indexOfObject:app];
+            NSInteger index = NSNotFound;
+            for (NSInteger i = 0;
+                 i < (NSInteger)self.dragOriginalItems.count; i++) {
+                if ([[self.dragOriginalItems[i] orderToken]
+                        isEqualToString:token]) {
+                    index = i;
+                    break;
+                }
+            }
             if (index != NSNotFound) {
                 CGRect cellFrame = [self cellFrameInScrollForIndex:index];
                 targetFrame = [self.scrollView convertRect:cellFrame
@@ -2073,17 +3020,18 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
             }
         }
         [self restoreDragSnapshot];
+    } else if (folderDrop) {
+        targetFrame = [self performFolderDropOnTarget:hoverTarget
+                                          draggedApp:app];
+        dockChanged = YES;
+        self.needsRebuild = YES;
     } else if (dropOnDock) {
-        // 拖进 Dock / Dock 内换位：插入到触点槽位；Dock 满 4 个时
-        // 新进来的把最后一个挤出 Dock（网格里仍在）。
         NSMutableArray<NSString *> *names = [NSMutableArray array];
-        for (LCNPAppModel *dockApp in [self dockApps]) {
-            if (dockApp.folderName.length > 0) {
-                [names addObject:dockApp.folderName];
-            }
+        for (LCNPDesktopItem *dockItem in [self dockItems]) {
+            [names addObject:[dockItem orderToken]];
         }
         NSInteger insertion = [self dockInsertionIndexAtPoint:point];
-        NSInteger existing = (NSInteger)[names indexOfObject:app.folderName];
+        NSInteger existing = (NSInteger)[names indexOfObject:token];
         if (existing != NSNotFound) {
             [names removeObjectAtIndex:(NSUInteger)existing];
             if (insertion > existing) {
@@ -2091,36 +3039,66 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
             }
         }
         insertion = MAX(0, MIN(insertion, (NSInteger)names.count));
-        [names insertObject:app.folderName atIndex:(NSUInteger)insertion];
+        [names insertObject:token atIndex:(NSUInteger)insertion];
         while (names.count > 4) {
+            NSString *evicted = names.lastObject;
             [names removeLastObject];
+            // 被挤出的文件夹回网格末尾（应用本来就在网格里）。
+            if ([evicted hasPrefix:@"LCNPFolder:"]) {
+                LCNPFolderModel *folder = [self folderWithID:
+                    [evicted substringFromIndex:@"LCNPFolder:".length]];
+                BOOL inGrid = NO;
+                for (LCNPDesktopItem *gridItem in self.desktopItems) {
+                    if ([[gridItem orderToken] isEqualToString:evicted]) {
+                        inGrid = YES;
+                        break;
+                    }
+                }
+                if (folder != nil && !inGrid) {
+                    [self.desktopItems addObject:
+                        [LCNPDesktopItem itemWithFolder:folder]];
+                }
+            }
+        }
+        // 文件夹拖进 Dock 后只在 Dock 占位，网格格撤下（应用保留网格格）。
+        if (item.isFolder && !fromDock) {
+            [self.desktopItems removeObject:item];
+            self.needsRebuild = YES;
         }
         LCNPSaveDockOrder(names);
+        LCNPSaveDesktopItemOrder(self.desktopItems);
         dockChanged = YES;
-        NSInteger finalIndex = (NSInteger)[names indexOfObject:app.folderName];
+        NSInteger finalIndex = (NSInteger)[names indexOfObject:token];
         targetFrame = [self dockSlotFrameInDesktopView:
             finalIndex == NSNotFound ? insertion : finalIndex];
     } else if (fromDock && dropOnGrid) {
-        // Dock 图标拖回网格：从 Dock 移除，网格位置已在拖动中换好。
         NSMutableArray<NSString *> *names = [NSMutableArray array];
-        for (LCNPAppModel *dockApp in [self dockApps]) {
-            if (dockApp.folderName.length > 0 &&
-                ![dockApp.folderName isEqualToString:app.folderName]) {
-                [names addObject:dockApp.folderName];
+        for (LCNPDesktopItem *dockItem in [self dockItems]) {
+            NSString *dockToken = [dockItem orderToken];
+            if (![dockToken isEqualToString:token]) {
+                [names addObject:dockToken];
             }
         }
         LCNPSaveDockOrder(names);
         dockChanged = YES;
-        NSInteger index = (NSInteger)[self.apps indexOfObject:app];
+        NSInteger index =
+            (NSInteger)[self.desktopItems indexOfObject:item];
+        if (index == NSNotFound) {
+            // Dock 文件夹拖回网格：插入触点位置。
+            index = [self dragTargetIndexAtPoint:point];
+            index = MAX(0, MIN(index, (NSInteger)self.desktopItems.count));
+            [self.desktopItems insertObject:item atIndex:(NSUInteger)index];
+            self.needsRebuild = YES;
+        }
         if (index != NSNotFound) {
             CGRect cellFrame = [self cellFrameInScrollForIndex:index];
             targetFrame = [self.scrollView convertRect:cellFrame
                                                  toView:self.view];
         }
+        LCNPSaveDesktopItemOrder(self.desktopItems);
     } else if (fromDock) {
-        // Dock 图标拖到网格/Dock 之外松手：回原 Dock 槽位，不移除。
         NSInteger index = (NSInteger)[self.dragOriginalDockNames
-            indexOfObject:app.folderName];
+            indexOfObject:token];
         targetFrame = [self dockSlotFrameInDesktopView:
             index == NSNotFound ? 0 : index];
     } else {
@@ -2135,6 +3113,8 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     }
 
     self.dragOriginalApps = nil;
+    self.dragOriginalItems = nil;
+    self.dragOriginalFolders = nil;
     self.dragOriginalDockNames = nil;
     __weak typeof(self) weakSelf = self;
     [UIView animateWithDuration:0.30
@@ -2153,17 +3133,15 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         if (strongSelf == nil) {
             return;
         }
-        if (dockChanged) {
-            // Dock 槽位按新顺序重建（源图标可能已被替换，alpha 已在上面恢复）。
-            [strongSelf rebuildDock];
-        }
         if (strongSelf.needsRebuild) {
             strongSelf.needsRebuild = NO;
             [strongSelf rebuildGridAndDock];
+        } else if (dockChanged) {
+            [strongSelf rebuildDock];
         }
     }];
     if (!cancelled) {
-        LCNPSaveCustomOrder(self.apps);
+        LCNPSaveDesktopItemOrder(self.desktopItems);
     }
 }
 
@@ -2174,14 +3152,18 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     self.dragCloneView = nil;
     self.dragSourceIconView = nil;
     self.draggingApp = nil;
+    self.draggingItem = nil;
     self.dragFromDock = NO;
     self.scrollView.scrollEnabled = YES;
+    [self clearFolderHover];
     [clone removeFromSuperview];
     source.alpha = 1.0;
     if (hadDrag) {
         [self restoreDragSnapshot];
     }
     self.dragOriginalApps = nil;
+    self.dragOriginalItems = nil;
+    self.dragOriginalFolders = nil;
     self.dragOriginalDockNames = nil;
 }
 
@@ -2227,6 +3209,10 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 
 - (void)handleIconTap:(LCNPAppIconView *)iconView {
     @try {
+        if (iconView.folder != nil) {
+            [self openFolder:iconView.folder fromIconView:iconView];
+            return;
+        }
         if (iconView.app == nil || self.editingDesktop) {
             return;
         }
@@ -2246,6 +3232,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     if (app == nil || self.launching) {
         return;
     }
+    [self closeFolderAnimated:NO];
     [self exitEditMode];
     if (CGRectIsEmpty(iconFrame)) {
         iconFrame = [self iconFrameForApp:app];
@@ -2451,6 +3438,509 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     }];
 }
 
+#pragma mark 文件夹打开面板（iOS 原生：模糊变暗 + 面板展开 + 改名 + 分页网格）
+
+- (void)setupFolderOverlay {
+    self.folderOverlayView = [[UIView alloc] initWithFrame:self.view.bounds];
+    self.folderOverlayView.hidden = YES;
+    self.folderOverlayView.alpha = 0.0;
+    [self.view addSubview:self.folderOverlayView];
+
+    UIBlurEffect *blur =
+        [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark];
+    UIVisualEffectView *backdrop =
+        [[UIVisualEffectView alloc] initWithEffect:blur];
+    backdrop.frame = self.folderOverlayView.bounds;
+    backdrop.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                                UIViewAutoresizingFlexibleHeight;
+    [self.folderOverlayView addSubview:backdrop];
+    UIView *dim = [[UIView alloc] initWithFrame:self.folderOverlayView.bounds];
+    dim.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.28];
+    dim.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                           UIViewAutoresizingFlexibleHeight;
+    [self.folderOverlayView addSubview:dim];
+
+    self.folderPanelView = [[UIVisualEffectView alloc] initWithEffect:blur];
+    self.folderPanelView.layer.cornerRadius = 28.0;
+    self.folderPanelView.clipsToBounds = YES;
+    self.folderPanelView.layer.borderWidth = 0.5;
+    self.folderPanelView.layer.borderColor =
+        [UIColor colorWithWhite:1.0 alpha:0.22].CGColor;
+    [self.folderOverlayView addSubview:self.folderPanelView];
+
+    self.folderTitleField = [[UITextField alloc] initWithFrame:CGRectZero];
+    self.folderTitleField.font =
+        [UIFont systemFontOfSize:20.0 weight:UIFontWeightSemibold];
+    self.folderTitleField.textColor = [UIColor whiteColor];
+    self.folderTitleField.tintColor = [UIColor whiteColor];
+    self.folderTitleField.textAlignment = NSTextAlignmentCenter;
+    self.folderTitleField.returnKeyType = UIReturnKeyDone;
+    self.folderTitleField.autocorrectionType = UITextAutocorrectionTypeNo;
+    self.folderTitleField.delegate = self;
+    self.folderTitleField.accessibilityLabel = @"文件夹名称，点按改名";
+    [self.folderTitleField addTarget:self
+                              action:@selector(handleFolderRenameEnd)
+                    forControlEvents:UIControlEventEditingDidEnd];
+    [self.folderPanelView.contentView addSubview:self.folderTitleField];
+
+    self.folderScrollView = [[UIScrollView alloc] initWithFrame:CGRectZero];
+    self.folderScrollView.pagingEnabled = YES;
+    self.folderScrollView.showsHorizontalScrollIndicator = NO;
+    self.folderScrollView.showsVerticalScrollIndicator = NO;
+    self.folderScrollView.backgroundColor = [UIColor clearColor];
+    self.folderScrollView.delegate = self;
+    [self.folderPanelView.contentView addSubview:self.folderScrollView];
+
+    self.folderPageControl = [[UIPageControl alloc] initWithFrame:CGRectZero];
+    self.folderPageControl.currentPageIndicatorTintColor = [UIColor whiteColor];
+    self.folderPageControl.pageIndicatorTintColor =
+        [UIColor colorWithWhite:1.0 alpha:0.38];
+    self.folderPageControl.hidesForSinglePage = YES;
+    self.folderPageControl.userInteractionEnabled = NO;
+    [self.folderPanelView.contentView addSubview:self.folderPageControl];
+
+    UITapGestureRecognizer *tap =
+        [[UITapGestureRecognizer alloc] initWithTarget:self
+                                                action:@selector(handleFolderBackdropTap)];
+    tap.delegate = self;
+    tap.cancelsTouchesInView = NO;
+    [self.folderOverlayView addGestureRecognizer:tap];
+    UIPanGestureRecognizer *pan =
+        [[UIPanGestureRecognizer alloc] initWithTarget:self
+                                                action:@selector(handleFolderSwipe:)];
+    pan.delegate = self;
+    pan.cancelsTouchesInView = NO;
+    [self.folderOverlayView addGestureRecognizer:pan];
+}
+
+- (void)layoutFolderOverlay {
+    if (self.folderOverlayView == nil) {
+        return;
+    }
+    CGRect bounds = self.view.bounds;
+    self.folderOverlayView.frame = bounds;
+    CGFloat width = CGRectGetWidth(bounds);
+    CGFloat height = CGRectGetHeight(bounds);
+    CGFloat panelWidth = MIN(width - 40.0, 380.0);
+    CGFloat panelHeight = MIN(height - 150.0, 420.0);
+    self.folderPanelView.bounds = CGRectMake(0.0, 0.0, panelWidth, panelHeight);
+    self.folderPanelView.center = CGPointMake(width / 2.0, height / 2.0 - 10.0);
+    self.folderTitleField.frame = CGRectMake(20.0, 14.0, panelWidth - 40.0, 34.0);
+    CGFloat scrollY = 56.0;
+    CGFloat scrollHeight = panelHeight - scrollY - 30.0;
+    self.folderScrollView.frame = CGRectMake(0.0, scrollY,
+                                             panelWidth, scrollHeight);
+    self.folderPageControl.frame = CGRectMake(0.0, panelHeight - 28.0,
+                                              panelWidth, 20.0);
+    [self layoutFolderIconViewsAnimated:NO];
+}
+
+- (void)layoutFolderIconViewsAnimated:(BOOL)animated {
+    CGFloat panelWidth = CGRectGetWidth(self.folderPanelView.bounds);
+    CGFloat scrollHeight = CGRectGetHeight(self.folderScrollView.bounds);
+    if (panelWidth <= 0 || scrollHeight <= 0) {
+        return;
+    }
+    CGFloat cellWidth = panelWidth / 3.0;
+    CGFloat cellHeight = scrollHeight / 3.0;
+    NSInteger perPage = 9;
+    NSInteger pageCount = MAX(1, (NSInteger)ceil(
+        (double)self.folderIconViews.count / (double)perPage));
+    void (^changes)(void) = ^{
+        for (NSInteger index = 0;
+             index < (NSInteger)self.folderIconViews.count; index++) {
+            NSInteger page = index / perPage;
+            NSInteger position = index % perPage;
+            NSInteger row = position / 3;
+            NSInteger column = position % 3;
+            self.folderIconViews[index].frame = CGRectMake(
+                page * panelWidth + column * cellWidth, row * cellHeight,
+                cellWidth, cellHeight);
+        }
+    };
+    if (animated) {
+        [UIView animateWithDuration:0.3
+                              delay:0.0
+             usingSpringWithDamping:0.85
+              initialSpringVelocity:0.2
+                            options:UIViewAnimationOptionBeginFromCurrentState
+                         animations:changes
+                         completion:nil];
+    } else {
+        changes();
+    }
+    self.folderScrollView.contentSize =
+        CGSizeMake(panelWidth * pageCount, scrollHeight);
+    self.folderPageControl.numberOfPages = pageCount;
+}
+
+- (void)rebuildFolderContents {
+    LCNPFolderModel *folder = [self folderWithID:self.openFolderID];
+    for (LCNPAppIconView *iconView in self.folderIconViews) {
+        [iconView removeFromSuperview];
+    }
+    [self.folderIconViews removeAllObjects];
+    if (folder == nil) {
+        return;
+    }
+    if (!self.folderTitleField.isFirstResponder) {
+        self.folderTitleField.text = folder.name;
+    }
+    __weak typeof(self) weakSelf = self;
+    for (LCNPAppModel *app in [self appsForFolder:folder]) {
+        LCNPAppIconView *iconView =
+            [[LCNPAppIconView alloc] initWithFrame:CGRectZero];
+        [iconView configureWithApp:app showsLabel:YES];
+        iconView.isDockIcon = NO;
+        iconView.onTap = ^(LCNPAppIconView *tapped) {
+            [weakSelf handleFolderIconTap:tapped];
+        };
+        iconView.onLongPressGesture = ^(LCNPAppIconView *pressed,
+                                        UIGestureRecognizer *recognizer) {
+            [weakSelf handleFolderIconGesture:pressed recognizer:recognizer];
+        };
+        iconView.onDragGesture = ^(LCNPAppIconView *dragged,
+                                   UIGestureRecognizer *recognizer) {
+            [weakSelf handleFolderIconGesture:dragged recognizer:recognizer];
+        };
+        iconView.onMinusTap = ^(LCNPAppIconView *pressed) {
+            [weakSelf handleMinusTapForIconView:pressed];
+        };
+        iconView.editing = self.editingDesktop;
+        [self.folderScrollView addSubview:iconView];
+        [self.folderIconViews addObject:iconView];
+    }
+    [self layoutFolderIconViewsAnimated:NO];
+    [self scheduleIconLoading];
+}
+
+- (void)openFolder:(LCNPFolderModel *)folder
+      fromIconView:(LCNPAppIconView *)iconView {
+    @try {
+        if (folder == nil || self.launching || self.selectedTab != 0) {
+            return;
+        }
+        self.openFolderID = folder.folderID;
+        [self rebuildFolderContents];
+        [self layoutFolderOverlay];
+        self.folderOverlayView.hidden = NO;
+        [self.view bringSubviewToFront:self.folderOverlayView];
+        [self.view bringSubviewToFront:self.tabBarView];
+        self.folderOverlayView.alpha = 0.0;
+        self.folderPanelView.transform = CGAffineTransformMakeScale(0.55, 0.55);
+        self.folderPanelView.alpha = 0.0;
+        if (@available(iOS 10.0, *)) {
+            UIImpactFeedbackGenerator *feedback =
+                [[UIImpactFeedbackGenerator alloc]
+                    initWithStyle:UIImpactFeedbackStyleLight];
+            [feedback impactOccurred];
+        }
+        [UIView animateWithDuration:0.38
+                              delay:0.0
+             usingSpringWithDamping:0.82
+              initialSpringVelocity:0.25
+                            options:UIViewAnimationOptionBeginFromCurrentState
+                         animations:^{
+            self.folderOverlayView.alpha = 1.0;
+            self.folderPanelView.alpha = 1.0;
+            self.folderPanelView.transform = CGAffineTransformIdentity;
+        } completion:nil];
+    } @catch (NSException *exception) {
+        self.folderOverlayView.hidden = YES;
+        self.openFolderID = nil;
+    }
+}
+
+- (void)handleFolderRenameEnd {
+    LCNPFolderModel *folder = [self folderWithID:self.openFolderID];
+    if (folder == nil) {
+        return;
+    }
+    NSString *name = [self.folderTitleField.text
+        stringByTrimmingCharactersInSet:
+            [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (name.length == 0) {
+        self.folderTitleField.text = folder.name;
+        return;
+    }
+    folder.name = name;
+    LCNPSaveFolders(self.folders);
+    [self rebuildGridAndDock];
+}
+
+- (void)closeFolderAnimated:(BOOL)animated {
+    if (self.folderOverlayView == nil || self.folderOverlayView.hidden) {
+        self.openFolderID = nil;
+        return;
+    }
+    [self handleFolderRenameEnd];
+    [self.folderTitleField resignFirstResponder];
+    self.openFolderID = nil;
+    void (^finish)(void) = ^{
+        self.folderOverlayView.hidden = YES;
+        self.folderOverlayView.alpha = 0.0;
+        self.folderPanelView.transform = CGAffineTransformIdentity;
+        self.folderPanelView.alpha = 1.0;
+    };
+    if (!animated) {
+        finish();
+        return;
+    }
+    [UIView animateWithDuration:0.28
+                          delay:0.0
+         usingSpringWithDamping:0.88
+          initialSpringVelocity:0.0
+                        options:UIViewAnimationOptionBeginFromCurrentState
+                     animations:^{
+        self.folderOverlayView.alpha = 0.0;
+        self.folderPanelView.transform = CGAffineTransformMakeScale(0.6, 0.6);
+    } completion:^(BOOL finished) {
+        finish();
+    }];
+}
+
+- (void)handleFolderBackdropTap {
+    [self closeFolderAnimated:YES];
+}
+
+- (void)handleFolderSwipe:(UIPanGestureRecognizer *)recognizer {
+    if (recognizer.state != UIGestureRecognizerStateChanged &&
+        recognizer.state != UIGestureRecognizerStateEnded) {
+        return;
+    }
+    CGPoint translation = [recognizer translationInView:self.view];
+    if (translation.y < -56.0 || translation.y > 72.0) {
+        [self closeFolderAnimated:YES];
+    }
+}
+
+- (void)handleFolderIconTap:(LCNPAppIconView *)iconView {
+    if (iconView.app == nil || self.editingDesktop) {
+        return;
+    }
+    CGRect frame = [iconView convertRect:[iconView iconImageFrameInBounds]
+                                  toView:nil];
+    LCNPAppModel *app = iconView.app;
+    [self closeFolderAnimated:NO];
+    [self launchApp:app fromRect:frame];
+}
+
+/// 文件夹内拖动：夹内换位；拖出面板即关夹转桌面拖动（落网格/Dock/
+/// 另一个文件夹都走桌面拖动逻辑）；取消还原拖动前结构。
+- (void)handleFolderIconGesture:(LCNPAppIconView *)iconView
+                     recognizer:(UIGestureRecognizer *)recognizer {
+    @try {
+        if (iconView == nil || iconView.app == nil || self.launching) {
+            return;
+        }
+        CGPoint point = [recognizer locationInView:self.view];
+        if (recognizer.state == UIGestureRecognizerStateBegan) {
+            if (self.folderDragCloneView != nil ||
+                self.dragCloneView != nil) {
+                return;
+            }
+            if (!self.editingDesktop) {
+                [self enterEditMode];
+                for (LCNPAppIconView *folderIcon in self.folderIconViews) {
+                    folderIcon.editing = YES;
+                }
+            }
+            UIView *clone = [iconView snapshotViewAfterScreenUpdates:NO];
+            if (clone == nil) {
+                return;
+            }
+            CGRect cellFrame = [iconView convertRect:iconView.bounds
+                                              toView:self.view];
+            clone.frame = cellFrame;
+            clone.layer.shadowColor = [UIColor blackColor].CGColor;
+            clone.layer.shadowOpacity = 0.35;
+            clone.layer.shadowRadius = 16.0;
+            clone.layer.shadowOffset = CGSizeMake(0.0, 10.0);
+            clone.userInteractionEnabled = NO;
+            [self.view addSubview:clone];
+            self.folderDragCloneView = clone;
+            self.folderDragApp = iconView.app;
+            self.folderDragEscaped = NO;
+            self.folderDragTouchOffset =
+                CGPointMake(point.x - CGRectGetMidX(cellFrame),
+                            point.y - CGRectGetMidY(cellFrame));
+            iconView.alpha = 0.0;
+            [UIView animateWithDuration:0.2 animations:^{
+                clone.transform = CGAffineTransformMakeScale(1.12, 1.12);
+            }];
+        } else if (recognizer.state == UIGestureRecognizerStateChanged) {
+            if (self.folderDragApp != iconView.app) {
+                return;
+            }
+            if (self.folderDragEscaped) {
+                [self updateDragAtPoint:point];
+                return;
+            }
+            UIView *clone = self.folderDragCloneView;
+            clone.center = CGPointMake(point.x - self.folderDragTouchOffset.x,
+                                       point.y - self.folderDragTouchOffset.y);
+            CGRect panelFrame = [self.folderPanelView
+                convertRect:self.folderPanelView.bounds toView:self.view];
+            if (!CGRectContainsPoint(CGRectInset(panelFrame, -8.0, -8.0),
+                                     point)) {
+                [self escapeFolderDragAtPoint:point iconView:iconView];
+                return;
+            }
+            // 夹内换位：按触点算目标格，成员顺序同步。
+            LCNPFolderModel *folder = [self folderWithID:self.openFolderID];
+            if (folder == nil) {
+                return;
+            }
+            CGPoint inScroll = [self.folderScrollView convertPoint:point
+                                                            fromView:self.view];
+            CGFloat cellWidth = CGRectGetWidth(self.folderScrollView.bounds) / 3.0;
+            CGFloat cellHeight =
+                CGRectGetHeight(self.folderScrollView.bounds) / 3.0;
+            if (cellWidth <= 0 || cellHeight <= 0) {
+                return;
+            }
+            NSInteger page = (NSInteger)floor(
+                inScroll.x / CGRectGetWidth(self.folderScrollView.bounds));
+            CGFloat localX = inScroll.x -
+                page * CGRectGetWidth(self.folderScrollView.bounds);
+            NSInteger column = MAX(0, MIN(2,
+                (NSInteger)floor(localX / cellWidth)));
+            NSInteger row = MAX(0, MIN(2,
+                (NSInteger)floor(inScroll.y / cellHeight)));
+            NSInteger target = page * 9 + row * 3 + column;
+            NSInteger current = (NSInteger)[folder.memberFolderNames
+                indexOfObject:iconView.app.folderName];
+            target = MAX(0, MIN(target,
+                (NSInteger)folder.memberFolderNames.count - 1));
+            if (current == NSNotFound || target == current) {
+                return;
+            }
+            NSString *moving = folder.memberFolderNames[current];
+            [folder.memberFolderNames removeObjectAtIndex:(NSUInteger)current];
+            [folder.memberFolderNames insertObject:moving
+                                           atIndex:(NSUInteger)target];
+            if (current < (NSInteger)self.folderIconViews.count &&
+                target < (NSInteger)self.folderIconViews.count) {
+                LCNPAppIconView *movingView = self.folderIconViews[current];
+                [self.folderIconViews removeObjectAtIndex:(NSUInteger)current];
+                [self.folderIconViews insertObject:movingView
+                                           atIndex:(NSUInteger)target];
+            }
+            LCNPSaveFolders(self.folders);
+            [self layoutFolderIconViewsAnimated:YES];
+        } else if (recognizer.state == UIGestureRecognizerStateEnded ||
+                   recognizer.state == UIGestureRecognizerStateCancelled ||
+                   recognizer.state == UIGestureRecognizerStateFailed) {
+            if (self.folderDragApp != iconView.app) {
+                return;
+            }
+            BOOL cancelled =
+                recognizer.state != UIGestureRecognizerStateEnded;
+            if (self.folderDragEscaped) {
+                self.folderDragApp = nil;
+                self.folderDragCloneView = nil;
+                self.folderDragEscaped = NO;
+                [self endDragAtPoint:point cancelled:cancelled];
+                return;
+            }
+            UIView *clone = self.folderDragCloneView;
+            self.folderDragCloneView = nil;
+            self.folderDragApp = nil;
+            CGRect cellFrame = [iconView convertRect:iconView.bounds
+                                              toView:self.view];
+            __weak LCNPAppIconView *weakIcon = iconView;
+            [UIView animateWithDuration:0.28
+                                  delay:0.0
+                 usingSpringWithDamping:0.85
+                  initialSpringVelocity:0.2
+                                options:UIViewAnimationOptionBeginFromCurrentState
+                             animations:^{
+                clone.transform = CGAffineTransformIdentity;
+                clone.frame = cellFrame;
+            } completion:^(BOOL finished) {
+                [clone removeFromSuperview];
+                weakIcon.alpha = 1.0;
+            }];
+            LCNPSaveFolders(self.folders);
+            [self rebuildGridAndDock];
+        }
+    } @catch (NSException *exception) {
+        [self.folderDragCloneView removeFromSuperview];
+        self.folderDragCloneView = nil;
+        self.folderDragApp = nil;
+        self.folderDragEscaped = NO;
+        [self cancelDrag];
+        [self rebuildFolderContents];
+    }
+}
+
+/// 拖出文件夹面板：成员撤出（只剩 1 个自动解散、空夹删除），
+/// 转成桌面拖动继续跟手，取消时由桌面拖动快照还原整个结构。
+- (void)escapeFolderDragAtPoint:(CGPoint)point
+                       iconView:(LCNPAppIconView *)iconView {
+    LCNPFolderModel *folder = [self folderWithID:self.openFolderID];
+    LCNPAppModel *app = self.folderDragApp;
+    if (folder == nil || app == nil) {
+        return;
+    }
+    // 快照在撤成员之前，取消拖动能把应用放回文件夹。
+    self.dragOriginalItems = [self.desktopItems copy];
+    NSMutableArray<LCNPFolderModel *> *copies = [NSMutableArray array];
+    for (LCNPFolderModel *each in self.folders) {
+        [copies addObject:[each copyModel]];
+    }
+    self.dragOriginalFolders = copies;
+    NSMutableArray<NSString *> *dockTokens = [NSMutableArray array];
+    for (LCNPDesktopItem *dockItem in [self dockItems]) {
+        [dockTokens addObject:[dockItem orderToken]];
+    }
+    self.dragOriginalDockNames = dockTokens;
+    self.dragDockOrderWasCustom = LCNPDockOrderFolderNames() != nil;
+
+    [folder.memberFolderNames removeObject:app.folderName];
+    self.openFolderID = nil;
+    self.folderOverlayView.hidden = YES;
+    self.folderOverlayView.alpha = 0.0;
+    [self reconcileFoldersAndItems];
+    // 应用先落到当前页末尾附近，桌面拖动换位再跟手调整。
+    LCNPDesktopItem *item = [LCNPDesktopItem itemWithApp:app];
+    NSInteger perPage = MAX(1, self.gridColumns * self.gridRows);
+    NSInteger insertIndex = MIN((NSInteger)self.desktopItems.count,
+                                (self.currentPage + 1) * perPage - 1);
+    insertIndex = MAX(0, insertIndex);
+    [self.desktopItems insertObject:item atIndex:(NSUInteger)insertIndex];
+    LCNPSaveDesktopItemOrder(self.desktopItems);
+    [self rebuildGridAndDock];
+
+    LCNPAppIconView *source = nil;
+    for (LCNPAppIconView *candidate in self.pageIconViews) {
+        if ([candidate.app.folderName isEqualToString:app.folderName]) {
+            source = candidate;
+            break;
+        }
+    }
+    if (source == nil) {
+        return;
+    }
+    source.editing = YES;
+    source.alpha = 0.0;
+    self.dragCloneView = self.folderDragCloneView;
+    self.dragSourceIconView = source;
+    self.draggingApp = app;
+    self.draggingItem = item;
+    self.dragFromDock = NO;
+    self.dragTouchOffset = self.folderDragTouchOffset;
+    self.scrollView.scrollEnabled = NO;
+    self.folderDragEscaped = YES;
+    if (@available(iOS 10.0, *)) {
+        UIImpactFeedbackGenerator *feedback =
+            [[UIImpactFeedbackGenerator alloc]
+                initWithStyle:UIImpactFeedbackStyleLight];
+        [feedback impactOccurred];
+    }
+    [self updateDragAtPoint:point];
+}
+
 #pragma mark 搜索
 
 - (void)setupSearchOverlay {
@@ -2522,7 +4012,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 }
 
 - (void)handleSearchPillTap {
-    if (self.launching) {
+    if (self.launching || self.editingDesktop || self.pageDotsShowing) {
         return;
     }
     self.searchTextField.text = @"";
@@ -2572,6 +4062,9 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 
 - (BOOL)textFieldShouldReturn:(UITextField *)textField {
     [textField resignFirstResponder];
+    if (textField == self.folderTitleField) {
+        [self handleFolderRenameEnd];
+    }
     return YES;
 }
 
