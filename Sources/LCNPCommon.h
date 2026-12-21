@@ -1,0 +1,113 @@
+// LCNPCommon.h
+// LC原生插件（LC-iOSNative）v0.1
+// 宿主判定、私有 API 防御调用、应用模型与扫描、启动与回首页。
+// 只用公开 UIKit/Foundation API；私有 API 一律运行时防御调用。
+
+#import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
+
+NS_ASSUME_NONNULL_BEGIN
+
+/// 插件版本号（显示用）。
+extern NSString *const LCNPVersion;
+/// 插件显示名。
+extern NSString *const LCNPDisplayName;
+/// NSUserDefaults 键前缀。
+extern NSString *const LCNPDefaultsPrefix;
+
+#pragma mark - 应用模型
+
+@interface LCNPAppModel : NSObject
+
+/// .app 文件夹名（含 .app 后缀），启动 URL 的 bundle-name 参数用它。
+@property (nonatomic, copy) NSString *folderName;
+/// 显示名（CFBundleDisplayName / CFBundleName / 文件夹名兜底）。
+@property (nonatomic, copy) NSString *displayName;
+/// CFBundleIdentifier，取不到为空串。
+@property (nonatomic, copy) NSString *bundleId;
+/// CFBundleShortVersionString，取不到为空串。
+@property (nonatomic, copy) NSString *versionString;
+/// .app 包目录 URL。
+@property (nonatomic, copy) NSURL *appURL;
+/// LCAppInfo 里的 LCDataUUID，取不到为空串。
+@property (nonatomic, copy) NSString *dataUUID;
+/// LCAppInfo 里的 lastLaunched，没有为 nil。
+@property (nonatomic, copy, nullable) NSDate *lastLaunched;
+@property (nonatomic, assign) BOOL isLocked;
+@property (nonatomic, assign) BOOL isJITNeeded;
+/// 是否来自私有目录（同名时私有优先）。
+@property (nonatomic, assign) BOOL isFromPrivateDirectory;
+
+/// 图标（带缓存，永不返回 nil；私有生成失败时逐级兜底）。
+/// 涉及 UIKit 与私有图标生成，只在主线程真正加载；后台调用只返回缓存或占位。
+- (UIImage *)iconImage;
+/// 仅查缓存的图标，没有返回 nil（不触发加载）。
+- (nullable UIImage *)cachedIconImage;
+/// 共享占位图标（主线程生成并缓存），图标未加载完时先显示它。
+- (UIImage *)placeholderIconImage;
+
+@end
+
+#pragma mark - 环境与私有 API
+
+@interface LCNPEnv : NSObject
+
+/// 是否 LiveProcess（isLiveProcess == YES）。这种进程里什么都不做。
++ (BOOL)isLiveProcess;
+/// 是否宿主进程（全部条件满足才算，任一不满足返回 NO）。
++ (BOOL)isHostProcess;
+/// 是否经典模式客体进程（lcGuestAppId 非空且非 LiveProcess）。
++ (BOOL)isClassicGuestProcess;
+/// 三合一插件是否在场（LCATEntry / LCOrbitCore 任一类存在）。
++ (BOOL)isSanHeYiPresent;
+
+/// 当前 LC 的 URL scheme，取不到返回 nil。
++ (nullable NSString *)currentAppURLScheme;
+/// 拼启动 URL：scheme://livecontainer-launch?bundle-name=<文件夹名>。
++ (nullable NSURL *)launchURLForFolderName:(NSString *)folderName;
+/// 打开启动 URL。completion 在主线程回调，success 表示系统是否成功打开。
++ (void)launchAppWithFolderName:(NSString *)folderName
+                     completion:(nullable void (^)(BOOL success))completion;
+
+/// 经典客体回首页 API 是否可用（决定要不要显示 home 条）。
++ (BOOL)canReturnToHostHome;
+/// 经典客体回 LC 首页。成功返回 YES。
++ (BOOL)returnToHostHome;
+
+/// 私有/共享应用目录（涉及私有 API 与 scheme 判定，须在主线程取好再交给后台扫描）。
++ (nullable NSURL *)privateApplicationsURL;
++ (nullable NSURL *)sharedApplicationsURL;
+/// 扫描全部应用（同步耗时，须在后台队列调用）。已排序、去重、过滤隐藏与 32 位翻译层。
+/// 后台只做文件/plist 扫描建模，不加载图标；图标回主线程分片加载。
++ (NSArray<LCNPAppModel *> *)scanAppsWithPrivateApplicationsURL:(nullable NSURL *)privateURL
+                                     sharedApplicationsURL:(nullable NSURL *)sharedURL;
+/// 便利入口：当场解析目录再扫描（解析目录涉及私有 API，调用方应在主线程；桌面刷新走上面的分工版）。
++ (NSArray<LCNPAppModel *> *)scanApps;
+
+/// 前台 UIWindowScene，取不到返回 nil。
++ (nullable UIWindowScene *)foregroundWindowScene;
+/// 全部场景里的全部 window（含本插件自己的）。
++ (NSArray<UIWindow *> *)allWindows;
+/// 当前 key window（遍历场景找 isKeyWindow），取不到返回 nil。
++ (nullable UIWindow *)currentKeyWindow;
+
+@end
+
+#pragma mark - 防御式私有调用工具（供各模块复用）
+
+/// 类是否存在。
+BOOL LCNPClassExists(NSString *className);
+/// 防御调用无参类方法返回 BOOL。类/方法不存在返回 fallback。
+BOOL LCNPCallBoolClassMethod(NSString *className, NSString *selectorName, BOOL fallback);
+/// 防御调用无参类方法返回对象。类/方法不存在或异常返回 nil。
+id _Nullable LCNPCallObjectClassMethod(NSString *className, NSString *selectorName);
+/// 防御调用无参实例方法返回对象。
+id _Nullable LCNPCallObjectInstanceMethod(id _Nullable target, NSString *selectorName);
+/// 防御调用无参实例方法（void 返回）。成功发出调用返回 YES。
+BOOL LCNPCallVoidInstanceMethod(id _Nullable target, NSString *selectorName);
+/// KVC 防御取值（异常返回 nil）。
+id _Nullable LCNPValueForKeySafe(id _Nullable target, NSString *key);
+/// 把任意对象尽量转成非空字符串（NSString 原样，NSURL 取 path，其他返回 nil）。
+NSString *_Nullable LCNPStringFromObject(id _Nullable object);
+
+NS_ASSUME_NONNULL_END
