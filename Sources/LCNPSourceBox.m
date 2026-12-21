@@ -3,7 +3,7 @@
 // 软件源管理：照 Jonny SourceBox（Jonny-Zhou/Source 仓库 SourceBox 源码）
 // 四页结构与功能口径用 UIKit 复刻：软件源 / 软件 / 更新 / 下载，底部玻璃
 // Dock、渐隐切页、源卡片、软件横幅/双列卡、状态胶囊、搜索与源筛选、
-// 多选批量安装、更新/已忽略、GitHub 更新、分段下载/断点续传、下载后
+// 多选批量安装、更新/已忽略、分段下载/断点续传、下载后
 // 派发本地 IPA 给 LiveContainer 安装。插件在 LC 宿主内运行，源列表与
 // LC 的 LCAltStoreSourceURLs 同步；不照抄 SourceBox 源码，界面尺寸与
 // 文案按其公开源码核对。全部防御性，异常给中文提示，不闪退。
@@ -13,7 +13,6 @@
 #import <AVFoundation/AVFoundation.h>
 #import <QuartzCore/QuartzCore.h>
 #import <ImageIO/ImageIO.h>
-#import <Security/Security.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <objc/message.h>
 #import <zlib.h>
@@ -29,8 +28,6 @@ static NSString *const LCNPSBSkippedKey = @"sourceBox.skippedVersions.v1";
 static NSString *const LCNPSBShowFilteredKey = @"sourceBox.showFiltered.v1";
 static NSString *const LCNPSBLayoutKey = @"sourceBox.layoutMode.v1";
 static NSString *const LCNPSBSortKey = @"sourceBox.sortMode.v1";
-static NSString *const LCNPSBGitHubEnabledKey = @"sourceBox.githubUpdatesEnabled.v1";
-static NSString *const LCNPSBGitHubCacheKey = @"sourceBox.githubCache.v1";
 static NSString *const LCNPSBUDIDKey = @"sourceBox.deviceUDID.v1";
 static NSString *const LCNPSBClipboardKey = @"sourceBox.clipboardPromptedChange.v1";
 static NSString *const LCNPSBBIDAliasKey = @"sourceBox.bundleIDAliases.v1";
@@ -584,117 +581,6 @@ static NSDictionary *LCNPSBInspectIPAFile(NSURL *fileURL) {
         NSData *data = [NSData dataWithContentsOfURL:fileURL
                                              options:NSDataReadingMappedIfSafe error:NULL];
         return LCNPSBInspectIPAData(data);
-    } @catch (NSException *exception) {
-        return nil;
-    }
-}
-
-static NSData *LCNPSBRangeData(NSURL *url, long long start, long long end,
-                               NSString *token) {
-    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
-    request.timeoutInterval = 30.0;
-    [request setValue:[NSString stringWithFormat:@"bytes=%lld-%lld", start, end]
-        forHTTPHeaderField:@"Range"];
-    [request setValue:@"LC-iOSNative/1 SourceBox" forHTTPHeaderField:@"User-Agent"];
-    if (token.length > 0) {
-        [request setValue:[@"Bearer " stringByAppendingString:token]
-            forHTTPHeaderField:@"Authorization"];
-    }
-    dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
-    __block NSData *result = nil;
-    [[[NSURLSession sharedSession] dataTaskWithRequest:request
-        completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
-            NSInteger status = [response isKindOfClass:[NSHTTPURLResponse class]]
-                ? ((NSHTTPURLResponse *)response).statusCode : 0;
-            if (error == nil && (status == 206 || status == 200)) result = data;
-            dispatch_semaphore_signal(semaphore);
-        }] resume];
-    dispatch_semaphore_wait(semaphore,
-        dispatch_time(DISPATCH_TIME_NOW, (int64_t)(35 * NSEC_PER_SEC)));
-    return result;
-}
-
-// 远程 IPA 只取尾部中央目录 + Info.plist 条目，核对真实包名；
-// 服务器不支持 Range 时返回 nil，调用方不拿未核对结果冒充已确认。
-static NSDictionary *LCNPSBInspectRemoteIPA(NSURL *url, long long totalBytes,
-                                            NSString *token) {
-    @try {
-        if (url == nil || totalBytes < 22) return nil;
-        long long tailLength = MIN(totalBytes, 1024LL * 1024);
-        NSData *tail = LCNPSBRangeData(url, totalBytes - tailLength,
-                                       totalBytes - 1, token);
-        if (tail.length < 22) return nil;
-        const unsigned char *bytes = tail.bytes;
-        NSInteger eocd = -1;
-        for (NSInteger i = (NSInteger)tail.length - 22; i >= 0; i--) {
-            if (LCNPSBReadU32(bytes + i) == 0x06054b50) { eocd = i; break; }
-        }
-        if (eocd < 0) return nil;
-        uint32_t centralSize = LCNPSBReadU32(bytes + eocd + 12);
-        uint32_t centralOffset = LCNPSBReadU32(bytes + eocd + 16);
-        if (centralSize == 0 || centralSize > 8 * 1024 * 1024) return nil;
-        NSData *central = LCNPSBRangeData(url, centralOffset,
-                                          (long long)centralOffset + centralSize - 1,
-                                          token);
-        if (central.length < 46) return nil;
-        const unsigned char *centralBytes = central.bytes;
-        NSUInteger cursor = 0;
-        NSDictionary *infoEntry = nil;
-        while (cursor + 46 <= central.length &&
-               LCNPSBReadU32(centralBytes + cursor) == 0x02014b50) {
-            uint16_t method = LCNPSBReadU16(centralBytes + cursor + 10);
-            uint32_t compressed = LCNPSBReadU32(centralBytes + cursor + 20);
-            uint32_t uncompressed = LCNPSBReadU32(centralBytes + cursor + 24);
-            uint16_t nameLength = LCNPSBReadU16(centralBytes + cursor + 28);
-            uint16_t extraLength = LCNPSBReadU16(centralBytes + cursor + 30);
-            uint16_t commentLength = LCNPSBReadU16(centralBytes + cursor + 32);
-            uint32_t localOffset = LCNPSBReadU32(centralBytes + cursor + 42);
-            if (cursor + 46 + nameLength > central.length) break;
-            NSString *name = [[NSString alloc]
-                initWithBytes:centralBytes + cursor + 46 length:nameLength
-                     encoding:NSUTF8StringEncoding] ?: @"";
-            NSArray<NSString *> *parts = [name componentsSeparatedByString:@"/"];
-            if (parts.count == 3 && [parts[0] isEqualToString:@"Payload"] &&
-                [parts[1] hasSuffix:@".app"] && [parts[2] isEqualToString:@"Info.plist"]) {
-                infoEntry = @{@"method": @(method), @"compressed": @(compressed),
-                              @"uncompressed": @(uncompressed),
-                              @"localOffset": @(localOffset)};
-                break;
-            }
-            cursor += 46 + nameLength + extraLength + commentLength;
-        }
-        if (infoEntry == nil) return nil;
-        long long local = [infoEntry[@"localOffset"] longLongValue];
-        NSData *header = LCNPSBRangeData(url, local, local + 4095, token);
-        if (header.length < 30 || LCNPSBReadU32(header.bytes) != 0x04034b50) return nil;
-        uint16_t nameLength = LCNPSBReadU16(header.bytes + 26);
-        uint16_t extraLength = LCNPSBReadU16(header.bytes + 28);
-        long long start = local + 30 + nameLength + extraLength;
-        long long compressed = [infoEntry[@"compressed"] longLongValue];
-        if (compressed <= 0 || compressed > 4 * 1024 * 1024) return nil;
-        NSData *raw = LCNPSBRangeData(url, start, start + compressed - 1, token);
-        NSData *plistData = nil;
-        if ([infoEntry[@"method"] unsignedShortValue] == 0) plistData = raw;
-        else if ([infoEntry[@"method"] unsignedShortValue] == 8) {
-            plistData = LCNPSBInflateRaw(raw,
-                [infoEntry[@"uncompressed"] unsignedIntegerValue]);
-        }
-        id plist = plistData.length > 0
-            ? [NSPropertyListSerialization propertyListWithData:plistData
-                                                         options:0 format:NULL error:NULL]
-            : nil;
-        if (![plist isKindOfClass:[NSDictionary class]]) return nil;
-        NSMutableDictionary *result = [NSMutableDictionary dictionary];
-        NSString *bundleID = LCNPSBString(plist[@"CFBundleIdentifier"]);
-        NSString *name = LCNPSBString(plist[@"CFBundleDisplayName"]) ?:
-                         LCNPSBString(plist[@"CFBundleName"]);
-        NSString *version = LCNPSBString(plist[@"CFBundleShortVersionString"]);
-        NSString *build = LCNPSBString(plist[@"CFBundleVersion"]);
-        if (bundleID.length > 0) result[@"bundleIdentifier"] = bundleID;
-        if (name.length > 0) result[@"name"] = name;
-        if (version.length > 0) result[@"version"] = version;
-        if (build.length > 0) result[@"build"] = build;
-        return result;
     } @catch (NSException *exception) {
         return nil;
     }
@@ -1417,37 +1303,6 @@ didCompleteWithError:(NSError *)error {
 
 @end
 
-#pragma mark - GitHub Token（只存本机钥匙串）
-
-static NSString *LCNPSBGitHubToken(void) {
-    NSDictionary *query = @{
-        (id)kSecClass: (id)kSecClassGenericPassword,
-        (id)kSecAttrService: @"LC-iOSNative.SourceBox.GitHub",
-        (id)kSecAttrAccount: @"token",
-        (id)kSecReturnData: @YES,
-        (id)kSecMatchLimit: (id)kSecMatchLimitOne,
-    };
-    CFTypeRef result = NULL;
-    OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &result);
-    if (status != errSecSuccess || result == NULL) return nil;
-    NSData *data = (__bridge_transfer NSData *)result;
-    return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-}
-
-static void LCNPSBSetGitHubToken(NSString *token) {
-    NSDictionary *query = @{
-        (id)kSecClass: (id)kSecClassGenericPassword,
-        (id)kSecAttrService: @"LC-iOSNative.SourceBox.GitHub",
-        (id)kSecAttrAccount: @"token",
-    };
-    SecItemDelete((__bridge CFDictionaryRef)query);
-    if (token.length == 0) return;
-    NSMutableDictionary *item = [query mutableCopy];
-    item[(id)kSecValueData] = [token dataUsingEncoding:NSUTF8StringEncoding];
-    item[(id)kSecAttrAccessible] = (id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly;
-    SecItemAdd((__bridge CFDictionaryRef)item, NULL);
-}
-
 #pragma mark - 链接下载解析
 
 static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMessage) {
@@ -1569,9 +1424,6 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSArray<NSDictionary *> *> *sourceEntries;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, LCNPAppModel *> *installedByBundleID;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, LCNPAppModel *> *installedByNameKey;
-@property (nonatomic, strong) NSMutableArray<NSDictionary *> *githubUpdates;
-@property (nonatomic, assign) BOOL githubChecking;
-@property (nonatomic, copy) NSString *githubStatusText;
 @property (nonatomic, assign) BOOL cacheLoaded;
 @property (nonatomic, copy, nullable) NSString *globalError;
 + (instancetype)sharedStore;
@@ -1618,9 +1470,6 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
 - (NSInteger)enqueueLocalFiles:(NSArray<NSURL *> *)fileURLs;
 - (void)dispatchJob:(NSDictionary *)job;
 - (void)checkPendingDispatches;
-- (BOOL)githubUpdatesEnabled;
-- (void)setGithubUpdatesEnabled:(BOOL)enabled;
-- (void)startGitHubCheckForce:(BOOL)force;
 - (NSString *)unlockStateForRecord:(NSDictionary *)record;
 - (nullable NSString *)effectiveUDIDForRecord:(NSDictionary *)record;
 - (void)setUDID:(NSString *)udid forRecord:(NSDictionary *)record;
@@ -1646,11 +1495,9 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     BOOL _loaded;
     BOOL _installedScanning;
     NSDate *_lastAutoRefresh;
-    NSDate *_githubLastChecked;
     BOOL _dispatching;
     NSMutableArray<NSString *> *_dispatchQueue;
     NSTimer *_dispatchTimer;
-    NSMutableDictionary *_githubCache;
 }
 
 + (instancetype)sharedStore {
@@ -1674,8 +1521,6 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         _sourceEntries = [NSMutableDictionary dictionary];
         _installedByBundleID = [NSMutableDictionary dictionary];
         _installedByNameKey = [NSMutableDictionary dictionary];
-        _githubUpdates = [NSMutableArray array];
-        _githubStatusText = @"";
         _fetchData = [NSMutableDictionary dictionary];
         _fetchCandidates = [NSMutableDictionary dictionary];
         _fetchCompletions = [NSMutableDictionary dictionary];
@@ -1817,9 +1662,6 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         if ([storedMetadata isKindOfClass:[NSDictionary class]]) {
             _metadata = [storedMetadata mutableCopy];
         }
-        id githubCache = [self storedObjectForKey:LCNPSBGitHubCacheKey];
-        _githubCache = [githubCache isKindOfClass:[NSDictionary class]]
-            ? [githubCache mutableCopy] : [NSMutableDictionary dictionary];
         // 插件在 LC 宿主内：LC 已添加的源直接进列表，不让大哥再导入一遍。
         BOOL changed = NO;
         for (NSString *url in [self hostSourceURLs]) {
@@ -2679,9 +2521,6 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         if (LCNPVersionIsNewer(version, existingVersion)) byKey[key] = entry;
     };
     for (NSDictionary *entry in _catalog) offer(entry);
-    if ([self githubUpdatesEnabled]) {
-        for (NSDictionary *entry in _githubUpdates) offer(entry);
-    }
     NSMutableArray *result = [NSMutableArray array];
     for (NSString *key in order) [result addObject:byKey[key]];
     return result;
@@ -2704,9 +2543,7 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
 
 - (NSArray<NSDictionary *> *)ignoredEntries {
     NSMutableArray *result = [NSMutableArray array];
-    NSMutableArray *all = [_catalog mutableCopy];
-    [all addObjectsFromArray:_githubUpdates];
-    for (NSDictionary *entry in all) {
+    for (NSDictionary *entry in _catalog) {
         if (![self entryIsUpdate:entry]) continue;
         NSDictionary *best = [self bestEntryForEntry:entry];
         NSString *version = [best[@"app"][@"versions"] firstObject][@"version"];
@@ -3041,7 +2878,6 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         [[NSDate date] timeIntervalSinceDate:_lastAutoRefresh] < 5 * 60) return;
     _lastAutoRefresh = [NSDate date];
     [self refreshAllForce:NO completion:nil];
-    if ([self githubUpdatesEnabled]) [self startGitHubCheckForce:NO];
 }
 
 - (void)refreshAllForce:(BOOL)force completion:(void (^)(void))completion {
@@ -3642,417 +3478,6 @@ didCompleteWithError:(NSError *)error {
     }
 }
 
-#pragma mark GitHub 更新通道
-
-- (BOOL)githubUpdatesEnabled {
-    return LCNPSBBool([self storedObjectForKey:LCNPSBGitHubEnabledKey], NO);
-}
-
-- (void)setGithubUpdatesEnabled:(BOOL)enabled {
-    [self storeObject:@(enabled) forKey:LCNPSBGitHubEnabledKey];
-    LCNPSBPostChanged();
-    if (enabled) [self startGitHubCheckForce:YES];
-}
-
-- (void)saveGitHubCache {
-    [self storeObject:_githubCache forKey:LCNPSBGitHubCacheKey];
-}
-
-- (NSString *)githubRepoFromURLString:(NSString *)urlString {
-    NSURL *url = [NSURL URLWithString:urlString ?: @""];
-    NSString *host = url.host.lowercaseString;
-    NSArray<NSString *> *parts = [url.pathComponents filteredArrayUsingPredicate:
-        [NSPredicate predicateWithFormat:@"SELF != '/'"]];
-    if ([host isEqualToString:@"github.com"] && parts.count >= 2) {
-        return [NSString stringWithFormat:@"%@/%@", parts[0], parts[1]];
-    }
-    if ([host isEqualToString:@"raw.githubusercontent.com"] && parts.count >= 2) {
-        return [NSString stringWithFormat:@"%@/%@", parts[0], parts[1]];
-    }
-    if ([host isEqualToString:@"objects.githubusercontent.com"]) return nil;
-    if ([host hasSuffix:@"githubusercontent.com"] && parts.count >= 2) {
-        return [NSString stringWithFormat:@"%@/%@", parts[0], parts[1]];
-    }
-    return nil;
-}
-
-- (NSDictionary<NSString *, NSString *> *)githubRepoHints {
-    NSMutableDictionary<NSString *, NSString *> *hints = [NSMutableDictionary dictionary];
-    for (NSDictionary *entry in _catalog) {
-        NSDictionary *app = entry[@"app"];
-        NSString *bundleID = [self realBundleIDForSourceBundleID:app[@"bundleIdentifier"]];
-        if (bundleID.length == 0 || [bundleID hasPrefix:@"sb.store."]) continue;
-        for (NSDictionary *member in [self membersForEntry:entry]) {
-            for (NSDictionary *version in member[@"app"][@"versions"] ?: @[]) {
-                NSString *repo = [self githubRepoFromURLString:version[@"downloadURL"]];
-                if (repo.length > 0) {
-                    hints[bundleID] = repo;
-                    break;
-                }
-            }
-            if (hints[bundleID] != nil) break;
-        }
-    }
-    NSDictionary *confirmed = _githubCache[@"confirmedRepos"];
-    if ([confirmed isKindOfClass:[NSDictionary class]]) {
-        [hints addEntriesFromDictionary:confirmed];
-    }
-    return hints;
-}
-
-- (NSURLRequest *)githubRequest:(NSURL *)url accept:(NSString *)accept {
-    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
-    request.timeoutInterval = 30.0;
-    [request setValue:accept forHTTPHeaderField:@"Accept"];
-    [request setValue:@"LC-iOSNative/1 SourceBox" forHTTPHeaderField:@"User-Agent"];
-    NSString *token = LCNPSBGitHubToken();
-    if (token.length > 0) {
-        [request setValue:[@"Bearer " stringByAppendingString:token]
-       forHTTPHeaderField:@"Authorization"];
-    }
-    return request;
-}
-
-- (void)githubFetch:(NSURL *)url
-             accept:(NSString *)accept
-         completion:(void (^)(NSData *data, NSInteger status, NSError *error))completion {
-    [[[NSURLSession sharedSession] dataTaskWithRequest:
-        [self githubRequest:url accept:accept]
-        completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
-        NSInteger status = [response isKindOfClass:[NSHTTPURLResponse class]]
-            ? ((NSHTTPURLResponse *)response).statusCode : 0;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (completion != nil) completion(data, status, error);
-        });
-    }] resume];
-}
-
-- (void)startGitHubCheckForce:(BOOL)force {
-    if (![self githubUpdatesEnabled] || _githubChecking) return;
-    if (!force && _githubLastChecked != nil &&
-        [[NSDate date] timeIntervalSinceDate:_githubLastChecked] < 5 * 60) return;
-    _githubChecking = YES;
-    _githubLastChecked = [NSDate date];
-    _githubStatusText = @"正在检查 GitHub 更新…";
-    LCNPSBPostChanged();
-    NSDictionary<NSString *, NSString *> *hints = [self githubRepoHints];
-    NSArray<LCNPAppModel *> *installedApps = [_installedByBundleID allValues];
-    if (installedApps.count == 0) {
-        _githubChecking = NO;
-        _githubStatusText = nil;
-        LCNPSBPostChanged();
-        return;
-    }
-    __block NSInteger remaining = installedApps.count;
-    __block NSInteger searchBudget = 4;
-    __weak typeof(self) weakSelf = self;
-    void (^finishOne)(void) = ^{
-        remaining--;
-        if (remaining > 0) return;
-        __strong typeof(weakSelf) strongSelf = weakSelf;
-        strongSelf->_githubChecking = NO;
-        if ([strongSelf->_githubStatusText hasPrefix:@"正在检查"]) {
-            strongSelf->_githubStatusText = nil;
-        }
-        [strongSelf saveGitHubCache];
-        [strongSelf rebuildCatalog];
-    };
-    for (LCNPAppModel *app in installedApps) {
-        NSString *bundleID = app.bundleId;
-        NSString *repo = hints[bundleID];
-        if (repo.length > 0) {
-            [self checkGitHubRepo:repo forApp:app completion:finishOne];
-        } else if (searchBudget > 0 &&
-                   ![_githubCache[@"negative"] containsObject:bundleID]) {
-            searchBudget--;
-            [self searchGitHubRepoForApp:app completion:finishOne];
-        } else {
-            finishOne();
-        }
-    }
-}
-
-- (void)checkGitHubRepo:(NSString *)repo
-                 forApp:(LCNPAppModel *)app
-             completion:(void (^)(void))completion {
-    NSURL *atomURL = [NSURL URLWithString:[NSString stringWithFormat:
-        @"https://github.com/%@/releases.atom", repo]];
-    __weak typeof(self) weakSelf = self;
-    [self githubFetch:atomURL accept:@"application/atom+xml"
-           completion:^(NSData *data, NSInteger status, NSError *error) {
-        __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (status == 403 || status == 429) {
-            strongSelf->_githubStatusText = @"GitHub 请求受限，稍后再试或设置 Token";
-            if (completion != nil) completion();
-            return;
-        }
-        if (status == 401) {
-            strongSelf->_githubStatusText = @"GitHub Token 无效，请在更新页重新设置";
-            if (completion != nil) completion();
-            return;
-        }
-        if (error != nil || status != 200 || data.length == 0) {
-            if (completion != nil) completion();
-            return;
-        }
-        NSString *xml = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-        if (xml.length == 0) {
-            if (completion != nil) completion();
-            return;
-        }
-        // 解析最新发布条目：标题/版本、更新说明、发布时间。
-        NSRegularExpression *entryRegex = [NSRegularExpression
-            regularExpressionWithPattern:@"(?s)<entry>(.*?)</entry>"
-                                 options:0 error:NULL];
-        NSTextCheckingResult *entryMatch = [entryRegex firstMatchInString:xml
-            options:0 range:NSMakeRange(0, xml.length)];
-        if (entryMatch == nil) {
-            if (completion != nil) completion();
-            return;
-        }
-        NSString *entry = [xml substringWithRange:[entryMatch rangeAtIndex:1]];
-        NSString *title = [strongSelf xmlValue:entry tag:@"title"] ?: @"";
-        NSString *notes = [strongSelf xmlValue:entry tag:@"content"] ?: @"";
-        notes = [strongSelf stripHTML:notes];
-        NSString *updated = [strongSelf xmlValue:entry tag:@"updated"] ?: @"";
-        NSRegularExpression *versionRegex = [NSRegularExpression
-            regularExpressionWithPattern:@"\\d+(?:\\.\\d+){1,3}"
-                                 options:0 error:NULL];
-        NSTextCheckingResult *versionMatch = [versionRegex firstMatchInString:title
-            options:0 range:NSMakeRange(0, title.length)];
-        NSString *version = versionMatch != nil
-            ? [title substringWithRange:versionMatch.range] : nil;
-        if (version.length == 0 ||
-            LCNPCompareVersions(version, app.versionString) != NSOrderedDescending) {
-            if (completion != nil) completion();
-            return;
-        }
-        [strongSelf fetchGitHubAssetsForRepo:repo
-                                        title:title
-                                      version:version
-                                        notes:notes
-                                      updated:updated
-                                       forApp:app
-                                   completion:completion];
-    }];
-}
-
-- (NSString *)xmlValue:(NSString *)xml tag:(NSString *)tag {
-    NSString *pattern = [NSString stringWithFormat:@"(?s)<%@[^>]*>(.*?)</%@>", tag, tag];
-    NSRegularExpression *regex = [NSRegularExpression
-        regularExpressionWithPattern:pattern options:0 error:NULL];
-    NSTextCheckingResult *match = [regex firstMatchInString:xml
-        options:0 range:NSMakeRange(0, xml.length)];
-    if (match == nil) return nil;
-    NSString *value = [xml substringWithRange:[match rangeAtIndex:1]];
-    value = [value stringByReplacingOccurrencesOfString:@"&lt;" withString:@"<"];
-    value = [value stringByReplacingOccurrencesOfString:@"&gt;" withString:@">"];
-    value = [value stringByReplacingOccurrencesOfString:@"&quot;" withString:@"\""];
-    value = [value stringByReplacingOccurrencesOfString:@"&#39;" withString:@"'"];
-    value = [value stringByReplacingOccurrencesOfString:@"&amp;" withString:@"&"];
-    return LCNPSBTrim(value);
-}
-
-- (NSString *)stripHTML:(NSString *)html {
-    NSString *text = [html stringByReplacingOccurrencesOfString:@"<br[^>]*>"
-                                                      withString:@"\n"
-                                                         options:NSRegularExpressionSearch
-                                                           range:NSMakeRange(0, html.length)];
-    text = [text stringByReplacingOccurrencesOfString:@"<[^>]+>"
-                                           withString:@""
-                                              options:NSRegularExpressionSearch
-                                                range:NSMakeRange(0, text.length)];
-    return LCNPSBTrim(text);
-}
-
-- (void)fetchGitHubAssetsForRepo:(NSString *)repo
-                           title:(NSString *)title
-                         version:(NSString *)version
-                           notes:(NSString *)notes
-                         updated:(NSString *)updated
-                          forApp:(LCNPAppModel *)app
-                      completion:(void (^)(void))completion {
-    NSString *tag = [title stringByTrimmingCharactersInSet:
-        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    NSArray<NSString *> *candidateTags = @[tag,
-        [@"v" stringByAppendingString:version], version];
-    __block NSInteger index = 0;
-    __weak typeof(self) weakSelf = self;
-    __block void (^tryNext)(void);
-    tryNext = ^{
-        __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (index >= (NSInteger)candidateTags.count) {
-            if (completion != nil) completion();
-            return;
-        }
-        NSString *candidate = candidateTags[index++];
-        NSString *encoded = [candidate stringByAddingPercentEncodingWithAllowedCharacters:
-            [NSCharacterSet URLPathAllowedCharacterSet]];
-        NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:
-            @"https://github.com/%@/releases/expanded_assets/%@", repo, encoded]];
-        [strongSelf githubFetch:url accept:@"text/html"
-                     completion:^(NSData *data, NSInteger status, NSError *error) {
-            __strong typeof(weakSelf) strongSelf2 = weakSelf;
-            NSString *html = data.length > 0
-                ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : nil;
-            NSRegularExpression *linkRegex = [NSRegularExpression
-                regularExpressionWithPattern:
-                    @"href=\"(/[^\" ]+?/releases/download/[^\" ]+?\\.(?:ipa|tipa)(?:\\?[^\" ]*)?)\""
-                                     options:NSRegularExpressionCaseInsensitive error:NULL];
-            NSArray<NSTextCheckingResult *> *matches = html.length > 0
-                ? [linkRegex matchesInString:html options:0
-                                       range:NSMakeRange(0, html.length)] : @[];
-            if (matches.count == 0) {
-                tryNext();
-                return;
-            }
-            NSMutableArray<NSString *> *ipaLinks = [NSMutableArray array];
-            for (NSTextCheckingResult *match in matches) {
-                NSString *path = [html substringWithRange:[match rangeAtIndex:1]];
-                NSString *full = [@"https://github.com" stringByAppendingString:path];
-                if (![ipaLinks containsObject:full]) [ipaLinks addObject:full];
-            }
-            [strongSelf2 confirmGitHubIPA:ipaLinks
-                                     repo:repo
-                                  version:version
-                                    notes:notes
-                                  updated:updated
-                                   forApp:app
-                               completion:completion];
-        }];
-    };
-    tryNext();
-}
-
-- (void)confirmGitHubIPA:(NSArray<NSString *> *)links
-                    repo:(NSString *)repo
-                 version:(NSString *)version
-                   notes:(NSString *)notes
-                 updated:(NSString *)updated
-                  forApp:(LCNPAppModel *)app
-              completion:(void (^)(void))completion {
-    if (links.count == 0) {
-        if (completion != nil) completion();
-        return;
-    }
-    NSString *link = links.firstObject;
-    NSURL *url = [NSURL URLWithString:link];
-    NSMutableURLRequest *head = [NSMutableURLRequest requestWithURL:url];
-    head.HTTPMethod = @"HEAD";
-    head.timeoutInterval = 30.0;
-    NSString *token = LCNPSBGitHubToken();
-    if (token.length > 0) {
-        [head setValue:[@"Bearer " stringByAppendingString:token]
-    forHTTPHeaderField:@"Authorization"];
-    }
-    __weak typeof(self) weakSelf = self;
-    [[[NSURLSession sharedSession] dataTaskWithRequest:head
-        completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
-        long long total = response.expectedContentLength;
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-            NSDictionary *info = total > 0
-                ? LCNPSBInspectRemoteIPA(url, total, token) : nil;
-            dispatch_async(dispatch_get_main_queue(), ^{
-                __strong typeof(weakSelf) strongSelf = weakSelf;
-                if (strongSelf == nil) {
-                    if (completion != nil) completion();
-                    return;
-                }
-                NSString *bundleID = info[@"bundleIdentifier"];
-                if (![bundleID isEqualToString:app.bundleId]) {
-                    // 远程核对包名对不上就不推这个更新，换下一个资产试。
-                    [strongSelf confirmGitHubIPA:[links subarrayWithRange:
-                        NSMakeRange(1, links.count - 1)]
-                                            repo:repo version:version notes:notes
-                                         updated:updated forApp:app
-                                      completion:completion];
-                    return;
-                }
-                NSString *realVersion = info[@"version"] ?: version;
-                if (LCNPCompareVersions(realVersion, app.versionString) !=
-                    NSOrderedDescending) {
-                    if (completion != nil) completion();
-                    return;
-                }
-                NSDictionary *githubApp = @{
-                    @"name": app.displayName ?: @"",
-                    @"bundleIdentifier": app.bundleId,
-                    @"developerName": repo,
-                    @"iconURL": @"",
-                    @"tintColor": @"#24292F",
-                    @"versions": @[@{
-                        @"version": realVersion,
-                        @"buildVersion": info[@"build"] ?: @"",
-                        @"date": updated ?: @"",
-                        @"downloadURL": link,
-                        @"size": @(total),
-                        @"localizedDescription": notes ?: @"",
-                    }],
-                    @"isStoreApp": @NO,
-                };
-                NSDictionary *entry = @{
-                    @"key": [@"gh|" stringByAppendingString:app.bundleId],
-                    @"app": githubApp,
-                    @"sourceID": @"github",
-                    @"sourceName": @"GitHub",
-                    @"sourceTint": @"#24292F",
-                    @"groupKey": [@"bid|" stringByAppendingString:app.bundleId],
-                    @"nameKey": LCNPSBNormalizedName(app.displayName),
-                    @"isGitHub": @YES,
-                    @"githubRepo": repo,
-                };
-                NSMutableArray *updates = [strongSelf->_githubUpdates mutableCopy];
-                [updates filterUsingPredicate:
-                    [NSPredicate predicateWithFormat:@"key != %@", entry[@"key"]]];
-                [updates addObject:entry];
-                strongSelf->_githubUpdates = updates;
-                NSMutableDictionary *confirmed =
-                    [(strongSelf->_githubCache[@"confirmedRepos"] ?: @{}) mutableCopy];
-                confirmed[app.bundleId] = repo;
-                strongSelf->_githubCache[@"confirmedRepos"] = confirmed;
-                LCNPSBPostChanged();
-                if (completion != nil) completion();
-            });
-        });
-    }] resume];
-}
-
-- (void)searchGitHubRepoForApp:(LCNPAppModel *)app
-                    completion:(void (^)(void))completion {
-    NSString *query = [app.bundleId stringByAddingPercentEncodingWithAllowedCharacters:
-        [NSCharacterSet URLQueryAllowedCharacterSet]];
-    NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:
-        @"https://api.github.com/search/repositories?q=%@&per_page=3", query]];
-    __weak typeof(self) weakSelf = self;
-    [self githubFetch:url accept:@"application/vnd.github+json"
-           completion:^(NSData *data, NSInteger status, NSError *error) {
-        __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (status == 403 || status == 429) {
-            strongSelf->_githubStatusText = @"GitHub 搜索受限，稍后再试或设置 Token";
-            if (completion != nil) completion();
-            return;
-        }
-        id json = data.length > 0
-            ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
-        NSArray *items = [json isKindOfClass:[NSDictionary class]] ? json[@"items"] : nil;
-        NSString *repo = nil;
-        if ([items isKindOfClass:[NSArray class]] && items.count > 0 &&
-            [items[0] isKindOfClass:[NSDictionary class]]) {
-            repo = LCNPSBString(items[0][@"full_name"]);
-        }
-        if (repo.length == 0) {
-            NSMutableArray *negative =
-                [(strongSelf->_githubCache[@"negative"] ?: @[]) mutableCopy];
-            if (![negative containsObject:app.bundleId]) [negative addObject:app.bundleId];
-            strongSelf->_githubCache[@"negative"] = negative;
-            if (completion != nil) completion();
-            return;
-        }
-        [strongSelf checkGitHubRepo:repo forApp:app completion:completion];
-    }];
-}
-
-
 - (NSInteger)layoutMode {
     return [LCNPSBNumber([self storedObjectForKey:LCNPSBLayoutKey]) integerValue];
 }
@@ -4412,7 +3837,6 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
 - (void)openSourceDetail:(NSDictionary *)record;
 - (void)openAppDetail:(NSDictionary *)entry;
 - (void)presentUnlockForRecord:(NSDictionary *)record;
-- (void)presentTokenEditor;
 - (void)presentLinkDownload;
 - (void)presentLinkDownloadWithText:(NSString *)text;
 @end
@@ -4440,8 +3864,6 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
 @property (nonatomic, strong) UIScrollView *chipsScroll;
 @property (nonatomic, strong) UIView *batchBar;
 @property (nonatomic, strong) UILabel *batchLabel;
-@property (nonatomic, strong) UILabel *tokenLabel;
-@property (nonatomic, strong) UIButton *githubButton;
 @property (nonatomic, strong) UIButton *editButton;
 @property (nonatomic, strong) UIButton *selectButton;
 @property (nonatomic, strong) NSMutableArray<UIButton *> *sortButtons;
@@ -4669,24 +4091,6 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
             [pageView addSubview:_chipsScroll];
             tableY = extraY + 46.0 + 8.0 + 42.0 + 6.0;
         }
-        if (page == 2) {
-            _githubButton = [self glassCapsuleButton:@"GitHub 更新"
-                                               action:@selector(toggleGitHub)];
-            _githubButton.frame = CGRectMake(62.0, top, 122.0, 38.0);
-            [pageView addSubview:_githubButton];
-            UIButton *tokenRow = [UIButton buttonWithType:UIButtonTypeCustom];
-            tokenRow.tag = 9004;
-            tokenRow.contentHorizontalAlignment =
-                UIControlContentHorizontalAlignmentLeft;
-            [tokenRow addTarget:self action:@selector(presentTokenEditor)
-               forControlEvents:UIControlEventTouchUpInside];
-            [pageView addSubview:tokenRow];
-            _tokenLabel = LCNPSBLabel(@"", 13.0, UIFontWeightRegular,
-                                      [UIColor secondaryLabelColor]);
-            _tokenLabel.tag = 9005;
-            [pageView addSubview:_tokenLabel];
-            tableY = extraY + 30.0;
-        }
         if (page == 3) {
             UIButton *importButton = LCNPSBBlueCapsule(@"导入安装", @"square.and.arrow.down");
             importButton.tag = 9006;
@@ -4908,9 +4312,6 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
     searchBox.frame = CGRectMake(16.0, 152.0, width - 32.0, 46.0);
     _searchField.frame = CGRectMake(38.0, 0, width - 32.0 - 48.0, 46.0);
     _chipsScroll.frame = CGRectMake(0, 206.0, width, 42.0);
-    UIButton *tokenRow = [_pageViews[2] viewWithTag:9004];
-    tokenRow.frame = CGRectMake(20.0, 152.0, width - 40.0, 26.0);
-    _tokenLabel.frame = CGRectMake(20.0, 152.0, width - 40.0, 26.0);
     UIButton *importButton = [_pageViews[3] viewWithTag:9006];
     UIButton *linkButton = [_pageViews[3] viewWithTag:9007];
     UIButton *clearButton = [_pageViews[3] viewWithTag:9008];
@@ -5026,11 +4427,6 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
     _rowsByPage[1] = appRows;
     // 更新页
     NSMutableArray *updateRows = [NSMutableArray array];
-    if (_store.githubStatusText.length > 0) {
-        [updateRows addObject:@{@"kind": @"banner", @"text": _store.githubStatusText,
-                                @"icon": @"arrow.triangle.2.circlepath",
-                                @"color": [UIColor systemBlueColor]}];
-    }
     if (refreshing > 0) {
         [updateRows addObject:@{@"kind": @"banner",
             @"text": [NSString stringWithFormat:@"正在刷新 %ld 个软件源…", (long)refreshing],
@@ -5130,15 +4526,6 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
         _selecting ? @"checkmark.circle.fill" : @"circle", 24.0,
         _selecting ? [UIColor systemBlueColor] : [UIColor secondaryLabelColor])
                    forState:UIControlStateNormal];
-    BOOL githubOn = [_store githubUpdatesEnabled];
-    _githubButton.backgroundColor = githubOn
-        ? [UIColor systemGreenColor]
-        : [UIColor secondarySystemGroupedBackgroundColor];
-    [_githubButton setTitleColor:githubOn ? [UIColor whiteColor] : [UIColor labelColor]
-                        forState:UIControlStateNormal];
-    _tokenLabel.text = LCNPSBGitHubToken().length > 0
-        ? @"Token 已设置 ••••（点按修改）"
-        : @"Token 未设置（可选，点按设置）";
     _batchBar.hidden = !(_selecting && _page == 1);
     _batchLabel.text = [NSString stringWithFormat:@"已选 %lu 个",
         (unsigned long)_selectedKeys.count];
@@ -5722,7 +5109,6 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
         ? [NSString stringWithFormat:@"%@ · %lu 个源",
             best[@"sourceName"], (unsigned long)members.count]
         : best[@"sourceName"];
-    if (LCNPSBBool(entry[@"isGitHub"], NO)) sourceText = @"GitHub";
     UIColor *tint = LCNPSBColorFromHex(app[@"tintColor"] ?: best[@"sourceTint"]);
     NSString *versionText = nil;
     if (isUpdate && installed != nil) {
@@ -6205,12 +5591,6 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
     [self showToast:[NSString stringWithFormat:@"已加入 %ld 个更新", (long)queued]];
 }
 
-- (void)toggleGitHub {
-    BOOL enabled = ![_store githubUpdatesEnabled];
-    [_store setGithubUpdatesEnabled:enabled];
-    [self showToast:enabled ? @"GitHub 更新检查已开启" : @"GitHub 更新检查已关闭"];
-}
-
 - (void)searchChanged {
     _searchText = _searchField.text ?: @"";
     _revealLimit = 240;
@@ -6237,9 +5617,6 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
     [_store refreshAllForce:YES completion:^{
         [refresh endRefreshing];
     }];
-    if (page == 2 && [_store githubUpdatesEnabled]) {
-        [_store startGitHubCheckForce:YES];
-    }
 }
 
 - (void)confirmDeleteRecord:(NSDictionary *)record {
@@ -6671,97 +6048,6 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
 - (void)saveTapped {
     [_store updateRecord:_record customName:_nameField.text urlString:_urlField.text];
     [self dismissViewControllerAnimated:YES completion:nil];
-}
-
-@end
-
-/// GitHub Token 编辑（只存钥匙串）。
-@interface LCNPSBTokenViewController : UIViewController
-@property (nonatomic, strong) UITextField *tokenField;
-@property (nonatomic, copy) void (^onChanged)(void);
-@end
-
-@implementation LCNPSBTokenViewController
-
-- (void)viewDidLoad {
-    [super viewDidLoad];
-    self.title = @"GitHub Token";
-    self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
-    LCNPSBAddCloseButton(self);
-    CGFloat width = self.view.bounds.size.width;
-    UILabel *hint = LCNPSBLabel(
-        @"公开仓库检查更新不需要 Token。设置 Token 可以提高 GitHub 请求额度，"
-        @"创建时不需要勾任何权限。Token 只保存在这台设备的钥匙串里。",
-        14.0, UIFontWeightRegular, [UIColor secondaryLabelColor]);
-    hint.numberOfLines = 0;
-    hint.frame = CGRectMake(20.0, 100.0, width - 40.0, 66.0);
-    hint.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-    [self.view addSubview:hint];
-    _tokenField = [[UITextField alloc]
-        initWithFrame:CGRectMake(16.0, 178.0, width - 32.0, 50.0)];
-    _tokenField.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-    _tokenField.placeholder = LCNPSBGitHubToken().length > 0
-        ? @"已设置，输入新 Token 覆盖" : @"粘贴 Token（可选）";
-    _tokenField.secureTextEntry = YES;
-    _tokenField.font = [UIFont systemFontOfSize:16.0];
-    _tokenField.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
-    _tokenField.layer.cornerRadius = 14.0;
-    _tokenField.layer.cornerCurve = kCACornerCurveContinuous;
-    _tokenField.leftView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 14.0, 1.0)];
-    _tokenField.leftViewMode = UITextFieldViewModeAlways;
-    _tokenField.autocapitalizationType = UITextAutocapitalizationTypeNone;
-    _tokenField.autocorrectionType = UITextAutocorrectionTypeNo;
-    [self.view addSubview:_tokenField];
-    UIButton *save = LCNPSBBlueCapsule(@"保存", nil);
-    save.frame = CGRectMake(16.0, 244.0, width - 32.0, 50.0);
-    save.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-    save.titleLabel.font = [UIFont systemFontOfSize:17.0 weight:UIFontWeightBold];
-    [save addTarget:self action:@selector(saveTapped)
-   forControlEvents:UIControlEventTouchUpInside];
-    [self.view addSubview:save];
-    UIButton *create = [UIButton buttonWithType:UIButtonTypeCustom];
-    [create setTitle:@"去 GitHub 创建 Token" forState:UIControlStateNormal];
-    [create setTitleColor:[UIColor systemBlueColor] forState:UIControlStateNormal];
-    create.titleLabel.font = [UIFont systemFontOfSize:15.0 weight:UIFontWeightMedium];
-    create.frame = CGRectMake(16.0, 306.0, width - 32.0, 44.0);
-    create.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-    [create addTarget:self action:@selector(createTapped)
-     forControlEvents:UIControlEventTouchUpInside];
-    [self.view addSubview:create];
-    if (LCNPSBGitHubToken().length > 0) {
-        UIButton *clear = [UIButton buttonWithType:UIButtonTypeCustom];
-        [clear setTitle:@"清除已保存的 Token" forState:UIControlStateNormal];
-        [clear setTitleColor:[UIColor systemRedColor] forState:UIControlStateNormal];
-        clear.titleLabel.font = [UIFont systemFontOfSize:15.0 weight:UIFontWeightMedium];
-        clear.frame = CGRectMake(16.0, 354.0, width - 32.0, 44.0);
-        clear.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-        [clear addTarget:self action:@selector(clearTapped)
-        forControlEvents:UIControlEventTouchUpInside];
-        [self.view addSubview:clear];
-    }
-}
-
-- (void)saveTapped {
-    NSString *token = LCNPSBTrim(_tokenField.text ?: @"");
-    if (token.length == 0) {
-        [self dismissViewControllerAnimated:YES completion:nil];
-        return;
-    }
-    LCNPSBSetGitHubToken(token);
-    if (self.onChanged != nil) self.onChanged();
-    [self dismissViewControllerAnimated:YES completion:nil];
-}
-
-- (void)clearTapped {
-    LCNPSBSetGitHubToken(nil);
-    if (self.onChanged != nil) self.onChanged();
-    [self dismissViewControllerAnimated:YES completion:nil];
-}
-
-- (void)createTapped {
-    NSURL *url = [NSURL URLWithString:
-        @"https://github.com/settings/tokens/new?description=SourceBox"];
-    [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:nil];
 }
 
 @end
@@ -7724,18 +7010,6 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     unlock.record = record;
     UIViewController *presenter = self.navigationController.topViewController ?: self;
     [presenter presentViewController:LCNPSBSheet(unlock) animated:YES completion:nil];
-}
-
-- (void)presentTokenEditor {
-    LCNPSBTokenViewController *token = [[LCNPSBTokenViewController alloc] init];
-    __weak typeof(self) weakSelf = self;
-    token.onChanged = ^{
-        [weakSelf reloadAll];
-        if ([weakSelf.store githubUpdatesEnabled]) {
-            [weakSelf.store startGitHubCheckForce:YES];
-        }
-    };
-    [self presentViewController:LCNPSBSheet(token) animated:YES completion:nil];
 }
 
 - (void)presentLinkDownload {

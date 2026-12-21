@@ -799,8 +799,9 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
 
 #pragma mark 原生堆叠应用切换器
 
-// 原生 iOS 上滑停留式切换器：壁纸强模糊背景，近全高大圆角卡左右
-// 重叠堆叠，当前卡居中、邻卡露边，每卡上方小图标 + 应用名，底部不放图标排。横滑吸附切换、点卡进入、上滑卡关闭、点空白回
+// 原生 iOS 上滑停留式切换器：桌面壁纸模糊变亮背景，约屏宽/屏高
+// 72% 的大圆角卡居中左右重叠堆叠，邻卡露边，每卡上方小图标 +
+// 应用名左对齐，底部不放图标排。横滑吸附切换、点卡进入、上滑卡关闭、点空白回
 // 应用页。只列已打开/运行中的客体（含最小化保活），未打开的已安装
 // 应用绝不进卡片；已安装列表仅用于给运行客体匹配图标/名称。
 // 预览用客体快照（前台定期保存、最小化前再截），没有快照用桌面
@@ -1016,7 +1017,7 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
                               frame:(CGRect)frame {
     UIView *preview = [[UIView alloc] initWithFrame:frame];
     preview.layer.cornerRadius =
-        MIN(38.0, MAX(28.0, CGRectGetWidth(frame) * 0.13));
+        MIN(36.0, MAX(26.0, CGRectGetWidth(frame) * 0.115));
     preview.layer.cornerCurve = kCACornerCurveContinuous;
     preview.clipsToBounds = NO;
     preview.userInteractionEnabled = NO;
@@ -1041,7 +1042,8 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
     if (live == nil) live = state.snapshotView;
     if (live != nil && !CGRectIsEmpty(live.bounds)) {
         [live removeFromSuperview];
-        CGFloat scale = MAX(CGRectGetWidth(frame) / CGRectGetWidth(live.bounds),
+        // 整屏等比缩放（fit）不裁边：旧版 fill 会把左侧内容裁掉。
+        CGFloat scale = MIN(CGRectGetWidth(frame) / CGRectGetWidth(live.bounds),
                             CGRectGetHeight(frame) / CGRectGetHeight(live.bounds));
         live.transform = CGAffineTransformMakeScale(scale, scale);
         live.center = CGPointMake(CGRectGetWidth(frame) / 2.0,
@@ -1054,7 +1056,7 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
     if (snapshot != nil && ![self snapshotImageLooksBlank:snapshot]) {
         UIImageView *imageView = [[UIImageView alloc] initWithImage:snapshot];
         imageView.frame = clip.bounds;
-        imageView.contentMode = UIViewContentModeScaleAspectFill;
+        imageView.contentMode = UIViewContentModeScaleAspectFit;
         [clip addSubview:imageView];
     }
     return preview;
@@ -1115,46 +1117,39 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
         [gradientView.layer addSublayer:gradient];
         [rootView addSubview:gradientView];
     }
+    // 原生切换器背景是桌面壁纸模糊后变亮，不是压暗。
     UIVisualEffectView *backdrop = [[UIVisualEffectView alloc]
         initWithEffect:[UIBlurEffect
-            effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark]];
+            effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterial]];
     backdrop.frame = bounds;
     backdrop.autoresizingMask =
         UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     backdrop.userInteractionEnabled = NO;
     [rootView addSubview:backdrop];
-    UIView *shade = [[UIView alloc] initWithFrame:bounds];
-    shade.userInteractionEnabled = NO;
-    shade.backgroundColor =
-        [UIColor colorWithWhite:0.0 alpha:0.16];
-    [rootView addSubview:shade];
-    UIView *bottomShadeView = [[UIView alloc] initWithFrame:CGRectMake(
-        0.0, height * 0.62, width, height * 0.38)];
-    bottomShadeView.userInteractionEnabled = NO;
-    CAGradientLayer *bottomShade = [CAGradientLayer layer];
-    bottomShade.frame = bottomShadeView.bounds;
-    bottomShade.colors = @[
-        (id)[UIColor colorWithWhite:0.0 alpha:0.0].CGColor,
-        (id)[UIColor colorWithWhite:0.0 alpha:0.42].CGColor,
-    ];
-    bottomShade.locations = @[@0.0, @1.0];
-    [bottomShadeView.layer addSublayer:bottomShade];
-    [rootView addSubview:bottomShadeView];
+    UIView *brighten = [[UIView alloc] initWithFrame:bounds];
+    brighten.userInteractionEnabled = NO;
+    brighten.backgroundColor =
+        [UIColor colorWithWhite:1.0 alpha:0.10];
+    [rootView addSubview:brighten];
     UITapGestureRecognizer *backdropTap = [[UITapGestureRecognizer alloc]
         initWithTarget:self action:@selector(handleSwitcherBackdropTap)];
     backdropTap.delegate = self;
     backdropTap.name = @"LCNPSwitcherBackdropTap";
     [rootView addGestureRecognizer:backdropTap];
 
-    // 照参考图比例：图标+名称在卡上方，预览近全高；底部不放图标排。
-    CGFloat cardTop = safe.top + (landscape ? 18.0 : 30.0);
-    CGFloat cardBottom = height - safe.bottom - (landscape ? 14.0 : 26.0);
+    // 原生比例：卡约屏宽 72%、屏高 72%，整卡屏幕居中（旧版近全高
+    // 太大）；图标+名称在卡上方，底部不放图标排。
     CGFloat cardWidth = landscape
-        ? MIN(width * 0.42, height * 0.62)
-        : MIN(width * 0.68, 340.0);
-    CGFloat cardHeight = MAX(240.0, cardBottom - cardTop);
-    // 步距明显小于卡宽形成左右重叠堆叠，邻卡只露边和上方标题。
-    CGFloat stride = cardWidth * 0.82;
+        ? MIN(width * 0.52, height * 1.05)
+        : width * 0.72;
+    // 预览本体正好屏宽/屏高 72%（整屏等比、无黑边不裁），
+    // 上方 36pt 是图标+名称行，整组居中。
+    CGFloat cardHeight = landscape ? height * 0.82
+                                   : 36.0 + height * 0.72;
+    CGFloat cardTop = (height - cardHeight) / 2.0;
+    (void)safe;
+    // 步距小于卡宽形成左右重叠堆叠，邻卡只露边和上方标题。
+    CGFloat stride = cardWidth * 0.86;
     self.switcherCardStride = stride;
 
     UIScrollView *scroll = [[UIScrollView alloc] initWithFrame:bounds];
@@ -1224,8 +1219,8 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
     // 顶部图标 + 名称（原生切换器式）。
     UIImageView *icon = [[UIImageView alloc]
         initWithImage:[self iconForSwitcherState:state app:app]];
-    icon.frame = CGRectMake(2.0, 0.0, 34.0, 34.0);
-    icon.layer.cornerRadius = 8.0;
+    icon.frame = CGRectMake(2.0, 0.0, 26.0, 26.0);
+    icon.layer.cornerRadius = 6.0;
     icon.layer.cornerCurve = kCACornerCurveContinuous;
     icon.clipsToBounds = YES;
     icon.contentMode = UIViewContentModeScaleAspectFill;
@@ -1233,9 +1228,9 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
     [card addSubview:icon];
 
     UILabel *nameLabel = [[UILabel alloc] initWithFrame:CGRectMake(
-        44.0, 0.0, MAX(40.0, size.width - 52.0), 34.0)];
+        36.0, 0.0, MAX(40.0, size.width - 44.0), 26.0)];
     nameLabel.text = name;
-    nameLabel.font = [UIFont systemFontOfSize:19.0 weight:UIFontWeightSemibold];
+    nameLabel.font = [UIFont systemFontOfSize:15.0 weight:UIFontWeightSemibold];
     nameLabel.textColor = [UIColor whiteColor];
     nameLabel.lineBreakMode = NSLineBreakByTruncatingTail;
     nameLabel.layer.shadowColor = [UIColor blackColor].CGColor;
@@ -1246,8 +1241,8 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
     [card addSubview:nameLabel];
 
     UIView *preview = [self switcherPreviewForState:state app:app
-        frame:CGRectMake(0.0, 46.0, size.width,
-                         MAX(120.0, size.height - 46.0))];
+        frame:CGRectMake(0.0, 36.0, size.width,
+                         MAX(120.0, size.height - 36.0))];
     preview.layer.shadowColor = [UIColor blackColor].CGColor;
     preview.layer.shadowOpacity = 0.34;
     preview.layer.shadowRadius = 26.0;

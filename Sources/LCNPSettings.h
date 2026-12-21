@@ -8,16 +8,23 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-/// 桌面布局：原生 iOS 桌面 / 三合一 iOS 桌面网格（2 列玻璃卡片）。
+/// 桌面布局：三合一九套。0 为极简图标（原原生桌面，旧存值不迁移），
+/// 1 为 iOS 桌面网格，其余按三合一规格补齐。
 typedef NS_ENUM(NSInteger, LCNPDesktopLayoutMode) {
-    LCNPDesktopLayoutModeNative = 0,
-    LCNPDesktopLayoutModeSanHeYiGrid = 1,
+    LCNPDesktopLayoutModeNative = 0,          // 极简图标模式
+    LCNPDesktopLayoutModeSanHeYiGrid = 1,    // iOS 桌面网格
+    LCNPDesktopLayoutModeAnimeCard = 2,      // 二次元游戏卡片
+    LCNPDesktopLayoutModeHorizontalCover = 3,// 横向游戏封面
+    LCNPDesktopLayoutModeLargePoster = 4,    // 大型海报展示
+    LCNPDesktopLayoutModeBannerTiles = 5,    // 横幅磁贴
+    LCNPDesktopLayoutModeCollectionFolders = 6, // 聚合文件夹
+    LCNPDesktopLayoutModeFeaturedGrid = 7,   // 精选混合桌面
+    LCNPDesktopLayoutModeNativeList = 8,     // 原版列表
 };
 
-/// 模块开关。全部默认开；读取防御性，任何异常按开处理，绝不因开关判断闪退。
+/// 模块开关（桌面默认常开、无开关）。全部默认开；读取防御性，任何异常按开处理，绝不因开关判断闪退。
 @interface LCNPSettings : NSObject
 
-+ (BOOL)desktopEnabled;
 + (BOOL)launchAnimationEnabled;
 + (BOOL)floatingBallEnabled;
 + (BOOL)dockEnabled;
@@ -25,7 +32,6 @@ typedef NS_ENUM(NSInteger, LCNPDesktopLayoutMode) {
 + (LCNPDesktopLayoutMode)desktopLayoutMode;
 + (NSString *)nameForDesktopLayoutMode:(LCNPDesktopLayoutMode)mode;
 
-+ (void)setDesktopEnabled:(BOOL)enabled;
 + (void)setLaunchAnimationEnabled:(BOOL)enabled;
 + (void)setFloatingBallEnabled:(BOOL)enabled;
 + (void)setDockEnabled:(BOOL)enabled;

@@ -55,7 +55,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)resignKeyToNativeWindow;
 /// 启动失败回桌面时把 key window 拿回来（桌面弹窗/搜索键盘需要）。
 - (void)reclaimKeyWindow;
-/// 设置里改了模块开关后即时生效（桌面显隐、Dock、搜索、悬浮球）。
+/// 设置里改了模块开关后即时生效（Dock、搜索、悬浮球、布局/背景）。桌面默认常开、无开关。
 - (void)applyModuleSettings;
 /// 悬浮球：显示插件桌面（客体已收起或无客体时）。
 - (void)showDesktopFromFloatingBall;

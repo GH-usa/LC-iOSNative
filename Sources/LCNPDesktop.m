@@ -154,8 +154,9 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 @interface LCNPAppIconView : UIView
 @property (nonatomic, strong) LCNPAppModel *app;
 @property (nonatomic, assign) BOOL showsLabel;
-/// 三合一 iOS 桌面网格卡片样式（2 列玻璃卡片，图标左、名称/版本右）。
-@property (nonatomic, assign) BOOL cardStyle;
+/// 三合一九套布局（极简图标无卡片，其余玻璃卡片）。
+@property (nonatomic, assign) LCNPDesktopLayoutMode layoutMode;
+@property (nonatomic, assign, readonly) BOOL cardStyle;
 /// 是否 Dock 里的图标（与桌面一样抖动、减号删除、可拖动进出 Dock）。
 @property (nonatomic, assign) BOOL isDockIcon;
 @property (nonatomic, assign) NSInteger dockIndex;
@@ -318,6 +319,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     self.userInteractionEnabled = YES;
     // 长按图标直接进 iOS 抖动拖动（不用 LC 菜单）；左右滑超 8pt 先失败给分页。
     longPress.enabled = YES;
+    longPress.delegate = self;
     self.editLongPress = longPress;
     [self addGestureRecognizer:longPress];
 
@@ -325,6 +327,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     self.dragPan = [[UIPanGestureRecognizer alloc] initWithTarget:self
                                                            action:@selector(handleDragPan:)];
     self.dragPan.enabled = NO;
+    self.dragPan.delegate = self;
     self.dragPan.cancelsTouchesInView = YES;
     [self addGestureRecognizer:self.dragPan];
 }
@@ -348,6 +351,18 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         }
         return strongSelf.onContextMenu(strongSelf);
     }];
+}
+
+/// 编辑拖动 pan 与长按并行：互斥时先动手的 pan 会把长按打失败，
+/// Dock 里商店/设置长按拖动就像没反应；两者回调都走同一拖动状态机，
+/// begin 有克隆守卫、end 克隆为空直接返回，重复回调无害。
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
+    shouldRecognizeSimultaneouslyWithGestureRecognizer:
+        (UIGestureRecognizer *)otherGestureRecognizer {
+    return (gestureRecognizer == self.dragPan &&
+            otherGestureRecognizer == self.editLongPress) ||
+           (gestureRecognizer == self.editLongPress &&
+            otherGestureRecognizer == self.dragPan);
 }
 
 - (void)handleMinusTap {
@@ -375,11 +390,14 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     }
 }
 
-- (void)setCardStyle:(BOOL)cardStyle {
-    _cardStyle = cardStyle;
+- (BOOL)cardStyle {
+    return self.layoutMode != LCNPDesktopLayoutModeNative;
+}
+- (void)setLayoutMode:(LCNPDesktopLayoutMode)layoutMode {
+    _layoutMode = layoutMode;
     if (self.didSetup) {
-        self.cardView.hidden = !cardStyle;
-        self.versionLabel.hidden = !cardStyle;
+        self.cardView.hidden = !self.cardStyle;
+        self.versionLabel.hidden = !self.cardStyle;
         [self setNeedsLayout];
     }
 }
@@ -393,6 +411,10 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     self.editLongPress.enabled = YES;
     self.editLongPress.allowableMovement = editing ? 1000.0 : 12.0;
     if (editing) {
+        // 每次进编辑/重建都重启抖动：旧动画可能在重建/离屏时被系统摘掉，
+        // 只查 animationForKey 会误判还在抖，表现为 Dock 伪应用不动。
+        // 商店/设置不可删无减号，但抖动与拖动跟普通应用一致。
+        [self stopJiggle];
         [self startJiggle];
     } else {
         [self stopJiggle];
@@ -430,7 +452,11 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     // 只查缓存：没加载完先占位，真图标由主线程分片加载后 refreshIconFromCache 换上，
     // 避免批量建格时逐个同步生成图标卡住桌面刷新。
     BOOL isFolder = self.folderDisplayName != nil;
-    self.iconImageView.image = [app cachedIconImage] ?: [app placeholderIconImage];
+    // 商店/设置伪应用一律用自绘原生图标，桌面/Dock/文件夹迷你格同一份，
+    // 不走缓存/占位，免得 Dock 还显示旧图标不同步。
+    self.iconImageView.image = app.isPluginPseudoApp
+        ? (app.customIconImage ?: [app cachedIconImage])
+        : ([app cachedIconImage] ?: [app placeholderIconImage]);
     self.iconImageView.hidden = isFolder;
     self.folderPreviewView.hidden = !isFolder;
     if (isFolder) {
@@ -440,7 +466,10 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
             LCNPAppModel *member = index < (NSInteger)self.folderMembers.count
                 ? self.folderMembers[index] : nil;
             mini.hidden = member == nil;
-            mini.image = member != nil ? [member cachedIconImage] : nil;
+            mini.image = member == nil ? nil
+                : (member.isPluginPseudoApp
+                       ? (member.customIconImage ?: [member cachedIconImage])
+                       : [member cachedIconImage]);
         }
     }
     self.minusButton.hidden = !self.editing || app.isPluginPseudoApp;
@@ -473,7 +502,9 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
             LCNPAppModel *member = index < (NSInteger)self.folderMembers.count
                 ? self.folderMembers[index] : nil;
             if (member == nil) continue;
-            UIImage *cached = [member cachedIconImage];
+            UIImage *cached = member.isPluginPseudoApp
+                ? (member.customIconImage ?: [member cachedIconImage])
+                : [member cachedIconImage];
             if (cached == nil) {
                 allCached = NO;
             } else if (mini.image != cached) {
@@ -482,7 +513,9 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         }
         return allCached;
     }
-    UIImage *cached = [self.app cachedIconImage];
+    UIImage *cached = self.app.isPluginPseudoApp
+        ? (self.app.customIconImage ?: [self.app cachedIconImage])
+        : [self.app cachedIconImage];
     if (cached == nil) {
         return NO;
     }
@@ -495,10 +528,39 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 - (CGRect)iconImageFrameInBounds {
     [self setupIfNeeded];
     if (self.cardStyle) {
-        // 三合一桌面网格：图标 58，左距 14，垂直居中。
-        CGFloat side = MIN(58.0, MAX(40.0, CGRectGetHeight(self.bounds) - 24.0));
-        return CGRectMake(14.0, (CGRectGetHeight(self.bounds) - side) / 2.0,
-                          side, side);
+        CGFloat height = CGRectGetHeight(self.bounds);
+        CGFloat width = CGRectGetWidth(self.bounds);
+        switch (self.layoutMode) {
+            case LCNPDesktopLayoutModeAnimeCard: {
+                CGFloat side = 72.0;
+                return CGRectMake((width - side) / 2.0, 16.0, side, side);
+            }
+            case LCNPDesktopLayoutModeLargePoster: {
+                CGFloat side = MIN(110.0, width - 40.0);
+                return CGRectMake((width - side) / 2.0, 18.0, side, side);
+            }
+            case LCNPDesktopLayoutModeHorizontalCover: {
+                CGFloat side = MIN(76.0, height - 24.0);
+                return CGRectMake(14.0, (height - side) / 2.0, side, side);
+            }
+            case LCNPDesktopLayoutModeBannerTiles: {
+                CGFloat side = MIN(44.0, height - 16.0);
+                return CGRectMake(12.0, (height - side) / 2.0, side, side);
+            }
+            case LCNPDesktopLayoutModeNativeList: {
+                CGFloat side = MIN(52.0, height - 16.0);
+                return CGRectMake(14.0, (height - side) / 2.0, side, side);
+            }
+            case LCNPDesktopLayoutModeFeaturedGrid: {
+                CGFloat side = MIN(64.0, height - 24.0);
+                return CGRectMake(14.0, (height - side) / 2.0, side, side);
+            }
+            default: {
+                // iOS 桌面网格 / 聚合文件夹：图标 58，左距 14，垂直居中。
+                CGFloat side = MIN(58.0, MAX(40.0, height - 24.0));
+                return CGRectMake(14.0, (height - side) / 2.0, side, side);
+            }
+        }
     }
     CGFloat side = 60.0;
     CGFloat x = (CGRectGetWidth(self.bounds) - side) / 2.0;
@@ -531,8 +593,21 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         }
     }
     self.cardView.frame = self.bounds;
-    if (self.cardStyle) {
-        // 三合一桌面网格文字：名称 17 半粗、版本 13.5，图标右侧左对齐。
+    if (self.cardStyle &&
+        (self.layoutMode == LCNPDesktopLayoutModeAnimeCard ||
+         self.layoutMode == LCNPDesktopLayoutModeLargePoster)) {
+        // 卡片/海报：图标上、名称与版本居中在下。
+        CGFloat width = CGRectGetWidth(self.bounds);
+        CGFloat textY = CGRectGetMaxY(self.iconImageView.frame) + 8.0;
+        self.nameLabel.font = [UIFont systemFontOfSize:16.0
+                                                weight:UIFontWeightSemibold];
+        self.nameLabel.textAlignment = NSTextAlignmentCenter;
+        self.nameLabel.numberOfLines = 1;
+        self.nameLabel.frame = CGRectMake(8.0, textY, width - 16.0, 22.0);
+        self.versionLabel.textAlignment = NSTextAlignmentCenter;
+        self.versionLabel.frame = CGRectMake(8.0, textY + 24.0, width - 16.0, 18.0);
+    } else if (self.cardStyle) {
+        // 其余卡片文字：名称 17 半粗、版本 13.5，图标右侧左对齐。
         CGFloat textX = CGRectGetMaxX(self.iconImageView.frame) + 12.0;
         CGFloat textW = MAX(40.0, CGRectGetWidth(self.bounds) - textX - 10.0);
         CGFloat midY = CGRectGetHeight(self.bounds) / 2.0;
@@ -541,6 +616,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         self.nameLabel.textAlignment = NSTextAlignmentLeft;
         self.nameLabel.numberOfLines = 1;
         self.nameLabel.frame = CGRectMake(textX, midY - 24.0, textW, 24.0);
+        self.versionLabel.textAlignment = NSTextAlignmentLeft;
         self.versionLabel.frame = CGRectMake(textX, midY + 2.0, textW, 20.0);
     } else {
         self.nameLabel.font = [UIFont systemFontOfSize:12.0];
@@ -558,7 +634,24 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
                                         22.0, 22.0);
     if (!self.blueDotView.hidden) {
         CGFloat dotSide = 7.0;
-        if (self.cardStyle) {
+        if (self.cardStyle &&
+            (self.layoutMode == LCNPDesktopLayoutModeAnimeCard ||
+             self.layoutMode == LCNPDesktopLayoutModeLargePoster)) {
+            CGFloat maxTextWidth = MAX(20.0,
+                CGRectGetWidth(self.bounds) - dotSide - 24.0);
+            CGSize fitted = [self.nameLabel sizeThatFits:
+                CGSizeMake(maxTextWidth, CGFLOAT_MAX)];
+            CGFloat textWidth = MIN(ceil(fitted.width), maxTextWidth);
+            CGFloat groupX = (CGRectGetWidth(self.bounds) -
+                              (dotSide + 4.0 + textWidth)) / 2.0;
+            CGRect nameFrame = self.nameLabel.frame;
+            nameFrame.origin.x = groupX + dotSide + 4.0;
+            nameFrame.size.width = textWidth;
+            self.nameLabel.frame = nameFrame;
+            self.blueDotView.frame = CGRectMake(
+                groupX, CGRectGetMidY(nameFrame) - dotSide / 2.0,
+                dotSide, dotSide);
+        } else if (self.cardStyle) {
             self.blueDotView.frame = CGRectMake(
                 CGRectGetMinX(self.nameLabel.frame),
                 CGRectGetMidY(self.nameLabel.frame) - dotSide / 2.0,
@@ -1590,6 +1683,8 @@ oppositeMultitask:(BOOL)currentlyMultitask;
                                         pageControlWidth, pageControlHeight);
     [self.contentView bringSubviewToFront:self.pageControl];
     [self.contentView bringSubviewToFront:self.searchPillView];
+    // Dock 永远在桌面网格之上接触摸，商店/设置长按拖动不被网格层挡。
+    [self.contentView bringSubviewToFront:self.dockView];
     if (!searchEnabled) {
         self.searchPillView.hidden = YES;
         self.searchPillView.userInteractionEnabled = NO;
@@ -1688,32 +1783,32 @@ oppositeMultitask:(BOOL)currentlyMultitask;
             CGPoint center = CGPointMake(size.width / 2.0, size.height / 2.0);
             // 浅灰底（上浅下深）。
             NSArray *bgColors = @[
-                (id)[UIColor colorWithWhite:0.93 alpha:1.0].CGColor,
-                (id)[UIColor colorWithWhite:0.76 alpha:1.0].CGColor];
+                (id)[UIColor colorWithWhite:0.965 alpha:1.0].CGColor,
+                (id)[UIColor colorWithWhite:0.815 alpha:1.0].CGColor];
             CGGradientRef bgGradient = CGGradientCreateWithColors(
                 space, (__bridge CFArrayRef)bgColors, NULL);
             CGContextDrawLinearGradient(ctx, bgGradient,
                 CGPointMake(0.0, 0.0), CGPointMake(0.0, size.height), 0);
             CGGradientRelease(bgGradient);
-            // 金属银渐变（左上亮、右下暗、中段反光）。
+            // 深灰金属渐变（原生齿轮偏深：左上受光、右下压暗、中段反光）。
             NSArray *metalColors = @[
-                (id)[UIColor colorWithWhite:0.98 alpha:1.0].CGColor,
-                (id)[UIColor colorWithWhite:0.72 alpha:1.0].CGColor,
-                (id)[UIColor colorWithWhite:0.88 alpha:1.0].CGColor,
-                (id)[UIColor colorWithWhite:0.58 alpha:1.0].CGColor];
-            CGFloat metalStops[] = {0.0, 0.45, 0.72, 1.0};
+                (id)[UIColor colorWithWhite:0.66 alpha:1.0].CGColor,
+                (id)[UIColor colorWithWhite:0.40 alpha:1.0].CGColor,
+                (id)[UIColor colorWithWhite:0.55 alpha:1.0].CGColor,
+                (id)[UIColor colorWithWhite:0.27 alpha:1.0].CGColor];
+            CGFloat metalStops[] = {0.0, 0.42, 0.70, 1.0};
             CGGradientRef metalGradient = CGGradientCreateWithColors(
                 space, (__bridge CFArrayRef)metalColors, metalStops);
             // 齿圈路径：12 齿梯形齿 + 内圆镂空（even-odd）。
             CGMutablePathRef gearPath = CGPathCreateMutable();
             const NSInteger teeth = 12;
-            const CGFloat rootRadius = 57.0;
-            const CGFloat tipRadius = 70.0;
+            const CGFloat rootRadius = 62.0;
+            const CGFloat tipRadius = 74.0;
             for (NSInteger i = 0; i < teeth; i++) {
                 CGFloat mid = (CGFloat)i / (CGFloat)teeth * 2.0 * M_PI
                     - M_PI_2;
-                CGFloat rootHalf = 0.155; // 齿根半角（弧度）
-                CGFloat tipHalf = 0.098;  // 齿顶半角
+                CGFloat rootHalf = 0.175; // 齿根半角（弧度，齿身宽方）
+                CGFloat tipHalf = 0.125;  // 齿顶半角（齿顶宽平）
                 CGFloat step = 2.0 * M_PI / (CGFloat)teeth;
                 CGPoint p1 = CGPointMake(
                     center.x + rootRadius * cos(mid - rootHalf),
@@ -1741,10 +1836,19 @@ oppositeMultitask:(BOOL)currentlyMultitask;
                 (void)p3;
             }
             CGPathCloseSubpath(gearPath);
-            const CGFloat innerRadius = 45.0;
+            const CGFloat innerRadius = 46.0;
             CGPathAddEllipseInRect(gearPath, NULL,
                 CGRectMake(center.x - innerRadius, center.y - innerRadius,
                     innerRadius * 2.0, innerRadius * 2.0));
+            // 齿轮投影（先以深灰填一遍带阴影，再盖渐变）。
+            CGContextSaveGState(ctx);
+            CGContextSetShadowWithColor(ctx, CGSizeMake(0.0, 3.0), 5.0,
+                [UIColor colorWithWhite:0.0 alpha:0.28].CGColor);
+            CGContextAddPath(ctx, gearPath);
+            CGContextSetFillColorWithColor(ctx,
+                [UIColor colorWithWhite:0.35 alpha:1.0].CGColor);
+            CGContextEOFillPath(ctx);
+            CGContextRestoreGState(ctx);
             CGContextSaveGState(ctx);
             CGContextAddPath(ctx, gearPath);
             CGContextEOClip(ctx);
@@ -1755,10 +1859,18 @@ oppositeMultitask:(BOOL)currentlyMultitask;
             // 齿圈描边（深灰细线压出金属边）。
             CGContextAddPath(ctx, gearPath);
             CGContextSetStrokeColorWithColor(ctx,
-                [UIColor colorWithWhite:0.42 alpha:0.55].CGColor);
-            CGContextSetLineWidth(ctx, 1.6);
+                [UIColor colorWithWhite:0.16 alpha:0.65].CGColor);
+            CGContextSetLineWidth(ctx, 1.8);
             CGContextStrokePath(ctx);
             CGPathRelease(gearPath);
+            // 内圈上沿高光（金属倒角）。
+            CGContextSetStrokeColorWithColor(ctx,
+                [UIColor colorWithWhite:1.0 alpha:0.55].CGColor);
+            CGContextSetLineWidth(ctx, 2.2);
+            CGContextBeginPath(ctx);
+            CGContextAddArc(ctx, center.x, center.y, innerRadius - 1.2,
+                M_PI * 1.08, M_PI * 1.92, NO);
+            CGContextStrokePath(ctx);
             // 三辐：上、左下、右下，圆头粗线，银灰底 + 高光芯。
             const CGFloat spokeAngles[] = {
                 -M_PI_2, -M_PI_2 + 2.0 * M_PI / 3.0,
@@ -1769,22 +1881,22 @@ oppositeMultitask:(BOOL)currentlyMultitask;
                     center.x + (innerRadius + 4.0) * cos(spokeAngles[i]),
                     center.y + (innerRadius + 4.0) * sin(spokeAngles[i]));
                 CGContextSetStrokeColorWithColor(ctx,
-                    [UIColor colorWithWhite:0.80 alpha:1.0].CGColor);
-                CGContextSetLineWidth(ctx, 21.0);
+                    [UIColor colorWithWhite:0.42 alpha:1.0].CGColor);
+                CGContextSetLineWidth(ctx, 24.0);
                 CGContextBeginPath(ctx);
                 CGContextMoveToPoint(ctx, center.x, center.y);
                 CGContextAddLineToPoint(ctx, end.x, end.y);
                 CGContextStrokePath(ctx);
                 CGContextSetStrokeColorWithColor(ctx,
-                    [UIColor colorWithWhite:1.0 alpha:0.45].CGColor);
-                CGContextSetLineWidth(ctx, 8.0);
+                    [UIColor colorWithWhite:1.0 alpha:0.30].CGColor);
+                CGContextSetLineWidth(ctx, 7.0);
                 CGContextBeginPath(ctx);
                 CGContextMoveToPoint(ctx, center.x, center.y);
                 CGContextAddLineToPoint(ctx, end.x, end.y);
                 CGContextStrokePath(ctx);
             }
             // 中心毂：金属圆 + 描边 + 高光点。
-            const CGFloat hubRadius = 16.0;
+            const CGFloat hubRadius = 17.5;
             CGRect hubRect = CGRectMake(center.x - hubRadius,
                 center.y - hubRadius, hubRadius * 2.0, hubRadius * 2.0);
             CGContextSaveGState(ctx);
@@ -1796,8 +1908,23 @@ oppositeMultitask:(BOOL)currentlyMultitask;
             CGContextRestoreGState(ctx);
             CGContextAddEllipseInRect(ctx, hubRect);
             CGContextSetStrokeColorWithColor(ctx,
-                [UIColor colorWithWhite:0.42 alpha:0.55].CGColor);
-            CGContextSetLineWidth(ctx, 1.6);
+                [UIColor colorWithWhite:0.16 alpha:0.65].CGColor);
+            CGContextSetLineWidth(ctx, 1.8);
+            CGContextStrokePath(ctx);
+            // 中心小孔透底色 + 上沿高光。
+            const CGFloat holeRadius = 6.5;
+            CGContextAddEllipseInRect(ctx, CGRectMake(
+                center.x - holeRadius, center.y - holeRadius,
+                holeRadius * 2.0, holeRadius * 2.0));
+            CGContextSetFillColorWithColor(ctx,
+                [UIColor colorWithWhite:0.88 alpha:1.0].CGColor);
+            CGContextFillPath(ctx);
+            CGContextSetStrokeColorWithColor(ctx,
+                [UIColor colorWithWhite:0.20 alpha:0.55].CGColor);
+            CGContextSetLineWidth(ctx, 1.4);
+            CGContextAddEllipseInRect(ctx, CGRectMake(
+                center.x - holeRadius, center.y - holeRadius,
+                holeRadius * 2.0, holeRadius * 2.0));
             CGContextStrokePath(ctx);
             CGGradientRelease(metalGradient);
             CGColorSpaceRelease(space);
@@ -2586,22 +2713,40 @@ oppositeMultitask:(BOOL)currentlyMultitask;
 
     CGFloat pageWidth = CGRectGetWidth(self.scrollView.bounds);
     CGFloat pageHeight = CGRectGetHeight(self.scrollView.bounds);
-    BOOL cardGrid = [LCNPSettings desktopLayoutMode] ==
-        LCNPDesktopLayoutModeSanHeYiGrid;
+    LCNPDesktopLayoutMode layoutMode = [LCNPSettings desktopLayoutMode];
     NSInteger columns;
     NSInteger rows;
     CGFloat originX, originY, itemWidth, itemHeight, pitchX, pitchY;
-    if (cardGrid) {
-        // 三合一 iOS 桌面网格规格：2 列、图标 58、间距 14、行距 16、
-        // 边距左右 16/上 12/下 22、卡高 max(92, 58+24)=92。
-        columns = 2;
+    if (layoutMode != LCNPDesktopLayoutModeNative) {
+        // 三合一九套几何（列数/卡高按各布局规格，边距左右 16/上 12/下 22）。
+        CGFloat spacing = 14.0;
+        switch (layoutMode) {
+            case LCNPDesktopLayoutModeAnimeCard:
+                columns = 2; itemHeight = 150.0; break;
+            case LCNPDesktopLayoutModeHorizontalCover:
+                columns = 1; itemHeight = 110.0; break;
+            case LCNPDesktopLayoutModeLargePoster:
+                columns = 2; itemHeight = 196.0; break;
+            case LCNPDesktopLayoutModeBannerTiles:
+                columns = 1; itemHeight = 64.0; spacing = 10.0; break;
+            case LCNPDesktopLayoutModeCollectionFolders:
+                columns = 2; itemHeight = 120.0; break;
+            case LCNPDesktopLayoutModeFeaturedGrid:
+                columns = 2; itemHeight = 110.0; break;
+            case LCNPDesktopLayoutModeNativeList:
+                columns = 1; itemHeight = 72.0; spacing = 10.0; break;
+            case LCNPDesktopLayoutModeSanHeYiGrid:
+            default:
+                // iOS 桌面网格：2 列、图标 58、间距 14、行距 16、卡高 92。
+                columns = 2; itemHeight = 92.0; break;
+        }
         originX = 16.0; originY = 12.0;
-        itemWidth = floor((pageWidth - 32.0 - 14.0) / 2.0);
-        itemHeight = 92.0;
-        pitchX = itemWidth + 14.0;
+        itemWidth = floor((pageWidth - 32.0 -
+                           spacing * (columns - 1)) / columns);
+        pitchX = itemWidth + spacing;
         pitchY = itemHeight + 16.0;
         rows = (NSInteger)floor((pageHeight - originY - 22.0 + 16.0) / pitchY);
-        rows = MAX(3, MIN(8, rows));
+        rows = MAX(1, MIN(10, rows));
     } else {
         columns = 4;
         rows = [self rowCountForScrollHeight:pageHeight];
@@ -2635,7 +2780,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
         LCNPAppIconView *iconView = [[LCNPAppIconView alloc] initWithFrame:
             CGRectMake(page * pageWidth + originX + column * pitchX,
                        originY + row * pitchY, cellWidth, cellHeight)];
-        iconView.cardStyle = cardGrid;
+        iconView.layoutMode = layoutMode;
 #if LCNP_IS_FULL
         if (app.folderMemberNames.count > 1) {
             iconView.folderMembers = [self folderMembersForApp:app];
@@ -2868,7 +3013,8 @@ oppositeMultitask:(BOOL)currentlyMultitask;
             }
 #endif
             [iconView configureWithApp:app showsLabel:NO];
-            iconView.editing = self.editingDesktop;
+            [iconView refreshIconFromCache];
+            iconView.userInteractionEnabled = YES;
             iconView.onTap = ^(LCNPAppIconView *tapped) {
                 [weakSelf handleIconTap:tapped];
             };
@@ -2887,6 +3033,9 @@ oppositeMultitask:(BOOL)currentlyMultitask;
                 return [weakSelf lcNativeMenuForIconView:pressed];
             };
             [self.dockView.contentView addSubview:iconView];
+            // 入层后再设编辑态，抖动动画挂在已上屏的层上；
+            // 商店/设置同普通应用抖动可拖，只是无减号不可删。
+            iconView.editing = self.editingDesktop;
             [self.dockIconViews addObject:iconView];
         }
     } @catch (NSException *exception) {
@@ -4174,6 +4323,9 @@ oppositeMultitask:(BOOL)currentlyMultitask {
                     initWithStyle:UIImpactFeedbackStyleLight];
             [feedback impactOccurred];
         }
+        // 先按当前 Dock 顺序重建一遍再设编辑态：Dock 格子若因 bounds
+        // 为零/刷新被清掉，长按空白进编辑时商店/设置也要一起抖。
+        @try { [self rebuildDock]; } @catch (NSException *exception) {}
         for (LCNPAppIconView *iconView in self.pageIconViews) {
             iconView.editing = YES;
         }
@@ -4379,7 +4531,14 @@ oppositeMultitask:(BOOL)currentlyMultitask {
                 view.alpha = 0.0;
                 continue;
             }
-            view.alpha = 1.0;
+            view.alpha = (view == strongSelf.folderCandidateView &&
+                          strongSelf.folderArmed) ? 0.78 : 1.0;
+            // Dock↔桌面互拖样式同步：进网格用网格卡片样式、进 Dock
+            // 用无标签原生图标，商店/设置与普通应用一致换位。
+            view.layoutMode = showsLabel
+                ? [LCNPSettings desktopLayoutMode]
+                : LCNPDesktopLayoutModeNative;
+            view.isDockIcon = !showsLabel;
             view.showsLabel = showsLabel;
             if (view.superview != targetSuperview) {
                 CGRect converted = [view convertRect:view.bounds
@@ -4480,11 +4639,15 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     NSInteger pageCount = MAX(1, self.pageControl.numberOfPages);
     page = MAX(0, MIN(page, pageCount - 1));
     CGFloat pageLocalX = contentX - page * pageWidth;
+    // 目标槽位按格子边界算（不是格中心）：拖过相邻格中线就让位。
+    // 旧公式加了半格，拖到相邻图标中心算出的还是原位，永远不换位。
+    CGFloat gapX = MAX(0.0, self.gridCellWidth - self.gridItemWidth);
+    CGFloat gapY = MAX(0.0, self.gridCellHeight - self.gridItemHeight);
     NSInteger column = (NSInteger)floor(
-        (pageLocalX - self.gridOriginX + self.gridCellWidth / 2.0) /
+        (pageLocalX - self.gridOriginX + gapX / 2.0) /
         self.gridCellWidth);
     NSInteger row = (NSInteger)floor(
-        (contentY - self.gridOriginY + self.gridCellHeight / 2.0) /
+        (contentY - self.gridOriginY + gapY / 2.0) /
         self.gridCellHeight);
     column = MAX(0, MIN(column, columns - 1));
     row = MAX(0, MIN(row, rows - 1));
@@ -4552,22 +4715,35 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     if (index == NSNotFound) return CGPointMake(-1000.0, -1000.0);
     CGRect cell = [self cellFrameInScrollForIndex:index];
     CGRect frame = [self.scrollView convertRect:cell toView:self.view];
-    if ([LCNPSettings desktopLayoutMode] ==
-        LCNPDesktopLayoutModeSanHeYiGrid) {
-        // 卡片图标在左侧居中：x = 14 + 58/2，y = 卡高/2。
-        return CGPointMake(CGRectGetMinX(frame) + 43.0, CGRectGetMidY(frame));
+    LCNPDesktopLayoutMode layoutMode = [LCNPSettings desktopLayoutMode];
+    if (layoutMode == LCNPDesktopLayoutModeAnimeCard) {
+        return CGPointMake(CGRectGetMidX(frame), CGRectGetMinY(frame) + 52.0);
+    }
+    if (layoutMode == LCNPDesktopLayoutModeLargePoster) {
+        CGFloat side = MIN(110.0, CGRectGetWidth(frame) - 40.0);
+        return CGPointMake(CGRectGetMidX(frame),
+                           CGRectGetMinY(frame) + 18.0 + side / 2.0);
+    }
+    if (layoutMode != LCNPDesktopLayoutModeNative) {
+        // 卡片图标在左侧居中，x 按各布局图标边长。
+        CGFloat inset = layoutMode == LCNPDesktopLayoutModeHorizontalCover ? 52.0
+            : layoutMode == LCNPDesktopLayoutModeBannerTiles ? 34.0
+            : layoutMode == LCNPDesktopLayoutModeNativeList ? 40.0
+            : layoutMode == LCNPDesktopLayoutModeFeaturedGrid ? 46.0 : 43.0;
+        return CGPointMake(CGRectGetMinX(frame) + inset, CGRectGetMidY(frame));
     }
     // 原生网格图标在格内顶部：y = 4 + 60/2。
     return CGPointMake(CGRectGetMidX(frame), CGRectGetMinY(frame) + 34.0);
 }
 
-/// 靠近目标原始中心 48pt 内冻结让位（在进入目标格触发挤开之前），
-/// 已锁定候选 58pt 内不丢（迟滞）；停留 0.35 秒武装，快速划过则换位。
+/// 靠近目标原始中心 30pt 内记为文件夹候选，但不冻结让位：
+/// 拖动中其他图标照常实时让位预览，停留 0.35 秒武装后才冻结成文件夹；
+/// 快速划过就是换位。旧版 48pt 就冻结，拖到相邻图标先被冻住永远不换位。
 - (LCNPAppIconView *)folderCandidateAtPoint:(CGPoint)point
                                      center:(CGPoint *)outCenter {
     if (self.folderCandidateView != nil &&
         hypot(point.x - self.folderCandidateCenter.x,
-              point.y - self.folderCandidateCenter.y) <= 58.0) {
+              point.y - self.folderCandidateCenter.y) <= 38.0) {
         if (outCenter != NULL) *outCenter = self.folderCandidateCenter;
         return self.folderCandidateView;
     }
@@ -4580,7 +4756,7 @@ oppositeMultitask:(BOOL)currentlyMultitask {
         : (self.dragOriginalGridApps ?: @[]);
     LCNPAppIconView *candidate = nil;
     CGPoint candidateCenter = CGPointZero;
-    CGFloat bestDistance = 48.0;
+    CGFloat bestDistance = 30.0;
     for (LCNPAppModel *app in apps) {
         if ([app.folderName isEqualToString:self.draggingApp.folderName]) {
             continue;
@@ -4657,8 +4833,8 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     }
 
 #if LCNP_IS_FULL
-    // 原生拖叠：靠近目标原始中心先冻结让位、目标不被挤走，
-    // 停留约 0.35 秒武装成文件夹；快速划过（未武装就离开）才换位。
+    // 原生拖叠：靠近目标原始中心记候选但不冻结让位，
+    // 停留约 0.35 秒武装成文件夹；快速划过就是换位。
     CGPoint dragPoint = [self dragIconCenter];
     self.lastDragPoint = dragPoint;
     CGPoint candidateCenter = CGPointZero;
@@ -4687,8 +4863,18 @@ oppositeMultitask:(BOOL)currentlyMultitask {
                 }
                 CGPoint ctr = strongSelf.folderCandidateCenter;
                 CGPoint last = strongSelf.lastDragPoint;
-                if (hypot(last.x - ctr.x, last.y - ctr.y) > 54.0) return;
+                if (hypot(last.x - ctr.x, last.y - ctr.y) > 34.0) return;
                 strongSelf.folderArmed = YES;
+                // 武装后预览回到原始布局，目标回原槽位稳定成文件夹。
+                if ([strongSelf dragPreviewChangedToGrid:
+                        strongSelf.dragOriginalGridApps
+                        dock:strongSelf.dragOriginalDockApps]) {
+                    strongSelf.dragPreviewGridApps =
+                        strongSelf.dragOriginalGridApps;
+                    strongSelf.dragPreviewDockApps =
+                        strongSelf.dragOriginalDockApps;
+                    [strongSelf layoutDragPreviewAnimated];
+                }
                 c.alpha = 0.78;
                 c.transform = CGAffineTransformMakeScale(1.18, 1.18);
                 if (@available(iOS 10.0, *)) {
@@ -4698,23 +4884,25 @@ oppositeMultitask:(BOOL)currentlyMultitask {
                 }
             });
         }
-        // 候选期间预览回到原始布局，目标回到原槽位并稳定不动。
-        if ([self dragPreviewChangedToGrid:self.dragOriginalGridApps
-                                      dock:self.dragOriginalDockApps]) {
-            self.dragPreviewGridApps = self.dragOriginalGridApps;
-            self.dragPreviewDockApps = self.dragOriginalDockApps;
-            [self layoutDragPreviewAnimated];
+        if (self.folderArmed) {
+            // 已武装：冻结在原始布局，目标稳定不动等松手成文件夹。
+            if ([self dragPreviewChangedToGrid:self.dragOriginalGridApps
+                                          dock:self.dragOriginalDockApps]) {
+                self.dragPreviewGridApps = self.dragOriginalGridApps;
+                self.dragPreviewDockApps = self.dragOriginalDockApps;
+                [self layoutDragPreviewAnimated];
+            }
+            return;
         }
-        return;
-    }
-    if (self.folderCandidateView != nil) {
+        // 未武装：不冻结，继续往下算让位预览（划过=换位，停住=成文件夹）。
+    } else if (self.folderCandidateView != nil) {
         [self clearFolderCandidate];
     }
-#else
-    CGPoint dragPoint = clone.center;
 #endif
 
-    // 计算预览：网格换位 / Dock 换位 / 进出 Dock（Dock 满时末位回网格）。
+    // 让位判定用克隆格中心（图标中心偏上，上下拖会一早一晚不对称）；
+    // 文件夹候选仍用图标中心。计算预览：网格/Dock 换位、进出 Dock。
+    CGPoint reorderPoint = clone.center;
     NSMutableArray<LCNPAppModel *> *gridWithout = [NSMutableArray array];
     for (LCNPAppModel *app in self.dragOriginalGridApps) {
         if (![app.folderName isEqualToString:self.draggingApp.folderName]) {
@@ -4733,11 +4921,11 @@ oppositeMultitask:(BOOL)currentlyMultitask {
                                            toView:self.view];
     BOOL overDock = [LCNPSettings dockEnabled] && !self.dockView.hidden &&
         CGRectContainsPoint(CGRectInset(dockFrame, -6.0, -12.0),
-                            dragPoint);
+                            reorderPoint);
     if (overDock) {
         CGFloat slotWidth = CGRectGetWidth(dockFrame) / 4.0;
         NSInteger dockIndex = slotWidth > 0
-            ? (NSInteger)floor((dragPoint.x -
+            ? (NSInteger)floor((reorderPoint.x -
                                 CGRectGetMinX(dockFrame)) / slotWidth)
             : 0;
         dockIndex = MAX(0, MIN(dockIndex, (NSInteger)dockWithout.count));
@@ -4766,8 +4954,8 @@ oppositeMultitask:(BOOL)currentlyMultitask {
         previewDock = newDock;
     } else if (CGRectContainsPoint(
                    CGRectInset(self.scrollView.frame, 0.0, -12.0),
-                   dragPoint)) {
-        NSInteger targetIndex = [self dragTargetIndexAtPoint:dragPoint];
+                   reorderPoint)) {
+        NSInteger targetIndex = [self dragTargetIndexAtPoint:reorderPoint];
         if (targetIndex >= 0) {
             targetIndex = MAX(0, MIN(targetIndex,
                                      (NSInteger)gridWithout.count));
@@ -4868,7 +5056,7 @@ oppositeMultitask:(BOOL)currentlyMultitask {
         CGPoint iconCenter = [self dragIconCenter];
         CGPoint ctr = self.folderCandidateCenter;
         armedInRange = hypot(iconCenter.x - ctr.x,
-                             iconCenter.y - ctr.y) <= 58.0;
+                             iconCenter.y - ctr.y) <= 38.0;
     }
     if (armedInRange && self.folderCandidateView.app != nil &&
         self.draggingApp != nil) {
@@ -5725,10 +5913,6 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
                 return;
             }
             [self refreshApps];
-            if (![LCNPSettings desktopEnabled]) {
-                // 桌面模块关着：装好但立刻回原生界面，浮动按钮可临时回来改设置。
-                [self hideDesktopToNativeInterface];
-            }
         } @catch (NSException *exception) {
             // 桌面装不上也不能影响宿主。
         }
@@ -5800,18 +5984,6 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
         @try {
             [self.desktopViewController applyModuleSettings];
             [[LCNPFloatingBallManager sharedManager] applyEnabledSetting];
-            if (![LCNPSettings desktopEnabled]) {
-                if (self.mode == LCNPDesktopModeVisible ||
-                    self.mode == LCNPDesktopModeUnderGuest) {
-                    [self hideDesktopToNativeInterface];
-                }
-            } else if (self.mode == LCNPDesktopModeHiddenToNative &&
-                       self.desktopWindow != nil && !self.desktopWindow.hidden) {
-                // 桌面开关重新打开且桌面正临时显示（逃生按钮进来改的）：收起逃生按钮。
-                self.mode = LCNPDesktopModeVisible;
-                self.escapeWindow.hidden = YES;
-                [self.desktopWindow makeKeyWindow];
-            }
         } @catch (NSException *exception) {
             // 开关生效异常不崩。
         }
@@ -6086,8 +6258,7 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
         [self consumePendingTabIfNeeded];
         return;
     }
-    if (self.mode == LCNPDesktopModeHiddenToNative ||
-        ![LCNPSettings desktopEnabled]) {
+    if (self.mode == LCNPDesktopModeHiddenToNative) {
         self.escapeWindow.hidden = NO;
         return;
     }

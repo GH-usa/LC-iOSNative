@@ -57,7 +57,6 @@ build() {
     -framework LocalAuthentication \
     -framework AVFoundation \
     -framework ImageIO \
-    -Wl,-needed_framework,Security \
     -lz \
     -I Sources \
     "${sources[@]}" \
