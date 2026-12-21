@@ -749,6 +749,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 @property (nonatomic, assign) NSInteger selectedTab;
 @property (nonatomic, strong) LCNPSourcesViewController *sourcesViewController;
 @property (nonatomic, strong) LCNPModulesViewController *modulesViewController;
+@property (nonatomic, strong) LCNPFloatingBallSettingsViewController *floatingBallSettingsViewController;
 @property (nonatomic, strong) LCNPSettingsViewController *settingsViewController;
 #pragma mark 长按菜单 / 编辑桌面状态
 @property (nonatomic, assign, getter=isEditingDesktop) BOOL editingDesktop;
@@ -818,6 +819,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 /// 长按图标的 LC 原生菜单（桌面与 Dock 共用，系统上下文菜单样式）。
 - (UIMenu *)lcNativeMenuForIconView:(LCNPAppIconView *)iconView;
 - (BOOL)shouldLaunchInMultitaskForApp:(LCNPAppModel *)app;
+- (void)ensureDefaultMultitaskLaunchForApp:(LCNPAppModel *)app;
 - (void)closeRunningApp:(LCNPAppModel *)app;
 - (void)openDataFolderForApp:(LCNPAppModel *)app
                    container:(NSString *)containerFolder;
@@ -1337,6 +1339,21 @@ oppositeMultitask:(BOOL)currentlyMultitask;
                               animated:YES];
             }
             [strongSelf.modulesViewController lcnp_refreshPage];
+        };
+        settings.onOpenFloatingBall = ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (strongSelf == nil) return;
+            if (strongSelf.floatingBallSettingsViewController == nil) {
+                strongSelf.floatingBallSettingsViewController =
+                    [[LCNPFloatingBallSettingsViewController alloc] init];
+            }
+            if (strongSelf.settingsNavigationController.topViewController !=
+                strongSelf.floatingBallSettingsViewController) {
+                [strongSelf.settingsNavigationController
+                    pushViewController:strongSelf.floatingBallSettingsViewController
+                              animated:YES];
+            }
+            [strongSelf.floatingBallSettingsViewController lcnp_refreshPage];
         };
         UINavigationController *navigation = [[UINavigationController alloc]
             initWithRootViewController:settings];
@@ -3012,18 +3029,45 @@ oppositeMultitask:(BOOL)currentlyMultitask;
 
 - (BOOL)shouldLaunchInMultitaskForApp:(LCNPAppModel *)app {
     @try {
-        NSInteger specified = [[LCNPEnv appInfoDictionaryForApp:app]
-            [@"MultitaskSpecified"] integerValue];
-        if (specified == 2) {
-            return YES; // MultitaskSpecifiedYes
+        NSDictionary *info = [LCNPEnv appInfoDictionaryForApp:app];
+        if ([info[@"classicMode"] boolValue]) {
+            return NO; // 明确经典模式的应用不强行多任务
         }
+        NSInteger specified = [info[@"MultitaskSpecified"] integerValue];
         if (specified == 1) {
-            return NO; // MultitaskSpecifiedNo
+            return NO; // MultitaskSpecifiedNo：用户为此应用单独关了
         }
-        return [[NSUserDefaults standardUserDefaults]
-            boolForKey:@"LCLaunchInMultitaskMode"];
+        // specified=2 或未指定（0）都默认多任务：WU 口径默认就应该是
+        // 多任务的，不能再跟随 LC 全局开关关着就单客体启动、关掉已有应用。
+        return YES;
     } @catch (NSException *exception) {
-        return NO;
+        return YES;
+    }
+}
+
+- (void)ensureDefaultMultitaskLaunchForApp:(LCNPAppModel *)app {
+    @try {
+        NSDictionary *info = [LCNPEnv appInfoDictionaryForApp:app];
+        NSInteger specified = [info[@"MultitaskSpecified"] integerValue];
+        if (specified == 1 || [info[@"classicMode"] boolValue]) {
+            return; // 尊重明确的单应用经典/非多任务选择
+        }
+        // LC 的 shouldLaunchInMultitaskMode 在未指定时读 standard 的
+        // LCLaunchInMultitaskMode。插件启动前把它打开，桌面/Dock/文件夹/
+        // 搜索/布局卡全部走同一入口，多客体保活、布局能列全部运行应用。
+        NSUserDefaults *standard = [NSUserDefaults standardUserDefaults];
+        if (![standard boolForKey:@"LCLaunchInMultitaskMode"]) {
+            [standard setBool:YES forKey:@"LCLaunchInMultitaskMode"];
+            [standard synchronize];
+        }
+        NSUserDefaults *plugin = [LCNPEnv pluginDefaults];
+        if (plugin != standard &&
+            ![plugin boolForKey:@"LCLaunchInMultitaskMode"]) {
+            [plugin setBool:YES forKey:@"LCLaunchInMultitaskMode"];
+            [plugin synchronize];
+        }
+    } @catch (NSException *exception) {
+        // 写不下也不挡启动；shouldLaunch 口径仍按默认多任务显示。
     }
 }
 
@@ -4314,7 +4358,19 @@ oppositeMultitask:(BOOL)currentlyMultitask {
                                CGRectGetMidY(dockFrame) - 30.0, 60.0, 60.0);
     }
 
-    // 降级隐藏保活的客体直接放大恢复，不重新 launch。
+    // 插件主动进应用：先解除回首页桌面锁定并清最小化标记，
+    // 轮询随后按真实前台客体藏桌面。
+    [[LCNPDesktopManager sharedManager] prepareForGuestLaunch:app];
+    // 已在前台的原客体直接带回，不重复 launch；已最小化保活的原客体
+    // 直接放大恢复，不走 launch URL、不重启。
+    if ([[LCNPGuestManager sharedManager] activateRunningGuestForApp:app]) {
+        [[LCNPGuestManager sharedManager]
+            minimizeVisibleGuestsExceptApp:app];
+        [[LCNPDesktopManager sharedManager] noteAppLaunched:app];
+        [self saveCurrentPage];
+        return;
+    }
+    [[LCNPGuestManager sharedManager] minimizeVisibleGuestsExceptApp:app];
     if ([[LCNPGuestManager sharedManager] restoreHiddenGuestForApp:app
                                                           iconFrame:iconFrame]) {
         [[LCNPDesktopManager sharedManager] noteAppLaunched:app];
@@ -4322,6 +4378,7 @@ oppositeMultitask:(BOOL)currentlyMultitask {
         return;
     }
 
+    [self ensureDefaultMultitaskLaunchForApp:app];
     if ([LCNPEnv launchURLForFolderName:app.folderName] == nil) {
         [self showMessage:@"启动失败，请回 LC 原生界面重试"];
         return;
@@ -4887,12 +4944,17 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
 @property (nonatomic, assign) BOOL scanning;
 @property (nonatomic, assign) BOOL pendingRefresh;
 @property (nonatomic, assign) BOOL lastGuestVisible;
+/// 单击回首页/设置/逃生回桌面后锁定：轮询即使误判客体仍可见，
+/// 也不能藏掉插件桌面露出 LC 原生列表。插件主动进应用/回原生时解除。
+@property (nonatomic, assign) BOOL homeDesktopPinned;
 - (void)startObservingActiveIfNeeded;
 - (void)handleDidBecomeActive;
 - (void)showDesktopFromEscape;
 - (void)activateNativeWindow;
 - (void)showEscapeWindow;
 - (void)consumePendingTabIfNeeded;
+- (BOOL)consumePendingHomeDesktopIfNeeded;
+- (void)forceShowDesktopSelectingTab:(NSInteger)tab;
 @end
 
 @implementation LCNPDesktopManager
@@ -4919,6 +4981,9 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
             self.installRequested = YES;
             [self startObservingActiveIfNeeded];
             if (self.desktopWindow != nil) {
+                if ([self consumePendingHomeDesktopIfNeeded]) {
+                    return;
+                }
                 if (self.mode == LCNPDesktopModeVisible) {
                     [self.desktopWindow makeKeyAndVisible];
                 }
@@ -4941,6 +5006,9 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
             self.desktopWindow = window;
             self.mode = LCNPDesktopModeVisible;
             [window makeKeyAndVisible];
+            if ([self consumePendingHomeDesktopIfNeeded]) {
+                return;
+            }
             [self refreshApps];
             if (![LCNPSettings desktopEnabled]) {
                 // 桌面模块关着：装好但立刻回原生界面，浮动按钮可临时回来改设置。
@@ -4970,6 +5038,9 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
     }
     if (self.desktopWindow == nil) {
         [self installDesktop];
+        return;
+    }
+    if ([self consumePendingHomeDesktopIfNeeded]) {
         return;
     }
     [self refreshApps];
@@ -5090,42 +5161,75 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
     }
 }
 
+- (void)prepareForGuestLaunch:(LCNPAppModel *)app {
+    // 同步解除锁定：不能 dispatch 后再清，否则轮询可能先藏桌面/误判。
+    self.homeDesktopPinned = NO;
+    [[LCNPGuestManager sharedManager] noteGuestLaunchForApp:app];
+}
+
+- (void)forceShowDesktopSelectingTab:(NSInteger)tab {
+    self.homeDesktopPinned = YES;
+    self.mode = LCNPDesktopModeVisible;
+    self.escapeWindow.hidden = YES;
+    self.desktopWindow.windowLevel = UIWindowLevelNormal + 1.0;
+    [self.desktopWindow makeKeyAndVisible];
+    [self.desktopViewController selectTab:tab];
+    [self refreshApps];
+}
+
+- (BOOL)consumePendingHomeDesktopIfNeeded {
+    if (self.desktopWindow == nil) return NO;
+    @try {
+        NSUserDefaults *defaults = [LCNPEnv pluginDefaults];
+        NSString *key = [LCNPDefaultsPrefix
+            stringByAppendingString:@"pendingHomeDesktop"];
+        if (![defaults boolForKey:key]) return NO;
+        [defaults removeObjectForKey:key];
+        [defaults synchronize];
+        // 经典回首页 selected=ui 后原生列表在底下：强制露插件桌面并锁定，
+        // 再消费 pendingTab（设置入口时切到设置页）。
+        [self forceShowDesktopSelectingTab:0];
+        [self consumePendingTabIfNeeded];
+        return YES;
+    } @catch (NSException *exception) {
+        return NO;
+    }
+}
+
 - (void)showDesktopFromFloatingBall {
+    self.homeDesktopPinned = YES;
     dispatch_async(dispatch_get_main_queue(), ^{
         @try {
             if (self.desktopWindow == nil) {
+                NSUserDefaults *defaults = [LCNPEnv pluginDefaults];
+                [defaults setBool:YES forKey:[LCNPDefaultsPrefix
+                    stringByAppendingString:@"pendingHomeDesktop"]];
+                [defaults synchronize];
                 [self installDesktop];
                 return;
             }
-            self.mode = LCNPDesktopModeVisible;
-            self.escapeWindow.hidden = YES;
-            self.desktopWindow.windowLevel = UIWindowLevelNormal + 1.0;
-            [self.desktopWindow makeKeyAndVisible];
-            [self.desktopViewController selectTab:0];
+            [self forceShowDesktopSelectingTab:0];
             [self consumePendingTabIfNeeded];
-            [self refreshApps];
         } @catch (NSException *exception) {
         }
     });
 }
 
 - (void)showSettingsFromFloatingBall {
+    self.homeDesktopPinned = YES;
     dispatch_async(dispatch_get_main_queue(), ^{
         @try {
             if (self.desktopWindow == nil) {
                 NSUserDefaults *defaults = [LCNPEnv pluginDefaults];
                 [defaults setObject:@3 forKey:[LCNPDefaultsPrefix
                     stringByAppendingString:@"pendingTab"]];
+                [defaults setBool:YES forKey:[LCNPDefaultsPrefix
+                    stringByAppendingString:@"pendingHomeDesktop"]];
                 [defaults synchronize];
                 [self installDesktop];
                 return;
             }
-            self.mode = LCNPDesktopModeVisible;
-            self.escapeWindow.hidden = YES;
-            self.desktopWindow.windowLevel = UIWindowLevelNormal + 1.0;
-            [self.desktopWindow makeKeyAndVisible];
-            [self.desktopViewController selectTab:3];
-            [self refreshApps];
+            [self forceShowDesktopSelectingTab:3];
         } @catch (NSException *exception) {
         }
     });
@@ -5187,6 +5291,7 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
 }
 
 - (void)launchAppFromFloatingDock:(LCNPAppModel *)app {
+    [self prepareForGuestLaunch:app];
     dispatch_async(dispatch_get_main_queue(), ^{
         @try {
             if (app == nil || self.desktopViewController == nil) return;
@@ -5207,6 +5312,15 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
 - (void)guestVisibilityChanged:(BOOL)guestVisible {
     dispatch_async(dispatch_get_main_queue(), ^{
         self.lastGuestVisible = guestVisible;
+        if (self.homeDesktopPinned &&
+            self.mode != LCNPDesktopModeHiddenToNative) {
+            // 回首页已锁定插件桌面：minimize 异步隐藏期间/误判客体可见时
+            // 绝不藏桌面，否则只剩 LC 原生列表页。
+            self.mode = LCNPDesktopModeVisible;
+            self.escapeWindow.hidden = YES;
+            self.desktopWindow.hidden = NO;
+            return;
+        }
         if (self.mode == LCNPDesktopModeHiddenToNative) {
             // 逃生期间不抢回桌面，只同步浮动按钮显隐。
             self.escapeWindow.hidden = guestVisible;
@@ -5242,6 +5356,13 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
 }
 
 - (void)showDesktopAfterGuestDismissed {
+    if (self.homeDesktopPinned &&
+        self.mode != LCNPDesktopModeHiddenToNative &&
+        self.desktopWindow != nil) {
+        [self forceShowDesktopSelectingTab:0];
+        [self consumePendingTabIfNeeded];
+        return;
+    }
     if (self.mode == LCNPDesktopModeHiddenToNative ||
         ![LCNPSettings desktopEnabled]) {
         self.escapeWindow.hidden = NO;
@@ -5257,6 +5378,7 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
 }
 
 - (void)guestReturnedToForeground {
+    self.homeDesktopPinned = NO;
     if (self.mode == LCNPDesktopModeHiddenToNative) {
         self.escapeWindow.hidden = YES;
         return;
@@ -5267,6 +5389,8 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
 }
 
 - (void)hideDesktopToNativeInterface {
+    self.homeDesktopPinned = NO;
+    [[LCNPGuestManager sharedManager] clearMinimizedMarks];
     self.mode = LCNPDesktopModeHiddenToNative;
     [self.desktopViewController resetLaunchVisualsAnimated:NO];
     self.desktopWindow.hidden = YES;
@@ -5275,6 +5399,7 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
 }
 
 - (void)showDesktopFromEscape {
+    self.homeDesktopPinned = YES;
     self.mode = LCNPDesktopModeVisible;
     self.escapeWindow.hidden = YES;
     self.desktopWindow.windowLevel = UIWindowLevelNormal + 1.0;

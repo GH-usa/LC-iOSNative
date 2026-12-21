@@ -19,11 +19,8 @@
 #import "LCNPSettings.h"
 #import <QuartzCore/QuartzCore.h>
 
-static const CGFloat LCNPBallDiameter = 72.0;
-static const CGFloat LCNPBallNormalAlpha = 0.72;
-static const CGFloat LCNPBallFadedAlpha = 0.35;
-static const NSTimeInterval LCNPBallFadeDelay = 3.0;
-static const NSTimeInterval LCNPBallSnapDelay = 5.0;
+// 默认值与三合一微珠一致：球径 72、常态透明度 0.72、闲置 3 秒淡化到
+// 35%、5 秒贴边露半颗；实际取值走 LCNPSettings，设置页改完即时套用。
 static const CGFloat LCNPDockWidth = 80.0;
 static const CGFloat LCNPDockIconSize = 56.0;
 
@@ -106,6 +103,9 @@ static CGFloat LCNPClamp(CGFloat value, CGFloat low, CGFloat high) {
 @property (nonatomic, strong) LCNPFloatingWindow *window;
 @property (nonatomic, strong) UIViewController *rootViewController;
 @property (nonatomic, strong) LCNPBallView *ball;
+@property (nonatomic, strong) UIVisualEffectView *ballGlass;
+@property (nonatomic, strong) CAShapeLayer *ballRingLayer;
+@property (nonatomic, strong) CAShapeLayer *ballCoreLayer;
 @property (nonatomic, strong) UIVisualEffectView *panel;
 @property (nonatomic, strong) UIScrollView *panelScrollView;
 @property (nonatomic, strong) NSArray<LCNPAppModel *> *panelApps;
@@ -138,6 +138,10 @@ static CGFloat LCNPClamp(CGFloat value, CGFloat low, CGFloat high) {
 - (void)ballTouchesEnded:(NSSet<UITouch *> *)touches;
 - (void)ballTouchesCancelled:(NSSet<UITouch *> *)touches;
 - (void)performSingleTap;
+- (CGFloat)ballDiameter;
+- (CGFloat)ballNormalAlpha;
+- (void)updateBallAppearance;
+- (void)noRunningGuestFeedback;
 @end
 
 @implementation LCNPFloatingBallManager
@@ -157,6 +161,9 @@ static CGFloat LCNPClamp(CGFloat value, CGFloat low, CGFloat high) {
     });
     return manager;
 }
+
+- (CGFloat)ballDiameter { return [LCNPSettings floatingBallDiameter]; }
+- (CGFloat)ballNormalAlpha { return [LCNPSettings floatingBallOpacity]; }
 
 #pragma mark 安装与显隐
 
@@ -203,10 +210,66 @@ static CGFloat LCNPClamp(CGFloat value, CGFloat low, CGFloat high) {
             if (![LCNPSettings floatingBallEnabled]) {
                 [self closePanelAnimated:NO];
             }
+            // 大小/透明度/淡化/贴边/红点改完马上套到现有球上，
+            // 不等重开 LC；经典客体进程下次进入时读同一份持久化设置。
+            [self updateBallAppearance];
             [self refreshVisibility];
+            if ([LCNPSettings floatingBallEnabled] && !self.panelOpen &&
+                self.activeTouch == nil) {
+                [self scheduleFadeAndSnap];
+            }
         } @catch (NSException *exception) {
         }
     });
+}
+
+- (void)updateBallAppearance {
+    if (self.ball == nil) return;
+    CGFloat diameter = [self ballDiameter];
+    CGPoint center = self.ball.center;
+    self.ball.bounds = CGRectMake(0.0, 0.0, diameter, diameter);
+    self.ball.center = center;
+    self.ball.layer.shadowPath = [UIBezierPath
+        bezierPathWithOvalInRect:self.ball.bounds].CGPath;
+    self.ballGlass.frame = self.ball.bounds;
+    self.ballGlass.layer.cornerRadius = diameter / 2.0;
+
+    CGFloat ringInset = diameter * 0.30;
+    self.ballRingLayer.frame = self.ball.bounds;
+    self.ballRingLayer.path = [UIBezierPath bezierPathWithOvalInRect:
+        CGRectInset(self.ball.bounds, ringInset, ringInset)].CGPath;
+    self.ballRingLayer.lineWidth = MAX(1.2, diameter * 0.03);
+
+    CGFloat coreInset = diameter * 0.425;
+    self.ballCoreLayer.frame = self.ball.bounds;
+    self.ballCoreLayer.path = [UIBezierPath bezierPathWithOvalInRect:
+        CGRectInset(self.ball.bounds, coreInset, coreInset)].CGPath;
+    [self.ballCoreLayer removeAnimationForKey:@"LCNPBallBlink"];
+    self.ballCoreLayer.opacity = 1.0;
+    if ([LCNPSettings floatingBallRedDotBlinkEnabled] &&
+        !UIAccessibilityIsReduceMotionEnabled()) {
+        CABasicAnimation *pulse =
+            [CABasicAnimation animationWithKeyPath:@"opacity"];
+        pulse.fromValue = @1.0;
+        pulse.toValue = @0.18;
+        pulse.duration = 0.25;
+        pulse.autoreverses = YES;
+        pulse.repeatCount = HUGE_VALF;
+        pulse.timingFunction = [CAMediaTimingFunction
+            functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+        [self.ballCoreLayer addAnimation:pulse forKey:@"LCNPBallBlink"];
+    }
+
+    if (![LCNPSettings floatingBallIdleFadeEnabled]) self.faded = NO;
+    if (![LCNPSettings floatingBallEdgeSnapEnabled] && self.snapped) {
+        self.snapped = NO;
+    }
+    if (!self.panning && self.activeTouch == nil) {
+        self.ball.alpha = self.faded
+            ? [LCNPSettings floatingBallIdleFadeAlpha]
+            : [self ballNormalAlpha];
+        [self layoutBallAnimated:NO];
+    }
 }
 
 - (BOOL)shouldShow {
@@ -278,8 +341,8 @@ static CGFloat LCNPClamp(CGFloat value, CGFloat low, CGFloat high) {
 
 - (void)buildBall {
     LCNPBallView *ball = [[LCNPBallView alloc]
-        initWithFrame:CGRectMake(0, 0, LCNPBallDiameter, LCNPBallDiameter)];
-    ball.alpha = LCNPBallNormalAlpha;
+        initWithFrame:CGRectMake(0, 0, [self ballDiameter], [self ballDiameter])];
+    ball.alpha = [self ballNormalAlpha];
     ball.isAccessibilityElement = YES;
     ball.accessibilityTraits = UIAccessibilityTraitButton;
     ball.accessibilityLabel = @"悬浮球";
@@ -296,7 +359,7 @@ static CGFloat LCNPClamp(CGFloat value, CGFloat low, CGFloat high) {
     UIVisualEffectView *glass =
         [[UIVisualEffectView alloc] initWithEffect:blur];
     glass.frame = ball.bounds;
-    glass.layer.cornerRadius = LCNPBallDiameter / 2.0;
+    glass.layer.cornerRadius = [self ballDiameter] / 2.0;
     glass.clipsToBounds = YES;
     glass.layer.borderWidth = 0.5;
     glass.layer.borderColor =
@@ -305,7 +368,7 @@ static CGFloat LCNPClamp(CGFloat value, CGFloat low, CGFloat high) {
     [ball addSubview:glass];
 
     // 白环（球径约 40%）+ 红色小圆点（球径 15%、0.5 秒闪烁），同三合一微珠。
-    CGFloat diameter = LCNPBallDiameter;
+    CGFloat diameter = [self ballDiameter];
     CAShapeLayer *ring = [CAShapeLayer layer];
     ring.frame = ball.bounds;
     CGFloat ringInset = diameter * 0.30;
@@ -315,6 +378,7 @@ static CGFloat LCNPClamp(CGFloat value, CGFloat low, CGFloat high) {
     ring.strokeColor = [UIColor colorWithWhite:1.0 alpha:0.55].CGColor;
     ring.lineWidth = MAX(1.2, diameter * 0.03);
     [glass.contentView.layer addSublayer:ring];
+    self.ballRingLayer = ring;
 
     CAShapeLayer *core = [CAShapeLayer layer];
     core.frame = ball.bounds;
@@ -328,7 +392,9 @@ static CGFloat LCNPClamp(CGFloat value, CGFloat low, CGFloat high) {
     core.shadowOpacity = 0.20;
     core.shadowRadius = 1.5;
     [glass.contentView.layer addSublayer:core];
-    if (!UIAccessibilityIsReduceMotionEnabled()) {
+    self.ballCoreLayer = core;
+    if ([LCNPSettings floatingBallRedDotBlinkEnabled] &&
+        !UIAccessibilityIsReduceMotionEnabled()) {
         CABasicAnimation *pulse =
             [CABasicAnimation animationWithKeyPath:@"opacity"];
         pulse.fromValue = @1.0;
@@ -360,21 +426,22 @@ static CGFloat LCNPClamp(CGFloat value, CGFloat low, CGFloat high) {
 
     [self.rootViewController.view addSubview:ball];
     self.ball = ball;
+    self.ballGlass = glass;
 }
 
 - (CGRect)ballRestFrame {
     CGRect bounds = self.window.bounds;
     CGFloat x = self.onLeft ? 8.0
-        : CGRectGetWidth(bounds) - LCNPBallDiameter - 8.0;
+        : CGRectGetWidth(bounds) - [self ballDiameter] - 8.0;
     UIEdgeInsets safe = self.window.safeAreaInsets;
     CGFloat top = MAX(25.0, safe.top + 6.0);
     CGFloat bottom = MAX(24.0, safe.bottom + 8.0);
-    CGFloat latest = CGRectGetHeight(bounds) - LCNPBallDiameter - bottom;
+    CGFloat latest = CGRectGetHeight(bounds) - [self ballDiameter] - bottom;
     CGFloat y = latest < top
-        ? MAX(0.0, (CGRectGetHeight(bounds) - LCNPBallDiameter) / 2.0)
+        ? MAX(0.0, (CGRectGetHeight(bounds) - [self ballDiameter]) / 2.0)
         : LCNPClamp(CGRectGetHeight(bounds) * self.centerYRatio -
-                        LCNPBallDiameter / 2.0, top, latest);
-    return CGRectMake(x, y, LCNPBallDiameter, LCNPBallDiameter);
+                        [self ballDiameter] / 2.0, top, latest);
+    return CGRectMake(x, y, [self ballDiameter], [self ballDiameter]);
 }
 
 - (void)layoutBallAnimated:(BOOL)animated {
@@ -382,8 +449,8 @@ static CGFloat LCNPClamp(CGFloat value, CGFloat low, CGFloat high) {
     CGRect frame = [self ballRestFrame];
     if (self.snapped) {
         frame.origin.x = self.onLeft
-            ? -LCNPBallDiameter / 2.0
-            : CGRectGetWidth(self.window.bounds) - LCNPBallDiameter / 2.0;
+            ? -[self ballDiameter] / 2.0
+            : CGRectGetWidth(self.window.bounds) - [self ballDiameter] / 2.0;
     }
     if (animated && !UIAccessibilityIsReduceMotionEnabled()) {
         [UIView animateWithDuration:0.34 delay:0
@@ -413,22 +480,22 @@ static CGFloat LCNPClamp(CGFloat value, CGFloat low, CGFloat high) {
     [self.snapTimer invalidate];
     if (self.panelOpen || self.ball == nil || self.window.hidden) return;
     __weak typeof(self) weakSelf = self;
-    if (!self.faded) {
+    if (!self.faded && [LCNPSettings floatingBallIdleFadeEnabled]) {
         self.fadeTimer = [NSTimer
-            scheduledTimerWithTimeInterval:LCNPBallFadeDelay repeats:NO
+            scheduledTimerWithTimeInterval:[LCNPSettings floatingBallIdleFadeDelay] repeats:NO
                                      block:^(NSTimer *timer) {
             __strong typeof(weakSelf) strongSelf = weakSelf;
             if (strongSelf == nil || strongSelf.panelOpen ||
                 strongSelf.panning || strongSelf.window.hidden) return;
             strongSelf.faded = YES;
             [UIView animateWithDuration:0.45 animations:^{
-                strongSelf.ball.alpha = LCNPBallFadedAlpha;
+                strongSelf.ball.alpha = [LCNPSettings floatingBallIdleFadeAlpha];
             }];
         }];
     }
-    if (!self.snapped) {
+    if (!self.snapped && [LCNPSettings floatingBallEdgeSnapEnabled]) {
         self.snapTimer = [NSTimer
-            scheduledTimerWithTimeInterval:LCNPBallSnapDelay repeats:NO
+            scheduledTimerWithTimeInterval:[LCNPSettings floatingBallEdgeSnapDelay] repeats:NO
                                      block:^(NSTimer *timer) {
             __strong typeof(weakSelf) strongSelf = weakSelf;
             if (strongSelf == nil || strongSelf.panelOpen ||
@@ -449,7 +516,7 @@ static CGFloat LCNPClamp(CGFloat value, CGFloat low, CGFloat high) {
         [self layoutBallAnimated:NO];
     }
     [UIView animateWithDuration:0.20 animations:^{
-        self.ball.alpha = LCNPBallNormalAlpha;
+        self.ball.alpha = [self ballNormalAlpha];
         self.ball.transform = CGAffineTransformIdentity;
     }];
 }
@@ -483,7 +550,7 @@ static const NSTimeInterval LCNPBallLongPressDuration = 0.5;
     // 按下先亮起（淡化/吸附态也一样），但不解除吸附移位，
     // 免得连点第二下时球已跳离手指落点。
     self.faded = NO;
-    self.ball.alpha = LCNPBallNormalAlpha;
+    self.ball.alpha = [self ballNormalAlpha];
     self.longPressGeneration += 1;
     NSUInteger generation = self.longPressGeneration;
     __weak typeof(self) weakSelf = self;
@@ -610,6 +677,26 @@ static const NSTimeInterval LCNPBallLongPressDuration = 0.5;
     }
 }
 
+- (void)noRunningGuestFeedback {
+    // 没有保活应用时布局打不开，但不能装死：中震动 + 球明显缩放一下，
+    // 让用户知道手势收到了、只是没有可切换的应用。
+    if (@available(iOS 10.0, *)) {
+        [[[UIImpactFeedbackGenerator alloc]
+            initWithStyle:UIImpactFeedbackStyleMedium] impactOccurred];
+    }
+    if (UIAccessibilityIsReduceMotionEnabled()) return;
+    [UIView animateWithDuration:0.13 animations:^{
+        self.ball.transform = CGAffineTransformMakeScale(0.78, 0.78);
+    } completion:^(BOOL finished) {
+        [UIView animateWithDuration:0.24 delay:0
+             usingSpringWithDamping:0.55 initialSpringVelocity:0.4
+                            options:UIViewAnimationOptionBeginFromCurrentState
+                         animations:^{
+            self.ball.transform = CGAffineTransformIdentity;
+        } completion:nil];
+    }];
+}
+
 - (BOOL)presentLayoutFromBall:(LCNPLayoutPresentation)presentation {
     if (self.classicMode) return NO;
     [self closePanelAnimated:NO];
@@ -627,19 +714,22 @@ static const NSTimeInterval LCNPBallLongPressDuration = 0.5;
 - (void)performDoubleTap {
     [self ballActionFeedback];
     [self wakeBall];
-    // 双击新布局；桌面无客体/经典模式兜底回首页。
+    // 双击新布局：桌面上有保活应用也直接打开；没有运行应用只给反馈，
+    // 不再假装回首页（已经在桌面时会像没反应）。
     if ([self presentLayoutFromBall:LCNPLayoutPresentationNew]) return;
     [self closePanelAnimated:NO];
-    [self returnToDesktop];
+    [self noRunningGuestFeedback];
+    [self scheduleFadeAndSnap];
 }
 
 - (void)performTripleTap {
     [self ballActionFeedback];
     [self wakeBall];
-    // 三击 iPad 布局；桌面无客体/经典模式兜底回首页。
+    // 三击 iPad 布局：桌面上有保活应用也直接打开；没有运行应用只给反馈。
     if ([self presentLayoutFromBall:LCNPLayoutPresentationIPad]) return;
     [self closePanelAnimated:NO];
-    [self returnToDesktop];
+    [self noRunningGuestFeedback];
+    [self scheduleFadeAndSnap];
 }
 
 - (void)performLongPress {
@@ -650,9 +740,11 @@ static const NSTimeInterval LCNPBallLongPressDuration = 0.5;
     // 长按 iPhone 布局（淡化/吸附态也一样）；拖动改由位移触发。
     // 设置靠桌面齿轮图标进入，长按不再进设置。
     [self wakeBall];
+    // 长按 iPhone 布局：桌面上有保活应用也直接打开；没有运行应用只给反馈。
     if ([self presentLayoutFromBall:LCNPLayoutPresentationIPhone]) return;
     [self closePanelAnimated:NO];
-    [self returnToDesktop];
+    [self noRunningGuestFeedback];
+    [self scheduleFadeAndSnap];
 }
 
 - (void)beginPanAtPoint:(CGPoint)point {
@@ -677,7 +769,7 @@ static const NSTimeInterval LCNPBallLongPressDuration = 0.5;
                                point.y - self.panStartPoint.y);
     CGRect bounds = self.window.bounds;
     UIEdgeInsets safe = self.window.safeAreaInsets;
-    CGFloat half = LCNPBallDiameter / 2.0;
+    CGFloat half = [self ballDiameter] / 2.0;
     CGFloat minY = MAX(60.0, safe.top + 6.0) + half;
     CGFloat maxY = MAX(minY,
         CGRectGetHeight(bounds) - MAX(36.0, safe.bottom + 8.0) - half);
@@ -722,7 +814,7 @@ static const NSTimeInterval LCNPBallLongPressDuration = 0.5;
     self.snapped = self.panWasSnapped && !self.panSnapRestored && !cancelled;
     [UIView animateWithDuration:0.18 animations:^{
         self.ball.transform = CGAffineTransformIdentity;
-        self.ball.alpha = LCNPBallNormalAlpha;
+        self.ball.alpha = [self ballNormalAlpha];
     }];
     [self layoutBallAnimated:YES];
     [self scheduleFadeAndSnap];
@@ -739,16 +831,12 @@ static const NSTimeInterval LCNPBallLongPressDuration = 0.5;
     BOOL returned =
         [[LCNPGuestManager sharedManager] returnVisibleGuestToDesktop];
     if (!returned) {
+        // 已在桌面/只有保活客体：收总览后直接露插件桌面。
         [[LCNPDesktopManager sharedManager] showDesktopFromFloatingBall];
-    } else {
-        // 客体收起不等于桌面一定露出（minimize 后视图可能仍被判可见、
-        // 轮询不放行），动画后强制露桌面，单击回首页才有确定结果。
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                     (int64_t)(0.55 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            [[LCNPDesktopManager sharedManager] showDesktopFromFloatingBall];
-        });
     }
+    // 有前台客体时，returnVisibleGuestToDesktop 只 minimize 保活，
+    // 全部收起完成后由它强制露插件桌面；不再盲等 0.55 秒抢先露桌面，
+    // 免得轮询把桌面藏掉只剩 LC 原生列表。
 }
 
 - (void)openSettings {
@@ -762,17 +850,12 @@ static const NSTimeInterval LCNPBallLongPressDuration = 0.5;
         [[LCNPGuestManager sharedManager] classicReturnHomeFromFloatingBall];
         return;
     }
-    BOOL returned =
-        [[LCNPGuestManager sharedManager] returnVisibleGuestToDesktop];
+    BOOL returned = [[LCNPGuestManager sharedManager]
+        returnVisibleGuestToDesktopWithCompletion:^{
+            [[LCNPDesktopManager sharedManager] showSettingsFromFloatingBall];
+        }];
     if (!returned) {
         [[LCNPDesktopManager sharedManager] showSettingsFromFloatingBall];
-    } else {
-        // 客体收起动画后桌面恢复，延迟切设置页。
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                     (int64_t)(0.55 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            [[LCNPDesktopManager sharedManager] showSettingsFromFloatingBall];
-        });
     }
 }
 
@@ -827,10 +910,10 @@ static const NSTimeInterval LCNPBallLongPressDuration = 0.5;
         [UIView animateWithDuration:0.30 animations:^{
             panel.frame = frame;
             panel.alpha = 0.0;
-            self.ball.alpha = LCNPBallNormalAlpha;
+            self.ball.alpha = [self ballNormalAlpha];
         } completion:^(BOOL finished) { finish(); }];
     } else {
-        self.ball.alpha = LCNPBallNormalAlpha;
+        self.ball.alpha = [self ballNormalAlpha];
         finish();
     }
     if ([self shouldShow]) {

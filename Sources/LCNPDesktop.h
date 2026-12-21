@@ -42,6 +42,8 @@ NS_ASSUME_NONNULL_BEGIN
 - (CGRect)dockFrame;
 /// 记一次最近打开（更新 Dock 顺序）。
 - (void)noteAppLaunched:(LCNPAppModel *)app;
+/// 插件主动启动/唤回应用前调用：解除回首页的桌面锁定，清客体最小化标记。
+- (void)prepareForGuestLaunch:(LCNPAppModel *)app;
 /// 启动应用前把 key window 还给 LC 原生窗口（桌面窗口仍盖在上面显示动画）。
 /// LC 多任务启动取 keyWindow.rootViewController 当客体父 VC，桌面若是 key window
 /// 会把客体挂到桌面 VC 下，容器不一致可致闪退。

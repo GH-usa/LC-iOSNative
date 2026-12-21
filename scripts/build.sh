@@ -53,6 +53,7 @@ build() {
     -framework Foundation \
     -framework CoreGraphics \
     -framework QuartzCore \
+    -framework UniformTypeIdentifiers \
     -Wl,-needed_framework,Security \
     -I Sources \
     "${sources[@]}" \

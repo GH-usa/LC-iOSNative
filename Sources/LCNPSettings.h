@@ -31,6 +31,24 @@ typedef NS_ENUM(NSInteger, LCNPDesktopLayoutMode) {
 + (void)setDockEnabled:(BOOL)enabled;
 + (void)setSearchEnabled:(BOOL)enabled;
 + (void)setDesktopLayoutMode:(LCNPDesktopLayoutMode)mode;
+
+/// 悬浮球可调项（插件 defaults 持久化，改完由悬浮球管理器即时套用）。
++ (CGFloat)floatingBallDiameter;
++ (CGFloat)floatingBallOpacity;
++ (BOOL)floatingBallIdleFadeEnabled;
++ (CGFloat)floatingBallIdleFadeAlpha;
++ (NSTimeInterval)floatingBallIdleFadeDelay;
++ (BOOL)floatingBallEdgeSnapEnabled;
++ (NSTimeInterval)floatingBallEdgeSnapDelay;
++ (BOOL)floatingBallRedDotBlinkEnabled;
++ (void)setFloatingBallDiameter:(CGFloat)value;
++ (void)setFloatingBallOpacity:(CGFloat)value;
++ (void)setFloatingBallIdleFadeEnabled:(BOOL)enabled;
++ (void)setFloatingBallIdleFadeAlpha:(CGFloat)value;
++ (void)setFloatingBallIdleFadeDelay:(NSTimeInterval)value;
++ (void)setFloatingBallEdgeSnapEnabled:(BOOL)enabled;
++ (void)setFloatingBallEdgeSnapDelay:(NSTimeInterval)value;
++ (void)setFloatingBallRedDotBlinkEnabled:(BOOL)enabled;
 + (nullable NSData *)customWallpaperData;
 /// 保存/清除自定义背景。图片写文件（不塞 NSUserDefaults，避免大图同步失败），
 /// 成功返回 YES，调用方失败时给中文提示。
@@ -45,6 +63,12 @@ typedef NS_ENUM(NSInteger, LCNPDesktopLayoutMode) {
 @property (nonatomic, copy, nullable) void (^onBackToDesktop)(void);
 @property (nonatomic, copy, nullable) void (^onOpenSources)(void);
 @property (nonatomic, copy, nullable) void (^onOpenModules)(void);
+@property (nonatomic, copy, nullable) void (^onOpenFloatingBall)(void);
+- (void)lcnp_refreshPage;
+@end
+
+/// 悬浮球设置页：开关、手势说明、大小/透明度、闲置淡化、贴边吸附、红点闪烁。
+@interface LCNPFloatingBallSettingsViewController : UITableViewController
 - (void)lcnp_refreshPage;
 @end
 
