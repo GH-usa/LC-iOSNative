@@ -1,7 +1,8 @@
 #!/bin/bash
 # LC-iOSNative 构建脚本：在 macOS 上用 Xcode 自带 clang 把 Sources/*.m
-# 编成 arm64 动态库，同批四包：完整版 dist/LC-iOSNative_v<VERSION>.dylib，
-# 加闪退隔离变体 A对照 / B只轮询 / C完整关延后（-DLCNP_VARIANT=1/2/3）。
+# 编成 arm64 动态库，同批六包：完整版 dist/LC-iOSNative_v<VERSION>.dylib，
+# 加闪退隔离变体 A对照 / B只轮询 / C完整关延后 / D空桌面不扫描 / E只建窗
+# （-DLCNP_VARIANT=1/2/3/4/5）。
 #
 # 注意：不要加 -rpath / 预置 LC_RPATH。LiveContainer 签名注入时会自己加，
 # 重复的 LC_RPATH 会导致 dlopen 失败。
@@ -20,9 +21,11 @@ OUTPUT="dist/LC-iOSNative_v${VERSION}.dylib"
 OUTPUT_A="dist/LC-iOSNative_v${VERSION}_A对照.dylib"
 OUTPUT_B="dist/LC-iOSNative_v${VERSION}_B只轮询.dylib"
 OUTPUT_C="dist/LC-iOSNative_v${VERSION}_C完整关延后.dylib"
+OUTPUT_D="dist/LC-iOSNative_v${VERSION}_D空桌面不扫描.dylib"
+OUTPUT_E="dist/LC-iOSNative_v${VERSION}_E只建窗.dylib"
 
 # 编一个变体：$1=LCNP_VARIANT 值，$2=产物路径，$3=说明。
-# 四包除变体宏外编译参数完全一致，保证隔离对照成立。
+# 六包除变体宏外编译参数完全一致，保证隔离对照成立。
 build_variant() {
   local variant="$1"
   local output="$2"
@@ -75,15 +78,17 @@ build() {
   echo "Sources: ${SOURCES[*]}"
 
   # 清掉本版本旧产物，避免 artifact 混进上一批残包。
-  rm -f "$OUTPUT" "$OUTPUT_A" "$OUTPUT_B" "$OUTPUT_C"
+  rm -f "$OUTPUT" "$OUTPUT_A" "$OUTPUT_B" "$OUTPUT_C" "$OUTPUT_D" "$OUTPUT_E"
 
   build_variant 0 "$OUTPUT" "完整版" || return 1
   build_variant 1 "$OUTPUT_A" "A对照 constructor不做事" || return 1
   build_variant 2 "$OUTPUT_B" "B只轮询 不装桌面" || return 1
   build_variant 3 "$OUTPUT_C" "C完整关延后" || return 1
+  build_variant 4 "$OUTPUT_D" "D空桌面不扫描" || return 1
+  build_variant 5 "$OUTPUT_E" "E只建窗 不装桌面VC" || return 1
 
   ls -l dist/
-  echo "BUILD OK -> ${OUTPUT} ${OUTPUT_A} ${OUTPUT_B} ${OUTPUT_C}"
+  echo "BUILD OK -> ${OUTPUT} ${OUTPUT_A} ${OUTPUT_B} ${OUTPUT_C} ${OUTPUT_D} ${OUTPUT_E}"
 }
 
 # 编译输出同时落日志；失败时把 error: 行单独打出来，

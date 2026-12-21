@@ -994,6 +994,10 @@ static NSString *LCNPNormalizedSourceURLString(NSString *raw) {
     return url.absoluteString;
 }
 
+/// 内置默认源（Jonny 源），始终置顶，与用户已添加源合并去重。
+static NSString *const LCNPBuiltInSourceURLString =
+    @"https://raw.githubusercontent.com/Jonny-Zhou/Source/release/apps.json";
+
 /// 读 LC 已添加的源：lc-src 核实 LCAltStoreSourceURLs 存在
 /// standardUserDefaults、值是字符串数组；vaeann 二合一无证据不同。
 /// 为防版本差异，standard + 插件 defaults（应用组）+ 显式应用组 suite +
@@ -1031,7 +1035,8 @@ static NSArray<NSString *> *LCNPStoredSourceURLStrings(void) {
     } @catch (NSException *exception) {
         // 读不到按没源处理，页面给具体提示。
     }
-    NSMutableArray<NSString *> *normalized = [NSMutableArray array];
+    NSMutableArray<NSString *> *normalized =
+        [NSMutableArray arrayWithObject:LCNPBuiltInSourceURLString];
     for (NSString *raw in collected) {
         NSString *url = LCNPNormalizedSourceURLString(raw);
         if (url.length > 0 && ![normalized containsObject:url]) {
@@ -1252,7 +1257,7 @@ static void LCNPFetchSource(NSString *urlString,
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    LCNPApplyNativeTableStyle(self, @"源", @"LC 已添加的软件源");
+    LCNPApplyNativeTableStyle(self, @"源", @"内置源与 LC 已添加的软件源");
     self.sourceMeta = [NSMutableDictionary dictionary];
     self.iconCache = [NSMutableDictionary dictionary];
     self.iconLoading = [NSMutableSet set];
@@ -1357,7 +1362,7 @@ titleForHeaderInSection:(NSInteger)section {
         return self.openedSourceName.length > 0 ? self.openedSourceName
                                                 : @"源应用";
     }
-    return @"已添加的源";
+    return @"软件源";
 }
 
 - (NSString *)tableView:(UITableView *)tableView
@@ -1523,6 +1528,9 @@ titleForFooterInSection:(NSInteger)section {
                       (long)[meta[@"count"] integerValue]];
         } else {
             detail = [NSString stringWithFormat:@"%@ · 正在检查…", host];
+        }
+        if ([url isEqualToString:LCNPBuiltInSourceURLString]) {
+            detail = [@"内置 · " stringByAppendingString:detail];
         }
         UIImage *fallback = LCNPSymbolSquareImage(@"globe",
                                                   [UIColor systemBlueColor]);

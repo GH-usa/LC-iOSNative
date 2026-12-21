@@ -1048,6 +1048,12 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 /// 读插件 defaults 里的自定义背景并铺满桌面（aspect fill）；
 /// 没有/读不出则隐藏图片层，恢复默认渐变。设置页换图后调用，立即生效。
 - (void)reloadWallpaper {
+#if LCNP_VARIANT == 4
+    // D 空桌面不扫描变体：不读自定义壁纸，只露默认渐变。
+    self.wallpaperImageView.image = nil;
+    self.wallpaperImageView.hidden = YES;
+    return;
+#endif
     // 自定义图在后台解码，首帧先露默认渐变；解好回主线程铺上。
     __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
@@ -1257,6 +1263,10 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 }
 
 - (void)refreshBadges {
+#if LCNP_VARIANT == 4
+    // D 空桌面不扫描变体：无图标无角标，不读角标数据。
+    return;
+#endif
     if (self.applyingApps) { return; }
     @try {
         NSMutableArray<LCNPAppIconView *> *all = [NSMutableArray array];
@@ -1368,6 +1378,13 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 }
 
 - (void)selectTab:(NSInteger)tab {
+#if LCNP_VARIANT == 4
+    // D 空桌面不扫描变体：标签栏只作显示，不切源/模块/设置页，
+    // 避免那三页的加载/预取污染桌面首启隔离。
+    if (tab != 0) {
+        return;
+    }
+#endif
     @try {
         if (tab < 0 || tab > 3 || self.launching) {
             return;
@@ -1776,6 +1793,11 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 }
 
 - (void)applyApps:(NSArray<LCNPAppModel *> *)apps {
+#if LCNP_VARIANT == 4
+    // D 空桌面不扫描变体：永不填充，initialContentReady 保持 NO，
+    // 网格/Dock 重建与图标生成链都不会启动。
+    return;
+#endif
     self.applyingApps = YES;
     self.apps = [apps isKindOfClass:[NSArray class]] ? apps : @[];
     // 角标与文件夹对账分开 @try，任一失败不挡桌面刷新。
@@ -4540,6 +4562,36 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
             return;
         }
         self.installScheduled = NO;
+#if LCNP_VARIANT == 5
+        // E 只建窗变体：与桌面相同的延迟/稳定 scene/层级/抢 key 时机，
+        // 但只建透明空窗口，不装桌面 VC、不读设置、不扫应用。
+        // 关触摸避免透明全屏窗挡住 LC 操作（与桌面窗唯一行为差异）。
+        UIWindow *emptyWindow = [[UIWindow alloc] initWithWindowScene:scene];
+        emptyWindow.frame = scene.coordinateSpace.bounds;
+        emptyWindow.windowLevel = UIWindowLevelNormal + 1.0;
+        emptyWindow.backgroundColor = [UIColor clearColor];
+        emptyWindow.userInteractionEnabled = NO;
+        emptyWindow.rootViewController = nil;
+        self.desktopViewController = nil;
+        self.desktopWindow = emptyWindow;
+        self.mode = LCNPDesktopModeVisible;
+        emptyWindow.hidden = NO;
+        __weak typeof(self) weakSelfE = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                     (int64_t)(0.35 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            typeof(self) strongSelf = weakSelfE;
+            if (strongSelf == nil ||
+                strongSelf.desktopWindow != emptyWindow ||
+                strongSelf.mode != LCNPDesktopModeVisible) {
+                return;
+            }
+            if ([strongSelf stableForegroundScene] != nil) {
+                [emptyWindow makeKeyWindow];
+            }
+        });
+        return;
+#endif
         LCNPDesktopViewController *viewController =
             [[LCNPDesktopViewController alloc] init];
         UIWindow *window = [[UIWindow alloc] initWithWindowScene:scene];
@@ -4605,8 +4657,8 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
 }
 
 - (void)refreshApps {
-#if LCNP_VARIANT == 2
-    // B 只轮询变体：不扫应用、不碰桌面列表。
+#if LCNP_VARIANT == 2 || LCNP_VARIANT == 4 || LCNP_VARIANT == 5
+    // B 只轮询 / D 空桌面不扫描 / E 只建窗变体：不扫应用、不读文件夹。
     return;
 #else
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -4874,8 +4926,8 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
 }
 
 - (void)showEscapeWindow {
-#if LCNP_VARIANT == 2
-    // B 只轮询变体：不建逃生按钮窗口。
+#if LCNP_VARIANT == 2 || LCNP_VARIANT == 5
+    // B 只轮询 / E 只建窗变体：不建逃生按钮窗口。
     return;
 #endif
     @try {
