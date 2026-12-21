@@ -1,13 +1,12 @@
 // LCNPFloatingBall.m
 // LC原生插件（LC-iOSNative）v1
-// zContainer 式悬浮按钮（照视频效果原创实现，不抄其代码）：
-// - 52pt 深色玻璃圆，内 40/32/24 三层白色同心圆，按下缩到 0.9；
-// - 单击展开/收起竖列（运行应用圆图标+小白点+深灰加号+深灰首页），
+// 悬浮球：原液态玻璃白环红点外观（默认 72pt，大小/不透明度/闲置淡化/
+// 贴边露半/红点闪烁设置恢复，旧键名尊重旧存值）+ 新功能：
+// - 单击展开/收起竖列（44pt 圆图标贴边排在球下方/上方，不盖球不遮桌面），
 //   点图标切换应用、加号开切换卡、首页回插件桌面保活；
 // - 双击开应用切换卡且竖列同屏；长按 0.5 秒关闭全部应用回桌面（中等震动）；
 // - 拖动松手按速度投影吸附左/右/上/下四边；
-// - 闲置 5 秒完全隐藏，摸屏幕任意处重新出现。
-// 旧液态玻璃红点球及大小/不透明度/闲置淡化/贴边等设置已删除，只留开关。
+// - 闲置先淡化、再贴边露半、最后完全隐藏，摸屏幕任意处恢复。
 
 #import "LCNPFloatingBall.h"
 #import "LCNPCommon.h"
@@ -17,10 +16,16 @@
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
 
-static const CGFloat LCNPFloatingButtonDiameter = 52.0;
 static const CGFloat LCNPFloatingButtonEdgeMargin = 8.0;
 static const NSTimeInterval LCNPFloatingButtonIdleHideDelay = 5.0;
 static const NSTimeInterval LCNPFloatingButtonLongPressDelay = 0.5;
+
+typedef NS_ENUM(NSInteger, LCNPFloatingBallIdleStage) {
+    LCNPFloatingBallIdleStageNormal = 0,
+    LCNPFloatingBallIdleStageFaded = 1,
+    LCNPFloatingBallIdleStageEdgePeek = 2,
+    LCNPFloatingBallIdleStageHidden = 3,
+};
 
 typedef NS_ENUM(NSInteger, LCNPFloatingButtonEdge) {
     LCNPFloatingButtonEdgeLeft = 0,
@@ -107,6 +112,13 @@ typedef NS_ENUM(NSInteger, LCNPFloatingButtonEdge) {
 @property (nonatomic, assign) BOOL observingActive;
 @property (nonatomic, assign) BOOL enabledCached;
 @property (nonatomic, assign) BOOL idleHidden;
+@property (nonatomic, assign) LCNPFloatingBallIdleStage idleStage;
+@property (nonatomic, strong) UIVisualEffectView *ballGlassView;
+@property (nonatomic, strong) CAShapeLayer *ballRingLayer;
+@property (nonatomic, strong) UIView *ballRedDotView;
+@property (nonatomic, assign) CGFloat appliedBallDiameter;
+@property (nonatomic, assign) NSInteger appliedRedDotBlink;
+@property (nonatomic, strong) NSMutableArray<NSTimer *> *idleStageTimers;
 @property (nonatomic, assign) LCNPFloatingButtonEdge edge;
 /// 沿吸附边的中心位置比例（左/右边为 y/高，上/下边为 x/宽）。
 @property (nonatomic, assign) CGFloat edgeRatio;
@@ -142,7 +154,12 @@ typedef NS_ENUM(NSInteger, LCNPFloatingButtonEdge) {
 - (void)returnToDesktop;
 - (void)noteScreenTouchBegan;
 - (void)scheduleIdleHide;
+- (void)cancelIdleTimers;
 - (void)wakeFromIdleHidden;
+- (CGFloat)ballDiameter;
+- (void)applyBallAppearance;
+- (void)applyBallAlphaAnimated:(BOOL)animated;
+- (void)startRedDotBlinkIfNeeded;
 - (BOOL)ensureWindow;
 - (void)installScreenTouchHook;
 - (void)layoutBallAnimated:(BOOL)animated;
@@ -226,8 +243,9 @@ typedef NS_ENUM(NSInteger, LCNPFloatingButtonEdge) {
     dispatch_async(dispatch_get_main_queue(), ^{
         @try {
             if ([LCNPSettings floatingBallEnabled]) {
-                // 刚打开开关就露出来，不停留在闲置隐藏态。
+                // 刚打开开关/改设置就露出来，不停留在闲置隐藏/淡化/露半态。
                 self.idleHidden = NO;
+                self.idleStage = LCNPFloatingBallIdleStageNormal;
             }
             [self refreshVisibility];
         } @catch (NSException *exception) {
@@ -242,7 +260,7 @@ typedef NS_ENUM(NSInteger, LCNPFloatingButtonEdge) {
 - (void)refreshVisibility {
     self.enabledCached = [self shouldShow];
     if (!self.enabledCached) {
-        [self.idleTimer invalidate];
+        [self cancelIdleTimers];
         [self.longPressTimer invalidate];
         [self.pendingSingleTapTimer invalidate];
         self.pendingSingleTapTimer = nil;
@@ -262,10 +280,14 @@ typedef NS_ENUM(NSInteger, LCNPFloatingButtonEdge) {
     }
     self.window.hidden = NO;
     self.ball.hidden = NO;
+    [self applyBallAppearance];
     if (self.activeTouch != nil) return;
-    if (self.dockExpanded) [self rebuildDockIfNeeded];
+    if (self.dockExpanded) {
+        [self cancelIdleTimers];
+        [self rebuildDockIfNeeded];
+    }
     [self layoutBallAnimated:NO];
-    if (!self.idleTimer.isValid) {
+    if (!self.dockExpanded && self.idleStageTimers.count == 0) {
         [self scheduleIdleHide];
     }
 }
@@ -319,40 +341,77 @@ typedef NS_ENUM(NSInteger, LCNPFloatingButtonEdge) {
     });
 }
 
+- (void)cancelIdleTimers {
+    [self.idleTimer invalidate];
+    self.idleTimer = nil;
+    for (NSTimer *timer in self.idleStageTimers ?: @[]) [timer invalidate];
+    self.idleStageTimers = nil;
+}
+
 - (void)noteScreenTouchBegan {
     if (!self.enabledCached) return;
-    if (self.idleHidden) {
+    if (self.idleHidden || self.idleStage != LCNPFloatingBallIdleStageNormal) {
         [self wakeFromIdleHidden];
-    } else {
-        // 摸屏即重新计闲置 5 秒。
+    } else if (!self.dockExpanded) {
+        // 摸屏即重新计闲置时间线；竖列展开期间暂停，不把球顶走。
         [self scheduleIdleHide];
     }
 }
 
 - (void)scheduleIdleHide {
-    [self.idleTimer invalidate];
-    self.idleTimer = nil;
-    if (!self.enabledCached || self.window == nil || self.idleHidden) return;
+    [self cancelIdleTimers];
+    if (!self.enabledCached || self.window == nil || self.idleHidden ||
+        self.dockExpanded) return;
+    // 闲置时间线：淡化（设置秒）→ 贴边露半（设置秒）→ 完全隐藏。
+    // 完全隐藏取 5 秒与各阶段后 1 秒的最晚者，默认淡化 3 秒、
+    // 露半 5 秒、隐藏 6 秒，各设置都真生效不互相 preempt。
+    NSTimeInterval fadeDelay = [LCNPSettings floatingBallIdleFadeEnabled]
+        ? [LCNPSettings floatingBallIdleFadeDelay] : 0;
+    NSTimeInterval edgeDelay = [LCNPSettings floatingBallEdgeSnapEnabled]
+        ? [LCNPSettings floatingBallEdgeSnapDelay] : 0;
+    NSTimeInterval hideDelay = LCNPFloatingButtonIdleHideDelay;
+    if (fadeDelay > 0) hideDelay = MAX(hideDelay, fadeDelay + 1.0);
+    if (edgeDelay > 0) hideDelay = MAX(hideDelay, edgeDelay + 1.0);
+    self.idleStageTimers = [NSMutableArray array];
     __weak typeof(self) weakSelf = self;
-    NSTimer *timer = [NSTimer
-        timerWithTimeInterval:LCNPFloatingButtonIdleHideDelay
-                      repeats:NO
-                        block:^(NSTimer *firedTimer) {
-        __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (strongSelf == nil || !strongSelf.enabledCached ||
-            strongSelf.window.hidden) return;
-        if (strongSelf.activeTouch != nil || strongSelf.panning) {
-            [strongSelf scheduleIdleHide];
-            return;
+    void (^addStageTimer)(NSTimeInterval, LCNPFloatingBallIdleStage) =
+        ^(NSTimeInterval delay, LCNPFloatingBallIdleStage stage) {
+        if (delay <= 0) return;
+        NSTimer *timer = [NSTimer timerWithTimeInterval:delay repeats:NO
+            block:^(NSTimer *firedTimer) {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (strongSelf == nil || !strongSelf.enabledCached ||
+                strongSelf.window.hidden || strongSelf.dockExpanded) return;
+            if (strongSelf.activeTouch != nil || strongSelf.panning) {
+                [strongSelf scheduleIdleHide];
+                return;
+            }
+            if (stage == LCNPFloatingBallIdleStageHidden) {
+                [strongSelf hideForIdle];
+                return;
+            }
+            if (stage > strongSelf.idleStage) {
+                strongSelf.idleStage = stage;
+                [strongSelf applyBallAlphaAnimated:YES];
+                [strongSelf layoutBallAnimated:YES];
+            }
+        }];
+        [[NSRunLoop mainRunLoop] addTimer:timer
+                                  forMode:NSRunLoopCommonModes];
+        [weakSelf.idleStageTimers addObject:timer];
+        if (stage == LCNPFloatingBallIdleStageHidden) {
+            weakSelf.idleTimer = timer;
         }
-        [strongSelf hideForIdle];
-    }];
-    [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
-    self.idleTimer = timer;
+    };
+    addStageTimer(fadeDelay, LCNPFloatingBallIdleStageFaded);
+    addStageTimer(edgeDelay, LCNPFloatingBallIdleStageEdgePeek);
+    addStageTimer(hideDelay, LCNPFloatingBallIdleStageHidden);
 }
 
 - (void)hideForIdle {
     self.idleHidden = YES;
+    self.idleStage = LCNPFloatingBallIdleStageHidden;
+    [self cancelIdleTimers];
     [self.pendingSingleTapTimer invalidate];
     self.pendingSingleTapTimer = nil;
     UIView *dock = self.dockView;
@@ -380,74 +439,63 @@ typedef NS_ENUM(NSInteger, LCNPFloatingButtonEdge) {
 
 - (void)wakeFromIdleHidden {
     if (!self.enabledCached) return;
+    BOOL wasHidden = self.idleHidden;
     self.idleHidden = NO;
+    self.idleStage = LCNPFloatingBallIdleStageNormal;
     if (![self ensureWindow]) return;
     self.window.hidden = NO;
     self.ball.hidden = NO;
+    [self applyBallAppearance];
     [self layoutBallAnimated:NO];
-    if (UIAccessibilityIsReduceMotionEnabled()) {
-        self.ball.alpha = 1.0;
-    } else {
-        self.ball.alpha = 0.0;
-        [UIView animateWithDuration:0.20 animations:^{
-            self.ball.alpha = 1.0;
-        }];
-    }
-    [self scheduleIdleHide];
+    if (wasHidden) self.ball.alpha = 0.0;
+    [self applyBallAlphaAnimated:YES];
+    [self startRedDotBlinkIfNeeded];
+    if (!self.dockExpanded) [self scheduleIdleHide];
 }
 
-#pragma mark 按钮本体（52pt 深色玻璃三层同心圆）
+#pragma mark 按钮本体（原液态玻璃白环红点）
+
+- (CGFloat)ballDiameter {
+    return [LCNPSettings floatingBallDiameter];
+}
 
 - (void)buildBall {
-    CGFloat diameter = LCNPFloatingButtonDiameter;
+    CGFloat diameter = [self ballDiameter];
     LCNPBallView *ball = [[LCNPBallView alloc]
         initWithFrame:CGRectMake(0, 0, diameter, diameter)];
     ball.isAccessibilityElement = YES;
     ball.accessibilityTraits = UIAccessibilityTraitButton;
-    ball.accessibilityLabel = @"悬浮按钮";
+    ball.accessibilityLabel = @"悬浮球";
     ball.accessibilityHint =
         @"单击展开竖列，双击应用切换卡，长按关闭全部应用，拖动移动";
     ball.layer.shadowColor = [UIColor blackColor].CGColor;
-    ball.layer.shadowOpacity = 0.30;
+    ball.layer.shadowOpacity = 0.24;
     ball.layer.shadowRadius = 10.0;
     ball.layer.shadowOffset = CGSizeMake(0, 3);
-    ball.layer.shadowPath = [UIBezierPath
-        bezierPathWithOvalInRect:ball.bounds].CGPath;
 
-    // 深色玻璃底：深色超薄材质模糊 + 深色压暗 + 细亮边。
-    UIVisualEffectView *glass = [[UIVisualEffectView alloc]
-        initWithEffect:[UIBlurEffect
-            effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark]];
+    // 原球：清透液态玻璃圆 + 白环 + 中心红点，不用深色材质。
+    UIVisualEffectView *glass = LCNPCreateLiquidGlassView(diameter / 2.0);
     glass.frame = ball.bounds;
     glass.userInteractionEnabled = NO;
-    glass.layer.cornerRadius = diameter / 2.0;
-    glass.layer.cornerCurve = kCACornerCurveContinuous;
-    glass.clipsToBounds = YES;
-    glass.layer.borderWidth = 0.5;
-    glass.layer.borderColor =
-        [UIColor colorWithWhite:1.0 alpha:0.22].CGColor;
     [ball addSubview:glass];
+    self.ballGlassView = glass;
 
-    UIView *tint = [[UIView alloc] initWithFrame:glass.bounds];
-    tint.backgroundColor =
-        [UIColor colorWithRed:0.05 green:0.06 blue:0.08 alpha:0.42];
-    tint.userInteractionEnabled = NO;
-    [glass.contentView addSubview:tint];
+    CAShapeLayer *ring = [CAShapeLayer layer];
+    ring.fillColor = [UIColor clearColor].CGColor;
+    ring.strokeColor = [UIColor colorWithWhite:1.0 alpha:0.92].CGColor;
+    ring.lineWidth = 2.0;
+    [ball.layer addSublayer:ring];
+    self.ballRingLayer = ring;
 
-    // 40/32/24 三层白色同心圆，自外向内渐实。
-    NSArray<NSNumber *> *circleDiameters = @[@40.0, @32.0, @24.0];
-    NSArray<NSNumber *> *circleAlphas = @[@0.20, @0.36, @0.95];
-    for (NSUInteger index = 0; index < circleDiameters.count; index++) {
-        CGFloat circleDiameter = circleDiameters[index].doubleValue;
-        CGFloat inset = (diameter - circleDiameter) / 2.0;
-        CAShapeLayer *circle = [CAShapeLayer layer];
-        circle.frame = ball.bounds;
-        circle.path = [UIBezierPath bezierPathWithOvalInRect:
-            CGRectInset(ball.bounds, inset, inset)].CGPath;
-        circle.fillColor = [UIColor colorWithWhite:1.0
-            alpha:circleAlphas[index].doubleValue].CGColor;
-        [glass.contentView.layer addSublayer:circle];
-    }
+    UIView *redDot = [[UIView alloc] initWithFrame:CGRectZero];
+    redDot.backgroundColor = [UIColor systemRedColor];
+    redDot.userInteractionEnabled = NO;
+    redDot.layer.shadowColor = [UIColor systemRedColor].CGColor;
+    redDot.layer.shadowOpacity = 0.45;
+    redDot.layer.shadowRadius = 4.0;
+    redDot.layer.shadowOffset = CGSizeZero;
+    [ball addSubview:redDot];
+    self.ballRedDotView = redDot;
 
     __weak typeof(self) weakSelf = self;
     ball.onTouchesBegan = ^(NSSet<UITouch *> *touches, UIEvent *event) {
@@ -468,13 +516,92 @@ typedef NS_ENUM(NSInteger, LCNPFloatingButtonEdge) {
 
     [self.rootViewController.view addSubview:ball];
     self.ball = ball;
+    self.appliedBallDiameter = 0;
+    [self applyBallAppearance];
+}
+
+- (void)applyBallAppearance {
+    if (self.ball == nil) return;
+    CGFloat diameter = [self ballDiameter];
+    if (fabs(diameter - self.appliedBallDiameter) > 0.5) {
+        CGPoint center = self.ball.center;
+        self.ball.bounds = CGRectMake(0, 0, diameter, diameter);
+        if (!CGPointEqualToPoint(center, CGPointZero)) {
+            self.ball.center = center;
+        }
+        self.ballGlassView.frame = self.ball.bounds;
+        LCNPSetLiquidGlassCornerRadius(self.ballGlassView, diameter / 2.0);
+        CGFloat ringInset = 3.0;
+        self.ballRingLayer.frame = self.ball.bounds;
+        self.ballRingLayer.path = [UIBezierPath bezierPathWithOvalInRect:
+            CGRectInset(self.ball.bounds, ringInset, ringInset)].CGPath;
+        CGFloat dotDiameter = MAX(8.0, diameter * 0.15);
+        self.ballRedDotView.frame = CGRectMake(
+            (diameter - dotDiameter) / 2.0,
+            (diameter - dotDiameter) / 2.0, dotDiameter, dotDiameter);
+        self.ballRedDotView.layer.cornerRadius = dotDiameter / 2.0;
+        self.ball.layer.shadowPath = [UIBezierPath
+            bezierPathWithOvalInRect:self.ball.bounds].CGPath;
+        self.appliedBallDiameter = diameter;
+        if (self.window != nil && self.activeTouch == nil && !self.panning) {
+            [self layoutBallAnimated:NO];
+        }
+    }
+    [self applyBallAlphaAnimated:NO];
+    [self startRedDotBlinkIfNeeded];
+}
+
+- (void)applyBallAlphaAnimated:(BOOL)animated {
+    if (self.ball == nil) return;
+    CGFloat alpha = [LCNPSettings floatingBallOpacity];
+    if (self.idleStage == LCNPFloatingBallIdleStageFaded ||
+        self.idleStage == LCNPFloatingBallIdleStageEdgePeek) {
+        if ([LCNPSettings floatingBallIdleFadeEnabled]) {
+            alpha *= [LCNPSettings floatingBallIdleFadeAlpha];
+        }
+    }
+    if (self.idleHidden) alpha = 0.0;
+    if (animated && !UIAccessibilityIsReduceMotionEnabled()) {
+        [UIView animateWithDuration:0.30 animations:^{
+            self.ball.alpha = alpha;
+        }];
+    } else {
+        self.ball.alpha = alpha;
+    }
+}
+
+- (void)startRedDotBlinkIfNeeded {
+    UIView *dot = self.ballRedDotView;
+    if (dot == nil) return;
+    BOOL blinkEnabled = [LCNPSettings floatingBallRedDotBlinkEnabled] &&
+        !UIAccessibilityIsReduceMotionEnabled();
+    // 客体轮询会反复刷新外观：闪烁状态没变且动画还在就不重启动画。
+    if (self.appliedRedDotBlink == (blinkEnabled ? 1 : 0) &&
+        (!blinkEnabled ||
+         [dot.layer animationForKey:@"LCNPBallRedDotBlink"] != nil)) {
+        return;
+    }
+    self.appliedRedDotBlink = blinkEnabled ? 1 : 0;
+    [dot.layer removeAnimationForKey:@"LCNPBallRedDotBlink"];
+    dot.alpha = 1.0;
+    if (!blinkEnabled) return;
+    CABasicAnimation *blink =
+        [CABasicAnimation animationWithKeyPath:@"opacity"];
+    blink.fromValue = @1.0;
+    blink.toValue = @0.25;
+    blink.duration = 0.5;
+    blink.autoreverses = YES;
+    blink.repeatCount = HUGE_VALF;
+    blink.timingFunction = [CAMediaTimingFunction
+        functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+    [dot.layer addAnimation:blink forKey:@"LCNPBallRedDotBlink"];
 }
 
 - (CGPoint)restCenterForEdge:(LCNPFloatingButtonEdge)edge
                        ratio:(CGFloat)ratio {
     CGRect bounds = self.window.bounds;
     UIEdgeInsets safe = self.window.safeAreaInsets;
-    CGFloat half = LCNPFloatingButtonDiameter / 2.0;
+    CGFloat half = [self ballDiameter] / 2.0;
     CGFloat margin = LCNPFloatingButtonEdgeMargin;
     CGFloat width = CGRectGetWidth(bounds);
     CGFloat height = CGRectGetHeight(bounds);
@@ -497,7 +624,20 @@ typedef NS_ENUM(NSInteger, LCNPFloatingButtonEdge) {
 
 - (CGRect)ballRestFrame {
     CGPoint center = [self restCenterForEdge:self.edge ratio:self.edgeRatio];
-    CGFloat diameter = LCNPFloatingButtonDiameter;
+    CGFloat diameter = [self ballDiameter];
+    if (self.idleStage == LCNPFloatingBallIdleStageEdgePeek &&
+        !self.dockExpanded && self.activeTouch == nil && !self.panning) {
+        // 贴边露半：球心移到所在边上，只露半颗；摸屏/点球恢复。
+        CGRect bounds = self.window.bounds;
+        switch (self.edge) {
+            case LCNPFloatingButtonEdgeLeft: center.x = 0; break;
+            case LCNPFloatingButtonEdgeTop: center.y = 0; break;
+            case LCNPFloatingButtonEdgeBottom:
+                center.y = CGRectGetHeight(bounds); break;
+            case LCNPFloatingButtonEdgeRight:
+            default: center.x = CGRectGetWidth(bounds); break;
+        }
+    }
     return CGRectMake(center.x - diameter / 2.0,
                       center.y - diameter / 2.0, diameter, diameter);
 }
@@ -569,8 +709,12 @@ static const NSTimeInterval LCNPBallDoubleTapWindow = 0.32;
     self.panVelocity = CGPointZero;
     self.lastMovePoint = self.touchStartPoint;
     self.lastMoveTime = self.touchStartTime;
-    [self.idleTimer invalidate];
-    self.idleTimer = nil;
+    [self cancelIdleTimers];
+    if (self.idleStage != LCNPFloatingBallIdleStageNormal) {
+        self.idleStage = LCNPFloatingBallIdleStageNormal;
+        [self layoutBallAnimated:YES];
+        [self applyBallAlphaAnimated:YES];
+    }
     [self setBallPressed:YES];
 
     [self.longPressTimer invalidate];
@@ -709,7 +853,7 @@ static const NSTimeInterval LCNPBallDoubleTapWindow = 0.32;
 
 - (void)performDoubleTap {
     [self ballActionFeedback];
-    // 双击开切换卡，竖列同时展开留在卡片右侧（照 zContainer 视频）。
+    // 双击开切换卡，竖列同时展开留在卡片右侧。
     [self expandDock];
     if (self.classicMode ||
         ![[LCNPGuestManager sharedManager] presentAppSwitcher]) {
@@ -744,15 +888,14 @@ static const NSTimeInterval LCNPBallDoubleTapWindow = 0.32;
     self.panning = YES;
     self.panStartPoint = point;
     self.panOriginalCenter = self.ball.center;
-    [self.idleTimer invalidate];
-    self.idleTimer = nil;
+    [self cancelIdleTimers];
 }
 
 - (void)movePanToPoint:(CGPoint)point {
     if (!self.panning) return;
     CGRect bounds = self.window.bounds;
     UIEdgeInsets safe = self.window.safeAreaInsets;
-    CGFloat half = LCNPFloatingButtonDiameter / 2.0;
+    CGFloat half = [self ballDiameter] / 2.0;
     CGFloat minX = safe.left + half + 2.0;
     CGFloat maxX = MAX(minX,
         CGRectGetWidth(bounds) - safe.right - half - 2.0);
@@ -809,13 +952,14 @@ static const NSTimeInterval LCNPBallDoubleTapWindow = 0.32;
     [self scheduleIdleHide];
 }
 
-#pragma mark 竖列（zContainer 式）
+#pragma mark 竖列
 
-// 竖列：运行中应用圆图标自上而下、小白圆点分隔、深灰加号、深灰首页，
-// 贴按钮所在一侧（按钮在右半屏时为右侧竖列）。点图标进应用，
+// 竖列：44pt 圆图标贴边排在球下方（放不下排上方），不与球重叠、
+// 不盖桌面主要区域；球展开时保持原大小不放大。点图标进应用，
 // 加号开切换卡，首页回插件桌面。
-static const CGFloat LCNPdockItemDiameter = 58.0;
-static const CGFloat LCNPdockItemSpacing = 14.0;
+static const CGFloat LCNPdockItemDiameter = 44.0;
+static const CGFloat LCNPdockItemSpacing = 10.0;
+static const CGFloat LCNPdockEdgeMargin = 6.0;
 
 - (BOOL)dockOnLeft {
     return self.ball != nil &&
@@ -826,8 +970,16 @@ static const CGFloat LCNPdockItemSpacing = 14.0;
     if (self.classicMode) return @[];
     NSArray<LCNPAppModel *> *apps =
         [[LCNPGuestManager sharedManager] floatingDockRunningApps];
-    CGFloat height = CGRectGetHeight(self.window.bounds);
-    CGFloat available = MAX(0.0, height - 120.0);
+    // 可显示数按球下方/上方较长一段算，竖列绝不压到球上。
+    CGRect bounds = self.window.bounds;
+    UIEdgeInsets safe = self.window.safeAreaInsets;
+    CGFloat top = MAX(safe.top + 8.0, 24.0);
+    CGFloat bottom = CGRectGetHeight(bounds) - MAX(safe.bottom + 8.0, 24.0);
+    CGRect ballFrame = self.ball != nil ? self.ball.frame
+                                        : [self ballRestFrame];
+    CGFloat below = bottom - (CGRectGetMaxY(ballFrame) + 10.0);
+    CGFloat above = (CGRectGetMinY(ballFrame) - 10.0) - top;
+    CGFloat available = MAX(0.0, MAX(below, above));
     NSInteger maxItems = (NSInteger)floor(
         (available + LCNPdockItemSpacing) /
         (LCNPdockItemDiameter + LCNPdockItemSpacing));
@@ -868,7 +1020,7 @@ static const CGFloat LCNPdockItemSpacing = 14.0;
     [glass.contentView addSubview:tint];
     [button addSubview:glass];
     UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration
-        configurationWithPointSize:24.0 weight:UIImageSymbolWeightSemibold];
+        configurationWithPointSize:18.0 weight:UIImageSymbolWeightSemibold];
     UIImageView *symbolView = [[UIImageView alloc] initWithImage:
         [UIImage systemImageNamed:symbol withConfiguration:config]];
     symbolView.tintColor = [UIColor whiteColor];
@@ -894,14 +1046,24 @@ static const CGFloat LCNPdockItemSpacing = 14.0;
         (itemCount - 1) * LCNPdockItemSpacing;
     CGRect bounds = self.window.bounds;
     UIEdgeInsets safe = self.window.safeAreaInsets;
-    CGFloat x = [self dockOnLeft] ? 10.0
-        : CGRectGetWidth(bounds) - LCNPdockItemDiameter - 10.0;
-    CGFloat centerY = self.ball != nil ? self.ball.center.y
-                                       : CGRectGetHeight(bounds) * 0.62;
+    CGFloat x = [self dockOnLeft] ? LCNPdockEdgeMargin
+        : CGRectGetWidth(bounds) - LCNPdockItemDiameter - LCNPdockEdgeMargin;
     CGFloat top = MAX(safe.top + 8.0, 24.0);
     CGFloat bottom = CGRectGetHeight(bounds) - MAX(safe.bottom + 8.0, 24.0);
-    CGFloat y = LCNPClamp(centerY - totalHeight / 2.0, top,
-                          MAX(top, bottom - totalHeight));
+    CGRect ballFrame = self.ball != nil ? self.ball.frame
+                                        : [self ballRestFrame];
+    // 优先排球下方，放不下排球上方；都不够才贴边 clamp（应用数已按
+    // 较长一段截断，正常不会走到 clamp 与球重叠）。
+    CGFloat yBelow = CGRectGetMaxY(ballFrame) + 10.0;
+    CGFloat yAbove = CGRectGetMinY(ballFrame) - 10.0 - totalHeight;
+    CGFloat y;
+    if (yBelow + totalHeight <= bottom) {
+        y = yBelow;
+    } else if (yAbove >= top) {
+        y = yAbove;
+    } else {
+        y = LCNPClamp(yBelow, top, MAX(top, bottom - totalHeight));
+    }
     UIView *dock = [[UIView alloc] initWithFrame:CGRectMake(
         x, y, LCNPdockItemDiameter, totalHeight)];
     dock.backgroundColor = [UIColor clearColor];
@@ -978,16 +1140,22 @@ static const CGFloat LCNPdockItemSpacing = 14.0;
 - (void)expandDock {
     if (![self ensureWindow]) return;
     self.dockExpanded = YES;
+    [self cancelIdleTimers];
+    if (self.idleStage != LCNPFloatingBallIdleStageNormal) {
+        self.idleStage = LCNPFloatingBallIdleStageNormal;
+        [self layoutBallAnimated:NO];
+        [self applyBallAlphaAnimated:NO];
+    }
     [self rebuildDock];
     if (self.dockView == nil) return;
     if (UIAccessibilityIsReduceMotionEnabled()) return;
-    CGFloat shift = [self dockOnLeft] ? -18.0 : 18.0;
+    CGFloat shift = [self dockOnLeft] ? -10.0 : 10.0;
     NSUInteger order = 0;
     for (UIView *subview in self.dockView.subviews) {
         if (![subview isKindOfClass:[UIButton class]]) continue;
         subview.alpha = 0.0;
         subview.transform = CGAffineTransformConcat(
-            CGAffineTransformMakeScale(0.6, 0.6),
+            CGAffineTransformMakeScale(0.7, 0.7),
             CGAffineTransformMakeTranslation(shift, 0));
         [UIView animateWithDuration:0.34
                               delay:order * 0.045
@@ -1005,6 +1173,10 @@ static const CGFloat LCNPdockItemSpacing = 14.0;
 - (void)collapseDockAnimated:(BOOL)animated {
     if (!self.dockExpanded && self.dockView == nil) return;
     self.dockExpanded = NO;
+    if (self.enabledCached && !self.idleHidden &&
+        self.activeTouch == nil && !self.panning) {
+        [self scheduleIdleHide];
+    }
     UIView *dock = self.dockView;
     self.dockView = nil;
     self.window.dockView = nil;

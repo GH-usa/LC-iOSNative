@@ -27,6 +27,7 @@ static NSString *const LCNPSBSkippedKey = @"sourceBox.skippedVersions.v1";
 static NSString *const LCNPSBShowFilteredKey = @"sourceBox.showFiltered.v1";
 static NSString *const LCNPSBLayoutKey = @"sourceBox.layoutMode.v1";
 static NSString *const LCNPSBSortKey = @"sourceBox.sortMode.v1";
+static NSString *const LCNPSBSortAscendingKey = @"sourceBox.sortAscending.v1";
 static NSString *const LCNPSBUDIDKey = @"sourceBox.deviceUDID.v1";
 static NSString *const LCNPSBBIDAliasKey = @"sourceBox.bundleIDAliases.v1";
 
@@ -1413,6 +1414,10 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
 - (void)setLayoutMode:(NSInteger)mode;
 - (NSInteger)sortMode;
 - (void)setSortMode:(NSInteger)mode;
+- (BOOL)sortAscending;
+- (void)setSortAscending:(BOOL)ascending;
+- (NSString *)sortTitle;
+- (NSArray<NSString *> *)sortModeNames;
 - (NSArray<NSDictionary *> *)catalogEntries;
 - (NSArray<NSDictionary *> *)entriesForRecord:(NSDictionary *)record;
 - (void)queueDispatchForJob:(NSDictionary *)job;
@@ -2213,21 +2218,74 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     return best;
 }
 
+- (NSArray<NSDictionary *> *)sortedEntries:(NSArray<NSDictionary *> *)entries {
+    NSInteger mode = [self sortMode];
+    BOOL ascending = [self sortAscending];
+    if (mode == 0 && ascending) return entries;
+    // 每条先算好最佳成员（多源合并取可下载/版本最高那份），
+    // 比较器里不重复算。
+    NSMutableDictionary<NSValue *, NSDictionary *> *bestByEntry =
+        [NSMutableDictionary dictionary];
+    for (NSDictionary *entry in entries) {
+        bestByEntry[[NSValue valueWithPointer:(__bridge const void *)entry]] =
+            [self bestEntryForEntry:entry];
+    }
+    return [entries sortedArrayUsingComparator:
+        ^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        NSDictionary *bestA =
+            bestByEntry[[NSValue valueWithPointer:(__bridge const void *)a]] ?: a;
+        NSDictionary *bestB =
+            bestByEntry[[NSValue valueWithPointer:(__bridge const void *)b]] ?: b;
+        NSComparisonResult primary = NSOrderedSame;
+        if (mode == 0) {
+            primary = [a[@"flatIndex"] compare:b[@"flatIndex"]];
+        } else if (mode == 1 || mode == 3) {
+            // 最新发布 / 更新时间：按最新版本日期。
+            NSTimeInterval da = [bestA[@"latestDate"] doubleValue];
+            NSTimeInterval db = [bestB[@"latestDate"] doubleValue];
+            if (da != db) primary = da < db ? NSOrderedAscending
+                                            : NSOrderedDescending;
+        } else if (mode == 2) {
+            primary = [(a[@"app"][@"name"] ?: @"")
+                localizedStandardCompare:(b[@"app"][@"name"] ?: @"")];
+        } else if (mode == 4) {
+            long long sa = [[bestA[@"app"][@"versions"] firstObject][@"size"]
+                longLongValue];
+            long long sb = [[bestB[@"app"][@"versions"] firstObject][@"size"]
+                longLongValue];
+            if (sa != sb) primary = sa < sb ? NSOrderedAscending
+                                            : NSOrderedDescending;
+        } else if (mode == 5) {
+            primary = LCNPCompareVersions(
+                [bestA[@"app"][@"versions"] firstObject][@"version"],
+                [bestB[@"app"][@"versions"] firstObject][@"version"]);
+        } else if (mode == 6) {
+            primary = [(bestA[@"sourceName"] ?: @"")
+                localizedStandardCompare:(bestB[@"sourceName"] ?: @"")];
+            if (primary == NSOrderedSame) {
+                primary = [bestA[@"sourceRank"] compare:bestB[@"sourceRank"]];
+            }
+        }
+        if (primary != NSOrderedSame) {
+            return ascending ? primary
+                : (primary == NSOrderedAscending ? NSOrderedDescending
+                                                 : NSOrderedAscending);
+        }
+        NSComparisonResult byName = [a[@"nameKey"] compare:b[@"nameKey"]];
+        if (byName != NSOrderedSame) return byName;
+        return [a[@"id"] compare:b[@"id"]];
+    }];
+}
+
 - (NSArray<NSDictionary *> *)entriesForRecord:(NSDictionary *)record newest:(BOOL)newest {
+    (void)newest;
     NSArray<NSDictionary *> *entries = _sourceEntries[record[@"id"]] ?: @[];
     BOOL showFiltered = [self showFilteredEntries];
     NSMutableArray *visible = [NSMutableArray array];
     for (NSDictionary *entry in entries) {
         if (entry[@"junkReason"] == nil || showFiltered) [visible addObject:entry];
     }
-    if (!newest) return visible;
-    return [visible sortedArrayUsingComparator:
-        ^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
-            NSTimeInterval da = [a[@"latestDate"] doubleValue];
-            NSTimeInterval db = [b[@"latestDate"] doubleValue];
-            if (da != db) return da > db ? NSOrderedAscending : NSOrderedDescending;
-            return [a[@"nameKey"] compare:b[@"nameKey"]];
-        }];
+    return [self sortedEntries:visible];
 }
 
 #pragma mark 已安装与状态
@@ -3310,7 +3368,7 @@ didCompleteWithError:(NSError *)error {
     if (LCNPSBBool(job[@"isAPK"], NO)) {
         [engine updateJob:job values:@{
             @"dispatchState": @"failed",
-            @"dispatchMessage": @"当前 LiveContainer 不支持 APK 安装（SourceBox 的 APK 需 zContainer 安卓核心）",
+            @"dispatchMessage": @"当前 LiveContainer 不支持 APK 安装",
         }];
         _dispatching = NO;
         [self pumpDispatchQueue];
@@ -3406,18 +3464,50 @@ didCompleteWithError:(NSError *)error {
     [self storeObject:@(mode) forKey:LCNPSBLayoutKey];
     LCNPSBPostChanged();
 }
+- (NSArray<NSString *> *)sortModeNames {
+    return @[@"默认顺序", @"最新发布", @"名称", @"更新时间",
+             @"大小", @"版本", @"来源"];
+}
 - (NSInteger)sortMode {
-    return [LCNPSBNumber([self storedObjectForKey:LCNPSBSortKey]) integerValue];
+    NSInteger mode =
+        [LCNPSBNumber([self storedObjectForKey:LCNPSBSortKey]) integerValue];
+    return (mode >= 0 && mode < (NSInteger)[self sortModeNames].count)
+        ? mode : 0;
+}
+- (BOOL)sortAscending {
+    id stored = [self storedObjectForKey:LCNPSBSortAscendingKey];
+    if ([stored isKindOfClass:[NSNumber class]]) return [stored boolValue];
+    // 没存过方向时按各排序的自然方向：名称/来源/默认升序，
+    // 最新/更新时间/大小/版本降序（新/大/高在前）。
+    NSInteger mode = [self sortMode];
+    return mode == 0 || mode == 2 || mode == 6;
 }
 - (void)setSortMode:(NSInteger)mode {
+    if (mode < 0 || mode >= (NSInteger)[self sortModeNames].count) mode = 0;
+    BOOL changed = mode != [self sortMode];
     [self storeObject:@(mode) forKey:LCNPSBSortKey];
+    if (changed) {
+        // 换排序方式先回到该方式的自然方向，之后可再切换升降序。
+        [self storeObject:@(mode == 0 || mode == 2 || mode == 6)
+                   forKey:LCNPSBSortAscendingKey];
+    }
     LCNPSBPostChanged();
 }
+- (void)setSortAscending:(BOOL)ascending {
+    [self storeObject:@(ascending) forKey:LCNPSBSortAscendingKey];
+    LCNPSBPostChanged();
+}
+- (NSString *)sortTitle {
+    NSString *name = [self sortModeNames][[self sortMode]];
+    if ([self sortMode] == 0 && [self sortAscending]) return name;
+    return [NSString stringWithFormat:@"%@ %@",
+        name, [self sortAscending] ? @"↑" : @"↓"];
+}
 - (NSArray<NSDictionary *> *)catalogEntries {
-    return [self sortMode] == 1 ? (_catalogNewest ?: @[]) : (_catalog ?: @[]);
+    return [self sortedEntries:_catalog ?: @[]];
 }
 - (NSArray<NSDictionary *> *)entriesForRecord:(NSDictionary *)record {
-    return [self entriesForRecord:record newest:[self sortMode] == 1];
+    return [self entriesForRecord:record newest:NO];
 }
 
 @end
@@ -3772,6 +3862,7 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
 @property (nonatomic, strong) UIView *dockView;
 @property (nonatomic, strong) NSMutableArray<UIButton *> *dockButtons;
 @property (nonatomic, strong) UILabel *dockBadge;
+@property (nonatomic, assign) NSInteger dockSelectedPage;
 @property (nonatomic, assign) BOOL editingSources;
 @property (nonatomic, assign) BOOL selecting;
 @property (nonatomic, strong) NSMutableSet<NSString *> *selectedKeys;
@@ -3804,6 +3895,7 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
     _store = [LCNPSBStore sharedStore];
     [_store loadIfNeeded];
     _page = 0;
+    _dockSelectedPage = -1;
     _selectedKeys = [NSMutableSet set];
     _searchText = @"";
     _revealLimit = 240;
@@ -4126,19 +4218,36 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
     NSArray<NSString *> *filled = @[@"books.vertical.fill", @"square.grid.3x3.fill",
                                     @"arrow.up.circle.fill",
                                     @"icloud.and.arrow.down.fill"];
-    for (NSInteger i = 0; i < (NSInteger)_dockButtons.count; i++) {
-        UIButton *button = _dockButtons[i];
-        BOOL selected = i == _page;
-        button.backgroundColor = selected
-            ? [UIColor colorWithWhite:0.12 alpha:1.0] : [UIColor clearColor];
-        UIColor *color = selected ? [UIColor whiteColor] : [UIColor secondaryLabelColor];
-        [button setTitleColor:color forState:UIControlStateNormal];
-        button.titleLabel.font = [UIFont systemFontOfSize:11.0
-            weight:selected ? UIFontWeightBold : UIFontWeightMedium];
-        [button setImage:LCNPSBSymbol(selected ? filled[i] : symbols[i], 20.0, color)
-                forState:UIControlStateNormal];
-        button.tintColor = color;
-        [self centerDockButton:button];
+    BOOL pageChanged = _dockSelectedPage != _page;
+    _dockSelectedPage = _page;
+    void (^apply)(void) = ^{
+        for (NSInteger i = 0; i < (NSInteger)_dockButtons.count; i++) {
+            UIButton *button = _dockButtons[i];
+            BOOL selected = i == _page;
+            // 选中蓝底白字/白图标，未选中原样（透明底次级色）。
+            button.backgroundColor = selected
+                ? [UIColor systemBlueColor] : [UIColor clearColor];
+            UIColor *color = selected ? [UIColor whiteColor]
+                                      : [UIColor secondaryLabelColor];
+            [button setTitleColor:color forState:UIControlStateNormal];
+            button.titleLabel.font = [UIFont systemFontOfSize:11.0
+                weight:selected ? UIFontWeightBold : UIFontWeightMedium];
+            [button setImage:LCNPSBSymbol(selected ? filled[i] : symbols[i],
+                                          20.0, color)
+                    forState:UIControlStateNormal];
+            button.tintColor = color;
+            [self centerDockButton:button];
+        }
+    };
+    if (pageChanged && !UIAccessibilityIsReduceMotionEnabled()) {
+        // 切换动画保持：蓝底随切页渐变移动观感，页内容仍渐隐切换。
+        [UIView animateWithDuration:0.25
+                              delay:0
+                            options:UIViewAnimationOptionBeginFromCurrentState |
+                                    UIViewAnimationOptionAllowUserInteraction
+                         animations:apply completion:nil];
+    } else {
+        apply();
     }
     NSInteger badge = [_store badgeUpdateCount];
     _dockBadge.hidden = badge <= 0;
@@ -4438,7 +4547,7 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
 - (void)refreshHeaderState {
     [_editButton setTitle:_editingSources ? @"完成" : @"编辑"
                  forState:UIControlStateNormal];
-    NSString *sortTitle = [_store sortMode] == 1 ? @"最新发布" : @"默认顺序";
+    NSString *sortTitle = [_store sortTitle];
     for (UIButton *sort in _sortButtons) {
         [sort setTitle:sortTitle forState:UIControlStateNormal];
     }
@@ -5468,12 +5577,26 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
     UIAlertController *alert = [UIAlertController
         alertControllerWithTitle:@"排序" message:nil
                   preferredStyle:UIAlertControllerStyleActionSheet];
-    for (NSInteger mode = 0; mode < 2; mode++) {
-        NSString *title = mode == 0 ? @"默认顺序" : @"最新发布";
-        if ([_store sortMode] == mode) title = [@"✓ " stringByAppendingString:title];
+    NSArray<NSString *> *names = [_store sortModeNames];
+    for (NSInteger mode = 0; mode < (NSInteger)names.count; mode++) {
+        NSString *title = names[mode];
+        if ([_store sortMode] == mode) {
+            title = [@"✓ " stringByAppendingString:title];
+        }
         [alert addAction:[UIAlertAction actionWithTitle:title
             style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
                 [weakSelf.store setSortMode:mode];
+            }]];
+    }
+    for (NSNumber *value in @[@YES, @NO]) {
+        BOOL ascending = value.boolValue;
+        NSString *title = ascending ? @"升序 ↑" : @"降序 ↓";
+        if ([_store sortAscending] == ascending) {
+            title = [@"✓ " stringByAppendingString:title];
+        }
+        [alert addAction:[UIAlertAction actionWithTitle:title
+            style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+                [weakSelf.store setSortAscending:ascending];
             }]];
     }
     [alert addAction:[UIAlertAction actionWithTitle:@"取消"
@@ -6574,6 +6697,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
 @property (nonatomic, strong) UITableView *table;
 @property (nonatomic, strong) NSArray *rows;
 @property (nonatomic, assign) NSInteger revealLimit;
+@property (nonatomic, strong) UIButton *sortButton;
 @end
 
 @implementation LCNPSBSourceDetailViewController
@@ -6595,8 +6719,8 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     UIButton *sort = [UIButton buttonWithType:UIButtonTypeCustom];
     sort.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
     sort.layer.cornerRadius = 19.0;
-    [sort setTitle:[_store sortMode] == 1 ? @"最新发布" : @"默认顺序"
-          forState:UIControlStateNormal];
+    [sort setTitle:[_store sortTitle] forState:UIControlStateNormal];
+    _sortButton = sort;
     [sort setTitleColor:[UIColor labelColor] forState:UIControlStateNormal];
     sort.titleLabel.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightSemibold];
     sort.frame = CGRectMake(width - 16.0 - 38.0 - 8.0 - 96.0, 54.0, 96.0, 38.0);
@@ -6656,10 +6780,42 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
 }
 
 - (void)sortTapped:(UIButton *)sender {
-    NSInteger next = [_store sortMode] == 1 ? 0 : 1;
-    [_store setSortMode:next];
-    [sender setTitle:next == 1 ? @"最新发布" : @"默认顺序"
-            forState:UIControlStateNormal];
+    // 与软件页同一套排序菜单：七种方式 + 升降序，选择记住。
+    __weak typeof(self) weakSelf = self;
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:@"排序" message:nil
+                  preferredStyle:UIAlertControllerStyleActionSheet];
+    NSArray<NSString *> *names = [_store sortModeNames];
+    for (NSInteger mode = 0; mode < (NSInteger)names.count; mode++) {
+        NSString *title = names[mode];
+        if ([_store sortMode] == mode) {
+            title = [@"✓ " stringByAppendingString:title];
+        }
+        [alert addAction:[UIAlertAction actionWithTitle:title
+            style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+                [weakSelf.store setSortMode:mode];
+                [weakSelf.sortButton setTitle:[weakSelf.store sortTitle]
+                                     forState:UIControlStateNormal];
+            }]];
+    }
+    for (NSNumber *value in @[@YES, @NO]) {
+        BOOL ascending = value.boolValue;
+        NSString *title = ascending ? @"升序 ↑" : @"降序 ↓";
+        if ([_store sortAscending] == ascending) {
+            title = [@"✓ " stringByAppendingString:title];
+        }
+        [alert addAction:[UIAlertAction actionWithTitle:title
+            style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+                [weakSelf.store setSortAscending:ascending];
+                [weakSelf.sortButton setTitle:[weakSelf.store sortTitle]
+                                     forState:UIControlStateNormal];
+            }]];
+    }
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消"
+        style:UIAlertActionStyleCancel handler:nil]];
+    alert.popoverPresentationController.sourceView = sender;
+    alert.popoverPresentationController.sourceRect = sender.bounds;
+    [self presentViewController:alert animated:YES completion:nil];
 }
 
 - (void)layoutTapped:(UIButton *)sender {
@@ -6677,6 +6833,8 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
 }
 
 - (void)rebuild {
+    [_sortButton setTitle:[_store sortTitle]
+                 forState:UIControlStateNormal];
     NSMutableArray *rows = [NSMutableArray array];
     NSDictionary *payload = _store.payloads[_record[@"id"]];
     if ([_store.refreshing containsObject:_record[@"id"]]) {

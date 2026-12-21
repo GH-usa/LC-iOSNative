@@ -1149,7 +1149,7 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
         [gradientView.layer addSublayer:gradient];
         [rootView addSubview:gradientView];
     }
-    // zContainer 切换卡背景：壁纸强模糊后压暗成深蓝灰，卡片更突出。
+    // 切换卡背景：壁纸强模糊后压暗成深蓝灰，卡片更突出。
     UIVisualEffectView *backdrop = [[UIVisualEffectView alloc]
         initWithEffect:[UIBlurEffect
             effectWithStyle:UIBlurEffectStyleSystemThinMaterialDark]];

@@ -1,6 +1,6 @@
 // LCNPSettings.h
 // LC原生插件（LC-iOSNative）v1
-// 功能开关（存插件自己的 defaults；悬浮按钮默认关、其余默认开）与
+// 功能开关（存插件自己的 defaults；悬浮球默认关、其余默认开）与
 // iOS 原生列表风设置界面、更新检查。
 
 #import <Foundation/Foundation.h>
@@ -20,7 +20,7 @@ typedef NS_ENUM(NSInteger, LCNPDesktopLayoutMode) {
     LCNPDesktopLayoutModeNativeList = 8,     // 原版列表
 };
 
-/// 功能开关（桌面默认常开、无开关）。悬浮按钮未选过时默认关、已选尊重存值，
+/// 功能开关（桌面默认常开、无开关）。悬浮球未选过时默认关、已选尊重存值，
 /// 其余默认开；读取防御性，任何异常按各自默认处理，绝不因开关判断闪退。
 @interface LCNPSettings : NSObject
 
@@ -38,6 +38,25 @@ typedef NS_ENUM(NSInteger, LCNPDesktopLayoutMode) {
 
 + (void)setLaunchAnimationEnabled:(BOOL)enabled;
 + (void)setFloatingBallEnabled:(BOOL)enabled;
+/// 原悬浮球外观/闲置设置（旧键名，尊重旧存值）：大小默认 72（48–96）、
+/// 不透明度默认 72%（62%–100%）、闲置淡化默认开（等待 3 秒、淡到 65%）、
+/// 贴边露半默认开（等待 5 秒）、红点闪烁默认开。
++ (CGFloat)floatingBallDiameter;
++ (CGFloat)floatingBallOpacity;
++ (BOOL)floatingBallIdleFadeEnabled;
++ (NSTimeInterval)floatingBallIdleFadeDelay;
++ (CGFloat)floatingBallIdleFadeAlpha;
++ (BOOL)floatingBallEdgeSnapEnabled;
++ (NSTimeInterval)floatingBallEdgeSnapDelay;
++ (BOOL)floatingBallRedDotBlinkEnabled;
++ (void)setFloatingBallDiameter:(CGFloat)diameter;
++ (void)setFloatingBallOpacity:(CGFloat)opacity;
++ (void)setFloatingBallIdleFadeEnabled:(BOOL)enabled;
++ (void)setFloatingBallIdleFadeDelay:(NSTimeInterval)delay;
++ (void)setFloatingBallIdleFadeAlpha:(CGFloat)alpha;
++ (void)setFloatingBallEdgeSnapEnabled:(BOOL)enabled;
++ (void)setFloatingBallEdgeSnapDelay:(NSTimeInterval)delay;
++ (void)setFloatingBallRedDotBlinkEnabled:(BOOL)enabled;
 + (void)setDockEnabled:(BOOL)enabled;
 + (void)setSearchEnabled:(BOOL)enabled;
 + (void)setDesktopLayoutMode:(LCNPDesktopLayoutMode)mode;
@@ -62,7 +81,7 @@ typedef NS_ENUM(NSInteger, LCNPDesktopLayoutMode) {
 - (void)lcnp_refreshPage;
 @end
 
-/// 悬浮按钮设置页：只有开关与手势说明（照 zContainer 固定效果，无可调项）。
+/// 悬浮球设置页：开关与手势、大小与不透明度、闲置淡化、贴边露半、红点。
 @interface LCNPFloatingBallSettingsViewController : UITableViewController
 - (void)lcnp_refreshPage;
 @end
