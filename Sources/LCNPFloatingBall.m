@@ -1,16 +1,10 @@
 // LCNPFloatingBall.m
 // LC原生插件（LC-iOSNative）v1
-// 三合一微珠悬浮球核心适配（参考 lcstrengthen-nogrid 的
-// FloatingMenu/LCFloatingMenu.m 与三合一现行手势口径）：
-// - 球径 72、玻璃球 + 白环 + 红色小圆点（球径 15%、0.5 秒闪烁）、常态透明度 0.72；
-// - 闲置 3 秒淡化到 35%，闲置 5 秒贴边吸附露半颗；
-// - 桌面与应用内都显示（设置开关控制）；单击回首页（桌面）、双击新布局、
-//   三击 iPad 布局、长按 iPhone 布局（WU 2026-12-21 最新口径）；
-//   设置靠桌面齿轮图标进入；桌面单击同样回首页并收起布局总览；
-//   布局已打开时双击/三击/长按原地切布局；
-//   直接拖动移动（淡化/吸附态也一样），松手贴边。手势用单一触摸状态机判定，
-//   不再让单击/双击/三击/长按/拖动五个识别器互相 require-to-fail 吞手势。
-// 只搬悬浮球/坞/多任务布局核心，不带主题、源、更新等无关功能。
+// 三合一微珠悬浮球核心适配，液态玻璃球体：
+// - 单击：像原生 iOS 上滑回应用页（插件桌面，快照收回图标，保活不关闭）；
+// - 双击：原生堆叠应用切换器；长按静止：进插件设置；移动：拖球；
+// - 三击无动作（双击后短窗内第三下忽略，不误触回应用页）。
+// - 闲置淡化最低可见度提高，贴边露出大半颗，不再几乎看不见。
 
 #import "LCNPFloatingBall.h"
 #import "LCNPCommon.h"
@@ -21,8 +15,6 @@
 
 // 默认值与三合一微珠一致：球径 72、常态透明度 0.72、闲置 3 秒淡化到
 // 35%、5 秒贴边露半颗；实际取值走 LCNPSettings，设置页改完即时套用。
-static const CGFloat LCNPDockWidth = 80.0;
-static const CGFloat LCNPDockIconSize = 56.0;
 
 static CGFloat LCNPClamp(CGFloat value, CGFloat low, CGFloat high) {
     return MAX(low, MIN(value, high));
@@ -33,8 +25,6 @@ static CGFloat LCNPClamp(CGFloat value, CGFloat low, CGFloat high) {
 /// 全屏悬浮窗口只在球/坞面板处接触摸，其余穿透到客体，不挡应用操作。
 @interface LCNPFloatingWindow : UIWindow
 @property (nonatomic, weak) UIView *ballView;
-@property (nonatomic, weak) UIView *panelView;
-@property (nonatomic, copy) void (^onOutsidePanelTouch)(void);
 @end
 
 @implementation LCNPFloatingWindow
@@ -42,22 +32,16 @@ static CGFloat LCNPClamp(CGFloat value, CGFloat low, CGFloat high) {
     if (self.hidden || self.alpha <= 0.01 || !self.userInteractionEnabled) {
         return nil;
     }
-    for (UIView *candidate in @[self.panelView ?: [NSNull null],
-                                self.ballView ?: [NSNull null]]) {
+    for (UIView *candidate in @[self.ballView ?: [NSNull null]]) {
         if (![candidate isKindOfClass:[UIView class]]) continue;
         UIView *view = (UIView *)candidate;
         if (view.hidden || view.alpha <= 0.01 || view.superview == nil) continue;
         CGPoint local = [view convertPoint:point fromView:self];
-        // 球的热区外扩 6pt（吸附露半颗时露出部分照样可按）。
+        // 球的热区外扩 6pt（贴边露出部分照样可按）。
         CGRect hitRect = CGRectInset(view.bounds, -6.0, -6.0);
         if (CGRectContainsPoint(hitRect, local)) {
             return [super hitTest:point withEvent:event] ?: view;
         }
-    }
-    if (self.panelView != nil && self.onOutsidePanelTouch != nil) {
-        // 点坞外收起坞，触摸本身仍穿透到桌面/应用。
-        void (^handler)(void) = self.onOutsidePanelTouch;
-        dispatch_async(dispatch_get_main_queue(), ^{ handler(); });
     }
     return nil;
 }
@@ -65,7 +49,7 @@ static CGFloat LCNPClamp(CGFloat value, CGFloat low, CGFloat high) {
 
 #pragma mark - 球体触摸视图（单一状态机入口）
 
-/// 球的全部触摸只从这里进管理器：单击/双击/三击/长按/拖动由同一状态机
+/// 球的全部触摸只从这里进管理器：单击/双击/长按/拖动由同一状态机
 /// 按时间与位移判定，避免多个手势识别器互相等待失败导致只有单击可达。
 @interface LCNPBallView : UIView
 @property (nonatomic, copy) void (^onTouchesBegan)(NSSet<UITouch *> *touches, UIEvent *event);
@@ -106,10 +90,6 @@ static CGFloat LCNPClamp(CGFloat value, CGFloat low, CGFloat high) {
 @property (nonatomic, strong) UIVisualEffectView *ballGlass;
 @property (nonatomic, strong) CAShapeLayer *ballRingLayer;
 @property (nonatomic, strong) CAShapeLayer *ballCoreLayer;
-@property (nonatomic, strong) UIVisualEffectView *panel;
-@property (nonatomic, strong) UIScrollView *panelScrollView;
-@property (nonatomic, strong) NSArray<LCNPAppModel *> *panelApps;
-@property (nonatomic, assign) BOOL panelOpen;
 @property (nonatomic, assign) BOOL classicMode;
 @property (nonatomic, assign) BOOL hostGuestVisible;
 @property (nonatomic, assign) BOOL classicInstallRequested;
@@ -133,6 +113,7 @@ static CGFloat LCNPClamp(CGFloat value, CGFloat low, CGFloat high) {
 @property (nonatomic, assign) NSTimeInterval lastTapEndedAt;
 @property (nonatomic, assign) NSUInteger tapGeneration;
 @property (nonatomic, assign) NSUInteger longPressGeneration;
+@property (nonatomic, assign) NSTimeInterval ignoreTapsUntil;
 - (void)ballTouchesBegan:(NSSet<UITouch *> *)touches;
 - (void)ballTouchesMoved:(NSSet<UITouch *> *)touches;
 - (void)ballTouchesEnded:(NSSet<UITouch *> *)touches;
@@ -163,7 +144,13 @@ static CGFloat LCNPClamp(CGFloat value, CGFloat low, CGFloat high) {
 }
 
 - (CGFloat)ballDiameter { return [LCNPSettings floatingBallDiameter]; }
-- (CGFloat)ballNormalAlpha { return [LCNPSettings floatingBallOpacity]; }
+- (CGFloat)ballNormalAlpha {
+    // 最低可见度兜底：旧设置存了很低透明度也不能几乎看不见。
+    return MAX(0.62, [LCNPSettings floatingBallOpacity]);
+}
+- (CGFloat)ballFadedAlpha {
+    return MAX(0.55, [self ballFadedAlpha]);
+}
 
 #pragma mark 安装与显隐
 
@@ -207,14 +194,11 @@ static CGFloat LCNPClamp(CGFloat value, CGFloat low, CGFloat high) {
 - (void)applyEnabledSetting {
     dispatch_async(dispatch_get_main_queue(), ^{
         @try {
-            if (![LCNPSettings floatingBallEnabled]) {
-                [self closePanelAnimated:NO];
-            }
             // 大小/透明度/淡化/贴边/红点改完马上套到现有球上，
             // 不等重开 LC；经典客体进程下次进入时读同一份持久化设置。
             [self updateBallAppearance];
             [self refreshVisibility];
-            if ([LCNPSettings floatingBallEnabled] && !self.panelOpen &&
+            if ([LCNPSettings floatingBallEnabled] &&
                 self.activeTouch == nil) {
                 [self scheduleFadeAndSnap];
             }
@@ -232,7 +216,7 @@ static CGFloat LCNPClamp(CGFloat value, CGFloat low, CGFloat high) {
     self.ball.layer.shadowPath = [UIBezierPath
         bezierPathWithOvalInRect:self.ball.bounds].CGPath;
     self.ballGlass.frame = self.ball.bounds;
-    self.ballGlass.layer.cornerRadius = diameter / 2.0;
+    LCNPSetLiquidGlassCornerRadius(self.ballGlass, diameter / 2.0);
 
     CGFloat ringInset = diameter * 0.30;
     self.ballRingLayer.frame = self.ball.bounds;
@@ -266,7 +250,7 @@ static CGFloat LCNPClamp(CGFloat value, CGFloat low, CGFloat high) {
     }
     if (!self.panning && self.activeTouch == nil) {
         self.ball.alpha = self.faded
-            ? [LCNPSettings floatingBallIdleFadeAlpha]
+            ? [self ballFadedAlpha]
             : [self ballNormalAlpha];
         [self layoutBallAnimated:NO];
     }
@@ -292,7 +276,7 @@ static CGFloat LCNPClamp(CGFloat value, CGFloat low, CGFloat high) {
     // 不重置淡化吸附定时，否则连点间球跳位、淡化永远等不到。
     if (self.activeTouch != nil || self.pendingTapCount > 0) return;
     [self layoutBallAnimated:NO];
-    if (!self.panelOpen && !self.fadeTimer.isValid &&
+    if (!self.fadeTimer.isValid &&
         !self.snapTimer.isValid) {
         [self scheduleFadeAndSnap];
     }
@@ -328,10 +312,6 @@ static CGFloat LCNPClamp(CGFloat value, CGFloat low, CGFloat high) {
     self.window = window;
     [self buildBall];
     window.ballView = self.ball;
-    __weak typeof(self) weakSelf = self;
-    window.onOutsidePanelTouch = ^{
-        [weakSelf closePanelAnimated:YES];
-    };
     // 不 makeKey：不抢客体键盘/焦点，只显示。
     window.hidden = NO;
     return YES;
@@ -346,7 +326,7 @@ static CGFloat LCNPClamp(CGFloat value, CGFloat low, CGFloat high) {
     ball.isAccessibilityElement = YES;
     ball.accessibilityTraits = UIAccessibilityTraitButton;
     ball.accessibilityLabel = @"悬浮球";
-    ball.accessibilityHint = @"单击回首页，双击新布局，三击 iPad 布局，长按 iPhone 布局";
+    ball.accessibilityHint = @"单击回应用页，双击应用切换器，长按进设置，拖动移动";
     ball.layer.shadowColor = [UIColor blackColor].CGColor;
     ball.layer.shadowOpacity = 0.22;
     ball.layer.shadowRadius = 10.0;
@@ -354,16 +334,9 @@ static CGFloat LCNPClamp(CGFloat value, CGFloat low, CGFloat high) {
     ball.layer.shadowPath = [UIBezierPath
         bezierPathWithOvalInRect:ball.bounds].CGPath;
 
-    UIBlurEffect *blur = [UIBlurEffect
-        effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterial];
     UIVisualEffectView *glass =
-        [[UIVisualEffectView alloc] initWithEffect:blur];
+        LCNPCreateLiquidGlassView([self ballDiameter] / 2.0);
     glass.frame = ball.bounds;
-    glass.layer.cornerRadius = [self ballDiameter] / 2.0;
-    glass.clipsToBounds = YES;
-    glass.layer.borderWidth = 0.5;
-    glass.layer.borderColor =
-        [UIColor colorWithWhite:1.0 alpha:0.45].CGColor;
     glass.userInteractionEnabled = NO;
     [ball addSubview:glass];
 
@@ -448,9 +421,11 @@ static CGFloat LCNPClamp(CGFloat value, CGFloat low, CGFloat high) {
     if (self.ball == nil || self.window == nil || self.panning) return;
     CGRect frame = [self ballRestFrame];
     if (self.snapped) {
+        // 贴边露出约 72% 球体（旧版露半颗 + 淡化几乎看不见）。
+        CGFloat hidden = [self ballDiameter] * 0.28;
         frame.origin.x = self.onLeft
-            ? -[self ballDiameter] / 2.0
-            : CGRectGetWidth(self.window.bounds) - [self ballDiameter] / 2.0;
+            ? -hidden
+            : CGRectGetWidth(self.window.bounds) - [self ballDiameter] + hidden;
     }
     if (animated && !UIAccessibilityIsReduceMotionEnabled()) {
         [UIView animateWithDuration:0.34 delay:0
@@ -478,18 +453,18 @@ static CGFloat LCNPClamp(CGFloat value, CGFloat low, CGFloat high) {
 - (void)scheduleFadeAndSnap {
     [self.fadeTimer invalidate];
     [self.snapTimer invalidate];
-    if (self.panelOpen || self.ball == nil || self.window.hidden) return;
+    if (self.ball == nil || self.window.hidden) return;
     __weak typeof(self) weakSelf = self;
     if (!self.faded && [LCNPSettings floatingBallIdleFadeEnabled]) {
         self.fadeTimer = [NSTimer
             scheduledTimerWithTimeInterval:[LCNPSettings floatingBallIdleFadeDelay] repeats:NO
                                      block:^(NSTimer *timer) {
             __strong typeof(weakSelf) strongSelf = weakSelf;
-            if (strongSelf == nil || strongSelf.panelOpen ||
-                strongSelf.panning || strongSelf.window.hidden) return;
+            if (strongSelf == nil || strongSelf.panning ||
+                strongSelf.window.hidden) return;
             strongSelf.faded = YES;
             [UIView animateWithDuration:0.45 animations:^{
-                strongSelf.ball.alpha = [LCNPSettings floatingBallIdleFadeAlpha];
+                strongSelf.ball.alpha = [self ballFadedAlpha];
             }];
         }];
     }
@@ -498,8 +473,8 @@ static CGFloat LCNPClamp(CGFloat value, CGFloat low, CGFloat high) {
             scheduledTimerWithTimeInterval:[LCNPSettings floatingBallEdgeSnapDelay] repeats:NO
                                      block:^(NSTimer *timer) {
             __strong typeof(weakSelf) strongSelf = weakSelf;
-            if (strongSelf == nil || strongSelf.panelOpen ||
-                strongSelf.panning || strongSelf.window.hidden) return;
+            if (strongSelf == nil || strongSelf.panning ||
+                strongSelf.window.hidden) return;
             strongSelf.snapped = YES;
             [strongSelf layoutBallAnimated:YES];
         }];
@@ -521,16 +496,13 @@ static CGFloat LCNPClamp(CGFloat value, CGFloat low, CGFloat high) {
     }];
 }
 
-#pragma mark 手势状态机（单击/双击/三击/长按/拖动）
+#pragma mark 手势状态机（单击/双击/长按/拖动）
 
-// 旧实现五识别器互相 require-to-fail，且淡化/吸附后（闲置 3/5 秒即进入）
-// 长按曾被改成“武装拖动”，真机只剩单击可达。现统一判定：
-// - 位移超过阈值立即拖动（任何状态，含淡化/吸附）；
-// - 静止满长按时长触发 iPhone 布局（任何状态，不再被淡化/吸附吞掉）；
-// - 松手计数，连点窗口内累计，单/双延迟确认、三击立即触发。
+// 最终手势：单击回应用页、双击堆叠切换器、长按静止进设置、移动拖球。
+// 三击删：双击触发后短窗内忽略后续点按，第三下不误触单击。
 static const CGFloat LCNPBallDragThreshold = 16.0;
-static const NSTimeInterval LCNPBallTapWindow = 0.42;
-static const NSTimeInterval LCNPBallLongPressDuration = 0.5;
+static const NSTimeInterval LCNPBallTapWindow = 0.34;
+static const NSTimeInterval LCNPBallLongPressDuration = 0.55;
 
 - (void)ballTouchesBegan:(NSSet<UITouch *> *)touches {
     if (self.activeTouch != nil || touches.count == 0) return;
@@ -614,14 +586,23 @@ static const NSTimeInterval LCNPBallLongPressDuration = 0.5;
         [self scheduleFadeAndSnap];
         return;
     }
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    if (now < self.ignoreTapsUntil) {
+        // 双击刚触发后的第三下（三击已删）：忽略，不误触单击回应用页。
+        self.pendingTapCount = 0;
+        self.lastTapEndedAt = now;
+        [self scheduleFadeAndSnap];
+        return;
+    }
     // 系统 tapCount 兜底：与自计数取大，连点不因窗口边缘漏计。
     self.pendingTapCount = MAX(self.pendingTapCount + 1,
-                               MIN(touch.tapCount, 3));
-    self.lastTapEndedAt = [NSDate timeIntervalSinceReferenceDate];
-    if (self.pendingTapCount >= 3) {
+                               MIN(touch.tapCount, 2));
+    self.lastTapEndedAt = now;
+    if (self.pendingTapCount >= 2) {
         self.pendingTapCount = 0;
         self.tapGeneration += 1;
-        [self performTripleTap];
+        self.ignoreTapsUntil = now + 0.45;
+        [self performDoubleTap];
         return;
     }
     self.tapGeneration += 1;
@@ -638,9 +619,7 @@ static const NSTimeInterval LCNPBallLongPressDuration = 0.5;
         }
         NSInteger count = strongSelf.pendingTapCount;
         strongSelf.pendingTapCount = 0;
-        if (count >= 2) {
-            [strongSelf performDoubleTap];
-        } else if (count == 1) {
+        if (count == 1) {
             [strongSelf performSingleTap];
         }
     });
@@ -678,7 +657,7 @@ static const NSTimeInterval LCNPBallLongPressDuration = 0.5;
 }
 
 - (void)noRunningGuestFeedback {
-    // 没有保活应用时布局打不开，但不能装死：中震动 + 球明显缩放一下，
+    // 没有保活应用时切换器打不开，但不能装死：中震动 + 球明显缩放一下，
     // 让用户知道手势收到了、只是没有可切换的应用。
     if (@available(iOS 10.0, *)) {
         [[[UIImpactFeedbackGenerator alloc]
@@ -697,37 +676,22 @@ static const NSTimeInterval LCNPBallLongPressDuration = 0.5;
     }];
 }
 
-- (BOOL)presentLayoutFromBall:(LCNPLayoutPresentation)presentation {
-    if (self.classicMode) return NO;
-    [self closePanelAnimated:NO];
-    return [[LCNPGuestManager sharedManager] presentLayout:presentation];
-}
-
 - (void)performSingleTap {
     [self ballActionFeedback];
     [self wakeBall];
-    [self closePanelAnimated:NO];
-    // 单击回首页：应用内收客体回桌面；桌面上收起布局总览并露桌面。
+    // 单击回应用页：应用内快照收回图标、保活；桌面上收切换器露桌面。
     [self returnToDesktop];
 }
 
 - (void)performDoubleTap {
     [self ballActionFeedback];
     [self wakeBall];
-    // 双击新布局：桌面上有保活应用也直接打开；没有运行应用只给反馈，
-    // 不再假装回首页（已经在桌面时会像没反应）。
-    if ([self presentLayoutFromBall:LCNPLayoutPresentationNew]) return;
-    [self closePanelAnimated:NO];
-    [self noRunningGuestFeedback];
-    [self scheduleFadeAndSnap];
-}
-
-- (void)performTripleTap {
-    [self ballActionFeedback];
-    [self wakeBall];
-    // 三击 iPad 布局：桌面上有保活应用也直接打开；没有运行应用只给反馈。
-    if ([self presentLayoutFromBall:LCNPLayoutPresentationIPad]) return;
-    [self closePanelAnimated:NO];
+    // 双击原生堆叠应用切换器：桌面上有保活应用也直接打开；
+    // 没有运行应用只给反馈，不假装回应用页。
+    if (!self.classicMode &&
+        [[LCNPGuestManager sharedManager] presentAppSwitcher]) {
+        return;
+    }
     [self noRunningGuestFeedback];
     [self scheduleFadeAndSnap];
 }
@@ -737,14 +701,9 @@ static const NSTimeInterval LCNPBallLongPressDuration = 0.5;
         [[[UIImpactFeedbackGenerator alloc]
             initWithStyle:UIImpactFeedbackStyleMedium] impactOccurred];
     }
-    // 长按 iPhone 布局（淡化/吸附态也一样）；拖动改由位移触发。
-    // 设置靠桌面齿轮图标进入，长按不再进设置。
+    // 长按静止进插件设置；移动超过阈值则取消长按改拖球（见 touchesMoved）。
     [self wakeBall];
-    // 长按 iPhone 布局：桌面上有保活应用也直接打开；没有运行应用只给反馈。
-    if ([self presentLayoutFromBall:LCNPLayoutPresentationIPhone]) return;
-    [self closePanelAnimated:NO];
-    [self noRunningGuestFeedback];
-    [self scheduleFadeAndSnap];
+    [self openSettings];
 }
 
 - (void)beginPanAtPoint:(CGPoint)point {
@@ -757,7 +716,6 @@ static const NSTimeInterval LCNPBallLongPressDuration = 0.5;
     [self.snapTimer invalidate];
     self.faded = NO;
     self.ball.alpha = 1.0;
-    [self closePanelAnimated:NO];
     [UIView animateWithDuration:0.18 animations:^{
         self.ball.transform = CGAffineTransformMakeScale(1.07, 1.07);
     }];
@@ -782,7 +740,10 @@ static const NSTimeInterval LCNPBallLongPressDuration = 0.5;
             self.panStartPoint = point;
             self.panOriginalCenter = self.ball.center;
         } else {
-            CGFloat centerX = self.onLeft ? 0.0 : CGRectGetWidth(bounds);
+            CGFloat centerInset = [self ballDiameter] * 0.22;
+            CGFloat centerX = self.onLeft
+                ? centerInset
+                : CGRectGetWidth(bounds) - centerInset;
             self.ball.center = CGPointMake(centerX,
                 LCNPClamp(self.panOriginalCenter.y + move.y, minY, maxY));
         }
@@ -823,7 +784,7 @@ static const NSTimeInterval LCNPBallLongPressDuration = 0.5;
 #pragma mark 核心动作
 
 - (void)returnToDesktop {
-    [[LCNPGuestManager sharedManager] dismissLayout];
+    [[LCNPGuestManager sharedManager] dismissAppSwitcher];
     if (self.classicMode) {
         [[LCNPGuestManager sharedManager] classicReturnHomeFromFloatingBall];
         return;
@@ -840,7 +801,7 @@ static const NSTimeInterval LCNPBallLongPressDuration = 0.5;
 }
 
 - (void)openSettings {
-    [[LCNPGuestManager sharedManager] dismissLayout];
+    [[LCNPGuestManager sharedManager] dismissAppSwitcher];
     if (self.classicMode) {
         // 先记待打开页再回宿主，桌面出现时切到设置页。
         NSUserDefaults *defaults = [LCNPEnv pluginDefaults];
@@ -857,191 +818,6 @@ static const NSTimeInterval LCNPBallLongPressDuration = 0.5;
     if (!returned) {
         [[LCNPDesktopManager sharedManager] showSettingsFromFloatingBall];
     }
-}
-
-#pragma mark 悬浮坞
-
-- (void)openPanel {
-    if (self.panelOpen || self.window == nil) return;
-    [self.fadeTimer invalidate];
-    [self.snapTimer invalidate];
-    self.panelApps = self.classicMode
-        ? @[] : [[LCNPDesktopManager sharedManager] floatingDockApps];
-    [self buildPanel];
-    if (self.panel == nil) {
-        [self scheduleFadeAndSnap];
-        return;
-    }
-    self.panelOpen = YES;
-    self.ball.alpha = 0.0;
-    self.ball.userInteractionEnabled = NO;
-    self.window.panelView = self.panel;
-    CGRect target = self.panel.frame;
-    CGRect start = target;
-    start.origin.x = self.onLeft
-        ? target.origin.x - LCNPDockWidth
-        : target.origin.x + LCNPDockWidth;
-    self.panel.frame = start;
-    self.panel.alpha = 0.0;
-    [UIView animateWithDuration:0.38 delay:0
-         usingSpringWithDamping:0.86 initialSpringVelocity:0.2
-                        options:UIViewAnimationOptionBeginFromCurrentState
-                     animations:^{
-        self.panel.frame = target;
-        self.panel.alpha = 1.0;
-    } completion:nil];
-}
-
-- (void)closePanelAnimated:(BOOL)animated {
-    if (!self.panelOpen && self.panel == nil) return;
-    self.panelOpen = NO;
-    UIVisualEffectView *panel = self.panel;
-    self.panel = nil;
-    self.panelScrollView = nil;
-    self.window.panelView = nil;
-    self.ball.userInteractionEnabled = YES;
-    void (^finish)(void) = ^{
-        [panel removeFromSuperview];
-    };
-    if (animated && panel != nil &&
-        !UIAccessibilityIsReduceMotionEnabled()) {
-        CGRect frame = panel.frame;
-        frame.origin.x += self.onLeft ? -LCNPDockWidth : LCNPDockWidth;
-        [UIView animateWithDuration:0.30 animations:^{
-            panel.frame = frame;
-            panel.alpha = 0.0;
-            self.ball.alpha = [self ballNormalAlpha];
-        } completion:^(BOOL finished) { finish(); }];
-    } else {
-        self.ball.alpha = [self ballNormalAlpha];
-        finish();
-    }
-    if ([self shouldShow]) {
-        [self scheduleFadeAndSnap];
-    }
-}
-
-- (void)buildPanel {
-    [self.panel removeFromSuperview];
-    self.panel = nil;
-    CGRect bounds = self.window.bounds;
-    UIEdgeInsets safe = self.window.safeAreaInsets;
-    NSInteger appCount = (NSInteger)self.panelApps.count;
-    // 房子 + 设置两个固定格 + 应用格；经典模式只有固定格。
-    NSInteger itemCount = appCount + 2;
-    CGFloat rowHeight = LCNPDockIconSize + 14.0;
-    CGFloat maxHeight = CGRectGetHeight(bounds) - safe.top - safe.bottom - 48.0;
-    CGFloat panelHeight = MIN(maxHeight, itemCount * rowHeight + 20.0);
-    panelHeight = MAX(panelHeight, rowHeight + 20.0);
-    CGFloat panelX = self.onLeft ? 8.0
-        : CGRectGetWidth(bounds) - LCNPDockWidth - 8.0;
-    CGFloat centerY = LCNPClamp(self.ball.center.y,
-        safe.top + panelHeight / 2.0 + 12.0,
-        CGRectGetHeight(bounds) - safe.bottom - panelHeight / 2.0 - 12.0);
-    CGRect frame = CGRectMake(panelX, centerY - panelHeight / 2.0,
-                              LCNPDockWidth, panelHeight);
-
-    UIBlurEffect *blur = [UIBlurEffect
-        effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark];
-    UIVisualEffectView *panel =
-        [[UIVisualEffectView alloc] initWithEffect:blur];
-    panel.frame = frame;
-    panel.layer.cornerRadius = 26.0;
-    panel.clipsToBounds = YES;
-    panel.layer.borderWidth = 0.5;
-    panel.layer.borderColor =
-        [UIColor colorWithWhite:1.0 alpha:0.22].CGColor;
-    panel.layer.shadowColor = [UIColor blackColor].CGColor;
-    panel.layer.shadowOpacity = 0.28;
-    panel.layer.shadowRadius = 18.0;
-    panel.layer.shadowOffset = CGSizeMake(0, 8);
-
-    UIScrollView *scroll = [[UIScrollView alloc]
-        initWithFrame:CGRectMake(0, 10.0, LCNPDockWidth,
-                                 panelHeight - 20.0)];
-    scroll.showsVerticalScrollIndicator = NO;
-    scroll.alwaysBounceVertical = itemCount * rowHeight >
-        CGRectGetHeight(scroll.bounds);
-    [panel.contentView addSubview:scroll];
-    self.panelScrollView = scroll;
-
-    CGFloat y = 0.0;
-    for (NSInteger index = 0; index < appCount; index++) {
-        LCNPAppModel *app = self.panelApps[index];
-        UIButton *button = [self dockButtonWithImage:[app cachedIconImage] ?:
-            [app placeholderIconImage] symbol:nil title:app.displayName];
-        button.frame = CGRectMake((LCNPDockWidth - LCNPDockIconSize) / 2.0, y,
-                                  LCNPDockIconSize, LCNPDockIconSize);
-        button.tag = index;
-        [button addTarget:self action:@selector(handleDockAppButton:)
-         forControlEvents:UIControlEventTouchUpInside];
-        [scroll addSubview:button];
-        y += rowHeight;
-    }
-    UIButton *home = [self dockButtonWithImage:nil symbol:@"house.fill"
-                                         title:@"桌面"];
-    home.frame = CGRectMake((LCNPDockWidth - LCNPDockIconSize) / 2.0, y,
-                            LCNPDockIconSize, LCNPDockIconSize);
-    [home addTarget:self action:@selector(handleDockHomeButton)
-   forControlEvents:UIControlEventTouchUpInside];
-    [scroll addSubview:home];
-    y += rowHeight;
-    UIButton *settings = [self dockButtonWithImage:nil symbol:@"gearshape.fill"
-                                             title:@"设置"];
-    settings.frame = CGRectMake((LCNPDockWidth - LCNPDockIconSize) / 2.0, y,
-                                LCNPDockIconSize, LCNPDockIconSize);
-    [settings addTarget:self action:@selector(handleDockSettingsButton)
-       forControlEvents:UIControlEventTouchUpInside];
-    [scroll addSubview:settings];
-    y += rowHeight;
-
-    scroll.contentSize = CGSizeMake(LCNPDockWidth, y);
-    [self.rootViewController.view addSubview:panel];
-    self.panel = panel;
-}
-
-- (UIButton *)dockButtonWithImage:(UIImage *)image
-                           symbol:(NSString *)symbol
-                            title:(NSString *)title {
-    UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom];
-    button.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.14];
-    button.layer.cornerRadius = 14.0;
-    button.clipsToBounds = YES;
-    button.accessibilityLabel = title;
-    if (image != nil) {
-        [button setImage:image forState:UIControlStateNormal];
-        button.imageView.contentMode = UIViewContentModeScaleAspectFill;
-        button.contentHorizontalAlignment =
-            UIControlContentHorizontalAlignmentFill;
-        button.contentVerticalAlignment =
-            UIControlContentVerticalAlignmentFill;
-    } else if (symbol.length > 0 && @available(iOS 13.0, *)) {
-        UIImageSymbolConfiguration *configuration =
-            [UIImageSymbolConfiguration configurationWithPointSize:26.0
-                                                            weight:UIImageSymbolWeightMedium];
-        [button setImage:[UIImage systemImageNamed:symbol
-                                 withConfiguration:configuration]
-                forState:UIControlStateNormal];
-        button.tintColor = [UIColor whiteColor];
-    }
-    return button;
-}
-
-- (void)handleDockAppButton:(UIButton *)sender {
-    if (sender.tag < 0 || sender.tag >= (NSInteger)self.panelApps.count) return;
-    LCNPAppModel *app = self.panelApps[sender.tag];
-    [self closePanelAnimated:NO];
-    [[LCNPDesktopManager sharedManager] launchAppFromFloatingDock:app];
-}
-
-- (void)handleDockHomeButton {
-    [self closePanelAnimated:NO];
-    [self returnToDesktop];
-}
-
-- (void)handleDockSettingsButton {
-    [self closePanelAnimated:NO];
-    [self openSettings];
 }
 
 @end

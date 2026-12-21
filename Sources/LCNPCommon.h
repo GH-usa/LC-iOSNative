@@ -41,13 +41,18 @@ extern NSString *const LCNPDefaultsPrefix;
 @property (nonatomic, assign) BOOL isJITNeeded;
 /// 是否来自私有目录（同名时私有优先）。
 @property (nonatomic, assign) BOOL isFromPrivateDirectory;
-/// B包文件夹：成员 folderName 列表（空=普通应用）；角标数（源有新版=1）。
+/// B包文件夹：成员 folderName 列表（空=普通应用）。
 @property (nonatomic, copy) NSArray<NSString *> *folderMemberNames;
-@property (nonatomic, assign) NSInteger badgeCount;
+/// 已更新未打开：标题左边蓝色小圆点（原生 iOS 口径，不用红数字冒充）。
+@property (nonatomic, assign) BOOL hasUpdatedBlueDot;
 /// 插件自带「设置」伪应用：桌面格/Dock/文件夹/搜索同普通应用，
 /// 点开进插件设置，不可删除、长按无删除。
 @property (nonatomic, assign) BOOL isPluginSettings;
-/// 自绘图标（设置齿轮），有值时 iconImage 直接用它。
+/// 插件自带「App Store」伪应用：点开进「App 更新」页，不可删除。
+@property (nonatomic, assign) BOOL isPluginAppStore;
+/// 设置/App Store 任一伪应用。
+@property (nonatomic, readonly) BOOL isPluginPseudoApp;
+/// 自绘图标（设置齿轮/App Store 蓝底白 A），有值时 iconImage 直接用它。
 @property (nonatomic, strong, nullable) UIImage *customIconImage;
 
 /// 图标（带缓存，永不返回 nil；私有生成失败时逐级兜底）。
@@ -124,6 +129,42 @@ extern NSString *const LCNPDefaultsPrefix;
 + (nullable UIWindow *)currentKeyWindow;
 
 @end
+
+#pragma mark - 更新蓝点 / 更新记录 / 源应用信息
+
+/// 版本比较：点分数字逐段比，后缀（-beta 等）只作次序兜底。
+NSComparisonResult LCNPCompareVersions(NSString *_Nullable left,
+                                       NSString *_Nullable right);
+BOOL LCNPVersionIsNewer(NSString *_Nullable candidate,
+                        NSString *_Nullable current);
+/// 扫描/刷新后对账：首次见到记基线不亮点；版本变新记更新记录并亮蓝点；
+/// 当前版本比上次打开时新也亮蓝点。结果写回各模型 hasUpdatedBlueDot。
+void LCNPReconcileInstalledAppsForUpdates(NSArray<LCNPAppModel *> *apps);
+/// 打开应用后调用：记当前版本为上次打开版本、清蓝点、记录标已打开。
+void LCNPMarkAppOpenedForUpdates(LCNPAppModel *_Nullable app);
+/// 最近更新记录（新到旧）：key/bundleId/folderName/name/fromVersion/
+/// toVersion/date(NSDate)/description/opened。
+NSArray<NSDictionary *> *LCNPUpdateRecords(void);
+/// 源应用信息全量存取（bundleId -> name/version/downloadURL/iconURL/
+/// description/date/sourceName），App 更新页离线先渲染、刷新后覆盖；
+/// 存入时回填版本匹配的更新记录说明。
+void LCNPStoreSourceAppInfos(NSDictionary<NSString *, NSDictionary *> *infos);
+NSDictionary<NSString *, NSDictionary *> *LCNPStoredSourceAppInfos(void);
+/// 应用在更新记录里的稳定键（bundleId 优先，folderName 兜底）。
+NSString *LCNPUpdateKeyForApp(LCNPAppModel *_Nullable app);
+
+#pragma mark - 液态玻璃材质（全插件统一）
+
+/// 原生 iOS 液态玻璃：清透高透明、背景强模糊但色彩透出、边缘细亮边
+/// + 折射高光、大圆角。iOS 26+ 优先系统 UIGlassEffect（运行时取类，
+/// 旧 SDK/旧系统退回超薄材质 + 清透 tint + 高光层），不用深色毛玻璃块。
+UIVisualEffectView *LCNPCreateLiquidGlassView(CGFloat cornerRadius);
+/// 全屏/大面积背景玻璃（文件夹、切换器、搜索）：强模糊透色，不压灰。
+UIVisualEffectView *LCNPCreateLiquidGlassBackdropView(void);
+/// 给普通视图套同一套细亮边/折射高光（按钮、胶囊、卡片用）。
+void LCNPApplyLiquidGlassEdge(UIView *view, CGFloat cornerRadius);
+/// 改玻璃视图圆角并同步高光层。
+void LCNPSetLiquidGlassCornerRadius(UIView *view, CGFloat cornerRadius);
 
 #pragma mark - 防御式私有调用工具（供各模块复用）
 

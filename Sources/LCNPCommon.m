@@ -4,6 +4,7 @@
 #import "LCNPCommon.h"
 #import <objc/message.h>
 #import <objc/runtime.h>
+#import <QuartzCore/QuartzCore.h>
 
 NSString *const LCNPVersion = @"1";
 NSString *const LCNPDisplayName = @"LC原生插件（LC-iOSNative）";
@@ -112,6 +113,151 @@ NSString *LCNPStringFromObject(id object) {
     }
 }
 
+
+#pragma mark - 液态玻璃材质
+
+/// 液态玻璃视图：UIVisualEffectView + 内侧折射高光渐变层。
+/// 高光只贴上缘/左上，像参考图文件夹面板的边缘反光，不糊成灰蒙蒙一层。
+@interface LCNPLiquidGlassView : UIVisualEffectView
+@property (nonatomic, strong) CAGradientLayer *highlightLayer;
+@property (nonatomic, strong) CAShapeLayer *edgeLayer;
+@property (nonatomic, assign) CGFloat glassCornerRadius;
+@end
+
+@implementation LCNPLiquidGlassView
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGRect bounds = self.bounds;
+    self.highlightLayer.frame = bounds;
+    self.highlightLayer.cornerRadius = self.glassCornerRadius;
+    self.edgeLayer.frame = bounds;
+    CGFloat inset = 0.75;
+    CGRect edgeRect = CGRectInset(bounds, inset, inset);
+    CGFloat radius = MAX(0.0, self.glassCornerRadius - inset);
+    self.edgeLayer.path = [UIBezierPath
+        bezierPathWithRoundedRect:edgeRect cornerRadius:radius].CGPath;
+}
+@end
+
+static UIVisualEffect *LCNPLiquidGlassEffect(BOOL backdrop) {
+    @try {
+        Class glassClass = NSClassFromString(@"UIGlassEffect");
+        if (glassClass != Nil) {
+            id effect = [[glassClass alloc] init];
+            // UIGlassEffect 属性跨版本防御设置：清透、不要灰 tint。
+            @try {
+                [effect setValue:[UIColor colorWithWhite:1.0 alpha:0.06]
+                          forKey:@"tintColor"];
+            } @catch (NSException *exception) {
+            }
+            @try {
+                [effect setValue:@NO forKey:@"interactive"];
+            } @catch (NSException *exception) {
+            }
+            if ([effect isKindOfClass:[UIVisualEffect class]]) {
+                return (UIVisualEffect *)effect;
+            }
+        }
+    } @catch (NSException *exception) {
+    }
+    // 旧系统退回：超薄材质本身最透，色彩能透出来；绝不用深色材质压灰。
+    return [UIBlurEffect effectWithStyle:
+        backdrop ? UIBlurEffectStyleSystemUltraThinMaterial
+                 : UIBlurEffectStyleSystemUltraThinMaterialLight];
+}
+
+static void LCNPDecorateLiquidGlassView(LCNPLiquidGlassView *view,
+                                        CGFloat cornerRadius) {
+    view.glassCornerRadius = cornerRadius;
+    view.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.05];
+    view.layer.cornerRadius = cornerRadius;
+    view.layer.cornerCurve = kCACornerCurveContinuous;
+    view.clipsToBounds = YES;
+    view.layer.borderWidth = 0.5;
+    view.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.42].CGColor;
+
+    CAGradientLayer *highlight = [CAGradientLayer layer];
+    highlight.colors = @[
+        (id)[UIColor colorWithWhite:1.0 alpha:0.34].CGColor,
+        (id)[UIColor colorWithWhite:1.0 alpha:0.10].CGColor,
+        (id)[UIColor colorWithWhite:1.0 alpha:0.0].CGColor,
+        (id)[UIColor colorWithWhite:1.0 alpha:0.14].CGColor,
+    ];
+    highlight.locations = @[@0.0, @0.22, @0.62, @1.0];
+    highlight.startPoint = CGPointMake(0.08, 0.0);
+    highlight.endPoint = CGPointMake(0.92, 1.0);
+    highlight.cornerCurve = kCACornerCurveContinuous;
+    highlight.masksToBounds = YES;
+    [view.contentView.layer insertSublayer:highlight atIndex:0];
+    view.highlightLayer = highlight;
+
+    CAShapeLayer *edge = [CAShapeLayer layer];
+    edge.fillColor = [UIColor clearColor].CGColor;
+    edge.strokeColor = [UIColor colorWithWhite:1.0 alpha:0.58].CGColor;
+    edge.lineWidth = 1.0;
+    [view.contentView.layer addSublayer:edge];
+    view.edgeLayer = edge;
+}
+
+UIVisualEffectView *LCNPCreateLiquidGlassView(CGFloat cornerRadius) {
+    LCNPLiquidGlassView *view = [[LCNPLiquidGlassView alloc]
+        initWithEffect:LCNPLiquidGlassEffect(NO)];
+    LCNPDecorateLiquidGlassView(view, cornerRadius);
+    return view;
+}
+
+UIVisualEffectView *LCNPCreateLiquidGlassBackdropView(void) {
+    LCNPLiquidGlassView *view = [[LCNPLiquidGlassView alloc]
+        initWithEffect:LCNPLiquidGlassEffect(YES)];
+    // 背景只强模糊透色：不加灰/黑 tint，壁纸与应用色彩透出来。
+    view.glassCornerRadius = 0.0;
+    view.backgroundColor = [UIColor clearColor];
+    view.clipsToBounds = YES;
+    return view;
+}
+
+void LCNPApplyLiquidGlassEdge(UIView *view, CGFloat cornerRadius) {
+    if (view == nil) return;
+    view.layer.cornerRadius = cornerRadius;
+    view.layer.cornerCurve = kCACornerCurveContinuous;
+    view.layer.borderWidth = 0.5;
+    view.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.50].CGColor;
+    view.clipsToBounds = YES;
+    if ([view.layer.sublayers.firstObject.name
+            isEqualToString:@"LCNPLiquidGlassHighlight"]) {
+        view.layer.sublayers.firstObject.frame = view.bounds;
+        return;
+    }
+    CAGradientLayer *highlight = [CAGradientLayer layer];
+    highlight.name = @"LCNPLiquidGlassHighlight";
+    highlight.frame = view.bounds;
+    highlight.colors = @[
+        (id)[UIColor colorWithWhite:1.0 alpha:0.30].CGColor,
+        (id)[UIColor colorWithWhite:1.0 alpha:0.08].CGColor,
+        (id)[UIColor colorWithWhite:1.0 alpha:0.0].CGColor,
+    ];
+    highlight.locations = @[@0.0, @0.30, @0.72];
+    highlight.startPoint = CGPointMake(0.0, 0.0);
+    highlight.endPoint = CGPointMake(1.0, 1.0);
+    highlight.cornerRadius = cornerRadius;
+    highlight.cornerCurve = kCACornerCurveContinuous;
+    highlight.masksToBounds = YES;
+    highlight.autoresizingMask =
+        kCALayerWidthSizable | kCALayerHeightSizable;
+    [view.layer insertSublayer:highlight atIndex:0];
+}
+
+void LCNPSetLiquidGlassCornerRadius(UIView *view, CGFloat cornerRadius) {
+    if ([view isKindOfClass:[LCNPLiquidGlassView class]]) {
+        LCNPLiquidGlassView *glass = (LCNPLiquidGlassView *)view;
+        glass.glassCornerRadius = cornerRadius;
+        glass.layer.cornerRadius = cornerRadius;
+        [glass setNeedsLayout];
+        return;
+    }
+    LCNPApplyLiquidGlassEdge(view, cornerRadius);
+}
+
 #pragma mark - 图标缓存
 
 static NSCache<NSString *, UIImage *> *LCNPIconCache(void) {
@@ -157,6 +303,10 @@ static NSInteger LCNPPreferredIconStyle(void) {
 #pragma mark - LCNPAppModel
 
 @implementation LCNPAppModel
+
+- (BOOL)isPluginPseudoApp {
+    return self.isPluginSettings || self.isPluginAppStore;
+}
 
 - (NSString *)iconCacheKey {
     return [NSString stringWithFormat:@"%@|%ld", self.folderName ?: @"", (long)LCNPPreferredIconStyle()];
@@ -357,6 +507,269 @@ static NSInteger LCNPPreferredIconStyle(void) {
 }
 
 @end
+
+
+#pragma mark - 更新蓝点 / 更新记录 / 源应用信息
+
+static NSString *LCNPUpdateDefaultsKey(NSString *suffix) {
+    return [LCNPDefaultsPrefix stringByAppendingString:suffix];
+}
+
+NSString *LCNPUpdateKeyForApp(LCNPAppModel *app) {
+    if (app == nil) return @"";
+    if (app.bundleId.length > 0) return app.bundleId;
+    return app.folderName ?: @"";
+}
+
+NSComparisonResult LCNPCompareVersions(NSString *left, NSString *right) {
+    NSString *a = [left stringByTrimmingCharactersInSet:
+        [NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
+    NSString *b = [right stringByTrimmingCharactersInSet:
+        [NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
+    if ([a isEqualToString:b]) return NSOrderedSame;
+    if (a.length == 0) return NSOrderedAscending;
+    if (b.length == 0) return NSOrderedDescending;
+    // 取每段开头的数字比，段内后缀（如 1.0b2）留作最后兜底。
+    NSArray<NSString *> *aParts = [a componentsSeparatedByString:@"."];
+    NSArray<NSString *> *bParts = [b componentsSeparatedByString:@"."];
+    NSUInteger count = MAX(aParts.count, bParts.count);
+    for (NSUInteger i = 0; i < count; i++) {
+        NSString *ap = i < aParts.count ? aParts[i] : @"0";
+        NSString *bp = i < bParts.count ? bParts[i] : @"0";
+        long long av = [ap longLongValue];
+        long long bv = [bp longLongValue];
+        if (av != bv) return av > bv ? NSOrderedDescending : NSOrderedAscending;
+    }
+    return [a compare:b options:NSNumericSearch];
+}
+
+BOOL LCNPVersionIsNewer(NSString *candidate, NSString *current) {
+    return LCNPCompareVersions(candidate, current) == NSOrderedDescending;
+}
+
+static NSMutableDictionary *LCNPMutableDefaultsDictionary(NSString *suffix) {
+    id stored = [[LCNPEnv pluginDefaults]
+        objectForKey:LCNPUpdateDefaultsKey(suffix)];
+    if ([stored isKindOfClass:[NSDictionary class]]) {
+        return [NSMutableDictionary dictionaryWithDictionary:(NSDictionary *)stored];
+    }
+    return [NSMutableDictionary dictionary];
+}
+
+static NSMutableArray *LCNPMutableUpdateRecords(void) {
+    id stored = [[LCNPEnv pluginDefaults]
+        objectForKey:LCNPUpdateDefaultsKey(@"updateRecords")];
+    NSMutableArray *records = [NSMutableArray array];
+    if ([stored isKindOfClass:[NSArray class]]) {
+        for (id item in (NSArray *)stored) {
+            if ([item isKindOfClass:[NSDictionary class]]) {
+                [records addObject:
+                    [NSMutableDictionary dictionaryWithDictionary:(NSDictionary *)item]];
+            }
+        }
+    }
+    return records;
+}
+
+static void LCNPSaveUpdateRecords(NSArray *records) {
+    // 只留最近 50 条，避免 defaults 无限长。
+    NSArray *trimmed = records.count > 50
+        ? [records subarrayWithRange:NSMakeRange(0, 50)] : records;
+    NSUserDefaults *defaults = [LCNPEnv pluginDefaults];
+    [defaults setObject:trimmed
+                 forKey:LCNPUpdateDefaultsKey(@"updateRecords")];
+    [defaults synchronize];
+}
+
+NSArray<NSDictionary *> *LCNPUpdateRecords(void) {
+    return LCNPMutableUpdateRecords();
+}
+
+NSDictionary<NSString *, NSDictionary *> *LCNPStoredSourceAppInfos(void) {
+    id stored = [[LCNPEnv pluginDefaults]
+        objectForKey:LCNPUpdateDefaultsKey(@"sourceAppInfos")];
+    if ([stored isKindOfClass:[NSDictionary class]]) {
+        return (NSDictionary *)stored;
+    }
+    return @{};
+}
+
+void LCNPStoreSourceAppInfos(NSDictionary<NSString *, NSDictionary *> *infos) {
+    if (infos == nil) return;
+    @try {
+        NSUserDefaults *defaults = [LCNPEnv pluginDefaults];
+        [defaults setObject:infos
+                     forKey:LCNPUpdateDefaultsKey(@"sourceAppInfos")];
+        // 旧版只存版本的键同步保留，兼容已有读取方。
+        NSMutableDictionary *versions = [NSMutableDictionary dictionary];
+        [infos enumerateKeysAndObjectsUsingBlock:
+            ^(NSString *bundleId, NSDictionary *info, BOOL *stop) {
+            NSString *version = LCNPStringFromObject(info[@"version"]);
+            if (bundleId.length > 0 && version.length > 0) {
+                versions[bundleId] = version;
+            }
+        }];
+        [defaults setObject:versions
+                     forKey:LCNPUpdateDefaultsKey(@"sourceVersions")];
+        [defaults synchronize];
+        // 回填更新记录说明：源版本与记录目标版本一致时才写，不张冠李戴。
+        NSMutableArray *records = LCNPMutableUpdateRecords();
+        BOOL changed = NO;
+        for (NSMutableDictionary *record in records) {
+            NSString *bundleId = LCNPStringFromObject(record[@"bundleId"]);
+            NSDictionary *info = bundleId.length > 0 ? infos[bundleId] : nil;
+            if (info == nil) continue;
+            NSString *infoVersion = LCNPStringFromObject(info[@"version"]);
+            NSString *toVersion = LCNPStringFromObject(record[@"toVersion"]);
+            if (infoVersion.length > 0 && toVersion.length > 0 &&
+                LCNPCompareVersions(infoVersion, toVersion) != NSOrderedSame) {
+                continue;
+            }
+            NSString *description = LCNPStringFromObject(info[@"description"]);
+            if (description.length > 0 &&
+                ![description isEqualToString:
+                    LCNPStringFromObject(record[@"description"]) ?: @""]) {
+                record[@"description"] = description;
+                changed = YES;
+            }
+        }
+        if (changed) LCNPSaveUpdateRecords(records);
+    } @catch (NSException *exception) {
+        // 存不下不影响源列表本身。
+    }
+}
+
+void LCNPReconcileInstalledAppsForUpdates(NSArray<LCNPAppModel *> *apps) {
+    @try {
+        NSMutableDictionary *known =
+            LCNPMutableDefaultsDictionary(@"knownInstalledVersions");
+        NSMutableDictionary *lastOpened =
+            LCNPMutableDefaultsDictionary(@"lastOpenedVersions");
+        NSMutableArray *records = LCNPMutableUpdateRecords();
+        NSDictionary *sourceInfos = LCNPStoredSourceAppInfos();
+        BOOL changed = NO;
+        for (LCNPAppModel *app in apps ?: @[]) {
+            if (app.isPluginPseudoApp || app.folderMemberNames.count > 1) {
+                app.hasUpdatedBlueDot = NO;
+                continue;
+            }
+            NSString *key = LCNPUpdateKeyForApp(app);
+            NSString *current = app.versionString ?: @"";
+            if (key.length == 0 || current.length == 0) {
+                app.hasUpdatedBlueDot = NO;
+                continue;
+            }
+            NSString *knownVersion = LCNPStringFromObject(known[key]);
+            NSString *openedVersion = LCNPStringFromObject(lastOpened[key]);
+            if (knownVersion.length == 0) {
+                // 首次见到：记基线，不让存量应用齐亮蓝点。
+                known[key] = current;
+                if (openedVersion.length == 0) {
+                    lastOpened[key] = current;
+                    openedVersion = current;
+                }
+                changed = YES;
+            } else if (LCNPVersionIsNewer(current, knownVersion)) {
+                // 版本变新：记一条最近更新（同 key 同目标版本不重复记）。
+                BOOL exists = NO;
+                for (NSDictionary *record in records) {
+                    if ([LCNPStringFromObject(record[@"key"]) isEqualToString:key] &&
+                        [LCNPStringFromObject(record[@"toVersion"])
+                            isEqualToString:current]) {
+                        exists = YES;
+                        break;
+                    }
+                }
+                if (!exists) {
+                    NSDictionary *info = app.bundleId.length > 0
+                        ? sourceInfos[app.bundleId] : nil;
+                    NSString *description = @"";
+                    if (info != nil &&
+                        LCNPCompareVersions(
+                            LCNPStringFromObject(info[@"version"]), current) ==
+                            NSOrderedSame) {
+                        description =
+                            LCNPStringFromObject(info[@"description"]) ?: @"";
+                    }
+                    [records insertObject:[NSMutableDictionary
+                        dictionaryWithDictionary:@{
+                            @"key": key,
+                            @"bundleId": app.bundleId ?: @"",
+                            @"folderName": app.folderName ?: @"",
+                            @"name": app.displayName ?: @"",
+                            @"fromVersion": knownVersion,
+                            @"toVersion": current,
+                            @"date": [NSDate date],
+                            @"description": description,
+                            @"opened": @NO,
+                        }] atIndex:0];
+                }
+                known[key] = current;
+                changed = YES;
+            } else if (LCNPCompareVersions(current, knownVersion) ==
+                       NSOrderedAscending) {
+                // 降级/换回旧版：更新已知版本，不亮点不记记录。
+                known[key] = current;
+                if (LCNPVersionIsNewer(openedVersion, current)) {
+                    lastOpened[key] = current;
+                    openedVersion = current;
+                }
+                changed = YES;
+            }
+            app.hasUpdatedBlueDot =
+                openedVersion.length > 0 &&
+                LCNPVersionIsNewer(current, openedVersion);
+        }
+        if (changed) {
+            NSUserDefaults *defaults = [LCNPEnv pluginDefaults];
+            [defaults setObject:known
+                         forKey:LCNPUpdateDefaultsKey(@"knownInstalledVersions")];
+            [defaults setObject:lastOpened
+                         forKey:LCNPUpdateDefaultsKey(@"lastOpenedVersions")];
+            [defaults synchronize];
+            LCNPSaveUpdateRecords(records);
+        }
+    } @catch (NSException *exception) {
+        // 对账失败不挡桌面显示。
+    }
+}
+
+void LCNPMarkAppOpenedForUpdates(LCNPAppModel *app) {
+    if (app == nil || app.isPluginPseudoApp) return;
+    @try {
+        NSString *key = LCNPUpdateKeyForApp(app);
+        NSString *current = app.versionString ?: @"";
+        if (key.length == 0) return;
+        NSMutableDictionary *lastOpened =
+            LCNPMutableDefaultsDictionary(@"lastOpenedVersions");
+        if (current.length > 0) lastOpened[key] = current;
+        NSMutableDictionary *known =
+            LCNPMutableDefaultsDictionary(@"knownInstalledVersions");
+        if (current.length > 0 &&
+            LCNPStringFromObject(known[key]).length == 0) {
+            known[key] = current;
+        }
+        NSUserDefaults *defaults = [LCNPEnv pluginDefaults];
+        [defaults setObject:lastOpened
+                     forKey:LCNPUpdateDefaultsKey(@"lastOpenedVersions")];
+        [defaults setObject:known
+                     forKey:LCNPUpdateDefaultsKey(@"knownInstalledVersions")];
+        [defaults synchronize];
+        NSMutableArray *records = LCNPMutableUpdateRecords();
+        BOOL changed = NO;
+        for (NSMutableDictionary *record in records) {
+            if ([LCNPStringFromObject(record[@"key"]) isEqualToString:key] &&
+                ![record[@"opened"] boolValue]) {
+                record[@"opened"] = @YES;
+                changed = YES;
+            }
+        }
+        if (changed) LCNPSaveUpdateRecords(records);
+        app.hasUpdatedBlueDot = NO;
+    } @catch (NSException *exception) {
+        app.hasUpdatedBlueDot = NO;
+    }
+}
 
 @interface LCNPEnv ()
 + (id)guestAppIdObject;

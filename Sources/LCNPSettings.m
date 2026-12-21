@@ -93,14 +93,14 @@ static NSString *const LCNPReleasesAPIURLString =
 }
 + (CGFloat)floatingBallOpacity {
     return [self doubleForKey:@"floatingBall.opacity"
-                 defaultValue:0.72 min:0.35 max:1.0];
+                 defaultValue:0.80 min:0.62 max:1.0];
 }
 + (BOOL)floatingBallIdleFadeEnabled {
     return [self boolForKey:@"floatingBall.idleFadeEnabled"];
 }
 + (CGFloat)floatingBallIdleFadeAlpha {
     return [self doubleForKey:@"floatingBall.idleFadeAlpha"
-                 defaultValue:0.35 min:0.10 max:0.80];
+                 defaultValue:0.58 min:0.55 max:0.85];
 }
 + (NSTimeInterval)floatingBallIdleFadeDelay {
     return [self doubleForKey:@"floatingBall.idleFadeDelay"
@@ -120,13 +120,13 @@ static NSString *const LCNPReleasesAPIURLString =
     [self setDouble:value forKey:@"floatingBall.diameter" min:48.0 max:96.0];
 }
 + (void)setFloatingBallOpacity:(CGFloat)value {
-    [self setDouble:value forKey:@"floatingBall.opacity" min:0.35 max:1.0];
+    [self setDouble:value forKey:@"floatingBall.opacity" min:0.62 max:1.0];
 }
 + (void)setFloatingBallIdleFadeEnabled:(BOOL)enabled {
     [self setBool:enabled forKey:@"floatingBall.idleFadeEnabled"];
 }
 + (void)setFloatingBallIdleFadeAlpha:(CGFloat)value {
-    [self setDouble:value forKey:@"floatingBall.idleFadeAlpha" min:0.10 max:0.80];
+    [self setDouble:value forKey:@"floatingBall.idleFadeAlpha" min:0.55 max:0.85];
 }
 + (void)setFloatingBallIdleFadeDelay:(NSTimeInterval)value {
     [self setDouble:value forKey:@"floatingBall.idleFadeDelay" min:1.0 max:10.0];
@@ -349,7 +349,14 @@ static void LCNPConfigureNativeCell(UITableViewCell *cell, UIImage *image,
         configuration.directionalLayoutMargins =
             NSDirectionalEdgeInsetsMake(10.0, 16.0, 10.0, 16.0);
         cell.contentConfiguration = configuration;
-        cell.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
+        // 设置卡片走清透玻璃口径：高透明底 + 细亮边，不用灰蒙蒙实底；
+        // 分组圆角/分隔线仍由系统 insetGrouped 负责，保证可读。
+        cell.backgroundColor = [UIColor colorWithDynamicProvider:
+            ^UIColor *(UITraitCollection *traits) {
+            return traits.userInterfaceStyle == UIUserInterfaceStyleDark
+                ? [UIColor colorWithWhite:1.0 alpha:0.14]
+                : [UIColor colorWithWhite:1.0 alpha:0.62];
+        }];
     } @catch (NSException *exception) {
         cell.textLabel.text = title;
         cell.detailTextLabel.text = subtitle;
@@ -380,7 +387,7 @@ static void LCNPApplyNativeTableStyle(UITableViewController *controller,
 
 /// 版本号比较：按数字段逐段比，单段也行（当前 v1：tag "v1"/"1" 不算新、"v2" 算新、
 /// "1.0" 与 "1" 相等）。解析不了按不新处理。
-static BOOL LCNPVersionIsNewer(NSString *candidate, NSString *current) {
+static BOOL LCNPPluginVersionIsNewer(NSString *candidate, NSString *current) {
     @try {
         NSString *cleaned = [candidate stringByTrimmingCharactersInSet:
             [NSCharacterSet whitespaceAndNewlineCharacterSet]];
@@ -447,7 +454,7 @@ static BOOL LCNPVersionIsNewer(NSString *candidate, NSString *current) {
         @{@"title": @"进应用动画", @"detail": @"点图标放大进入应用；关掉直接打开",
           @"key": @"launchAnimation", @"symbol": @"arrow.up.left.and.arrow.down.right",
           @"color": [UIColor systemPurpleColor]},
-        @{@"title": @"悬浮球", @"detail": @"单击回首页、双击新布局、三击 iPad 布局、长按 iPhone 布局",
+        @{@"title": @"悬浮球", @"detail": @"单击回应用页、双击应用切换器、长按进设置、拖动移动",
           @"key": @"floatingBall", @"symbol": @"circle.circle.fill",
           @"color": [UIColor systemOrangeColor]},
         @{@"title": @"Dock", @"detail": @"桌面底部玻璃 Dock", @"key": @"dock",
@@ -872,7 +879,7 @@ didFinishPickingMediaWithInfo:(NSDictionary *)info {
                 NSString *body = LCNPStringFromObject(release[@"body"]) ?: @"";
                 NSString *pageURL = LCNPStringFromObject(release[@"html_url"])
                     ?: [LCNPRepoURLString stringByAppendingString:@"/releases"];
-                if (tag.length == 0 || !LCNPVersionIsNewer(tag, LCNPVersion)) {
+                if (tag.length == 0 || !LCNPPluginVersionIsNewer(tag, LCNPVersion)) {
                     finish(@"已是最新",
                            [NSString stringWithFormat:@"当前 v%@ 已是最新版本。",
                                                       LCNPVersion], nil);
@@ -936,7 +943,7 @@ titleForHeaderInSection:(NSInteger)section {
 - (NSString *)tableView:(UITableView *)tableView
 titleForFooterInSection:(NSInteger)section {
     if (section == 1) {
-        return @"桌面上双击、三击、长按同样打开对应布局（有保活应用时）；单击在桌面收起总览。";
+        return @"桌面上双击打开应用切换器（有保活应用时）、长按进插件设置；单击在桌面保持插件桌面。三击无动作。";
     }
     if (section == 5) {
         return @"所有改动即时生效并保存；经典模式里已打开的应用下次进入时套用。";
@@ -1004,17 +1011,17 @@ titleForFooterInSection:(NSInteger)section {
     }
     if (indexPath.section == 1) {
         NSArray<NSDictionary *> *rows = @[
-            @{@"title": @"单击", @"detail": @"回首页（收起应用保活，回插件桌面）",
+            @{@"title": @"单击", @"detail": @"回应用页（收起应用保活，回插件桌面）",
               @"symbol": @"hand.tap.fill", @"color": [UIColor systemBlueColor]},
-            @{@"title": @"双击", @"detail": @"新布局（顶部小卡、中间大窗口、底部坞）",
-              @"symbol": @"rectangle.3.group.fill",
-              @"color": [UIColor systemPurpleColor]},
-            @{@"title": @"三击", @"detail": @"iPad 布局（网格总览）",
-              @"symbol": @"square.grid.2x2.fill",
-              @"color": [UIColor systemTealColor]},
-            @{@"title": @"长按", @"detail": @"iPhone 布局（横向叠卡）",
+            @{@"title": @"双击", @"detail": @"原生堆叠应用切换器",
               @"symbol": @"rectangle.stack.fill",
-              @"color": [UIColor systemIndigoColor]},
+              @"color": [UIColor systemPurpleColor]},
+            @{@"title": @"长按", @"detail": @"打开插件设置（静止长按）",
+              @"symbol": @"gearshape.fill",
+              @"color": [UIColor systemGrayColor]},
+            @{@"title": @"拖动", @"detail": @"移动悬浮球",
+              @"symbol": @"arrow.up.and.down.and.arrow.left.and.right",
+              @"color": [UIColor systemTealColor]},
         ];
         NSDictionary *row = rows[indexPath.row];
         LCNPConfigureNativeCell(cell,
@@ -1038,7 +1045,7 @@ titleForFooterInSection:(NSInteger)section {
             LCNPSymbolSquareImage(@"circle.lefthalf.filled",
                                   [UIColor systemGrayColor]),
             @"不透明度", [NSString stringWithFormat:@"%.0f%%", value * 100.0]);
-        cell.accessoryView = [self sliderWithTag:11 min:0.35 max:1.0
+        cell.accessoryView = [self sliderWithTag:11 min:0.62 max:1.0
                                            value:value];
         return cell;
     }
@@ -1065,7 +1072,7 @@ titleForFooterInSection:(NSInteger)section {
             LCNPSymbolSquareImage(@"circle.righthalf.filled",
                                   [UIColor systemGrayColor]),
             @"淡化程度", [NSString stringWithFormat:@"%.0f%%", value * 100.0]);
-        cell.accessoryView = [self sliderWithTag:13 min:0.10 max:0.80
+        cell.accessoryView = [self sliderWithTag:13 min:0.55 max:0.85
                                            value:value];
         return cell;
     }
@@ -1073,7 +1080,7 @@ titleForFooterInSection:(NSInteger)section {
         LCNPConfigureNativeCell(cell,
             LCNPSymbolSquareImage(@"rectangle.righthalf.inset.filled.arrow.right",
                                   [UIColor systemTealColor]),
-            @"贴边吸附", @"闲置后贴到屏幕边缘，露出半颗球");
+            @"贴边吸附", @"闲置后贴到屏幕边缘，露出大半颗球");
         cell.accessoryView = [self switchWithTag:2
             on:[LCNPSettings floatingBallEdgeSnapEnabled]];
         return cell;
@@ -1339,7 +1346,8 @@ static NSString *LCNPAbsoluteURLString(NSString *value, NSURL *baseURL) {
 }
 
 /// 解析源 JSON（AltStore 格式及常见变体）。成功返回
-/// @{name, iconURL, apps:[{name,version,subtitle,downloadURL,iconURL}]}；
+/// @{name, iconURL, apps:[{name,version,subtitle,downloadURL,iconURL,
+/// description,date,bundleIdentifier}]}；
 /// 失败返回 nil 并在 errorMessage 给中文原因。
 static NSDictionary *LCNPParseSourceJSON(NSData *data, NSURL *sourceURL,
                                          NSString **errorMessage) {
@@ -1407,6 +1415,11 @@ static NSDictionary *LCNPParseSourceJSON(NSData *data, NSURL *sourceURL,
               @"localizedDescription"]);
         NSString *iconURL = LCNPFirstString(appDict,
             @[@"iconURL", @"iconUrl", @"icon"]);
+        NSString *updateDescription = LCNPFirstString(appDict,
+            @[@"localizedDescription", @"releaseNotes", @"whatsNew",
+              @"versionDescription", @"description"]);
+        NSString *versionDate = LCNPFirstString(appDict,
+            @[@"date", @"releaseDate", @"versionDate", @"updatedAt"]);
         id versions = appDict[@"versions"];
         if ([versions isKindOfClass:[NSArray class]] &&
             [(NSArray *)versions count] > 0) {
@@ -1422,6 +1435,20 @@ static NSDictionary *LCNPParseSourceJSON(NSData *data, NSURL *sourceURL,
                         @[@"downloadURL", @"downloadUrl", @"url",
                           @"ipaURL", @"ipaUrl", @"link"]);
                 }
+                // 更新说明/日期优先取最新版本条目（与版本对应，不张冠李戴）。
+                NSString *versionDescription = LCNPFirstString(versionDict,
+                    @[@"localizedDescription", @"releaseNotes", @"whatsNew",
+                      @"versionDescription", @"description"]);
+                if (versionDescription.length > 0) {
+                    updateDescription = versionDescription;
+                }
+                NSString *entryDate = LCNPFirstString(versionDict,
+                    @[@"date", @"releaseDate", @"versionDate", @"updatedAt"]);
+                if (entryDate.length > 0) versionDate = entryDate;
+                if (iconURL.length == 0) {
+                    iconURL = LCNPFirstString(versionDict,
+                        @[@"iconURL", @"iconUrl", @"icon"]);
+                }
             }
         }
         NSString *bundleId = LCNPFirstString(appDict,
@@ -1433,6 +1460,8 @@ static NSDictionary *LCNPParseSourceJSON(NSData *data, NSURL *sourceURL,
             @"subtitle": subtitle,
             @"downloadURL": LCNPAbsoluteURLString(downloadURL, sourceURL),
             @"iconURL": LCNPAbsoluteURLString(iconURL, sourceURL),
+            @"description": updateDescription,
+            @"date": versionDate,
         }];
     }
     return @{
@@ -1504,25 +1533,43 @@ static void LCNPFetchSource(NSString *urlString,
 }
 
 #if LCNP_IS_FULL
-static void LCNPStoreSourceVersions(NSArray<NSDictionary *> *apps) {
+/// 聚合全部已拉源的应用信息全量存好（同 bundleId 取版本最新者），
+/// App 更新页/蓝点回填都读这份；广播通知桌面刷新蓝点与更新页。
+static void LCNPStoreAggregatedSourceInfos(
+        NSDictionary<NSString *, NSArray<NSDictionary *> *> *appsByURL,
+        NSDictionary<NSString *, NSDictionary *> *metaByURL) {
     @try {
-        NSUserDefaults *d = [LCNPEnv pluginDefaults];
-        NSString *key = [LCNPDefaultsPrefix
-            stringByAppendingString:@"sourceVersions"];
-        id stored = [d objectForKey:key];
-        NSMutableDictionary *map = [stored isKindOfClass:[NSDictionary class]]
-            ? [NSMutableDictionary dictionaryWithDictionary:stored]
-            : [NSMutableDictionary dictionary];
-        for (NSDictionary *app in apps) {
-            NSString *bid = app[@"bundleIdentifier"];
-            NSString *ver = app[@"version"];
-            if ([bid isKindOfClass:[NSString class]] && bid.length > 0 &&
-                [ver isKindOfClass:[NSString class]] && ver.length > 0) {
-                map[bid] = ver;
+        NSMutableDictionary *infos = [NSMutableDictionary dictionary];
+        for (NSString *url in appsByURL) {
+            NSString *sourceName = LCNPStringFromObject(metaByURL[url][@"name"]);
+            for (NSDictionary *app in appsByURL[url] ?: @[]) {
+                NSString *bid = LCNPStringFromObject(app[@"bundleIdentifier"]);
+                NSString *ver = LCNPStringFromObject(app[@"version"]);
+                if (bid.length == 0 || ver.length == 0) continue;
+                NSDictionary *existing = infos[bid];
+                if (existing != nil &&
+                    !LCNPVersionIsNewer(ver,
+                        LCNPStringFromObject(existing[@"version"]))) {
+                    continue;
+                }
+                infos[bid] = @{
+                    @"name": LCNPStringFromObject(app[@"name"]) ?: @"",
+                    @"version": ver,
+                    @"downloadURL":
+                        LCNPStringFromObject(app[@"downloadURL"]) ?: @"",
+                    @"iconURL": LCNPStringFromObject(app[@"iconURL"]) ?: @"",
+                    @"description":
+                        LCNPStringFromObject(app[@"description"]) ?: @"",
+                    @"subtitle": LCNPStringFromObject(app[@"subtitle"]) ?: @"",
+                    @"date": LCNPStringFromObject(app[@"date"]) ?: @"",
+                    @"sourceName": sourceName ?: @"",
+                    @"sourceURL": url ?: @"",
+                };
             }
         }
-        [d setObject:map forKey:key];
-        [d synchronize];
+        if (infos.count > 0) {
+            LCNPStoreSourceAppInfos(infos);
+        }
         [[NSNotificationCenter defaultCenter]
             postNotificationName:@"LCNPSourceVersionsUpdated" object:nil];
     } @catch (NSException *exception) {}
@@ -1542,6 +1589,7 @@ static void LCNPStoreSourceVersions(NSArray<NSDictionary *> *apps) {
 @property (nonatomic, strong) NSMutableSet<NSString *> *iconLoading;
 @property (nonatomic, assign) NSUInteger prefetchToken;
 @property (nonatomic, strong) UIScrollView *sourceNavigationScrollView;
+@property (nonatomic, strong) NSMutableArray<void (^)(BOOL, NSString *)> *refreshCompletions;
 - (void)reloadSources;
 - (void)refreshAllSources;
 - (void)confirmInstallApp:(NSDictionary *)app;
@@ -1568,6 +1616,7 @@ static void LCNPStoreSourceVersions(NSArray<NSDictionary *> *apps) {
     self.iconCache = [NSMutableDictionary dictionary];
     self.iconLoading = [NSMutableSet set];
     self.displayedApps = @[];
+    self.refreshCompletions = [NSMutableArray array];
     UIRefreshControl *refresh = [[UIRefreshControl alloc] init];
     [refresh addTarget:self
                 action:@selector(handlePullRefresh:)
@@ -1670,6 +1719,17 @@ static void LCNPStoreSourceVersions(NSArray<NSDictionary *> *apps) {
 }
 
 - (void)refreshAllSources {
+    [self refreshAllSourcesWithCompletion:nil];
+}
+
+- (void)refreshAllSourcesWithCompletion:
+        (void (^)(BOOL success, NSString *errorMessage))completion {
+    if (completion != nil) {
+        if (self.refreshCompletions == nil) {
+            self.refreshCompletions = [NSMutableArray array];
+        }
+        [self.refreshCompletions addObject:[completion copy]];
+    }
     self.sourceURLs = LCNPStoredSourceURLStrings();
     [self.sourceMeta removeAllObjects];
     [self.sourceAppsByURL removeAllObjects];
@@ -1680,6 +1740,35 @@ static void LCNPStoreSourceVersions(NSArray<NSDictionary *> *apps) {
     }
     [self reloadSourceTable];
     [self fetchMissingSources];
+    [self finishRefreshCompletionsIfIdle];
+}
+
+/// 全部源都拉完（或本来就没源）时回调下拉刷新；有源失败但其余成功
+/// 仍算成功刷新，全部失败才报失败。
+- (void)finishRefreshCompletionsIfIdle {
+    if (self.refreshCompletions.count == 0) return;
+    if (self.loadingSourceURLs.count > 0) return;
+    for (NSString *url in self.sourceURLs) {
+        if (self.sourceMeta[url] == nil) return;
+    }
+    NSArray *completions = [self.refreshCompletions copy];
+    [self.refreshCompletions removeAllObjects];
+#if LCNP_IS_FULL
+    LCNPStoreAggregatedSourceInfos(self.sourceAppsByURL, self.sourceMeta);
+#endif
+    BOOL anySuccess = self.sourceURLs.count == 0;
+    NSString *firstError = nil;
+    for (NSString *url in self.sourceURLs) {
+        NSDictionary *meta = self.sourceMeta[url];
+        if (meta[@"error"] == nil) {
+            anySuccess = YES;
+        } else if (firstError == nil) {
+            firstError = meta[@"error"];
+        }
+    }
+    for (void (^completion)(BOOL, NSString *) in completions) {
+        completion(anySuccess, anySuccess ? nil : firstError);
+    }
 }
 
 - (NSString *)displayNameForSourceURL:(NSString *)url {
@@ -1707,9 +1796,6 @@ static void LCNPStoreSourceVersions(NSArray<NSDictionary *> *apps) {
                 return;
             }
             if (parsed != nil) {
-#if LCNP_IS_FULL
-                LCNPStoreSourceVersions(parsed[@"apps"] ?: @[]);
-#endif
                 strongSelf.sourceAppsByURL[url] = parsed[@"apps"] ?: @[];
                 strongSelf.sourceMeta[url] = @{
                     @"name": parsed[@"name"] ?: @"",
@@ -1722,10 +1808,16 @@ static void LCNPStoreSourceVersions(NSArray<NSDictionary *> *apps) {
                     @"error": errorMessage ?: @"加载失败",
                 };
             }
+#if LCNP_IS_FULL
+            LCNPStoreAggregatedSourceInfos(strongSelf.sourceAppsByURL,
+                                           strongSelf.sourceMeta);
+#endif
             [strongSelf reloadSourceTable];
+            [strongSelf finishRefreshCompletionsIfIdle];
         });
     }
     [self reloadSourceTable];
+    [self finishRefreshCompletionsIfIdle];
 }
 
 #pragma mark 顶部源导航
@@ -1767,9 +1859,8 @@ static void LCNPStoreSourceVersions(NSArray<NSDictionary *> *apps) {
                      forState:UIControlStateNormal];
         button.backgroundColor = selected
             ? [UIColor systemBlueColor]
-            : [UIColor tertiarySystemFillColor];
-        button.layer.cornerRadius = 17.0;
-        button.clipsToBounds = YES;
+            : [UIColor colorWithWhite:1.0 alpha:0.20];
+        LCNPApplyLiquidGlassEdge(button, 17.0);
         button.contentEdgeInsets = UIEdgeInsetsMake(0.0, 14.0, 0.0, 14.0);
         CGSize titleSize = [title sizeWithAttributes:@{
             NSFontAttributeName: button.titleLabel.font}];
@@ -2046,8 +2137,8 @@ titleForFooterInSection:(NSInteger)section {
     [getButton setTitle:@"获取" forState:UIControlStateNormal];
     getButton.titleLabel.font =
         [UIFont systemFontOfSize:15.0 weight:UIFontWeightBold];
-    getButton.backgroundColor = [UIColor tertiarySystemFillColor];
-    getButton.layer.cornerRadius = 15.0;
+    getButton.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.20];
+    LCNPApplyLiquidGlassEdge(getButton, 15.0);
     getButton.frame = CGRectMake(0.0, 0.0, 64.0, 30.0);
     getButton.tag = indexPath.row;
     [getButton addTarget:self
@@ -2134,6 +2225,639 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [alert addAction:[UIAlertAction actionWithTitle:@"取消"
                                               style:UIAlertActionStyleCancel
                                             handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+@end
+
+#pragma mark - App 更新页（原生 App Store 风）
+
+static NSString *LCNPUpdateDateText(NSDate *date) {
+    if (date == nil) return @"";
+    NSCalendar *calendar = [NSCalendar currentCalendar];
+    if ([calendar isDateInToday:date]) return @"今天";
+    if ([calendar isDateInYesterday:date]) return @"昨天";
+    NSDateFormatter *formatter = [[NSDateFormatter alloc] init];
+    formatter.locale = [NSLocale localeWithLocaleIdentifier:@"zh_CN"];
+    NSInteger year = [calendar component:NSCalendarUnitYear fromDate:date];
+    NSInteger nowYear = [calendar component:NSCalendarUnitYear
+                                   fromDate:[NSDate date]];
+    formatter.dateFormat = year == nowYear ? @"M月d日" : @"yyyy年M月d日";
+    return [formatter stringFromDate:date] ?: @"";
+}
+
+static NSDate *LCNPParseSourceDate(NSString *value) {
+    if (value.length == 0) return nil;
+    static NSArray<NSDateFormatter *> *formatters = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSMutableArray *list = [NSMutableArray array];
+        for (NSString *format in @[@"yyyy-MM-dd'T'HH:mm:ssZ",
+                                   @"yyyy-MM-dd'T'HH:mm:ss",
+                                   @"yyyy-MM-dd HH:mm:ss",
+                                   @"yyyy-MM-dd", @"yyyy/MM/dd"]) {
+            NSDateFormatter *formatter = [[NSDateFormatter alloc] init];
+            formatter.locale =
+                [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+            formatter.dateFormat = format;
+            [list addObject:formatter];
+        }
+        formatters = list;
+    });
+    for (NSDateFormatter *formatter in formatters) {
+        NSDate *date = [formatter dateFromString:value];
+        if (date != nil) return date;
+    }
+    return nil;
+}
+
+@interface LCNPAppUpdateCell : UITableViewCell
+@property (nonatomic, strong) UIView *cardView;
+@property (nonatomic, strong) UIImageView *iconView;
+@property (nonatomic, strong) UILabel *nameLabel;
+@property (nonatomic, strong) UILabel *dateLabel;
+@property (nonatomic, strong) UIButton *actionButton;
+@property (nonatomic, strong) UILabel *descriptionLabel;
+@property (nonatomic, strong) UIButton *moreButton;
+@property (nonatomic, strong) UIView *separatorView;
+@property (nonatomic, copy) void (^onAction)(void);
+@property (nonatomic, copy) void (^onMore)(void);
+@property (nonatomic, assign) BOOL expanded;
+@property (nonatomic, assign) BOOL showsSeparator;
+- (void)configureWithIcon:(UIImage *)icon
+                     name:(NSString *)name
+                     date:(NSString *)date
+              description:(NSString *)description
+              actionTitle:(NSString *)actionTitle
+                 expanded:(BOOL)expanded
+           showsSeparator:(BOOL)showsSeparator;
++ (CGFloat)heightForName:(NSString *)name
+             description:(NSString *)description
+                expanded:(BOOL)expanded
+                   width:(CGFloat)width;
+@end
+
+@implementation LCNPAppUpdateCell
+
+- (instancetype)initWithStyle:(UITableViewCellStyle)style
+              reuseIdentifier:(NSString *)reuseIdentifier {
+    self = [super initWithStyle:style reuseIdentifier:reuseIdentifier];
+    if (self) {
+        self.backgroundColor = [UIColor clearColor];
+        self.contentView.backgroundColor = [UIColor clearColor];
+        self.selectionStyle = UITableViewCellSelectionStyleNone;
+        self.cardView = [[UIView alloc] initWithFrame:CGRectZero];
+        self.cardView.backgroundColor =
+            [UIColor secondarySystemGroupedBackgroundColor];
+        self.cardView.layer.cornerRadius = 28.0;
+        self.cardView.layer.cornerCurve = kCACornerCurveContinuous;
+        [self.contentView addSubview:self.cardView];
+
+        self.iconView = [[UIImageView alloc] initWithFrame:CGRectZero];
+        self.iconView.contentMode = UIViewContentModeScaleAspectFill;
+        self.iconView.clipsToBounds = YES;
+        self.iconView.layer.cornerRadius = 16.0;
+        self.iconView.layer.cornerCurve = kCACornerCurveContinuous;
+        [self.cardView addSubview:self.iconView];
+
+        self.nameLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+        self.nameLabel.font =
+            [UIFont systemFontOfSize:19.0 weight:UIFontWeightSemibold];
+        self.nameLabel.textColor = [UIColor labelColor];
+        self.nameLabel.numberOfLines = 2;
+        [self.cardView addSubview:self.nameLabel];
+
+        self.dateLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+        self.dateLabel.font = [UIFont systemFontOfSize:15.0];
+        self.dateLabel.textColor = [UIColor secondaryLabelColor];
+        [self.cardView addSubview:self.dateLabel];
+
+        self.actionButton = [UIButton buttonWithType:UIButtonTypeSystem];
+        [self.actionButton setTitleColor:[UIColor systemBlueColor]
+                                forState:UIControlStateNormal];
+        self.actionButton.titleLabel.font =
+            [UIFont systemFontOfSize:16.0 weight:UIFontWeightSemibold];
+        self.actionButton.backgroundColor =
+            [UIColor tertiarySystemFillColor];
+        self.actionButton.layer.cornerRadius = 17.0;
+        [self.actionButton addTarget:self
+                              action:@selector(handleAction)
+                    forControlEvents:UIControlEventTouchUpInside];
+        [self.cardView addSubview:self.actionButton];
+
+        self.descriptionLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+        self.descriptionLabel.font = [UIFont systemFontOfSize:16.0];
+        self.descriptionLabel.textColor = [UIColor labelColor];
+        self.descriptionLabel.numberOfLines = 2;
+        [self.cardView addSubview:self.descriptionLabel];
+
+        self.moreButton = [UIButton buttonWithType:UIButtonTypeSystem];
+        [self.moreButton setTitle:@"更多" forState:UIControlStateNormal];
+        [self.moreButton setTitleColor:[UIColor systemBlueColor]
+                              forState:UIControlStateNormal];
+        self.moreButton.titleLabel.font = [UIFont systemFontOfSize:16.0];
+        [self.moreButton addTarget:self
+                            action:@selector(handleMore)
+                  forControlEvents:UIControlEventTouchUpInside];
+        [self.cardView addSubview:self.moreButton];
+
+        self.separatorView = [[UIView alloc] initWithFrame:CGRectZero];
+        self.separatorView.backgroundColor = [UIColor separatorColor];
+        [self.cardView addSubview:self.separatorView];
+    }
+    return self;
+}
+
+- (void)handleAction {
+    if (self.onAction != nil) self.onAction();
+}
+
+- (void)handleMore {
+    if (self.onMore != nil) self.onMore();
+}
+
+- (void)configureWithIcon:(UIImage *)icon
+                     name:(NSString *)name
+                     date:(NSString *)date
+              description:(NSString *)description
+              actionTitle:(NSString *)actionTitle
+                 expanded:(BOOL)expanded
+           showsSeparator:(BOOL)showsSeparator {
+    self.iconView.image = icon;
+    self.nameLabel.text = name;
+    self.dateLabel.text = date;
+    self.descriptionLabel.text = description;
+    self.descriptionLabel.numberOfLines = expanded ? 0 : 2;
+    [self.actionButton setTitle:actionTitle forState:UIControlStateNormal];
+    [self.moreButton setTitle:expanded ? @"收起" : @"更多"
+                     forState:UIControlStateNormal];
+    self.expanded = expanded;
+    self.showsSeparator = showsSeparator;
+    self.separatorView.hidden = !showsSeparator;
+    [self setNeedsLayout];
+}
+
++ (CGFloat)heightForName:(NSString *)name
+             description:(NSString *)description
+                expanded:(BOOL)expanded
+                   width:(CGFloat)width {
+    CGFloat cardWidth = MAX(200.0, width - 32.0);
+    CGFloat textWidth = cardWidth - 40.0 - 72.0 - 14.0 - 76.0 - 8.0;
+    CGRect nameRect = [name ?: @""
+        boundingRectWithSize:CGSizeMake(MAX(80.0, textWidth), 52.0)
+                     options:NSStringDrawingUsesLineFragmentOrigin
+                  attributes:@{NSFontAttributeName:
+                      [UIFont systemFontOfSize:19.0
+                                        weight:UIFontWeightSemibold]}
+                     context:nil];
+    CGFloat headerHeight = MAX(72.0, ceil(CGRectGetHeight(nameRect)) + 24.0);
+    CGFloat descriptionWidth = cardWidth - 40.0 - 52.0;
+    CGRect descriptionRect = [description ?: @""
+        boundingRectWithSize:CGSizeMake(MAX(120.0, descriptionWidth),
+                                        expanded ? 10000.0 : 46.0)
+                     options:NSStringDrawingUsesLineFragmentOrigin
+                  attributes:@{NSFontAttributeName:
+                      [UIFont systemFontOfSize:16.0]}
+                     context:nil];
+    CGFloat descriptionHeight =
+        MIN(expanded ? 10000.0 : 46.0, ceil(CGRectGetHeight(descriptionRect)));
+    return 20.0 + headerHeight + 14.0 + MAX(22.0, descriptionHeight) + 20.0;
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGRect bounds = self.contentView.bounds;
+    self.cardView.frame = CGRectMake(16.0, 0.0,
+        MAX(0.0, CGRectGetWidth(bounds) - 32.0), CGRectGetHeight(bounds));
+    CGFloat cardWidth = CGRectGetWidth(self.cardView.bounds);
+    self.iconView.frame = CGRectMake(20.0, 20.0, 72.0, 72.0);
+    self.actionButton.frame =
+        CGRectMake(cardWidth - 20.0 - 76.0, 38.0, 76.0, 34.0);
+    CGFloat nameX = 106.0;
+    CGFloat nameWidth = MAX(80.0, cardWidth - nameX - 76.0 - 28.0);
+    CGSize nameSize = [self.nameLabel sizeThatFits:
+        CGSizeMake(nameWidth, 52.0)];
+    CGFloat nameHeight = MIN(52.0, MAX(24.0, ceil(nameSize.height)));
+    self.nameLabel.frame = CGRectMake(nameX, 20.0, nameWidth, nameHeight);
+    self.dateLabel.frame =
+        CGRectMake(nameX, 20.0 + nameHeight + 2.0, nameWidth, 20.0);
+    CGFloat headerBottom = MAX(92.0, 20.0 + nameHeight + 24.0);
+    CGFloat descriptionY = headerBottom + 14.0;
+    CGFloat descriptionWidth = MAX(120.0, cardWidth - 40.0 - 52.0);
+    CGSize descriptionSize = [self.descriptionLabel sizeThatFits:
+        CGSizeMake(descriptionWidth, self.expanded ? 10000.0 : 46.0)];
+    CGFloat descriptionHeight = MIN(self.expanded ? 10000.0 : 46.0,
+                                    MAX(22.0, ceil(descriptionSize.height)));
+    self.descriptionLabel.frame = CGRectMake(20.0, descriptionY,
+                                             descriptionWidth,
+                                             descriptionHeight);
+    self.moreButton.frame = CGRectMake(cardWidth - 20.0 - 48.0,
+        descriptionY + descriptionHeight - 24.0, 48.0, 24.0);
+    self.separatorView.frame = CGRectMake(20.0,
+        CGRectGetHeight(bounds) - 0.5, cardWidth - 40.0, 0.5);
+}
+
+@end
+
+@interface LCNPAppUpdatesViewController ()
+    <UITableViewDataSource, UITableViewDelegate>
+@property (nonatomic, strong) UITableView *tableView;
+@property (nonatomic, strong) UIView *topBarView;
+@property (nonatomic, strong) NSArray<NSDictionary *> *availableRows;
+@property (nonatomic, strong) NSArray<NSDictionary *> *recentRows;
+@property (nonatomic, strong) NSMutableSet<NSString *> *expandedKeys;
+@property (nonatomic, assign) BOOL refreshing;
+@property (nonatomic, assign) BOOL didRefreshOnce;
+@property (nonatomic, copy) NSString *refreshStatusText;
+@end
+
+@implementation LCNPAppUpdatesViewController
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    self.expandedKeys = [NSMutableSet set];
+    self.availableRows = @[];
+    self.recentRows = @[];
+
+    self.topBarView = [[UIView alloc] initWithFrame:CGRectZero];
+    self.topBarView.backgroundColor = [UIColor clearColor];
+    [self.view addSubview:self.topBarView];
+
+    UIButton *back = [self glassCircleButtonWithSymbol:@"chevron.backward"
+                                                 label:@"返回"];
+    [back addTarget:self action:@selector(handleBack)
+   forControlEvents:UIControlEventTouchUpInside];
+    back.tag = 1;
+    [self.topBarView addSubview:back];
+    UIButton *close = [self glassCircleButtonWithSymbol:@"xmark"
+                                                  label:@"关闭"];
+    [close addTarget:self action:@selector(handleBack)
+    forControlEvents:UIControlEventTouchUpInside];
+    close.tag = 2;
+    [self.topBarView addSubview:close];
+
+    UILabel *title = [[UILabel alloc] initWithFrame:CGRectZero];
+    title.text = @"App 更新";
+    title.font = [UIFont systemFontOfSize:19.0 weight:UIFontWeightSemibold];
+    title.textColor = [UIColor labelColor];
+    title.textAlignment = NSTextAlignmentCenter;
+    title.tag = 3;
+    [self.topBarView addSubview:title];
+
+    self.tableView = [[UITableView alloc] initWithFrame:CGRectZero
+                                                  style:UITableViewStylePlain];
+    self.tableView.backgroundColor = [UIColor clearColor];
+    self.tableView.separatorStyle = UITableViewCellSeparatorStyleNone;
+    self.tableView.dataSource = self;
+    self.tableView.delegate = self;
+    self.tableView.alwaysBounceVertical = YES;
+    [self.tableView registerClass:[LCNPAppUpdateCell class]
+           forCellReuseIdentifier:@"LCNPAppUpdateCell"];
+    UIRefreshControl *refresh = [[UIRefreshControl alloc] init];
+    [refresh addTarget:self action:@selector(handlePullRefresh:)
+      forControlEvents:UIControlEventValueChanged];
+    self.tableView.refreshControl = refresh;
+    [self.view addSubview:self.tableView];
+
+    [[NSNotificationCenter defaultCenter]
+        addObserver:self selector:@selector(lcnp_refreshPage)
+               name:@"LCNPSourceVersionsUpdated" object:nil];
+    [self lcnp_refreshPage];
+}
+
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+
+- (UIButton *)glassCircleButtonWithSymbol:(NSString *)symbol
+                                    label:(NSString *)label {
+    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+    UIVisualEffectView *glass = LCNPCreateLiquidGlassView(22.0);
+    glass.frame = CGRectMake(0.0, 0.0, 44.0, 44.0);
+    glass.userInteractionEnabled = NO;
+    [button addSubview:glass];
+    if (@available(iOS 13.0, *)) {
+        UIImageSymbolConfiguration *configuration =
+            [UIImageSymbolConfiguration configurationWithPointSize:17.0
+                                                            weight:UIImageSymbolWeightSemibold];
+        [button setImage:[UIImage systemImageNamed:symbol
+                                 withConfiguration:configuration]
+                forState:UIControlStateNormal];
+    }
+    button.tintColor = [UIColor labelColor];
+    button.accessibilityLabel = label;
+    return button;
+}
+
+- (void)viewWillLayoutSubviews {
+    [super viewWillLayoutSubviews];
+    CGRect bounds = self.view.bounds;
+    CGFloat top = self.view.safeAreaInsets.top;
+    CGFloat barHeight = top + 64.0;
+    self.topBarView.frame = CGRectMake(0.0, 0.0,
+                                       CGRectGetWidth(bounds), barHeight);
+    UIButton *back = (UIButton *)[self.topBarView viewWithTag:1];
+    UIButton *close = (UIButton *)[self.topBarView viewWithTag:2];
+    UILabel *title = (UILabel *)[self.topBarView viewWithTag:3];
+    back.frame = CGRectMake(16.0, top + 10.0, 44.0, 44.0);
+    close.frame = CGRectMake(CGRectGetWidth(bounds) - 60.0,
+                             top + 10.0, 44.0, 44.0);
+    title.frame = CGRectMake(76.0, top + 10.0,
+                             CGRectGetWidth(bounds) - 152.0, 44.0);
+    self.tableView.frame = CGRectMake(0.0, barHeight,
+                                      CGRectGetWidth(bounds),
+                                      CGRectGetHeight(bounds) - barHeight);
+}
+
+- (void)handleBack {
+    if (self.onBackToDesktop != nil) self.onBackToDesktop();
+}
+
+- (void)handlePullRefresh:(UIRefreshControl *)sender {
+    if (self.refreshing) return;
+    self.refreshing = YES;
+    self.refreshStatusText = @"正在检查更新…";
+    [self.tableView reloadData];
+    if (self.onRefreshSources == nil) {
+        self.refreshing = NO;
+        [sender endRefreshing];
+        [self lcnp_refreshPage];
+        return;
+    }
+    __weak typeof(self) weakSelf = self;
+    self.onRefreshSources(^(BOOL success, NSString *errorMessage) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf == nil) return;
+        strongSelf.refreshing = NO;
+        strongSelf.didRefreshOnce = YES;
+        [sender endRefreshing];
+        [strongSelf lcnp_refreshPage];
+        if (!success) {
+            strongSelf.refreshStatusText = errorMessage.length > 0
+                ? [NSString stringWithFormat:@"刷新失败：%@", errorMessage]
+                : @"刷新失败，检查网络后重试";
+        } else if (strongSelf.availableRows.count == 0) {
+            strongSelf.refreshStatusText = @"已是最新";
+        } else {
+            strongSelf.refreshStatusText =
+                [NSString stringWithFormat:@"有 %ld 个可用更新",
+                    (long)strongSelf.availableRows.count];
+        }
+        [strongSelf.tableView reloadData];
+    });
+}
+
+- (LCNPAppModel *)installedAppForRecord:(NSDictionary *)record {
+    NSString *key = LCNPStringFromObject(record[@"key"]);
+    NSString *bundleId = LCNPStringFromObject(record[@"bundleId"]);
+    NSString *folderName = LCNPStringFromObject(record[@"folderName"]);
+    for (LCNPAppModel *app in self.installedApps ?: @[]) {
+        if (app.isPluginPseudoApp) continue;
+        if ((key.length > 0 &&
+             [LCNPUpdateKeyForApp(app) isEqualToString:key]) ||
+            (bundleId.length > 0 &&
+             [app.bundleId isEqualToString:bundleId]) ||
+            (folderName.length > 0 &&
+             [app.folderName isEqualToString:folderName])) {
+            return app;
+        }
+    }
+    return nil;
+}
+
+- (void)lcnp_refreshPage {
+    if (!self.isViewLoaded) return;
+    @try {
+        LCNPReconcileInstalledAppsForUpdates(self.installedApps ?: @[]);
+        NSDictionary *infos = LCNPStoredSourceAppInfos();
+        NSMutableArray *available = [NSMutableArray array];
+        for (LCNPAppModel *app in self.installedApps ?: @[]) {
+            if (app.isPluginPseudoApp || app.folderMemberNames.count > 1) {
+                continue;
+            }
+            NSDictionary *info = app.bundleId.length > 0
+                ? infos[app.bundleId] : nil;
+            NSString *sourceVersion =
+                LCNPStringFromObject(info[@"version"]);
+            if (!LCNPVersionIsNewer(sourceVersion, app.versionString)) {
+                continue;
+            }
+            NSDate *date = LCNPParseSourceDate(
+                LCNPStringFromObject(info[@"date"]));
+            NSString *description =
+                LCNPStringFromObject(info[@"description"]);
+            if (description.length == 0) {
+                description = LCNPStringFromObject(info[@"subtitle"]);
+            }
+            if (description.length == 0) {
+                description = [NSString stringWithFormat:@"更新到版本 %@",
+                    sourceVersion];
+            }
+            [available addObject:@{
+                @"app": app,
+                @"name": app.displayName ?: @"应用",
+                @"date": date != nil ? LCNPUpdateDateText(date)
+                    : [NSString stringWithFormat:@"版本 %@", sourceVersion],
+                @"description": description,
+                @"action": @"更新",
+                @"info": info ?: @{},
+                @"key": [NSString stringWithFormat:@"available-%@",
+                    LCNPUpdateKeyForApp(app)],
+            }];
+        }
+        self.availableRows = available;
+
+        NSMutableArray *recent = [NSMutableArray array];
+        for (NSDictionary *record in LCNPUpdateRecords()) {
+            LCNPAppModel *app = [self installedAppForRecord:record];
+            if (app == nil) continue;
+            NSDictionary *info = app.bundleId.length > 0
+                ? infos[app.bundleId] : nil;
+            NSString *description =
+                LCNPStringFromObject(record[@"description"]);
+            if (description.length == 0 && info != nil &&
+                LCNPCompareVersions(LCNPStringFromObject(info[@"version"]),
+                    LCNPStringFromObject(record[@"toVersion"])) ==
+                    NSOrderedSame) {
+                description = LCNPStringFromObject(info[@"description"]);
+            }
+            if (description.length == 0) {
+                description = [NSString stringWithFormat:@"已更新到版本 %@",
+                    LCNPStringFromObject(record[@"toVersion"]) ?: @""];
+            }
+            NSDate *date = [record[@"date"] isKindOfClass:[NSDate class]]
+                ? record[@"date"] : nil;
+            [recent addObject:@{
+                @"app": app,
+                @"name": LCNPStringFromObject(record[@"name"]).length > 0
+                    ? LCNPStringFromObject(record[@"name"])
+                    : (app.displayName ?: @"应用"),
+                @"date": LCNPUpdateDateText(date),
+                @"description": description,
+                @"action": @"打开",
+                @"info": info ?: @{},
+                @"key": [NSString stringWithFormat:@"recent-%@-%@",
+                    LCNPStringFromObject(record[@"key"]) ?: @"",
+                    LCNPStringFromObject(record[@"toVersion"]) ?: @""],
+            }];
+        }
+        self.recentRows = recent;
+        [self.tableView reloadData];
+    } @catch (NSException *exception) {
+        [self.tableView reloadData];
+    }
+}
+
+- (NSArray<NSDictionary *> *)rowsForSection:(NSInteger)section {
+    return section == 0 ? self.availableRows : self.recentRows;
+}
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
+    return 2;
+}
+
+- (NSInteger)tableView:(UITableView *)tableView
+ numberOfRowsInSection:(NSInteger)section {
+    NSArray *rows = [self rowsForSection:section];
+    return MAX(1, (NSInteger)rows.count);
+}
+
+- (UIView *)tableView:(UITableView *)tableView
+viewForHeaderInSection:(NSInteger)section {
+    UIView *header = [[UIView alloc] initWithFrame:
+        CGRectMake(0.0, 0.0, CGRectGetWidth(tableView.bounds), 44.0)];
+    UILabel *label = [[UILabel alloc] initWithFrame:
+        CGRectMake(20.0, 8.0, CGRectGetWidth(tableView.bounds) - 40.0, 30.0)];
+    label.font = [UIFont systemFontOfSize:20.0 weight:UIFontWeightSemibold];
+    label.textColor = [UIColor secondaryLabelColor];
+    if (section == 0) {
+        label.text = self.refreshStatusText.length > 0
+            ? [NSString stringWithFormat:@"可用更新 · %@",
+                  self.refreshStatusText]
+            : @"可用更新";
+    } else {
+        label.text = @"最近更新";
+    }
+    [header addSubview:label];
+    return header;
+}
+
+- (CGFloat)tableView:(UITableView *)tableView
+heightForHeaderInSection:(NSInteger)section {
+    return 44.0;
+}
+
+- (CGFloat)tableView:(UITableView *)tableView
+heightForRowAtIndexPath:(NSIndexPath *)indexPath {
+    NSArray *rows = [self rowsForSection:indexPath.section];
+    if (rows.count == 0) return 64.0;
+    NSDictionary *row = rows[indexPath.row];
+    BOOL expanded = [self.expandedKeys containsObject:row[@"key"]];
+    return [LCNPAppUpdateCell heightForName:row[@"name"]
+                                description:row[@"description"]
+                                   expanded:expanded
+                                      width:CGRectGetWidth(tableView.bounds)];
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView
+         cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    NSArray *rows = [self rowsForSection:indexPath.section];
+    if (rows.count == 0) {
+        UITableViewCell *cell = [[UITableViewCell alloc]
+            initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+        cell.backgroundColor = [UIColor clearColor];
+        cell.contentView.backgroundColor =
+            [UIColor secondarySystemGroupedBackgroundColor];
+        cell.contentView.layer.cornerRadius = 28.0;
+        cell.contentView.layer.cornerCurve = kCACornerCurveContinuous;
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        cell.textLabel.text = indexPath.section == 0
+            ? (self.refreshing ? @"正在检查更新…"
+                : (self.didRefreshOnce ? @"已是最新" : @"暂无可用更新，下拉刷新检查"))
+            : @"暂无最近更新记录";
+        cell.textLabel.textColor = [UIColor secondaryLabelColor];
+        cell.textLabel.font = [UIFont systemFontOfSize:16.0];
+        return cell;
+    }
+    NSDictionary *row = rows[indexPath.row];
+    LCNPAppModel *app = row[@"app"];
+    LCNPAppUpdateCell *cell = [tableView
+        dequeueReusableCellWithIdentifier:@"LCNPAppUpdateCell"
+                             forIndexPath:indexPath];
+    BOOL expanded = [self.expandedKeys containsObject:row[@"key"]];
+    [cell configureWithIcon:[app cachedIconImage] ?: [app iconImage]
+                       name:row[@"name"]
+                       date:row[@"date"]
+                description:row[@"description"]
+                actionTitle:row[@"action"]
+                   expanded:expanded
+             showsSeparator:indexPath.row < (NSInteger)rows.count - 1];
+    __weak typeof(self) weakSelf = self;
+    NSString *key = row[@"key"];
+    cell.onMore = ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf == nil) return;
+        if ([strongSelf.expandedKeys containsObject:key]) {
+            [strongSelf.expandedKeys removeObject:key];
+        } else {
+            [strongSelf.expandedKeys addObject:key];
+        }
+        [strongSelf.tableView reloadRowsAtIndexPaths:@[indexPath]
+                                    withRowAnimation:UITableViewRowAnimationAutomatic];
+    };
+    cell.onAction = ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf == nil) return;
+        if (indexPath.section == 0) {
+            [strongSelf confirmUpdateRow:row];
+        } else if (strongSelf.onOpenApp != nil) {
+            strongSelf.onOpenApp(app);
+        }
+    };
+    return cell;
+}
+
+- (void)confirmUpdateRow:(NSDictionary *)row {
+    NSDictionary *info = row[@"info"];
+    NSString *downloadURL = LCNPStringFromObject(info[@"downloadURL"]);
+    if (downloadURL.length == 0) {
+        LCNPShowAlert(self, @"没有下载地址",
+                      @"这个应用没给下载地址，请回 LC 原生源页安装。");
+        return;
+    }
+    if (self.presentedViewController != nil) return;
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:row[@"name"]
+                         message:@"通过 LC 下载安装新版本？"
+                  preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"更新"
+        style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        @try {
+            NSURLComponents *components = [[NSURLComponents alloc] init];
+            components.scheme = [LCNPEnv currentAppURLScheme];
+            components.host = @"install";
+            components.queryItems = @[[NSURLQueryItem
+                queryItemWithName:@"url" value:downloadURL]];
+            NSURL *installURL = components.URL;
+            [[LCNPDesktopManager sharedManager] resignKeyToNativeWindow];
+            [[LCNPDesktopManager sharedManager] hideDesktopToNativeInterface];
+            if (installURL != nil) {
+                [[UIApplication sharedApplication] openURL:installURL
+                                                   options:@{}
+                                         completionHandler:nil];
+            } else {
+                LCNPShowAlert(weakSelf, @"安装失败",
+                              @"拼不出安装链接，请回 LC 原生源页安装。");
+            }
+        } @catch (NSException *exception) {
+            LCNPShowAlert(weakSelf, @"安装失败",
+                          @"安装时出错，请回 LC 原生源页安装。");
+        }
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消"
+        style:UIAlertActionStyleCancel handler:nil]];
     [self presentViewController:alert animated:YES completion:nil];
 }
 

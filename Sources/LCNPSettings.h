@@ -75,6 +75,22 @@ typedef NS_ENUM(NSInteger, LCNPDesktopLayoutMode) {
 /// 源页（iOS 原生列表风）：读 LC 已添加的软件源，点源看应用列表并可安装。
 @interface LCNPSourcesViewController : UITableViewController
 - (void)lcnp_refreshPage;
+/// 重新拉全部源（App 更新页下拉刷新用）；全部完成（成功或失败）后回调，
+/// 成功时源应用信息已全量存好并广播 LCNPSourceVersionsUpdated。
+- (void)refreshAllSourcesWithCompletion:
+    (nullable void (^)(BOOL success, NSString *_Nullable errorMessage))completion;
+@end
+
+/// App 更新页（原生 App Store 风）：可用更新（源版本>已装，按钮「更新」
+/// 走 LC 源下载安装）+ 最近更新（版本变化记录，按钮「打开」清蓝点）；
+/// 下拉刷新重新拉全部源，无新版显示已是最新。
+@interface LCNPAppUpdatesViewController : UIViewController
+@property (nonatomic, strong) NSArray<LCNPAppModel *> *installedApps;
+@property (nonatomic, copy, nullable) void (^onBackToDesktop)(void);
+@property (nonatomic, copy, nullable) void (^onOpenApp)(LCNPAppModel *app);
+@property (nonatomic, copy, nullable) void (^onRefreshSources)
+    (void (^completion)(BOOL success, NSString *_Nullable errorMessage));
+- (void)lcnp_refreshPage;
 @end
 
 /// 模块页（iOS 原生列表风）：Tweaks 目录 dylib 列表，可启用/停用（.disabled 后缀机制）。

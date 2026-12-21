@@ -25,7 +25,12 @@ NS_ASSUME_NONNULL_BEGIN
 /// 客体可见性变化（客体模块轮询回调）：可见时自动藏桌面，全关后恢复。
 /// 逃生到原生界面期间只同步浮动按钮显隐，不抢回桌面。
 - (void)guestVisibilityChanged:(BOOL)guestVisible;
-/// 回桌面动画过程中把桌面显示到客体窗口之下（露出桌面）。
+/// 回桌面动画开始前同步露出并锁定插件桌面。客体与 LC 原生列表同在
+/// LC 主窗口，桌面绝不能压到该窗口之下，否则客体缩小会先露原生列表；
+/// 调用方随后在桌面之上播放客体快照收回图标动画。
+- (void)prepareDesktopForGuestReturn;
+/// 恢复保活客体动画的桌面底：同步显示桌面（不锁定回首页），
+/// 客体/快照在桌面之上放大，动画完成再由客体模块藏桌面。
 - (void)showDesktopUnderGuestWindow:(nullable UIWindow *)guestWindow;
 /// 回桌面完成/关闭客体后，桌面恢复正常层级并显示。
 - (void)showDesktopAfterGuestDismissed;
@@ -56,11 +61,12 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)showDesktopFromFloatingBall;
 /// 回插件桌面并打开设置页（桌面齿轮图标走桌面内入口，此为内部兜底）。
 - (void)showSettingsFromFloatingBall;
-/// 悬浮坞应用列表：最近打开优先，其余按桌面顺序，最多 12 个。
-- (NSArray<LCNPAppModel *> *)floatingDockApps;
-/// 多任务布局匹配运行客体用：全部普通应用（不含文件夹代表/设置伪应用）。
-- (NSArray<LCNPAppModel *> *)allAppsForFloatingLayout;
-/// 悬浮坞点应用：切换/启动该应用。
+/// 应用切换器匹配运行客体用：全部真实应用（含文件夹代表本身，
+/// 不含设置伪应用），图标与桌面同源。
+- (NSArray<LCNPAppModel *> *)allAppsForAppSwitcher;
+/// 切换器底部搜索：回插件桌面并打开搜索。
+- (void)showDesktopSearchFromAppSwitcher;
+/// 切换器点应用：切换/启动该应用（保活恢复不重启）。
 - (void)launchAppFromFloatingDock:(LCNPAppModel *)app;
 
 @end

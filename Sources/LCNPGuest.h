@@ -9,14 +9,6 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-/// 三合一多任务布局呈现：新布局（顶部横排小卡 + 中间大窗口 + 底部坞）、
-/// iPhone 布局（横向叠卡）、iPad 布局（网格总览）。
-typedef NS_ENUM(NSInteger, LCNPLayoutPresentation) {
-    LCNPLayoutPresentationNew = 0,
-    LCNPLayoutPresentationIPhone = 1,
-    LCNPLayoutPresentationIPad = 2,
-};
-
 @interface LCNPGuestManager : NSObject
 
 + (instancetype)sharedManager;
@@ -46,7 +38,7 @@ typedef NS_ENUM(NSInteger, LCNPLayoutPresentation) {
 /// 同上，全部客体收起并露插件桌面后回调（设置入口等收起完成再切页）。
 - (BOOL)returnVisibleGuestToDesktopWithCompletion:
     (nullable void (^)(void))completion;
-/// 是否有任一运行中客体（含已最小化保活、桌面上也能打开布局）。
+/// 是否有任一运行中客体（含已最小化保活、桌面上也能打开切换器）。
 - (BOOL)hasRunningGuest;
 /// 插件主动启动/唤回某应用前调用：清掉该客体的“已最小化回桌面”标记，
 /// 轮询恢复按真实前台客体处理。
@@ -56,13 +48,14 @@ typedef NS_ENUM(NSInteger, LCNPLayoutPresentation) {
 - (void)clearMinimizedMarks;
 /// 切到上一个多任务客体；没有可切换客体返回 NO。
 - (BOOL)switchToPreviousGuest;
-/// 悬浮球布局手势：应用内或桌面上按新/iPhone/iPad 布局打开多任务总览，
-/// 列全部运行客体（含最小化保活）；已打开时原地切布局。
+/// 悬浮球双击：原生 iOS 上滑停留式堆叠应用切换器。横向堆叠卡、
+/// 当前卡居中、左右露出相邻卡，列全部运行客体（含最小化保活）。
 /// 没有运行客体返回 NO，调用方给可见反馈。
-- (BOOL)presentLayout:(LCNPLayoutPresentation)presentation;
-/// 关闭多任务布局总览（不影响客体运行）。
-- (void)dismissLayout;
-@property (nonatomic, readonly, getter=isLayoutPresented) BOOL layoutPresented;
+- (BOOL)presentAppSwitcher;
+/// 关闭应用切换器（不影响客体运行）。
+- (void)dismissAppSwitcher;
+@property (nonatomic, readonly, getter=isAppSwitcherPresented)
+    BOOL appSwitcherPresented;
 /// 经典客体进程：悬浮球触发的回 LC 首页（带缩小动画）。成功开始返回 YES。
 - (BOOL)classicReturnHomeFromFloatingBall;
 
