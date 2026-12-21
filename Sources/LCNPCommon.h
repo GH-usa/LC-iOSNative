@@ -37,6 +37,9 @@ extern NSString *const LCNPDefaultsPrefix;
 @property (nonatomic, copy) NSString *dataUUID;
 /// LCAppInfo 里的 lastLaunched，没有为 nil。
 @property (nonatomic, copy, nullable) NSDate *lastLaunched;
+/// LCAppInfo 里的 installationDate（LC 安装/替换完成、签名后落盘），
+/// 没有为 nil。商店更新靠它判定真装完，同版本重装也不会提前成功。
+@property (nonatomic, copy, nullable) NSDate *installationDate;
 /// LC 里隐藏的应用（isHidden）：未解锁时桌面/Dock/搜索/文件夹都不露，
 /// 双击桌面底部应用数量验证后才显示在桌面。
 @property (nonatomic, assign) BOOL isHidden;
@@ -173,6 +176,12 @@ BOOL LCNPVersionIsNewer(NSString *_Nullable candidate,
 /// 扫描/刷新后对账：首次见到记基线不亮点；版本变新记更新记录并亮蓝点；
 /// 当前版本比上次打开时新也亮蓝点。结果写回各模型 hasUpdatedBlueDot。
 void LCNPReconcileInstalledAppsForUpdates(NSArray<LCNPAppModel *> *apps);
+/// 商店/源内更新确认装完后直接记一条最近更新，不等版本对账：
+/// 同版本重装、或基线已被提前记成新版本时，对账都不会再记，
+/// 更新就从最近更新里消失。fromVersion 为更新前版本（可空）。
+void LCNPRecordInstalledUpdate(LCNPAppModel *_Nullable app,
+                               NSString *_Nullable fromVersion,
+                               NSString *_Nullable sourceName);
 /// 打开应用后调用：记当前版本为上次打开版本、清蓝点、记录标已打开。
 void LCNPMarkAppOpenedForUpdates(LCNPAppModel *_Nullable app);
 /// 最近更新记录（新到旧）：key/bundleId/folderName/name/fromVersion/

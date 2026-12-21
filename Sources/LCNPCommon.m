@@ -960,6 +960,76 @@ void LCNPReconcileInstalledAppsForUpdates(NSArray<LCNPAppModel *> *apps) {
     }
 }
 
+void LCNPRecordInstalledUpdate(LCNPAppModel *app,
+                               NSString *fromVersion,
+                               NSString *sourceName) {
+    if (app == nil || app.isPluginPseudoApp) return;
+    @synchronized ([LCNPEnv class]) {
+    @try {
+        NSString *key = LCNPUpdateKeyForApp(app);
+        NSString *current = app.versionString ?: @"";
+        if (key.length == 0 || current.length == 0) return;
+        NSMutableDictionary *known =
+            LCNPMutableDefaultsDictionary(@"knownInstalledVersionsV2");
+        NSMutableArray *records = LCNPMutableUpdateRecords();
+        NSString *from = LCNPStringFromObject(fromVersion);
+        if (from.length == 0) {
+            from = LCNPStringFromObject(known[key]) ?: current;
+        }
+        // 同 key 同目标版本只留最新一条并挪到最前：同版本重装也要
+        // 刷新日期进最近更新，不能因旧记录存在就跳过。
+        for (NSInteger i = (NSInteger)records.count - 1; i >= 0; i--) {
+            NSDictionary *record = records[i];
+            if ([LCNPStringFromObject(record[@"key"]) isEqualToString:key] &&
+                [LCNPStringFromObject(record[@"toVersion"])
+                    isEqualToString:current]) {
+                [records removeObjectAtIndex:(NSUInteger)i];
+            }
+        }
+        NSDictionary *info = app.bundleId.length > 0
+            ? LCNPStoredSourceAppInfos()[app.bundleId] : nil;
+        NSString *description = @"";
+        if (info != nil &&
+            LCNPCompareVersions(LCNPStringFromObject(info[@"version"]),
+                                current) == NSOrderedSame) {
+            description =
+                LCNPStringFromObject(info[@"description"]) ?: @"";
+        }
+        NSMutableDictionary *record = [NSMutableDictionary
+            dictionaryWithDictionary:@{
+                @"key": key,
+                @"bundleId": app.bundleId ?: @"",
+                @"folderName": app.folderName ?: @"",
+                @"name": app.displayName ?: @"",
+                @"fromVersion": from,
+                @"toVersion": current,
+                @"date": app.installationDate ?: [NSDate date],
+                @"description": description,
+                @"opened": @NO,
+            }];
+        // 来源随记录存：源信息之后被刷新覆盖时最近更新仍显示来源。
+        NSString *source = LCNPStringFromObject(sourceName);
+        if (source.length == 0 && info != nil &&
+            LCNPCompareVersions(LCNPStringFromObject(info[@"version"]),
+                                current) == NSOrderedSame) {
+            source = LCNPStringFromObject(info[@"sourceName"]);
+        }
+        if (source.length > 0) record[@"sourceName"] = source;
+        [records insertObject:record atIndex:0];
+        // 基线同步到当前版本，防随后对账重复记/把记录当存量清掉；
+        // lastOpened 不动，版本真变新时蓝点照常亮。
+        known[key] = current;
+        NSUserDefaults *defaults = [LCNPEnv pluginDefaults];
+        [defaults setObject:known
+                     forKey:LCNPUpdateDefaultsKey(@"knownInstalledVersionsV2")];
+        [defaults synchronize];
+        LCNPSaveUpdateRecords(records);
+    } @catch (NSException *exception) {
+        // 记不下不影响安装本身。
+    }
+    }
+}
+
 void LCNPMarkAppOpenedForUpdates(LCNPAppModel *app) {
     if (app == nil || app.isPluginPseudoApp) return;
     @synchronized ([LCNPEnv class]) {
@@ -1671,6 +1741,10 @@ void LCNPMarkAppOpenedForUpdates(LCNPAppModel *app) {
         id lastLaunched = lcInfo[@"lastLaunched"];
         model.lastLaunched = [lastLaunched isKindOfClass:[NSDate class]]
             ? (NSDate *)lastLaunched : nil;
+        id installationDate = lcInfo[@"installationDate"];
+        model.installationDate =
+            [installationDate isKindOfClass:[NSDate class]]
+            ? (NSDate *)installationDate : nil;
         model.isHidden = [self boolValueFromObject:lcInfo[@"isHidden"]];
         model.isFromPrivateDirectory = fromPrivate;
         return model;

@@ -2585,6 +2585,12 @@ oppositeMultitask:(BOOL)currentlyMultitask;
         }
     }
     [self computeBlueDots];
+    // 扫描落地同步商店页：更新刚装完时最近更新/可用更新当场刷新，
+    // 不等下次切页或下拉才出现。
+    if (self.appUpdatesViewController != nil && self.selectedTab == 4) {
+        self.appUpdatesViewController.installedApps = ordered;
+        [self.appUpdatesViewController lcnp_refreshPage];
+    }
     [self startSourcesPrefetchIfNeeded];
     if (self.dragCloneView != nil) {
         self.needsRebuild = YES;
@@ -6758,7 +6764,15 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
     dispatch_async(dispatch_get_main_queue(), ^{
         @try {
             if (self.desktopWindow == nil) return;
-            [self forceShowDesktopSelectingTab:4];
+            if (self.mode == LCNPDesktopModeHiddenToNative) {
+                // 官方 LC 安装时藏过桌面：装完回插件商店页，
+                // 不把人留在 LC 原生界面靠逃生按钮找回。
+                [self forceShowDesktopSelectingTab:4];
+            } else {
+                // 二合一原地装完、桌面没藏：人在商店/源页哪页就
+                // 留哪页，只重扫刷新最近更新，不强制切页跳走。
+                [self refreshApps];
+            }
         } @catch (NSException *exception) {
         }
     });

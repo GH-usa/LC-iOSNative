@@ -3859,8 +3859,9 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
             }
             NSString *toVersion =
                 LCNPStringFromObject(record[@"toVersion"]) ?: @"";
-            NSString *recentSource = @"";
-            if (info != nil &&
+            NSString *recentSource =
+                LCNPStringFromObject(record[@"sourceName"]) ?: @"";
+            if (recentSource.length == 0 && info != nil &&
                 LCNPCompareVersions(LCNPStringFromObject(info[@"version"]),
                                     toVersion) == NSOrderedSame) {
                 recentSource = LCNPStringFromObject(info[@"sourceName"]) ?: @"";

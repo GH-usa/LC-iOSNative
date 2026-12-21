@@ -162,6 +162,638 @@ static BOOL LCNPPlayerInActivePiP(AVPlayer *player) {
 
 static void (*LCNPOriginalSetRate)(id, SEL, float);
 
+#pragma mark mpv 内核（LiLite 等默认 mpv，完全绕开 AVPlayer）
+
+// LiLite 双内核默认 mpv：mpv 不走 AVPlayer，上面的钩子一个都碰不到，
+// 回桌面自然还在播。这里照同一口径接管 libmpv 的 C API：
+// 拦截 create/initialize 及日常 set/get/command 调用登记 mpv_handle，
+// 回桌面/任务卡/后台时对真正在播的视频 set pause yes，盖着期间
+// 应用自己 set pause no / cycle pause 一律拦下并保留待恢复记录，
+// 完全进入应用页面收到 playing 信号才 set pause no 恢复。
+// 纯音频（vid=no）、空闲（idle-active）、画中画、手动暂停不动。
+// 拦截靠改写应用镜像的 GOT 指针（fishhook 式），只动 .app 内镜像，
+// 不动 libmpv 自身与系统库；原函数一律 dlsym/GOT 原值直调，不递归。
+// libmpv 若静态链进主程序且调用不经 GOT，则登记不到句柄、此路不生效，
+// 只能靠应用切 AVPlayer 内核；动态 framework 形态（常见）可正常接管。
+
+#include <dlfcn.h>
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
+#include <mach-o/nlist.h>
+#include <mach/mach.h>
+#include <string.h>
+#include <strings.h>
+#include <unistd.h>
+
+typedef struct mpv_handle LCNPMPVHandle;
+typedef LCNPMPVHandle *(*LCNPMPVCreateIMP)(void);
+typedef LCNPMPVHandle *(*LCNPMPVCreateClientIMP)(LCNPMPVHandle *,
+                                                   const char *);
+typedef int (*LCNPMPVHandleIMP)(LCNPMPVHandle *);
+typedef void (*LCNPMPVHandleVoidIMP)(LCNPMPVHandle *);
+typedef int (*LCNPMPVSetStringIMP)(LCNPMPVHandle *, const char *,
+                                    const char *);
+typedef int (*LCNPMPVSetPropertyIMP)(LCNPMPVHandle *, const char *, int,
+                                      void *);
+typedef char *(*LCNPMPVGetStringIMP)(LCNPMPVHandle *, const char *);
+typedef int (*LCNPMPVGetPropertyIMP)(LCNPMPVHandle *, const char *, int,
+                                      void *);
+typedef int (*LCNPMPVCommandStringIMP)(LCNPMPVHandle *, const char *);
+typedef int (*LCNPMPVCommandIMP)(LCNPMPVHandle *, const char **);
+typedef int (*LCNPMPVCommandAsyncIMP)(LCNPMPVHandle *, uint64_t,
+                                       const char **);
+typedef void *(*LCNPMPVWaitEventIMP)(LCNPMPVHandle *, double);
+typedef int (*LCNPMPVObserveIMP)(LCNPMPVHandle *, uint64_t, const char *,
+                                  int);
+typedef void (*LCNPMPVFreeIMP)(void *);
+
+static LCNPMPVCreateIMP LCNPMPVOriginalCreate = NULL;
+static LCNPMPVCreateClientIMP LCNPMPVOriginalCreateClient = NULL;
+static LCNPMPVCreateClientIMP LCNPMPVOriginalCreateWeakClient = NULL;
+static LCNPMPVHandleIMP LCNPMPVOriginalInitialize = NULL;
+static LCNPMPVHandleVoidIMP LCNPMPVOriginalTerminateDestroy = NULL;
+static LCNPMPVHandleVoidIMP LCNPMPVOriginalDestroy = NULL;
+static LCNPMPVSetStringIMP LCNPMPVOriginalSetPropertyString = NULL;
+static LCNPMPVSetPropertyIMP LCNPMPVOriginalSetProperty = NULL;
+static LCNPMPVGetStringIMP LCNPMPVOriginalGetPropertyString = NULL;
+static LCNPMPVGetPropertyIMP LCNPMPVOriginalGetProperty = NULL;
+static LCNPMPVCommandStringIMP LCNPMPVOriginalCommandString = NULL;
+static LCNPMPVCommandIMP LCNPMPVOriginalCommand = NULL;
+static LCNPMPVCommandAsyncIMP LCNPMPVOriginalCommandAsync = NULL;
+static LCNPMPVWaitEventIMP LCNPMPVOriginalWaitEvent = NULL;
+static LCNPMPVObserveIMP LCNPMPVOriginalObserveProperty = NULL;
+static LCNPMPVSetStringIMP LCNPMPVOriginalSetOptionString = NULL;
+static LCNPMPVSetStringIMP LCNPMPVOriginalLoadConfigFile = NULL;
+static LCNPMPVFreeIMP LCNPMPVOriginalFree = NULL;
+
+// handle(指针) -> @{@"autoPaused": @BOOL}
+static NSMutableDictionary<NSValue *, NSMutableDictionary *> *LCNPMPVHandles;
+
+static BOOL LCNPHasActivePiP(void) {
+    NSArray<AVPictureInPictureController *> *controllers = nil;
+    @synchronized (LCNPGuestVideoAutoPause.class) {
+        controllers = LCNPTrackedPiPControllers.allObjects ?: @[];
+    }
+    for (AVPictureInPictureController *controller in controllers) {
+        if (controller.isPictureInPictureActive) return YES;
+    }
+    return NO;
+}
+
+static void LCNPMPVTrackHandle(LCNPMPVHandle *handle) {
+    if (handle == NULL) return;
+    @synchronized (LCNPGuestVideoAutoPause.class) {
+        if (LCNPMPVHandles == nil) {
+            LCNPMPVHandles = [NSMutableDictionary dictionary];
+        }
+        NSValue *key = [NSValue valueWithPointer:handle];
+        if (LCNPMPVHandles[key] == nil) {
+            LCNPMPVHandles[key] =
+                [@{@"autoPaused": @NO} mutableCopy];
+        }
+    }
+}
+
+static void LCNPMPVForgetHandle(LCNPMPVHandle *handle) {
+    if (handle == NULL) return;
+    @synchronized (LCNPGuestVideoAutoPause.class) {
+        [LCNPMPVHandles removeObjectForKey:
+            [NSValue valueWithPointer:handle]];
+    }
+}
+
+static void LCNPMPVSetAutoPaused(LCNPMPVHandle *handle, BOOL value) {
+    if (handle == NULL) return;
+    LCNPMPVTrackHandle(handle);
+    @synchronized (LCNPGuestVideoAutoPause.class) {
+        LCNPMPVHandles[[NSValue valueWithPointer:handle]]
+            [@"autoPaused"] = @(value);
+    }
+}
+
+static BOOL LCNPMPVIsAutoPaused(LCNPMPVHandle *handle) {
+    @synchronized (LCNPGuestVideoAutoPause.class) {
+        return [LCNPMPVHandles[[NSValue valueWithPointer:handle]]
+                    [@"autoPaused"] boolValue];
+    }
+}
+
+static BOOL LCNPMPVStringIsTrue(const char *value) {
+    return value != NULL &&
+        (strcasecmp(value, "yes") == 0 || strcmp(value, "1") == 0 ||
+         strcasecmp(value, "true") == 0 || strcasecmp(value, "on") == 0);
+}
+
+static BOOL LCNPMPVStringIsFalse(const char *value) {
+    return value != NULL &&
+        (strcasecmp(value, "no") == 0 || strcmp(value, "0") == 0 ||
+         strcasecmp(value, "false") == 0 || strcasecmp(value, "off") == 0);
+}
+
+// 读字符串属性并释放 mpv 分配的内存；读不到返回 nil。
+static NSString *LCNPMPVGetString(LCNPMPVHandle *handle,
+                                   const char *name) {
+    if (handle == NULL || LCNPMPVOriginalGetPropertyString == NULL) {
+        return nil;
+    }
+    char *raw = LCNPMPVOriginalGetPropertyString(handle, name);
+    if (raw == NULL) return nil;
+    NSString *value = [NSString stringWithUTF8String:raw];
+    if (LCNPMPVOriginalFree != NULL) {
+        LCNPMPVOriginalFree(raw);
+    }
+    return value;
+}
+
+static BOOL LCNPMPVIsPaused(LCNPMPVHandle *handle) {
+    NSString *paused = LCNPMPVGetString(handle, "pause");
+    return paused != nil && LCNPMPVStringIsTrue(paused.UTF8String);
+}
+
+// 暂停单个句柄：只停真正在播的视频。已手动暂停/纯音频/空闲不动，
+// 也不记待恢复；真停了才记 autoPaused，进页面才恢复。
+static void LCNPMPVPauseHandle(LCNPMPVHandle *handle) {
+    if (handle == NULL ||
+        LCNPMPVOriginalSetPropertyString == NULL ||
+        LCNPMPVOriginalGetPropertyString == NULL) {
+        return;
+    }
+    @try {
+        if (LCNPMPVIsPaused(handle)) return;
+        NSString *vid = LCNPMPVGetString(handle, "vid");
+        if ([vid isEqualToString:@"no"]) return; // 纯音频不动
+        NSString *idle = LCNPMPVGetString(handle, "idle-active");
+        if (idle != nil && LCNPMPVStringIsTrue(idle.UTF8String)) {
+            return; // 没加载文件，谈不上在播
+        }
+        if (LCNPMPVOriginalSetPropertyString(handle, "pause", "yes") == 0) {
+            LCNPMPVSetAutoPaused(handle, YES);
+        }
+    } @catch (NSException *exception) {
+    }
+}
+
+static void LCNPMPVPausePlaying(void) {
+    if (LCNPHasActivePiP()) return; // 画中画浮窗播放绝不碰
+    NSArray<NSValue *> *handles = nil;
+    @synchronized (LCNPGuestVideoAutoPause.class) {
+        handles = LCNPMPVHandles.allKeys ?: @[];
+    }
+    for (NSValue *key in handles) {
+        LCNPMPVPauseHandle((LCNPMPVHandle *)key.pointerValue);
+    }
+}
+
+static void LCNPMPVResumeAutoPaused(void) {
+    if (LCNPVideoHomePaused) return;
+    NSArray<NSValue *> *handles = nil;
+    @synchronized (LCNPGuestVideoAutoPause.class) {
+        handles = LCNPMPVHandles.allKeys ?: @[];
+    }
+    for (NSValue *key in handles) {
+        LCNPMPVHandle *handle = (LCNPMPVHandle *)key.pointerValue;
+        if (!LCNPMPVIsAutoPaused(handle)) continue;
+        LCNPMPVSetAutoPaused(handle, NO);
+        @try {
+            // 应用已自己恢复就按它当前状态走，不重复下命令。
+            if (LCNPMPVIsPaused(handle) &&
+                LCNPMPVOriginalSetPropertyString != NULL) {
+                LCNPMPVOriginalSetPropertyString(handle, "pause", "no");
+            }
+        } @catch (NSException *exception) {
+        }
+    }
+}
+
+// 盖着期间应用要解除暂停：拦下并保留/补记待恢复，进页面才真恢复。
+// 返回 YES 表示已拦截，调用方直接报成功、不调原函数。
+static BOOL LCNPMPVBlockUnpauseWhileCovered(LCNPMPVHandle *handle) {
+    if (!LCNPVideoHomePaused || handle == NULL) return NO;
+    LCNPMPVSetAutoPaused(handle, YES);
+    return YES;
+}
+
+// 应用解除暂停的统一判定：盖着拦、没盖着清待恢复记录放行。
+static BOOL LCNPMPVHandleUnpauseAttempt(LCNPMPVHandle *handle) {
+    LCNPMPVTrackHandle(handle);
+    if (LCNPMPVBlockUnpauseWhileCovered(handle)) return YES;
+    LCNPMPVSetAutoPaused(handle, NO);
+    return NO;
+}
+
+// 应用主动暂停：没盖着是手动暂停，清待恢复；盖着时用户点不到页面，
+// 是应用自己暂停，不能清掉待恢复记录。
+static void LCNPMPVHandlePauseAttempt(LCNPMPVHandle *handle) {
+    LCNPMPVTrackHandle(handle);
+    if (!LCNPVideoHomePaused) {
+        LCNPMPVSetAutoPaused(handle, NO);
+    }
+}
+
+static LCNPMPVHandle *LCNPMPVCreateHook(void) {
+    LCNPMPVHandle *handle = LCNPMPVOriginalCreate != NULL
+        ? LCNPMPVOriginalCreate() : NULL;
+    LCNPMPVTrackHandle(handle);
+    return handle;
+}
+static LCNPMPVHandle *LCNPMPVCreateClientHook(LCNPMPVHandle *handle,
+                                               const char *name) {
+    LCNPMPVTrackHandle(handle);
+    LCNPMPVHandle *client = LCNPMPVOriginalCreateClient != NULL
+        ? LCNPMPVOriginalCreateClient(handle, name) : NULL;
+    LCNPMPVTrackHandle(client);
+    return client;
+}
+static LCNPMPVHandle *LCNPMPVCreateWeakClientHook(LCNPMPVHandle *handle,
+                                                   const char *name) {
+    LCNPMPVTrackHandle(handle);
+    LCNPMPVHandle *client = LCNPMPVOriginalCreateWeakClient != NULL
+        ? LCNPMPVOriginalCreateWeakClient(handle, name) : NULL;
+    LCNPMPVTrackHandle(client);
+    return client;
+}
+static int LCNPMPVInitializeHook(LCNPMPVHandle *handle) {
+    LCNPMPVTrackHandle(handle);
+    int result = LCNPMPVOriginalInitialize != NULL
+        ? LCNPMPVOriginalInitialize(handle) : -1;
+    // 盖着期间新建播放器自动起播：初始化完立刻按暂停口径停住。
+    if (result == 0 && LCNPVideoHomePaused) {
+        LCNPMPVPauseHandle(handle);
+    }
+    return result;
+}
+static void LCNPMPVTerminateDestroyHook(LCNPMPVHandle *handle) {
+    LCNPMPVForgetHandle(handle);
+    if (LCNPMPVOriginalTerminateDestroy != NULL) {
+        LCNPMPVOriginalTerminateDestroy(handle);
+    }
+}
+static void LCNPMPVDestroyHook(LCNPMPVHandle *handle) {
+    LCNPMPVForgetHandle(handle);
+    if (LCNPMPVOriginalDestroy != NULL) {
+        LCNPMPVOriginalDestroy(handle);
+    }
+}
+static int LCNPMPVSetPropertyStringHook(LCNPMPVHandle *handle,
+                                         const char *name,
+                                         const char *data) {
+    LCNPMPVTrackHandle(handle);
+    if (name != NULL && strcmp(name, "pause") == 0) {
+        if (LCNPMPVStringIsFalse(data)) {
+            if (LCNPMPVHandleUnpauseAttempt(handle)) return 0;
+        } else if (LCNPMPVStringIsTrue(data)) {
+            LCNPMPVHandlePauseAttempt(handle);
+        }
+    }
+    return LCNPMPVOriginalSetPropertyString != NULL
+        ? LCNPMPVOriginalSetPropertyString(handle, name, data) : -1;
+}
+static int LCNPMPVSetPropertyHook(LCNPMPVHandle *handle, const char *name,
+                                   int format, void *data) {
+    LCNPMPVTrackHandle(handle);
+    if (name != NULL && strcmp(name, "pause") == 0 && data != NULL) {
+        // MPV_FORMAT_STRING=1（char**）、MPV_FORMAT_FLAG=3（int*）、
+        // MPV_FORMAT_INT64=4（int64_t*）。
+        BOOL isFalse = NO, isTrue = NO;
+        if (format == 1) {
+            const char *value = *(char **)data;
+            isFalse = LCNPMPVStringIsFalse(value);
+            isTrue = LCNPMPVStringIsTrue(value);
+        } else if (format == 3) {
+            isFalse = (*(int *)data == 0);
+            isTrue = !isFalse;
+        } else if (format == 4) {
+            isFalse = (*(int64_t *)data == 0);
+            isTrue = !isFalse;
+        }
+        if (isFalse) {
+            if (LCNPMPVHandleUnpauseAttempt(handle)) return 0;
+        } else if (isTrue) {
+            LCNPMPVHandlePauseAttempt(handle);
+        }
+    }
+    return LCNPMPVOriginalSetProperty != NULL
+        ? LCNPMPVOriginalSetProperty(handle, name, format, data) : -1;
+}
+static char *LCNPMPVGetPropertyStringHook(LCNPMPVHandle *handle,
+                                           const char *name) {
+    LCNPMPVTrackHandle(handle);
+    return LCNPMPVOriginalGetPropertyString != NULL
+        ? LCNPMPVOriginalGetPropertyString(handle, name) : NULL;
+}
+static int LCNPMPVGetPropertyHook(LCNPMPVHandle *handle, const char *name,
+                                   int format, void *data) {
+    LCNPMPVTrackHandle(handle);
+    return LCNPMPVOriginalGetProperty != NULL
+        ? LCNPMPVOriginalGetProperty(handle, name, format, data) : -1;
+}
+// command 数组判定：返回 YES 表示盖着期间解除暂停、已拦截。
+static BOOL LCNPMPVCommandIsBlockedUnpause(LCNPMPVHandle *handle,
+                                            const char **args) {
+    if (handle == NULL || args == NULL || args[0] == NULL) return NO;
+    LCNPMPVTrackHandle(handle);
+    if (strcmp(args[0], "set") == 0 && args[1] != NULL &&
+        strcmp(args[1], "pause") == 0 && args[2] != NULL) {
+        if (LCNPMPVStringIsFalse(args[2])) {
+            return LCNPMPVHandleUnpauseAttempt(handle);
+        }
+        if (LCNPMPVStringIsTrue(args[2])) {
+            LCNPMPVHandlePauseAttempt(handle);
+        }
+    } else if (strcmp(args[0], "cycle") == 0 && args[1] != NULL &&
+               strcmp(args[1], "pause") == 0) {
+        // 当前暂停着 cycle 就是解除暂停；正在播 cycle 是手动暂停。
+        if (LCNPMPVIsPaused(handle)) {
+            return LCNPMPVHandleUnpauseAttempt(handle);
+        }
+        LCNPMPVHandlePauseAttempt(handle);
+    } else if (strcmp(args[0], "stop") == 0) {
+        // 停播后进页面不许替用户恢复已停掉的视频。
+        LCNPMPVSetAutoPaused(handle, NO);
+    }
+    return NO;
+}
+static int LCNPMPVCommandStringHook(LCNPMPVHandle *handle,
+                                     const char *command) {
+    LCNPMPVTrackHandle(handle);
+    if (command != NULL) {
+        // 只认明确的解除暂停写法，其余命令原样放行；
+        // loadfile 盖着期间放行：pause=yes 属性跨文件保留，不会起播，
+        // 之后应用再 set pause no 会被上面的判定拦下。
+        char buffer[128];
+        size_t length = strlen(command);
+        if (length < sizeof(buffer)) {
+            memcpy(buffer, command, length + 1);
+            char *args[4] = {NULL, NULL, NULL, NULL};
+            int count = 0;
+            char *save = NULL;
+            char *token = strtok_r(buffer, " \t", &save);
+            while (token != NULL && count < 3) {
+                args[count++] = token;
+                token = strtok_r(NULL, " \t", &save);
+            }
+            if (count > 0 &&
+                LCNPMPVCommandIsBlockedUnpause(
+                    handle, (const char **)args)) {
+                return 0;
+            }
+        }
+    }
+    return LCNPMPVOriginalCommandString != NULL
+        ? LCNPMPVOriginalCommandString(handle, command) : -1;
+}
+static int LCNPMPVCommandHook(LCNPMPVHandle *handle, const char **args) {
+    if (LCNPMPVCommandIsBlockedUnpause(handle, args)) return 0;
+    LCNPMPVTrackHandle(handle);
+    return LCNPMPVOriginalCommand != NULL
+        ? LCNPMPVOriginalCommand(handle, args) : -1;
+}
+static int LCNPMPVCommandAsyncHook(LCNPMPVHandle *handle,
+                                    uint64_t replyUserdata,
+                                    const char **args) {
+    if (LCNPMPVCommandIsBlockedUnpause(handle, args)) return 0;
+    LCNPMPVTrackHandle(handle);
+    return LCNPMPVOriginalCommandAsync != NULL
+        ? LCNPMPVOriginalCommandAsync(handle, replyUserdata, args) : -1;
+}
+static void *LCNPMPVWaitEventHook(LCNPMPVHandle *handle, double timeout) {
+    LCNPMPVTrackHandle(handle);
+    return LCNPMPVOriginalWaitEvent != NULL
+        ? LCNPMPVOriginalWaitEvent(handle, timeout) : NULL;
+}
+static int LCNPMPVObservePropertyHook(LCNPMPVHandle *handle,
+                                       uint64_t replyUserdata,
+                                       const char *name, int format) {
+    LCNPMPVTrackHandle(handle);
+    return LCNPMPVOriginalObserveProperty != NULL
+        ? LCNPMPVOriginalObserveProperty(handle, replyUserdata, name,
+                                          format)
+        : -1;
+}
+static int LCNPMPVSetOptionStringHook(LCNPMPVHandle *handle,
+                                       const char *name, const char *data) {
+    LCNPMPVTrackHandle(handle);
+    return LCNPMPVOriginalSetOptionString != NULL
+        ? LCNPMPVOriginalSetOptionString(handle, name, data) : -1;
+}
+static int LCNPMPVLoadConfigFileHook(LCNPMPVHandle *handle,
+                                      const char *filename) {
+    LCNPMPVTrackHandle(handle);
+    return LCNPMPVOriginalLoadConfigFile != NULL
+        ? LCNPMPVOriginalLoadConfigFile(handle, filename) : -1;
+}
+
+struct LCNPMPVRebind {
+    const char *name;
+    void *replacement;
+    void **original;
+};
+
+static struct LCNPMPVRebind LCNPMPVRebinds[] = {
+    {"mpv_create", (void *)LCNPMPVCreateHook,
+     (void **)&LCNPMPVOriginalCreate},
+    {"mpv_create_client", (void *)LCNPMPVCreateClientHook,
+     (void **)&LCNPMPVOriginalCreateClient},
+    {"mpv_create_weak_client", (void *)LCNPMPVCreateWeakClientHook,
+     (void **)&LCNPMPVOriginalCreateWeakClient},
+    {"mpv_initialize", (void *)LCNPMPVInitializeHook,
+     (void **)&LCNPMPVOriginalInitialize},
+    {"mpv_terminate_destroy", (void *)LCNPMPVTerminateDestroyHook,
+     (void **)&LCNPMPVOriginalTerminateDestroy},
+    {"mpv_destroy", (void *)LCNPMPVDestroyHook,
+     (void **)&LCNPMPVOriginalDestroy},
+    {"mpv_set_property_string", (void *)LCNPMPVSetPropertyStringHook,
+     (void **)&LCNPMPVOriginalSetPropertyString},
+    {"mpv_set_property", (void *)LCNPMPVSetPropertyHook,
+     (void **)&LCNPMPVOriginalSetProperty},
+    {"mpv_get_property_string", (void *)LCNPMPVGetPropertyStringHook,
+     (void **)&LCNPMPVOriginalGetPropertyString},
+    {"mpv_get_property", (void *)LCNPMPVGetPropertyHook,
+     (void **)&LCNPMPVOriginalGetProperty},
+    {"mpv_command_string", (void *)LCNPMPVCommandStringHook,
+     (void **)&LCNPMPVOriginalCommandString},
+    {"mpv_command", (void *)LCNPMPVCommandHook,
+     (void **)&LCNPMPVOriginalCommand},
+    {"mpv_command_async", (void *)LCNPMPVCommandAsyncHook,
+     (void **)&LCNPMPVOriginalCommandAsync},
+    {"mpv_wait_event", (void *)LCNPMPVWaitEventHook,
+     (void **)&LCNPMPVOriginalWaitEvent},
+    {"mpv_observe_property", (void *)LCNPMPVObservePropertyHook,
+     (void **)&LCNPMPVOriginalObserveProperty},
+    {"mpv_set_option_string", (void *)LCNPMPVSetOptionStringHook,
+     (void **)&LCNPMPVOriginalSetOptionString},
+    {"mpv_load_config_file", (void *)LCNPMPVLoadConfigFileHook,
+     (void **)&LCNPMPVOriginalLoadConfigFile},
+};
+
+// 改写单个镜像里指向 mpv_* 的 GOT 指针。只处理懒/非懒符号指针段，
+// 页改可写失败就跳过该槽位，绝不硬写只读页带崩客体。
+static void LCNPMPVRebindImage(const struct mach_header *header,
+                                intptr_t slide) {
+    if (header == NULL || header->magic != MH_MAGIC_64) return;
+    const struct mach_header_64 *header64 =
+        (const struct mach_header_64 *)header;
+    uintptr_t cursor = (uintptr_t)(header64 + 1);
+    const struct segment_command_64 *linkedit = NULL;
+    const struct symtab_command *symtab = NULL;
+    const struct dysymtab_command *dysymtab = NULL;
+    for (uint32_t i = 0; i < header64->ncmds; i++) {
+        const struct load_command *command =
+            (const struct load_command *)cursor;
+        if (command->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64 *segment =
+                (const struct segment_command_64 *)cursor;
+            if (strcmp(segment->segname, "__LINKEDIT") == 0) {
+                linkedit = segment;
+            }
+        } else if (command->cmd == LC_SYMTAB) {
+            symtab = (const struct symtab_command *)cursor;
+        } else if (command->cmd == LC_DYSYMTAB) {
+            dysymtab = (const struct dysymtab_command *)cursor;
+        }
+        cursor += command->cmdsize;
+    }
+    if (linkedit == NULL || symtab == NULL || dysymtab == NULL ||
+        dysymtab->indirectsymoff == 0) {
+        return;
+    }
+    uintptr_t linkeditBase =
+        (uintptr_t)slide + (uintptr_t)linkedit->vmaddr -
+        (uintptr_t)linkedit->fileoff;
+    const struct nlist_64 *symbols =
+        (const struct nlist_64 *)(linkeditBase + symtab->symoff);
+    const char *strings = (const char *)(linkeditBase + symtab->stroff);
+    const uint32_t *indirect =
+        (const uint32_t *)(linkeditBase + dysymtab->indirectsymoff);
+    long pageSize = sysconf(_SC_PAGESIZE);
+    if (pageSize <= 0) pageSize = 16384;
+
+    cursor = (uintptr_t)(header64 + 1);
+    for (uint32_t i = 0; i < header64->ncmds; i++) {
+        const struct load_command *command =
+            (const struct load_command *)cursor;
+        if (command->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64 *segment =
+                (const struct segment_command_64 *)cursor;
+            const struct section_64 *sections =
+                (const struct section_64 *)(segment + 1);
+            for (uint32_t s = 0; s < segment->nsects; s++) {
+                const struct section_64 *section = &sections[s];
+                uint32_t type = section->flags & SECTION_TYPE;
+                if (type != S_LAZY_SYMBOL_POINTERS &&
+                    type != S_NON_LAZY_SYMBOL_POINTERS) {
+                    continue;
+                }
+                size_t count = (size_t)(section->size / sizeof(void *));
+                for (size_t slot = 0; slot < count; slot++) {
+                    uint32_t symbolIndex =
+                        indirect[section->reserved1 + slot];
+                    if (symbolIndex == INDIRECT_SYMBOL_ABS ||
+                        symbolIndex == INDIRECT_SYMBOL_LOCAL ||
+                        symbolIndex >= symtab->nsyms) {
+                        continue;
+                    }
+                    uint32_t nameOffset =
+                        symbols[symbolIndex].n_un.n_strx;
+                    if (nameOffset >= symtab->strsize) continue;
+                    const char *name = strings + nameOffset;
+                    if (name[0] == '_') name++;
+                    for (size_t r = 0;
+                         r < sizeof(LCNPMPVRebinds) /
+                                 sizeof(LCNPMPVRebinds[0]);
+                         r++) {
+                        if (strcmp(name, LCNPMPVRebinds[r].name) != 0) {
+                            continue;
+                        }
+                        void **slotAddress = (void **)(
+                            (uintptr_t)slide + (uintptr_t)section->addr +
+                            slot * sizeof(void *));
+                        void *current = *slotAddress;
+                        if (current == LCNPMPVRebinds[r].replacement) {
+                            break;
+                        }
+                        if (LCNPMPVRebinds[r].original != NULL &&
+                            *LCNPMPVRebinds[r].original == NULL) {
+                            *LCNPMPVRebinds[r].original = current;
+                        }
+                        uintptr_t page =
+                            (uintptr_t)slotAddress &
+                            ~((uintptr_t)pageSize - 1);
+                        kern_return_t protectResult = vm_protect(
+                            mach_task_self(), (vm_address_t)page,
+                            (vm_size_t)pageSize, FALSE,
+                            VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+                        if (protectResult == KERN_SUCCESS) {
+                            *slotAddress = LCNPMPVRebinds[r].replacement;
+                            // __DATA_CONST 恢复只读；__DATA 本就可写
+                            // （懒绑定槽位 dyld 还要回写），保持可写，
+                            // 绝不能改成只读害后续懒绑定写崩。
+                            if (strcmp(segment->segname,
+                                       "__DATA_CONST") == 0) {
+                                vm_protect(mach_task_self(),
+                                           (vm_address_t)page,
+                                           (vm_size_t)pageSize, FALSE,
+                                           VM_PROT_READ);
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        cursor += command->cmdsize;
+    }
+}
+
+static void LCNPMPVRebindAllImages(void) {
+    uint32_t count = _dyld_image_count();
+    for (uint32_t i = 0; i < count; i++) {
+        const char *path = _dyld_get_image_name(i);
+        if (path == NULL) continue;
+        // 只动客体应用包内镜像（主程序与内嵌 framework）；
+        // libmpv 自身内部调用不改，防递归；系统库不碰。
+        if (strstr(path, ".app/") == NULL) continue;
+        if (strstr(path, "libmpv") != NULL) continue;
+        LCNPMPVRebindImage(_dyld_get_image_header(i),
+                            _dyld_get_image_vmaddr_slide(i));
+    }
+}
+
+static void LCNPMPVImageAdded(const struct mach_header *header,
+                               intptr_t slide) {
+    // 新镜像加载后再扫一遍（幂等，已改的槽位跳过）；不在 dyld
+    // 回调里直接改 GOT，派回主队列。
+    dispatch_async(dispatch_get_main_queue(), ^{
+        LCNPMPVRebindAllImages();
+    });
+}
+
+static BOOL LCNPMPVHooksInstalled = NO;
+static void LCNPInstallMPVHooks(void) {
+    if (LCNPMPVHooksInstalled) return;
+    LCNPMPVHooksInstalled = YES;
+    @try {
+        // 原函数先 dlsym 拿（动态 libmpv 必在全局符号表）；
+        // GOT 原值只在 dlsym 拿不到时兜底，绝不把钩子自己存成原函数。
+        for (size_t r = 0;
+             r < sizeof(LCNPMPVRebinds) / sizeof(LCNPMPVRebinds[0]);
+             r++) {
+            void *symbol = dlsym(RTLD_DEFAULT, LCNPMPVRebinds[r].name);
+            if (symbol != NULL &&
+                symbol != LCNPMPVRebinds[r].replacement &&
+                LCNPMPVRebinds[r].original != NULL &&
+                *LCNPMPVRebinds[r].original == NULL) {
+                *LCNPMPVRebinds[r].original = symbol;
+            }
+        }
+        LCNPMPVOriginalFree =
+            (LCNPMPVFreeIMP)dlsym(RTLD_DEFAULT, "mpv_free");
+        LCNPMPVRebindAllImages();
+        _dyld_register_func_for_add_image(LCNPMPVImageAdded);
+    } @catch (NSException *exception) {
+    }
+}
+
 static void LCNPPausePlayingVideo(void) {
     NSArray<AVPlayer *> *players = nil;
     @synchronized (LCNPGuestVideoAutoPause.class) {
@@ -197,6 +829,8 @@ static void LCNPPausePlayingVideo(void) {
         } @catch (NSException *exception) {
         }
     }
+    // mpv 内核（LiLite 默认）不走 AVPlayer，同批暂停。
+    LCNPMPVPausePlaying();
 }
 
 static void LCNPResumeAutoPausedVideo(void) {
@@ -230,6 +864,8 @@ static void LCNPResumeAutoPausedVideo(void) {
         } @catch (NSException *exception) {
         }
     }
+    // mpv 内核同批恢复（函数内再查 homePaused，盖着绝不恢复）。
+    LCNPMPVResumeAutoPaused();
 }
 
 // 桌面/任务卡盖着（homePaused）时用户根本点不到客体页面，这时
@@ -485,6 +1121,9 @@ static void LCNPVideoSignalCallback(CFNotificationCenterRef center,
                              @selector(initWithContentSource:),
                              (IMP)LCNPPiPInitSourceHook,
                              (IMP *)&LCNPOriginalPiPInitSource);
+        // mpv 内核（LiLite 默认）同批接管；没装 mpv 的应用
+        // dlsym/GOT 都找不到符号，整段自然空转。
+        LCNPInstallMPVHooks();
     } @catch (NSException *exception) {
     }
     if (classic) {

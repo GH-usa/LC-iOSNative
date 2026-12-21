@@ -120,15 +120,17 @@ static NSDate *LCNPSBParseDate(NSString *value) {
     }
 }
 
-static NSString *LCNPSBRelativeDate(NSDate *date) {
+static NSString *LCNPSBRelativeDate(NSDate *date, BOOL withPrefix, BOOL hyphenatedDate) {
     if (date == nil) return @"尚未更新";
+    NSString *prefix = withPrefix ? @"更新于 " : @"";
     NSCalendar *calendar = [NSCalendar currentCalendar];
-    if ([calendar isDateInToday:date]) return @"更新于 今天";
-    if ([calendar isDateInYesterday:date]) return @"更新于 昨天";
+    if ([calendar isDateInToday:date]) return [prefix stringByAppendingString:@"今天"];
+    if ([calendar isDateInYesterday:date]) return [prefix stringByAppendingString:@"昨天"];
     NSDateFormatter *formatter = [[NSDateFormatter alloc] init];
     formatter.locale = [NSLocale localeWithLocaleIdentifier:@"zh_Hans_CN"];
-    formatter.dateFormat = @"yyyy/M/d";
-    return [@"更新于 " stringByAppendingString:[formatter stringFromDate:date] ?: @""];
+    // 版本历史用年-月-日（yyyy-MM-dd）；源卡保持原 yyyy/M/d。
+    formatter.dateFormat = hyphenatedDate ? @"yyyy-MM-dd" : @"yyyy/M/d";
+    return [prefix stringByAppendingString:[formatter stringFromDate:date] ?: @""];
 }
 
 static UIColor *LCNPSBColorFromHex(NSString *hex) {
@@ -4503,6 +4505,27 @@ didCompleteWithError:(NSError *)error {
     [self dispatchJob:job];
 }
 
+/// 宿主是否支持 autoReplace 原地替换安装（vaeann/replycore 二合一
+/// 有 LCDownloadStore 且 InstallAppNotification 认 autoReplace，
+/// 替换确认框也从 key window 顶层呈现；官方 LC 只认 url、同包
+/// 必弹 SwiftUI 替换框且框挂在原生应用页上）。支持时绝不藏桌面，
+/// 商店进度圈转完直接装完；官方才露原生界面让用户点替换。
+static BOOL LCNPSBHostSupportsAutoReplaceInstall(void) {
+    static BOOL supported = NO;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        for (NSString *name in @[@"LCDownloadStore",
+                                 @"LiveContainer.LCDownloadStore",
+                                 @"LiveContainerSwiftUI.LCDownloadStore"]) {
+            if (NSClassFromString(name) != Nil) {
+                supported = YES;
+                break;
+            }
+        }
+    });
+    return supported;
+}
+
 - (void)dispatchJob:(NSDictionary *)job {
     LCNPSBDownloadEngine *engine = [LCNPSBDownloadEngine sharedEngine];
     if (LCNPSBBool(job[@"isAPK"], NO)) {
@@ -4529,29 +4552,36 @@ didCompleteWithError:(NSError *)error {
     if (realBundleID.length > 0) {
         [self recordBundleIDAlias:sourceBundleID real:realBundleID];
     }
+    // 把本地 IPA 文件 URL 发给 LC 自己的 InstallAppNotification
+    // 安装入口（签名走 LC 本体），不再让 LC 重新下载。已装同包
+    // （商店/源内更新）带 autoReplace=YES 原地替换，name/bundleID/
+    // version/iconURL 一并带，LC 安装胶囊才认得出是哪个应用。
+    // 更新前版本与是否更新先记进 job：装完靠它显式记最近更新，
+    // 同版本重装/基线已是新版本时版本对账不会记。
+    NSString *effectiveBundleID = realBundleID.length > 0
+        ? realBundleID : sourceBundleID;
+    NSArray<LCNPAppModel *> *existingCopies =
+        effectiveBundleID.length > 0
+        ? _installedByBundleID[effectiveBundleID] : nil;
+    if (existingCopies.count == 0) {
+        existingCopies =
+            _installedByNameKey[LCNPSBNormalizedName(job[@"appName"])];
+    }
+    LCNPAppModel *existing = nil;
+    for (LCNPAppModel *copy in existingCopies ?: @[]) {
+        if (existing == nil ||
+            LCNPVersionIsNewer(copy.versionString, existing.versionString)) {
+            existing = copy;
+        }
+    }
+    BOOL alreadyInstalled = existing != nil;
     [engine updateJob:job values:@{
         @"dispatchState": @"waitingResult",
         @"dispatchStartedAt": @([NSDate date].timeIntervalSince1970),
         @"dispatchMessage": [NSNull null],
+        @"dispatchWasUpdate": @(alreadyInstalled),
+        @"dispatchFromVersion": existing.versionString ?: @"",
     }];
-    // 插件在 LC 宿主内：藏桌面露出 LC 原生应用页，把本地 IPA 文件
-    // URL 发给 LC 自己的 InstallAppNotification 安装入口（签名走 LC
-    // 本体），不再让 LC 重新下载。已装同包（商店/源内更新）必须带
-    // autoReplace=YES 原地替换：不带的话 LC 会弹同包替换确认框，
-    // 框压在刚藏起的桌面/商店覆盖层下呈现，正是转完圈闪退那一步；
-    // 带上后转完直接安装完。name/bundleID/version/iconURL 一并带，
-    // LC 安装胶囊与完成卡才认得出是哪个应用。
-    NSString *effectiveBundleID = realBundleID.length > 0
-        ? realBundleID : sourceBundleID;
-    BOOL alreadyInstalled = NO;
-    if (effectiveBundleID.length > 0 &&
-        [_installedByBundleID[effectiveBundleID] count] > 0) {
-        alreadyInstalled = YES;
-    }
-    if (!alreadyInstalled &&
-        [_installedByNameKey[LCNPSBNormalizedName(job[@"appName"])] count] > 0) {
-        alreadyInstalled = YES;
-    }
     NSMutableDictionary *payload = [@{
         @"url": fileURL,
         @"autoReplace": @(alreadyInstalled),
@@ -4569,14 +4599,24 @@ didCompleteWithError:(NSError *)error {
     NSURL *iconURL = [NSURL URLWithString:
         LCNPSBString(job[@"iconURL"]) ?: @""];
     if (iconURL.host.length > 0) payload[@"iconURL"] = iconURL;
-    [[LCNPDesktopManager sharedManager] resignKeyToNativeWindow];
-    [[LCNPDesktopManager sharedManager] hideDesktopToNativeInterface];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
+    if (LCNPSBHostSupportsAutoReplaceInstall()) {
+        // 二合一认 autoReplace 原地替换、确认框从 key window 呈现：
+        // 桌面/商店保持显示与 key，转完圈原地装完，绝不跳回 LC
+        // 原生安装页。官方 LC 不认 autoReplace、同包替换框挂在
+        // 原生应用页上，才藏桌面露原生让用户点替换，装完自动回商店。
         [[NSNotificationCenter defaultCenter]
             postNotificationName:@"InstallAppNotification"
                           object:payload];
-    });
+    } else {
+        [[LCNPDesktopManager sharedManager] resignKeyToNativeWindow];
+        [[LCNPDesktopManager sharedManager] hideDesktopToNativeInterface];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            [[NSNotificationCenter defaultCenter]
+                postNotificationName:@"InstallAppNotification"
+                              object:payload];
+        });
+    }
     [_dispatchTimer invalidate];
     _dispatchTimer = [NSTimer scheduledTimerWithTimeInterval:2.0
                                                       target:self
@@ -4599,26 +4639,50 @@ didCompleteWithError:(NSError *)error {
         NSString *bundleID = LCNPSBString(job[@"realBundleIdentifier"]) ?:
                              LCNPSBString(job[@"bundleIdentifier"]);
         NSString *targetVersion = LCNPSBString(job[@"version"]);
+        NSString *fromVersion = LCNPSBString(job[@"dispatchFromVersion"]);
+        NSTimeInterval started = [job[@"dispatchStartedAt"] doubleValue];
         LCNPAppModel *installed = nil;
         NSArray *copies = _installedByBundleID[bundleID];
         if (copies.count == 0) {
             copies = _installedByNameKey[LCNPSBNormalizedName(job[@"appName"])];
         }
         for (LCNPAppModel *copy in copies ?: @[]) {
-            if (installed == nil ||
-                LCNPVersionIsNewer(copy.versionString, installed.versionString)) {
-                installed = copy;
-            }
-            if (targetVersion.length > 0 &&
+            BOOL versionOK = targetVersion.length == 0 ||
                 LCNPCompareVersions(copy.versionString, targetVersion) !=
-                    NSOrderedAscending) {
+                    NSOrderedAscending;
+            if (!versionOK) continue;
+            // 只看版本号会提前成功：同版本重装时旧包本就满足目标
+            // 版本，派发后第一次检查就误判装完，LC 真装完时没人
+            // 记最近更新。LC 签名后才写 installationDate，须比派发
+            // 时刻新才算真装完；取不到该日期时只认版本真变新。
+            BOOL freshlyInstalled = copy.installationDate != nil &&
+                started > 0 &&
+                copy.installationDate.timeIntervalSince1970 > started - 2.0;
+            // 新文件夹在签名完成前就已落位、版本号先变新，不能
+            // 据此提前成功（圈停了其实还在签名）；只有宿主不写
+            // installationDate 时，等足 90 秒才拿版本变新兜底。
+            BOOL upgradeVisible = copy.installationDate == nil &&
+                fromVersion.length > 0 &&
+                LCNPVersionIsNewer(copy.versionString, fromVersion) &&
+                started > 0 &&
+                [NSDate date].timeIntervalSince1970 - started > 90.0;
+            if (!freshlyInstalled && !upgradeVisible && started > 0) {
+                continue;
+            }
+            if (installed == nil ||
+                [copy.installationDate compare:
+                    installed.installationDate ?: [NSDate distantPast]] ==
+                    NSOrderedDescending) {
                 installed = copy;
-                break;
             }
         }
-        if (installed != nil &&
-            (targetVersion.length == 0 ||
-             LCNPCompareVersions(installed.versionString, targetVersion) != NSOrderedAscending)) {
+        if (installed != nil) {
+            // 更新装完直接记最近更新（同版本重装也记），不等对账。
+            if (LCNPSBBool(job[@"dispatchWasUpdate"], NO) ||
+                fromVersion.length > 0) {
+                LCNPRecordInstalledUpdate(installed, fromVersion,
+                                          job[@"sourceName"]);
+            }
             [engine updateJob:job values:@{
                 @"dispatchState": @"succeeded",
                 @"dispatchMessage": [NSNull null],
@@ -4630,7 +4694,6 @@ didCompleteWithError:(NSError *)error {
             [self pumpDispatchQueue];
             continue;
         }
-        NSTimeInterval started = [job[@"dispatchStartedAt"] doubleValue];
         if (started > 0 && [[NSDate date] timeIntervalSince1970] - started > 15 * 60) {
             [engine updateJob:job values:@{
                 @"dispatchState": @"failed",
@@ -6621,7 +6684,7 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
     NSTimeInterval fetched = [record[@"lastFetchedAt"] doubleValue];
     if (fetched > 0) {
         [parts addObject:[NSString stringWithFormat:@"%@更新",
-            LCNPSBRelativeDate([NSDate dateWithTimeIntervalSince1970:fetched])]];
+            LCNPSBRelativeDate([NSDate dateWithTimeIntervalSince1970:fetched], YES, NO)]];
     } else {
         [parts addObject:@"尚未刷新"];
     }
@@ -8327,7 +8390,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
                 LCNPSBBytes([versionInfo[@"size"] longLongValue]),
                 LCNPSBString(versionInfo[@"date"]).length > 0
                     ? [NSString stringWithFormat:@" · %@",
-                        LCNPSBRelativeDate(LCNPSBParseDate(versionInfo[@"date"]))]
+                        LCNPSBRelativeDate(LCNPSBParseDate(versionInfo[@"date"]), NO, YES)]
                     : @""],
                 15.0, UIFontWeightMedium, [UIColor labelColor]);
             label.frame = CGRectMake(14.0, 0, width - 150.0, 56.0);
