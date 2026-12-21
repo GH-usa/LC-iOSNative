@@ -924,6 +924,43 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
     }
 }
 
+- (BOOL)closeAllGuestsAndReturnDesktop {
+    @try {
+        for (UIViewController *viewController in
+             [self discoverGuestViewControllers]) {
+            [self installStateForViewController:viewController];
+        }
+        [self cleanupDeadStates];
+        NSArray<LCNPGuestState *> *states = [self.states copy];
+        [self dismissAppSwitcher];
+        if (states.count == 0) return NO;
+        // 桌面先同步盖住 LC 主窗口，客体在底下逐个真关闭，
+        // 全程不露 LC 原生列表。
+        [[LCNPDesktopManager sharedManager] prepareDesktopForGuestReturn];
+        for (LCNPGuestState *state in states) {
+            state.transitioning = NO;
+            state.dismissGeneration += 1;
+            BOOL closed = LCNPCallVoidInstanceMethod(
+                state.guestViewController, @"closeWindow");
+            if (!closed) {
+                // closeWindow 不可用时藏掉兜底，不假装已真关闭进程。
+                state.guestView.hidden = YES;
+                state.hiddenFallback = YES;
+                state.minimizedByPlugin = NO;
+            } else {
+                [self.states removeObject:state];
+            }
+            [self restoreGuestViewAppearance:state];
+        }
+        self.lastVisibleState = nil;
+        self.previousState = nil;
+        [[LCNPDesktopManager sharedManager] showDesktopFromFloatingBall];
+        return YES;
+    } @catch (NSException *exception) {
+        return NO;
+    }
+}
+
 - (void)dismissAppSwitcher {
     if (!self.switcherPresented && self.switcherWindow == nil) return;
     self.switcherPresented = NO;
@@ -1457,6 +1494,17 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
         return NO;
     }
     [self updateIdentifiersForState:state];
+    // 内置 SideStore 客体的 bundleId 是 SideStore 本体/框架标识，
+    // 与合成模型的 folderName 对不上强标识；按 builtinSideStore +
+    // 标题/bundleId 含 sidestore 认作同一客体，否则已开 SS 会被
+    // minimizeVisibleGuestsExceptApp 当别人最小化、标记清不掉，
+    // 轮询把桌面顶回来（黑屏→原生列表→桌面，进不了 SS 页）。
+    if ([app.folderName isEqualToString:@"builtinSideStore"] &&
+        ([state.title isEqualToString:@"SideStore"] ||
+         [state.bundleId.lowercaseString containsString:@"sidestore"] ||
+         [state.bundleId isEqualToString:@"builtinSideStore"])) {
+        return YES;
+    }
     BOOL hasBundlePair = state.bundleId.length > 0 && app.bundleId.length > 0;
     BOOL hasUUIDPair = state.dataUUID.length > 0 && app.dataUUID.length > 0;
     // 双方都有 bundleId/dataUUID 且不一致，直接判不匹配，标题不能翻案（防同名关错应用）。

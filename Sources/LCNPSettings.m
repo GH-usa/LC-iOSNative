@@ -55,39 +55,8 @@ static const BOOL LCNPSettingsShowSourceModuleEntries = NO;
     }
 }
 
-+ (CGFloat)doubleForKey:(NSString *)key
-                defaultValue:(CGFloat)defaultValue
-                         min:(CGFloat)minValue
-                         max:(CGFloat)maxValue {
-    @try {
-        id value = [[LCNPEnv pluginDefaults]
-            objectForKey:[LCNPDefaultsPrefix stringByAppendingString:key]];
-        CGFloat result = [value isKindOfClass:[NSNumber class]]
-            ? [(NSNumber *)value doubleValue] : defaultValue;
-        if (!isfinite(result)) result = defaultValue;
-        return MAX(minValue, MIN(maxValue, result));
-    } @catch (NSException *exception) {
-        return defaultValue;
-    }
-}
-
-+ (void)setDouble:(CGFloat)value
-           forKey:(NSString *)key
-              min:(CGFloat)minValue
-              max:(CGFloat)maxValue {
-    @try {
-        CGFloat clamped = isfinite(value)
-            ? MAX(minValue, MIN(maxValue, value)) : minValue;
-        NSUserDefaults *defaults = [LCNPEnv pluginDefaults];
-        [defaults setDouble:clamped
-                     forKey:[LCNPDefaultsPrefix stringByAppendingString:key]];
-        [defaults synchronize];
-    } @catch (NSException *exception) {
-    }
-}
-
 + (BOOL)launchAnimationEnabled { return [self boolForKey:@"module.launchAnimation"]; }
-// 悬浮按钮先默认关闭，为 zContainer 悬浮功能让位；用户已选过则尊重存值。
+// zContainer 式悬浮按钮未选过时默认关闭；用户已选过则尊重存值。
 + (BOOL)floatingBallEnabled {
     return [self boolForKey:@"module.floatingBall" defaultValue:NO];
 }
@@ -98,59 +67,6 @@ static const BOOL LCNPSettingsShowSourceModuleEntries = NO;
 + (void)setFloatingBallEnabled:(BOOL)enabled { [self setBool:enabled forKey:@"module.floatingBall"]; }
 + (void)setDockEnabled:(BOOL)enabled { [self setBool:enabled forKey:@"module.dock"]; }
 + (void)setSearchEnabled:(BOOL)enabled { [self setBool:enabled forKey:@"module.search"]; }
-+ (CGFloat)floatingBallDiameter {
-    return [self doubleForKey:@"floatingBall.diameter"
-                 defaultValue:72.0 min:48.0 max:96.0];
-}
-+ (CGFloat)floatingBallOpacity {
-    return [self doubleForKey:@"floatingBall.opacity"
-                 defaultValue:0.80 min:0.62 max:1.0];
-}
-+ (BOOL)floatingBallIdleFadeEnabled {
-    return [self boolForKey:@"floatingBall.idleFadeEnabled"];
-}
-+ (CGFloat)floatingBallIdleFadeAlpha {
-    return [self doubleForKey:@"floatingBall.idleFadeAlpha"
-                 defaultValue:0.58 min:0.55 max:0.85];
-}
-+ (NSTimeInterval)floatingBallIdleFadeDelay {
-    return [self doubleForKey:@"floatingBall.idleFadeDelay"
-                 defaultValue:3.0 min:1.0 max:10.0];
-}
-+ (BOOL)floatingBallEdgeSnapEnabled {
-    return [self boolForKey:@"floatingBall.edgeSnapEnabled"];
-}
-+ (NSTimeInterval)floatingBallEdgeSnapDelay {
-    return [self doubleForKey:@"floatingBall.edgeSnapDelay"
-                 defaultValue:5.0 min:1.0 max:15.0];
-}
-+ (BOOL)floatingBallRedDotBlinkEnabled {
-    return [self boolForKey:@"floatingBall.redDotBlinkEnabled"];
-}
-+ (void)setFloatingBallDiameter:(CGFloat)value {
-    [self setDouble:value forKey:@"floatingBall.diameter" min:48.0 max:96.0];
-}
-+ (void)setFloatingBallOpacity:(CGFloat)value {
-    [self setDouble:value forKey:@"floatingBall.opacity" min:0.62 max:1.0];
-}
-+ (void)setFloatingBallIdleFadeEnabled:(BOOL)enabled {
-    [self setBool:enabled forKey:@"floatingBall.idleFadeEnabled"];
-}
-+ (void)setFloatingBallIdleFadeAlpha:(CGFloat)value {
-    [self setDouble:value forKey:@"floatingBall.idleFadeAlpha" min:0.55 max:0.85];
-}
-+ (void)setFloatingBallIdleFadeDelay:(NSTimeInterval)value {
-    [self setDouble:value forKey:@"floatingBall.idleFadeDelay" min:1.0 max:10.0];
-}
-+ (void)setFloatingBallEdgeSnapEnabled:(BOOL)enabled {
-    [self setBool:enabled forKey:@"floatingBall.edgeSnapEnabled"];
-}
-+ (void)setFloatingBallEdgeSnapDelay:(NSTimeInterval)value {
-    [self setDouble:value forKey:@"floatingBall.edgeSnapDelay" min:1.0 max:15.0];
-}
-+ (void)setFloatingBallRedDotBlinkEnabled:(BOOL)enabled {
-    [self setBool:enabled forKey:@"floatingBall.redDotBlinkEnabled"];
-}
 // 布局模式内存缓存：选完立即以缓存为准重建桌面，不等 defaults
 // 跨 suite 同步（宿主 appGroup 与 standard 可能读到旧值，表现为选了无效）。
 static NSInteger LCNPDesktopLayoutModeCache = -1;
@@ -651,7 +567,7 @@ titleForFooterInSection:(NSInteger)section {
         if (indexPath.row == entryCount) {
             LCNPConfigureNativeCell(cell,
                 LCNPSymbolSquareImage(@"circle.circle.fill", [UIColor systemOrangeColor]),
-                @"悬浮球", @"单击展开右侧竖列、双击应用切换卡、拖动移动");
+                @"悬浮按钮", @"单击竖列、双击切换卡、长按关闭全部");
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
             return cell;
         }
@@ -954,11 +870,7 @@ didFinishPickingMediaWithInfo:(NSDictionary *)info {
 
 @end
 
-#pragma mark - 悬浮球设置页
-
-@interface LCNPFloatingBallSettingsViewController ()
-- (void)applyBallSettings;
-@end
+#pragma mark - 悬浮按钮设置页
 
 @implementation LCNPFloatingBallSettingsViewController
 
@@ -968,23 +880,22 @@ didFinishPickingMediaWithInfo:(NSDictionary *)info {
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    LCNPApplyNativeTableStyle(self, @"悬浮球", nil);
+    LCNPApplyNativeTableStyle(self, @"悬浮按钮", nil);
     self.navigationItem.largeTitleDisplayMode =
         UINavigationItemLargeTitleDisplayModeAlways;
 }
 
 - (void)lcnp_refreshPage { [self.tableView reloadData]; }
-- (void)applyBallSettings {
-    // 只套悬浮球本身；桌面重建与球设置无关，不重复触发。
-    [[LCNPFloatingBallManager sharedManager] applyEnabledSetting];
-}
 
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 5; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 1; }
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
-    return @[@"开关与手势", @"大小与透明度", @"闲置淡化", @"贴边吸附", @"红点"][section];
+    return @"开关与手势";
+}
+- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    return @"照 zContainer 固定效果：52pt 深色玻璃三层同心圆，没有大小、透明度等可调项。";
 }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    return [@[@5, @2, @3, @2, @1][section] integerValue];
+    return 7;
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView
@@ -994,109 +905,32 @@ didFinishPickingMediaWithInfo:(NSDictionary *)info {
     cell.accessoryView = nil;
     cell.accessoryType = UITableViewCellAccessoryNone;
     cell.selectionStyle = UITableViewCellSelectionStyleNone;
-    NSString *title = nil;
-    NSString *detail = nil;
-    NSString *symbol = @"circle.circle.fill";
-    UIColor *color = [UIColor systemOrangeColor];
-    UISwitch *toggle = nil;
-    UISlider *slider = nil;
-    if (indexPath.section == 0) {
-        NSArray *rows = @[
-            @[@"显示悬浮球", @"桌面、多任务与经典模式都显示"],
-            @[@"单击", @"展开/收起右侧竖列（运行应用、加号、首页）"],
-            @[@"双击", @"打开应用切换卡，竖列留在右侧"],
-            @[@"竖列", @"点图标进应用、加号开切换卡、首页回桌面"],
-            @[@"拖动", @"移动悬浮球位置"],
-        ];
-        title = rows[indexPath.row][0];
-        detail = rows[indexPath.row][1];
-        if (indexPath.row == 0) {
-            toggle = [[UISwitch alloc] init];
-            toggle.tag = 100;
-            toggle.on = [LCNPSettings floatingBallEnabled];
-        }
-    } else if (indexPath.section == 1) {
-        slider = [[UISlider alloc] initWithFrame:CGRectMake(0, 0, 150, 31)];
-        if (indexPath.row == 0) {
-            title = @"大小";
-            detail = [NSString stringWithFormat:@"%.0f", [LCNPSettings floatingBallDiameter]];
-            slider.minimumValue = 48; slider.maximumValue = 96;
-            slider.value = [LCNPSettings floatingBallDiameter]; slider.tag = 200;
-        } else {
-            title = @"不透明度";
-            detail = [NSString stringWithFormat:@"%.0f%%", [LCNPSettings floatingBallOpacity] * 100.0];
-            slider.minimumValue = 0.62; slider.maximumValue = 1.0;
-            slider.value = [LCNPSettings floatingBallOpacity]; slider.tag = 201;
-        }
-    } else if (indexPath.section == 2) {
-        if (indexPath.row == 0) {
-            title = @"闲置淡化"; detail = @"停一会儿自动变淡";
-            toggle = [[UISwitch alloc] init]; toggle.tag = 300;
-            toggle.on = [LCNPSettings floatingBallIdleFadeEnabled];
-        } else {
-            slider = [[UISlider alloc] initWithFrame:CGRectMake(0, 0, 150, 31)];
-            if (indexPath.row == 1) {
-                title = @"等待时间";
-                detail = [NSString stringWithFormat:@"%.0f 秒", [LCNPSettings floatingBallIdleFadeDelay]];
-                slider.minimumValue = 1; slider.maximumValue = 10;
-                slider.value = [LCNPSettings floatingBallIdleFadeDelay]; slider.tag = 301;
-            } else {
-                title = @"淡化程度";
-                detail = [NSString stringWithFormat:@"%.0f%%", [LCNPSettings floatingBallIdleFadeAlpha] * 100.0];
-                slider.minimumValue = 0.55; slider.maximumValue = 0.85;
-                slider.value = [LCNPSettings floatingBallIdleFadeAlpha]; slider.tag = 302;
-            }
-        }
-    } else if (indexPath.section == 3) {
-        if (indexPath.row == 0) {
-            title = @"贴边吸附"; detail = @"停一会儿自动贴到屏幕边缘";
-            toggle = [[UISwitch alloc] init]; toggle.tag = 400;
-            toggle.on = [LCNPSettings floatingBallEdgeSnapEnabled];
-        } else {
-            title = @"等待时间";
-            detail = [NSString stringWithFormat:@"%.0f 秒", [LCNPSettings floatingBallEdgeSnapDelay]];
-            slider = [[UISlider alloc] initWithFrame:CGRectMake(0, 0, 150, 31)];
-            slider.minimumValue = 1; slider.maximumValue = 15;
-            slider.value = [LCNPSettings floatingBallEdgeSnapDelay]; slider.tag = 401;
-        }
-    } else {
-        title = @"红点闪烁"; detail = @"悬浮球中心红点呼吸闪烁";
-        toggle = [[UISwitch alloc] init]; toggle.tag = 500;
-        toggle.on = [LCNPSettings floatingBallRedDotBlinkEnabled];
-    }
-    LCNPConfigureNativeCell(cell, LCNPSymbolSquareImage(symbol, color), title, detail);
-    if (toggle != nil) {
+    NSArray *rows = @[
+        @[@"显示悬浮按钮", @"桌面、多任务与经典模式都显示，未选过默认关"],
+        @[@"单击", @"展开/收起竖列（运行应用、加号、首页）"],
+        @[@"双击", @"打开应用切换卡，竖列留在右侧"],
+        @[@"长按", @"按住 0.5 秒关闭全部应用并回桌面"],
+        @[@"竖列", @"点图标进应用、加号开切换卡、首页回桌面"],
+        @[@"拖动", @"松手按速度吸附左/右/上/下四边"],
+        @[@"闲置", @"5 秒完全隐藏，摸屏幕任意处重新出现"],
+    ];
+    LCNPConfigureNativeCell(cell,
+        LCNPSymbolSquareImage(@"circle.circle.fill",
+                              [UIColor systemOrangeColor]),
+        rows[indexPath.row][0], rows[indexPath.row][1]);
+    if (indexPath.row == 0) {
+        UISwitch *toggle = [[UISwitch alloc] init];
+        toggle.on = [LCNPSettings floatingBallEnabled];
         [toggle addTarget:self action:@selector(handleBallSwitch:)
             forControlEvents:UIControlEventValueChanged];
         cell.accessoryView = toggle;
-    } else if (slider != nil) {
-        [slider addTarget:self action:@selector(handleBallSlider:)
-            forControlEvents:UIControlEventValueChanged];
-        cell.accessoryView = slider;
     }
     return cell;
 }
 
 - (void)handleBallSwitch:(UISwitch *)sender {
-    switch (sender.tag) {
-        case 100: [LCNPSettings setFloatingBallEnabled:sender.isOn]; break;
-        case 300: [LCNPSettings setFloatingBallIdleFadeEnabled:sender.isOn]; break;
-        case 400: [LCNPSettings setFloatingBallEdgeSnapEnabled:sender.isOn]; break;
-        default: [LCNPSettings setFloatingBallRedDotBlinkEnabled:sender.isOn]; break;
-    }
-    [self applyBallSettings];
-}
-
-- (void)handleBallSlider:(UISlider *)sender {
-    switch (sender.tag) {
-        case 200: [LCNPSettings setFloatingBallDiameter:sender.value]; break;
-        case 201: [LCNPSettings setFloatingBallOpacity:sender.value]; break;
-        case 301: [LCNPSettings setFloatingBallIdleFadeDelay:sender.value]; break;
-        case 302: [LCNPSettings setFloatingBallIdleFadeAlpha:sender.value]; break;
-        default: [LCNPSettings setFloatingBallEdgeSnapDelay:sender.value]; break;
-    }
-    [self applyBallSettings];
-    if (sender.tracking == NO) [self.tableView reloadData];
+    [LCNPSettings setFloatingBallEnabled:sender.isOn];
+    [[LCNPFloatingBallManager sharedManager] applyEnabledSetting];
 }
 
 @end
@@ -1996,7 +1830,9 @@ static UIImage *LCNPSideStoreIconImage(void) {
 - (void)handleImportModule;
 - (void)handleNewModuleFolder;
 - (NSURL *)primaryTweakDirectoryURL;
-- (void)migrateSharedOnlyModulesToNativeDirectory;
+- (void)syncModuleMirrors;
+- (void)signModuleFiles:(NSArray<NSURL *> *)files
+             completion:(void (^)(BOOL success, NSString * _Nullable errorMessage))completion;
 - (void)patchImportedModuleAtURL:(NSURL *)url;
 @end
 
@@ -2022,7 +1858,7 @@ static UIImage *LCNPSideStoreIconImage(void) {
     [super viewWillAppear:animated];
     // 设置推入时也要显示右上角入口；每次出现都重装。
     [self installModuleBarButtons];
-    [self migrateSharedOnlyModulesToNativeDirectory];
+    [self syncModuleMirrors];
     [self reloadModules];
 }
 
@@ -2207,25 +2043,13 @@ static UIImage *LCNPSideStoreIconImage(void) {
     LCNPAppModel *sideStore = [[LCNPAppModel alloc] init];
     sideStore.folderName = @"builtinSideStore";
     sideStore.displayName = @"SideStore";
-    sideStore.bundleId =
-        [NSBundle bundleWithURL:frameworkURL].bundleIdentifier ?: @"";
+    // bundleId 留空靠标题匹配：框架 bundleIdentifier 与客体实际
+    // bundleId 不一致时强标识会判不匹配，已开 SS 唤不回还被最小化。
+    sideStore.bundleId = @"";
     sideStore.versionString = @"";
     sideStore.appURL = frameworkURL;
     sideStore.dataUUID = @"";
     sideStore.folderMemberNames = @[];
-    [[LCNPDesktopManager sharedManager] prepareForGuestLaunch:sideStore];
-    if ([[LCNPGuestManager sharedManager]
-            activateRunningGuestForApp:sideStore]) {
-        [[LCNPGuestManager sharedManager]
-            minimizeVisibleGuestsExceptApp:sideStore];
-        return;
-    }
-    [[LCNPGuestManager sharedManager]
-        minimizeVisibleGuestsExceptApp:sideStore];
-    if ([[LCNPGuestManager sharedManager]
-            restoreHiddenGuestForApp:sideStore iconFrame:CGRectZero]) {
-        return;
-    }
     // 内置 SideStore 容器由 LC 自己管，清掉可能残留的插件选中容器，
     // 免得启动 URL 带上旧 container-folder-name 被 LC 路由到别处。
     NSUserDefaults *pluginDefaults = [LCNPEnv pluginDefaults];
@@ -2233,12 +2057,11 @@ static UIImage *LCNPSideStoreIconImage(void) {
         [LCNPDefaultsPrefix stringByAppendingString:
             @"selectedContainer.builtinSideStore"]];
     [pluginDefaults synchronize];
-    [[LCNPDesktopManager sharedManager] resignKeyToNativeWindow];
-    [LCNPEnv launchAppWithFolderName:@"builtinSideStore"
-                          completion:^(BOOL success) {
-        if (success) return;
-        openExternalSideStore();
-    }];
+    // 走桌面点图标同一条启动全路径（解锁、已开唤回、保活恢复、
+    // 默认多任务、还 key、记启动清最小化标记、失败中文提示）。
+    // 此前自拼 URL 缺默认多任务与记启动，SS 客体起来后轮询误判
+    // 已最小化把桌面顶回：黑屏→LC 原生列表→插件桌面。
+    [[LCNPDesktopManager sharedManager] launchAppFromFloatingDock:sideStore];
 }
 
 - (NSArray<NSURL *> *)moduleFilesToSign {
@@ -2254,6 +2077,7 @@ static UIImage *LCNPSideStoreIconImage(void) {
                              options:0 error:NULL];
         for (NSURL *entry in entries) {
             NSString *name = entry.lastPathComponent;
+            if ([name hasPrefix:@".lc-sign-"]) continue;
             NSString *base = [name hasSuffix:@".disabled"]
                 ? [name substringToIndex:name.length - @".disabled".length]
                 : name;
@@ -2262,7 +2086,7 @@ static UIImage *LCNPSideStoreIconImage(void) {
                              forKey:NSURLIsDirectoryKey error:NULL];
             NSURL *file = nil;
             if ([isDirectory boolValue] &&
-                [base hasSuffix:@".framework"]) {
+                [base.lowercaseString hasSuffix:@".framework"]) {
                 NSBundle *bundle = [NSBundle bundleWithURL:entry];
                 file = bundle.executableURL;
                 if (file == nil) {
@@ -2270,12 +2094,15 @@ static UIImage *LCNPSideStoreIconImage(void) {
                         [base stringByDeletingPathExtension]];
                 }
             } else if (![isDirectory boolValue] &&
-                       [base hasSuffix:@".dylib"]) {
+                       [base.lowercaseString hasSuffix:@".dylib"]) {
                 file = entry;
             }
-            if (file != nil && ![seen containsObject:file.path] &&
+            NSString *resolved = file.URLByResolvingSymlinksInPath.path
+                ?: file.path;
+            if (file != nil && resolved.length > 0 &&
+                ![seen containsObject:resolved] &&
                 [fileManager fileExistsAtPath:file.path]) {
-                [seen addObject:file.path];
+                [seen addObject:resolved];
                 [files addObject:file];
             }
         }
@@ -2283,10 +2110,22 @@ static UIImage *LCNPSideStoreIconImage(void) {
     return files;
 }
 
-- (void)handleSignAllModules {
-    if (self.signingModules) return;
-    // 照 LC 原版：certificatePassword() != nil 才有签名（空字符串也是
-    // 已导入证书的合法密码，不能按长度拦）；证书数据也要在。
+/// 共用签名入口（全部签名与导入自动签名都走这里）：照 LC 原版
+/// certificatePassword() != nil 才有签名（空字符串也是合法密码），
+/// 签名前补 ARM64e 修复，调宿主 LCUtils signFilesWithURLs:。
+/// completion 必在主线程回调；签名后核实文件还在，缺失按失败报。
+- (void)signModuleFiles:(NSArray<NSURL *> *)files
+             completion:(void (^)(BOOL success,
+                                   NSString * _Nullable errorMessage))completion {
+    void (^finish)(BOOL, NSString *) = ^(BOOL success, NSString *message) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (completion != nil) completion(success, message);
+        });
+    };
+    if (files.count == 0) {
+        finish(NO, @"Tweaks 目录里没有 .dylib / .framework 模块。");
+        return;
+    }
     id password = nil;
     id certificateData = nil;
     @try {
@@ -2309,29 +2148,18 @@ static UIImage *LCNPSideStoreIconImage(void) {
         certificateData = nil;
     }
     if (password == nil || certificateData == nil) {
-        LCNPShowAlert(self, @"还不能签名",
-            @"还没导入签名证书。请回 LC 原生设置导入证书后再全部签名。");
+        finish(NO, @"还没导入签名证书。请回 LC 原生设置导入证书后再签名。");
         return;
     }
-    NSArray<NSURL *> *files = [self moduleFilesToSign];
-    if (files.count == 0) {
-        LCNPShowAlert(self, @"没有可签名的模块",
-            @"Tweaks 目录里没有 .dylib / .framework 模块。");
-        return;
-    }
-    // signTweaks 是 Swift async 扩展方法、没有 ObjC 选择器（旧代码调
-    // signTweaksWithTweakFolderUrl:... 永远找不到、签不了）；它内部最终
-    // 调宿主 ObjC 入口 LCUtils signFilesWithURLs:completionHandler:，
-    // 这里照 signTweaks(force:true) 语义收集文件后真调这个入口。
+    // signTweaks 是 Swift async 扩展方法、没有 ObjC 选择器；它内部
+    // 最终调宿主 ObjC 入口 LCUtils signFilesWithURLs:completionHandler:。
     Class utilsClass = NSClassFromString(@"LCUtils");
     SEL signSelector =
         NSSelectorFromString(@"signFilesWithURLs:completionHandler:");
     if (utilsClass == Nil || ![utilsClass respondsToSelector:signSelector]) {
-        LCNPShowAlert(self, @"签名失败",
-            @"当前 LC 没有签名入口，请回 LC 原生模块页点签名图标。");
+        finish(NO, @"当前 LC 没有签名入口，请回 LC 原生模块页点签名图标。");
         return;
     }
-    // 照原版签名前 LCPatchAppBundleFixupARM64eSlice（符号在才调）。
     @try {
         typedef void (*LCNPFixupFn)(NSURL *);
         LCNPFixupFn fixup = (LCNPFixupFn)dlsym(
@@ -2341,38 +2169,66 @@ static UIImage *LCNPSideStoreIconImage(void) {
         }
     } @catch (NSException *exception) {
     }
-    self.signingModules = YES;
-    [self installModuleBarButtons];
-    __weak typeof(self) weakSelf = self;
-    void (^completion)(BOOL, NSError *) = ^(BOOL success, NSError *error) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            __strong typeof(weakSelf) strongSelf = weakSelf;
-            if (strongSelf == nil) return;
-            strongSelf.signingModules = NO;
-            [strongSelf installModuleBarButtons];
-            [strongSelf reloadModules];
-            if (success) {
-                LCNPShowAlert(strongSelf, @"已全部签名",
-                    [NSString stringWithFormat:
-                        @"%lu 个模块已重新签名，下次打开 LC 或进应用时加载。",
-                        (unsigned long)files.count]);
-            } else {
-                LCNPShowAlert(strongSelf, @"签名失败",
-                    error.localizedDescription.length > 0
-                        ? error.localizedDescription
-                        : @"签名时出错，请回 LC 原生模块页点签名图标重试。");
+    void (^signCompletion)(BOOL, NSError *) =
+        ^(BOOL success, NSError *error) {
+        if (!success) {
+            finish(NO, error.localizedDescription.length > 0
+                ? error.localizedDescription
+                : @"签名时出错，请回 LC 原生模块页点签名图标重试。");
+            return;
+        }
+        // 签名成功也要核实文件还在（宿主签名是复制后 rename 覆盖，
+        // 缺失说明落盘/目录出了问题，不能假报成功）。
+        NSFileManager *fileManager = [NSFileManager defaultManager];
+        for (NSURL *file in files) {
+            if (![fileManager fileExistsAtPath:file.path]) {
+                finish(NO, [NSString stringWithFormat:
+                    @"签名后 %@ 不见了，请重新导入。", file.lastPathComponent]);
+                return;
             }
-        });
+        }
+        finish(YES, nil);
     };
     @try {
         ((id (*)(id, SEL, NSArray *, id))objc_msgSend)(
-            (id)utilsClass, signSelector, files, (id)completion);
+            (id)utilsClass, signSelector, files, (id)signCompletion);
     } @catch (NSException *exception) {
-        self.signingModules = NO;
-        [self installModuleBarButtons];
-        LCNPShowAlert(self, @"签名失败",
-            @"签名时出错，请回 LC 原生模块页点签名图标重试。");
+        finish(NO, @"签名时出错，请回 LC 原生模块页点签名图标重试。");
     }
+}
+
+- (void)handleSignAllModules {
+    if (self.signingModules) return;
+    // 签名前先双目录镜像补齐，两份一起签，重启哪份都在。
+    [self syncModuleMirrors];
+    NSArray<NSURL *> *files = [self moduleFilesToSign];
+    if (files.count == 0) {
+        LCNPShowAlert(self, @"没有可签名的模块",
+            @"Tweaks 目录里没有 .dylib / .framework 模块。");
+        return;
+    }
+    self.signingModules = YES;
+    [self installModuleBarButtons];
+    __weak typeof(self) weakSelf = self;
+    [self signModuleFiles:files
+               completion:^(BOOL success, NSString *errorMessage) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf == nil) return;
+        strongSelf.signingModules = NO;
+        [strongSelf installModuleBarButtons];
+        [strongSelf syncModuleMirrors];
+        [strongSelf reloadModules];
+        if (success) {
+            LCNPShowAlert(strongSelf, @"已全部签名",
+                [NSString stringWithFormat:
+                    @"%lu 个模块已重新签名，下次打开 LC 或进应用时加载。",
+                    (unsigned long)files.count]);
+        } else {
+            LCNPShowAlert(strongSelf, @"签名失败",
+                errorMessage.length > 0 ? errorMessage
+                    : @"签名时出错，请回 LC 原生模块页点签名图标重试。");
+        }
+    }];
 }
 
 - (NSURL *)primaryTweakDirectoryURL {
@@ -2411,24 +2267,36 @@ static UIImage *LCNPSideStoreIconImage(void) {
 
 - (void)documentPicker:(UIDocumentPickerViewController *)controller
     didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
-    NSURL *directory = [self primaryTweakDirectoryURL];
+    NSArray<NSURL *> *directories = [self tweakDirectoryURLs];
+    NSURL *directory = directories.firstObject;
     if (directory == nil) {
         LCNPShowAlert(self, @"导入失败",
                       @"没找到 Tweaks 目录，请回 LC 原生模块页导入。");
         return;
     }
     NSFileManager *fileManager = [NSFileManager defaultManager];
+    for (NSURL *dir in directories) {
+        [fileManager createDirectoryAtURL:dir
+              withIntermediateDirectories:YES attributes:nil error:NULL];
+    }
     NSMutableArray<NSString *> *imported = [NSMutableArray array];
     NSMutableArray<NSString *> *failed = [NSMutableArray array];
+    NSMutableArray<NSURL *> *filesToSign = [NSMutableArray array];
     for (NSURL *url in urls) {
         NSString *name = url.lastPathComponent;
         NSString *lower = name.lowercaseString;
-        if (![lower hasSuffix:@".dylib"] &&
-            ![lower hasSuffix:@".framework"]) {
+        BOOL isFramework = [lower hasSuffix:@".framework"];
+        if (![lower hasSuffix:@".dylib"] && !isFramework) {
             [failed addObject:name];
             continue;
         }
-        NSURL *destination = [directory URLByAppendingPathComponent:name];
+        // 扩展名统一小写：原生页/加载器按 .dylib/.framework 小写后缀
+        // 判定，大写扩展名导入了也看不见、加载不了。
+        NSString *storedName = [[name stringByDeletingPathExtension]
+            stringByAppendingPathExtension:isFramework ? @"framework"
+                                                        : @"dylib"];
+        NSURL *destination =
+            [directory URLByAppendingPathComponent:storedName];
         if ([fileManager fileExistsAtPath:destination.path] ||
             [fileManager fileExistsAtPath:
                 [destination.path stringByAppendingString:@".disabled"]]) {
@@ -2441,30 +2309,82 @@ static UIImage *LCNPSideStoreIconImage(void) {
                                            toURL:destination
                                            error:&error];
         if (scoped) [url stopAccessingSecurityScopedResource];
-        if (copied) {
-            [self patchImportedModuleAtURL:destination];
-            [imported addObject:name];
-        } else {
+        if (!copied) {
             [failed addObject:name];
+            continue;
         }
+        // 落原生目录补 rpath 后双写应用组一份（同一份已补 rpath 的
+        // 文件复制过去），重启/容器变化/共享客体都还在。
+        [self patchImportedModuleAtURL:destination];
+        NSMutableArray<NSURL *> *copies = [NSMutableArray arrayWithObject:destination];
+        if (directories.count > 1) {
+            NSURL *mirror = [directories[1]
+                URLByAppendingPathComponent:storedName];
+            NSString *mirrorDisabled =
+                [mirror.path stringByAppendingString:@".disabled"];
+            if ([fileManager fileExistsAtPath:mirror.path]) {
+                [fileManager removeItemAtURL:mirror error:NULL];
+            }
+            if ([fileManager fileExistsAtPath:mirrorDisabled]) {
+                [fileManager removeItemAtPath:mirrorDisabled error:NULL];
+            }
+            if ([fileManager copyItemAtURL:destination
+                                     toURL:mirror error:NULL]) {
+                [copies addObject:mirror];
+            }
+        }
+        for (NSURL *copy in copies) {
+            NSURL *file = copy;
+            if (isFramework) {
+                NSBundle *bundle = [NSBundle bundleWithURL:copy];
+                file = bundle.executableURL ?:
+                    [copy URLByAppendingPathComponent:
+                        [storedName stringByDeletingPathExtension]];
+            }
+            if (file != nil &&
+                [fileManager fileExistsAtPath:file.path]) {
+                [filesToSign addObject:file];
+            }
+        }
+        [imported addObject:storedName];
     }
     [self reloadModules];
-    if (imported.count > 0 && failed.count == 0) {
-        LCNPShowAlert(self, @"已导入",
-            [NSString stringWithFormat:@"%@ 已放进 Tweaks 目录。点右上角签名图标全部签名后，下次打开 LC 或进应用时加载。",
-                [imported componentsJoinedByString:@"、"]]);
-    } else if (imported.count > 0) {
-        LCNPShowAlert(self, @"部分导入",
-            [NSString stringWithFormat:@"已导入：%@\n没导入：%@",
-                [imported componentsJoinedByString:@"、"],
-                [failed componentsJoinedByString:@"、"]]);
-    } else {
+    if (imported.count == 0) {
         LCNPShowAlert(self, @"导入失败",
             failed.count > 0
                 ? [NSString stringWithFormat:@"没导入：%@。同名模块先在 LC 原生模块页处理。",
                       [failed componentsJoinedByString:@"、"]]
                 : @"没有选中可导入的 .dylib / .framework 模块。");
+        return;
     }
+    // 导入自动签名，不用再手动点右上角签名；成功失败都中文提示。
+    self.signingModules = YES;
+    [self installModuleBarButtons];
+    __weak typeof(self) weakSelf = self;
+    [self signModuleFiles:filesToSign
+               completion:^(BOOL success, NSString *errorMessage) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf == nil) return;
+        strongSelf.signingModules = NO;
+        [strongSelf installModuleBarButtons];
+        [strongSelf syncModuleMirrors];
+        [strongSelf reloadModules];
+        NSMutableString *message = [NSMutableString stringWithFormat:
+            @"%@ 已导入。", [imported componentsJoinedByString:@"、"]];
+        if (failed.count > 0) {
+            [message appendFormat:@"\n没导入：%@。",
+                [failed componentsJoinedByString:@"、"]];
+        }
+        if (success) {
+            [message appendString:
+                @"已自动签名，下次打开 LC 或进应用时加载。"];
+            LCNPShowAlert(strongSelf, @"已导入并签名", message);
+        } else {
+            [message appendFormat:@"自动签名失败：%@\n模块还在，可点右上角签名图标重试。",
+                errorMessage.length > 0 ? errorMessage : @"签名时出错。"];
+            LCNPShowAlert(strongSelf, @"已导入，签名失败", message);
+        }
+    }];
 }
 
 - (void)handleNewModuleFolder {
@@ -2522,26 +2442,36 @@ static UIImage *LCNPSideStoreIconImage(void) {
     [sender endRefreshing];
 }
 
-/// 全局 Tweaks 目录候选：私有 Documents/Tweaks 在前、应用组
-/// LiveContainer/Tweaks 在后。LC 原生模块页（LCTweaksView）与
-/// loadTweaksToSelf 只认 Documents/Tweaks（LCPath.tweakPath），
-/// 导入/新建必须落这里，原生页才看得见、重启才加载；应用组目录
-/// 只作共享应用的副本一并列出/签名/启停/删除，不能作导入落点
-/// （此前导入落应用组：插件页看得见、原生页看不见、重启不加载）。
+/// 全局 Tweaks 目录：原生 Documents/Tweaks 在前、应用组
+/// LiveContainer/Tweaks 在后。LC 原生模块页（LCTweaksView）只认
+/// Documents/Tweaks（LCPath.tweakPath），宿主自加载也走这里；但共享
+/// 客体的全局模块目录是应用组那份，且 LC 容器重签/重装后 Documents
+/// 可能换新、应用组还在。只落一份就会出现「添加签名成功、重启模块
+/// 没了/不加载」：导入必须双写、打开模块页双向镜像同步（见
+/// syncModuleMirrors），列表/签名/启停/删除双目录一起处理。
 - (NSArray<NSURL *> *)tweakDirectoryURLs {
     NSMutableArray<NSURL *> *urls = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
     @try {
         NSURL *privateApps = [LCNPEnv privateApplicationsURL];
         if (privateApps != nil) {
             NSURL *tweaks = [[privateApps URLByDeletingLastPathComponent]
                 URLByAppendingPathComponent:@"Tweaks" isDirectory:YES];
-            [urls addObject:tweaks];
+            NSString *key = tweaks.URLByResolvingSymlinksInPath.path
+                ?: tweaks.path;
+            if (key.length > 0 && ![seen containsObject:key]) {
+                [seen addObject:key];
+                [urls addObject:tweaks];
+            }
         }
         NSURL *sharedApps = [LCNPEnv sharedApplicationsURL];
         if (sharedApps != nil) {
             NSURL *tweaks = [[sharedApps URLByDeletingLastPathComponent]
                 URLByAppendingPathComponent:@"Tweaks" isDirectory:YES];
-            if (![urls containsObject:tweaks]) {
+            NSString *key = tweaks.URLByResolvingSymlinksInPath.path
+                ?: tweaks.path;
+            if (key.length > 0 && ![seen containsObject:key]) {
+                [seen addObject:key];
                 [urls addObject:tweaks];
             }
         }
@@ -2585,48 +2515,81 @@ static UIImage *LCNPSideStoreIconImage(void) {
     }
 }
 
-/// 旧版导入误落应用组 Tweaks 的顶层 .dylib/.framework（原生页
-/// 看不见、重启不加载）：补一份到原生 Documents/Tweaks 并补 rpath，
-/// 应用组副本保留（共享应用仍从那边加载，启停/删除双目录同步）。
-/// 文件夹与 TweakLoader 不动，避免改变既有共享文件夹口径。
-- (void)migrateSharedOnlyModulesToNativeDirectory {
+/// 双目录镜像同步（顶层 .dylib/.framework，文件夹与 TweakLoader 不动）：
+/// - 只有一份的补齐另一份（原样复制保留签名，不改 Mach-O）；
+/// - 两份启停状态不一致时以原生 Documents 那份为准改应用组那份
+///   （原生页开关只改 Documents，不同步应用组就会共享客体仍加载/
+///   列表显示与实际不一致）。
+/// 这样添加后重启、LC 容器变化、共享客体进应用都还在且能加载。
+- (void)syncModuleMirrors {
     @try {
         NSArray<NSURL *> *directories = [self tweakDirectoryURLs];
         if (directories.count < 2) return;
         NSURL *nativeDirectory = directories.firstObject;
         NSURL *sharedDirectory = directories[1];
         NSFileManager *fileManager = [NSFileManager defaultManager];
-        [fileManager createDirectoryAtURL:nativeDirectory
-              withIntermediateDirectories:YES attributes:nil error:NULL];
-        NSArray<NSURL *> *entries = [fileManager
-            contentsOfDirectoryAtURL:sharedDirectory
-          includingPropertiesForKeys:@[NSURLIsDirectoryKey]
-                             options:NSDirectoryEnumerationSkipsHiddenFiles
-                               error:NULL];
-        for (NSURL *entry in entries) {
-            NSString *name = entry.lastPathComponent;
-            NSString *base = [name hasSuffix:@".disabled"]
-                ? [name substringToIndex:name.length - @".disabled".length]
-                : name;
-            if ([base isEqualToString:@"TweakLoader.dylib"] ||
-                (![base hasSuffix:@".dylib"] &&
-                 ![base hasSuffix:@".framework"])) {
+        for (NSURL *directory in directories) {
+            [fileManager createDirectoryAtURL:directory
+                  withIntermediateDirectories:YES attributes:nil error:NULL];
+        }
+        // baseName -> 实际文件名（含 .disabled 后缀区分启停）
+        NSMutableDictionary<NSString *, NSString *> *nativeByBase =
+            [NSMutableDictionary dictionary];
+        NSMutableDictionary<NSString *, NSString *> *sharedByBase =
+            [NSMutableDictionary dictionary];
+        NSArray<NSMutableDictionary *> *maps = @[nativeByBase, sharedByBase];
+        for (NSUInteger index = 0; index < 2; index++) {
+            NSArray<NSURL *> *entries = [fileManager
+                contentsOfDirectoryAtURL:directories[index]
+              includingPropertiesForKeys:nil
+                                 options:0 error:NULL];
+            for (NSURL *entry in entries) {
+                NSString *name = entry.lastPathComponent;
+                if ([name hasPrefix:@".lc-sign-"]) continue;
+                NSString *base = [name hasSuffix:@".disabled"]
+                    ? [name substringToIndex:
+                        name.length - @".disabled".length] : name;
+                NSString *lowerBase = base.lowercaseString;
+                if ([base isEqualToString:@"TweakLoader.dylib"] ||
+                    (![lowerBase hasSuffix:@".dylib"] &&
+                     ![lowerBase hasSuffix:@".framework"])) {
+                    continue;
+                }
+                maps[index][base] = name;
+            }
+        }
+        NSMutableSet<NSString *> *bases =
+            [NSMutableSet setWithArray:nativeByBase.allKeys];
+        [bases addObjectsFromArray:sharedByBase.allKeys];
+        for (NSString *base in bases) {
+            NSString *nativeName = nativeByBase[base];
+            NSString *sharedName = sharedByBase[base];
+            if (nativeName != nil && sharedName != nil &&
+                [nativeName isEqualToString:sharedName]) {
                 continue;
             }
-            NSURL *destination =
-                [nativeDirectory URLByAppendingPathComponent:name];
-            NSString *alternateName = [name hasSuffix:@".disabled"]
-                ? base : [name stringByAppendingString:@".disabled"];
-            NSURL *alternate =
-                [nativeDirectory URLByAppendingPathComponent:alternateName];
-            if ([fileManager fileExistsAtPath:destination.path] ||
-                [fileManager fileExistsAtPath:alternate.path]) {
-                continue;
+            if (nativeName != nil) {
+                // 原生为准：应用组缺失就补，状态不一致就换成原生那份。
+                NSURL *source =
+                    [nativeDirectory URLByAppendingPathComponent:nativeName];
+                NSURL *destination =
+                    [sharedDirectory URLByAppendingPathComponent:nativeName];
+                if (sharedName != nil) {
+                    [fileManager removeItemAtURL:
+                        [sharedDirectory
+                            URLByAppendingPathComponent:sharedName]
+                                           error:NULL];
+                }
+                [fileManager copyItemAtURL:source
+                                     toURL:destination error:NULL];
+            } else if (sharedName != nil) {
+                NSURL *source =
+                    [sharedDirectory URLByAppendingPathComponent:sharedName];
+                NSURL *destination =
+                    [nativeDirectory URLByAppendingPathComponent:sharedName];
+                [fileManager copyItemAtURL:source
+                                     toURL:destination error:NULL];
             }
-            // 不补 rpath：副本已签名，改 Mach-O 会弄失效签名；
-            // 原样复制保留签名，重启即可加载。需要 rpath 的模块
-            // 重新从本页导入（导入时补 rpath 后再签名，照原生顺序）。
-            [fileManager copyItemAtURL:entry toURL:destination error:NULL];
         }
     } @catch (NSException *exception) {
     }
@@ -2646,10 +2609,11 @@ static UIImage *LCNPSideStoreIconImage(void) {
             NSArray<NSURL *> *entries = [fileManager
                 contentsOfDirectoryAtURL:directory
               includingPropertiesForKeys:@[NSURLFileSizeKey, NSURLIsDirectoryKey]
-                                 options:NSDirectoryEnumerationSkipsHiddenFiles
+                                 options:0
                                    error:NULL];
             for (NSURL *entry in entries) {
                 NSString *name = entry.lastPathComponent;
+                if ([name hasPrefix:@".lc-sign-"]) continue;
                 BOOL disabled = [name hasSuffix:@".disabled"];
                 NSString *baseName = disabled
                     ? [name substringToIndex:name.length - @".disabled".length]
@@ -2658,10 +2622,10 @@ static UIImage *LCNPSideStoreIconImage(void) {
                 [entry getResourceValue:&isDirectory
                                  forKey:NSURLIsDirectoryKey error:NULL];
                 BOOL isFolder = [isDirectory boolValue] &&
-                    ![baseName hasSuffix:@".framework"];
+                    ![baseName.lowercaseString hasSuffix:@".framework"];
                 if (!isFolder &&
-                    ![baseName hasSuffix:@".dylib"] &&
-                    ![baseName hasSuffix:@".framework"]) {
+                    ![baseName.lowercaseString hasSuffix:@".dylib"] &&
+                    ![baseName.lowercaseString hasSuffix:@".framework"]) {
                     continue;
                 }
                 NSNumber *size = nil;

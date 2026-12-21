@@ -44,7 +44,7 @@ NS_ASSUME_NONNULL_BEGIN
 /// 用户明确逃生回 LC 原生界面时调用：清掉全部最小化标记，之后在原生
 /// 界面里恢复客体也能被轮询正常识别。
 - (void)clearMinimizedMarks;
-/// 原生 iOS 上滑停留式堆叠应用切换器：壁纸模糊变亮背景、约屏宽/屏高72%大圆角卡居中
+/// 原生 iOS 上滑停留式堆叠应用切换器：壁纸强模糊压暗背景、约屏宽/屏高76%大圆角卡居中
 /// 左右重叠、当前卡居中邻卡露边、卡上方小图标+应用名、底部模糊
 /// Dock 图标影；横滑吸附、点卡进入、上滑关卡。只列已打开/运行中
 /// 客体（含最小化保活），未打开的已安装应用不进卡片。
@@ -57,6 +57,9 @@ NS_ASSUME_NONNULL_BEGIN
 - (NSArray<LCNPAppModel *> *)floatingDockRunningApps;
 /// 点悬浮竖列图标进应用：前台的直接带回，保活的恢复不重启。
 - (void)activateFloatingDockApp:(LCNPAppModel *)app;
+/// 长按悬浮按钮：真关闭全部多任务客体（含最小化保活）并回插件桌面。
+/// 没有运行客体返回 NO，调用方直接露桌面。
+- (BOOL)closeAllGuestsAndReturnDesktop;
 /// 经典客体进程：悬浮球触发的回 LC 首页（带缩小动画）。成功开始返回 YES。
 - (BOOL)classicReturnHomeFromFloatingBall;
 

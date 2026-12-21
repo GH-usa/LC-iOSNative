@@ -794,6 +794,10 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 @property (nonatomic, strong) NSArray<LCNPAppModel *> *searchResults;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, UIImage *> *thumbnailCache;
 @property (nonatomic, strong) UIView *launchCloneView;
+/// 打开动画的桌面快照层（整桌面含图标/Dock/搜索）与其模糊层：
+/// 动画期间快照模糊放大，真实桌面不动，返回/复位时移除恢复。
+@property (nonatomic, strong) UIView *launchDesktopSnapshotView;
+@property (nonatomic, strong) UIVisualEffectView *launchDesktopBlurView;
 @property (nonatomic, assign) BOOL launching;
 @property (nonatomic, assign) NSUInteger launchToken;
 @property (nonatomic, assign) NSInteger currentPage;
@@ -5370,9 +5374,38 @@ oppositeMultitask:(BOOL)currentlyMultitask {
             [[LCNPDesktopManager sharedManager] isDesktopVisible]];
     });
 
-    // iOS 原生打开动画：圆角玻璃框从图标展开到全屏，背景透明透出
-    // 缩放淡出的桌面壁纸；绝不取图标平均色整屏铺（豆瓣整屏绿教训），
-    // 客体未就绪时也不露纯色整屏。图标居中适度放大后淡出，不拉伸。
+    // iOS 原生打开动画：圆角玻璃框从图标展开到全屏；背景是当前
+    // 整桌面快照（图标/Dock/搜索都在）模糊并朝图标位置放大，
+    // 不是只模糊壁纸/背景图。绝不取图标平均色整屏铺（豆瓣整屏
+    // 绿教训），客体未就绪时也不露纯色整屏。图标居中适度放大
+    // 后淡出，不拉伸。真实桌面在快照下不动，返回/复位移除快照
+    // 即恢复原样；快照拿不到才退回旧的内容淡出+壁纸缩放。
+    [self.launchDesktopSnapshotView removeFromSuperview];
+    self.launchDesktopSnapshotView = nil;
+    self.launchDesktopBlurView = nil;
+    UIView *desktopSnapshot = [self.view snapshotViewAfterScreenUpdates:NO];
+    UIView *desktopBackdrop = nil;
+    UIVisualEffectView *desktopBlur = nil;
+    if (desktopSnapshot != nil) {
+        desktopBackdrop = [[UIView alloc] initWithFrame:
+            [window convertRect:self.view.bounds fromView:self.view]];
+        desktopBackdrop.userInteractionEnabled = NO;
+        desktopSnapshot.frame = desktopBackdrop.bounds;
+        desktopSnapshot.autoresizingMask =
+            UIViewAutoresizingFlexibleWidth |
+            UIViewAutoresizingFlexibleHeight;
+        [desktopBackdrop addSubview:desktopSnapshot];
+        desktopBlur = [[UIVisualEffectView alloc] initWithEffect:nil];
+        desktopBlur.frame = desktopBackdrop.bounds;
+        desktopBlur.autoresizingMask =
+            UIViewAutoresizingFlexibleWidth |
+            UIViewAutoresizingFlexibleHeight;
+        desktopBlur.userInteractionEnabled = NO;
+        [desktopBackdrop addSubview:desktopBlur];
+        [window addSubview:desktopBackdrop];
+        self.launchDesktopSnapshotView = desktopBackdrop;
+        self.launchDesktopBlurView = desktopBlur;
+    }
     [self.launchCloneView removeFromSuperview];
     UIView *clone = [[UIView alloc] initWithFrame:iconFrame];
     clone.backgroundColor = [UIColor clearColor];
@@ -5420,9 +5453,29 @@ oppositeMultitask:(BOOL)currentlyMultitask {
                      animations:^{
         clone.frame = window.bounds;
         clone.layer.cornerRadius = 48.0;
-        weakSelf.contentView.transform = CGAffineTransformMakeScale(1.06, 1.06);
-        weakSelf.contentView.alpha = 0.0;
-        weakSelf.wallpaperView.transform = CGAffineTransformMakeScale(1.04, 1.04);
+        if (desktopBackdrop != nil) {
+            // 整桌面快照朝图标位置放大并模糊（超薄材质，图标/Dock
+            // 轮廓还看得见，不糊成一团壁纸色）；不淡到 0，否则克隆
+            // 玻璃下又只剩模糊壁纸。客体接管/复位时快照再淡出移除。
+            CGFloat scale = 1.12;
+            CGPoint center = CGPointMake(CGRectGetMidX(window.bounds),
+                                         CGRectGetMidY(window.bounds));
+            CGPoint iconCenter = CGPointMake(CGRectGetMidX(iconFrame),
+                                             CGRectGetMidY(iconFrame));
+            CGAffineTransform zoom =
+                CGAffineTransformMakeScale(scale, scale);
+            zoom.tx = (1.0 - scale) * (iconCenter.x - center.x);
+            zoom.ty = (1.0 - scale) * (iconCenter.y - center.y);
+            desktopBackdrop.transform = zoom;
+            desktopBlur.effect = [UIBlurEffect effectWithStyle:
+                UIBlurEffectStyleSystemUltraThinMaterial];
+        } else {
+            weakSelf.contentView.transform =
+                CGAffineTransformMakeScale(1.06, 1.06);
+            weakSelf.contentView.alpha = 0.0;
+            weakSelf.wallpaperView.transform =
+                CGAffineTransformMakeScale(1.04, 1.04);
+        }
     } completion:^(BOOL finished) {
         __strong typeof(weakSelf) animationSelf = weakSelf;
         if (animationSelf == nil || animationSelf.launchToken != token) {
@@ -5458,6 +5511,8 @@ oppositeMultitask:(BOOL)currentlyMultitask {
 
 - (void)reverseLaunchAnimationToRect:(CGRect)iconFrame {
     UIView *clone = self.launchCloneView;
+    UIView *desktopBackdrop = self.launchDesktopSnapshotView;
+    UIVisualEffectView *desktopBlur = self.launchDesktopBlurView;
     UIView *cloneIcon = [clone viewWithTag:2001];
     [UIView animateWithDuration:0.18
                           delay:0.20
@@ -5467,7 +5522,8 @@ oppositeMultitask:(BOOL)currentlyMultitask {
         cloneIcon.transform = CGAffineTransformIdentity;
     } completion:nil];
     __weak typeof(self) weakSelf = self;
-    // 反向同款：圆角矩形弹簧缩回图标位置，图标图在末段淡回，桌面同步恢复。
+    // 反向同款：圆角矩形弹簧缩回图标位置，图标图在末段淡回；
+    // 桌面快照同步缩小、去模糊，落回原位后移除，露出真实桌面。
     [UIView animateWithDuration:0.42
                           delay:0.0
          usingSpringWithDamping:0.86
@@ -5476,14 +5532,25 @@ oppositeMultitask:(BOOL)currentlyMultitask {
                      animations:^{
         clone.frame = iconFrame;
         clone.layer.cornerRadius = CGRectGetWidth(iconFrame) * 0.225;
-        weakSelf.contentView.transform = CGAffineTransformIdentity;
-        weakSelf.contentView.alpha = 1.0;
-        weakSelf.wallpaperView.transform = CGAffineTransformIdentity;
+        if (desktopBackdrop != nil) {
+            desktopBackdrop.transform = CGAffineTransformIdentity;
+            desktopBlur.effect = nil;
+        } else {
+            weakSelf.contentView.transform = CGAffineTransformIdentity;
+            weakSelf.contentView.alpha = 1.0;
+            weakSelf.wallpaperView.transform = CGAffineTransformIdentity;
+        }
     } completion:^(BOOL finished) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         [clone removeFromSuperview];
+        [desktopBackdrop removeFromSuperview];
         if (strongSelf != nil && strongSelf.launchCloneView == clone) {
             strongSelf.launchCloneView = nil;
+        }
+        if (strongSelf != nil &&
+            strongSelf.launchDesktopSnapshotView == desktopBackdrop) {
+            strongSelf.launchDesktopSnapshotView = nil;
+            strongSelf.launchDesktopBlurView = nil;
         }
         strongSelf.launching = NO;
     }];
@@ -5492,10 +5559,14 @@ oppositeMultitask:(BOOL)currentlyMultitask {
 - (void)resetLaunchVisualsAnimated:(BOOL)animated {
     self.launchToken += 1;
     UIView *clone = self.launchCloneView;
+    UIView *desktopBackdrop = self.launchDesktopSnapshotView;
     self.launchCloneView = nil;
+    self.launchDesktopSnapshotView = nil;
+    self.launchDesktopBlurView = nil;
     self.launching = NO;
     if (!animated) {
         [clone removeFromSuperview];
+        [desktopBackdrop removeFromSuperview];
         self.contentView.transform = CGAffineTransformIdentity;
         self.contentView.alpha = 1.0;
         self.wallpaperView.transform = CGAffineTransformIdentity;
@@ -5507,11 +5578,14 @@ oppositeMultitask:(BOOL)currentlyMultitask {
                         options:UIViewAnimationOptionBeginFromCurrentState
                      animations:^{
         clone.alpha = 0.0;
+        // 快照淡出移除，露出快照下未动过的真实桌面（或客体画面）。
+        desktopBackdrop.alpha = 0.0;
         weakSelf.contentView.transform = CGAffineTransformIdentity;
         weakSelf.contentView.alpha = 1.0;
         weakSelf.wallpaperView.transform = CGAffineTransformIdentity;
     } completion:^(BOOL finished) {
         [clone removeFromSuperview];
+        [desktopBackdrop removeFromSuperview];
     }];
 }
 
