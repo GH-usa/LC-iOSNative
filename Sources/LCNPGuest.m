@@ -216,10 +216,26 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:
 // 只在桌面/客体前台且桌面与关闭手势模块都开时延后底部系统手势
 // （第一次上滑先给插件回桌面，第二次才回 iOS 桌面）；其余情况返回 None，
 // 与 UIViewController 默认行为一致，不改变 LC 原生界面手感。
+static NSMutableDictionary<NSString *, NSValue *> *LCNPDeferralOriginalIMPs = nil;
 static UIRectEdge LCNPHostDeferredScreenEdges(id self, SEL _cmd) {
     @try {
         if ([[LCNPGuestManager sharedManager] deferralGateActive]) {
             return UIRectEdgeBottom;
+        }
+        // 门控关时调用该类原实现（LC/SwiftUI 自己重写的也原样保留），
+        // 沿类链找存下的原 IMP，避免递归调用包装器本身。
+        Class cls = [self class];
+        while (cls != Nil) {
+            NSValue *value = LCNPDeferralOriginalIMPs[NSStringFromClass(cls)];
+            if (value != nil) {
+                IMP original = (IMP)[value pointerValue];
+                if (original != NULL &&
+                    original != (IMP)LCNPHostDeferredScreenEdges) {
+                    return ((UIRectEdge (*)(id, SEL))original)(self, _cmd);
+                }
+                break;
+            }
+            cls = class_getSuperclass(cls);
         }
     } @catch (NSException *exception) {
         // 查询异常按不延后处理。
@@ -576,14 +592,19 @@ static UIRectEdge LCNPHostDeferredScreenEdges(id self, SEL _cmd) {
 #pragma mark 系统手势延后（多任务宿主）
 
 - (BOOL)deferralGateActive {
-    if (![LCNPEnv isHostProcess] || ![LCNPSettings desktopEnabled] ||
-        ![LCNPSettings closeGestureEnabled]) {
+    if (![LCNPSettings closeGestureEnabled]) {
         return NO;
     }
-    // 桌面不延后：上滑直回 iOS；只在客体应用前台延后。
-    if ([[LCNPDesktopManager sharedManager] isDesktopVisible]) {
+    // 经典客体进程里 home 条窗口不是 key window，系统查的是客体应用根 VC；
+    // 必须在客体进程内也延后，否则最底边上滑直接被 iOS 系统手势拿走。
+    if ([LCNPEnv isClassicGuestProcess]) {
+        return YES;
+    }
+    if (![LCNPEnv isHostProcess] || ![LCNPSettings desktopEnabled]) {
         return NO;
     }
+    // 桌面本身不延后（无可见客体时下面自然返回 NO，上滑直回 iOS）；
+    // 上滑过程中桌面在客体下露出（UnderGuest）时仍要延后，不能因桌面可见关门。
     for (LCNPGuestState *state in self.states) {
         if (!state.hiddenFallback && [self isGuestViewVisible:state.guestView]) {
             return YES;
@@ -592,52 +613,98 @@ static UIRectEdge LCNPHostDeferredScreenEdges(id self, SEL _cmd) {
     return NO;
 }
 
-/// 多任务时客体挂在 LC 宿主根 VC 下，系统查的是宿主根 VC 的延后设置，
-/// 桌面 VC 的实现查不到。防御性注入：仅当宿主根 VC 的类没有自己重写
-/// preferredScreenEdgesDeferringSystemGestures（实现与 UIViewController 相同）
-/// 时才 class_addMethod 加一份门控实现；LC 若已重写则完全不碰，
-/// 此时只靠触发带避开最底边。注入后门控开关变化时通知系统重查。
+/// 系统查的是 key window 里最上层 VC（经 childForScreenEdges... 链），
+/// 只注入根 VC 查不到（SwiftUI hosting / 多任务客体 VC 都在子层）。
+/// 故遍历全部窗口的 VC 层级（子 VC + presented，深度封顶防环），
+/// 给每个非插件 VC 类装门控包装：类自己重写过也包装并存原 IMP，
+/// 门控关时原样调用原实现，不改变 LC/客体原生手感。
+- (void)installDeferralOnViewController:(UIViewController *)viewController
+                                  depth:(NSInteger)depth
+                             gateChanged:(BOOL)gateChanged {
+    if (viewController == nil || depth > 16) {
+        return;
+    }
+    @try {
+        Class cls = [viewController class];
+        NSString *className = NSStringFromClass(cls);
+        if (![className hasPrefix:@"LCNP"]) {
+            if (![self.deferralInstalledClasses containsObject:className]) {
+                [self.deferralInstalledClasses addObject:className];
+                SEL selector =
+                    @selector(preferredScreenEdgesDeferringSystemGestures);
+                Method method = class_getInstanceMethod(cls, selector);
+                IMP original = method != NULL
+                    ? method_getImplementation(method) : NULL;
+                if (original != NULL &&
+                    original != (IMP)LCNPHostDeferredScreenEdges) {
+                    if (LCNPDeferralOriginalIMPs == nil) {
+                        LCNPDeferralOriginalIMPs =
+                            [NSMutableDictionary dictionary];
+                    }
+                    LCNPDeferralOriginalIMPs[className] =
+                        [NSValue valueWithPointer:(void *)original];
+                    // 类直接实现该方法才 method_setImplementation；
+                    // 继承来的用 class_addMethod 只改本类，不动父类。
+                    BOOL direct = NO;
+                    unsigned int count = 0;
+                    Method *methods = class_copyMethodList(cls, &count);
+                    for (unsigned int i = 0; i < count; i++) {
+                        if (method_getName(methods[i]) == selector) {
+                            direct = YES;
+                            break;
+                        }
+                    }
+                    if (methods != NULL) {
+                        free(methods);
+                    }
+                    if (direct) {
+                        method_setImplementation(
+                            method, (IMP)LCNPHostDeferredScreenEdges);
+                    } else {
+                        NSString *types = [NSString stringWithFormat:
+                            @"%s@:", @encode(UIRectEdge)];
+                        class_addMethod(cls, selector,
+                                        (IMP)LCNPHostDeferredScreenEdges,
+                                        types.UTF8String);
+                    }
+                }
+                [viewController
+                    setNeedsUpdateOfScreenEdgesDeferringSystemGestures];
+            } else if (gateChanged) {
+                [viewController
+                    setNeedsUpdateOfScreenEdgesDeferringSystemGestures];
+            }
+        }
+        for (UIViewController *child in viewController.childViewControllers) {
+            [self installDeferralOnViewController:child
+                                            depth:depth + 1
+                                      gateChanged:gateChanged];
+        }
+        if (viewController.presentedViewController != nil) {
+            [self installDeferralOnViewController:
+                      viewController.presentedViewController
+                                            depth:depth + 1
+                                      gateChanged:gateChanged];
+        }
+    } @catch (NSException *exception) {
+        // 单个 VC 注入失败跳过，不影响其余。
+    }
+}
+
 - (void)installHostGestureDeferralIfNeeded {
-    if (![LCNPEnv isHostProcess]) {
+    if (![LCNPEnv isHostProcess] && ![LCNPEnv isClassicGuestProcess]) {
         return;
     }
     if (self.deferralInstalledClasses == nil) {
         self.deferralInstalledClasses = [NSMutableSet set];
     }
-    SEL selector = @selector(preferredScreenEdgesDeferringSystemGestures);
-    IMP baseImplementation =
-        class_getMethodImplementation([UIViewController class], selector);
     BOOL gate = [self deferralGateActive];
     BOOL gateChanged = (gate != self.lastDeferralGate);
     self.lastDeferralGate = gate;
     for (UIWindow *window in [LCNPEnv allWindows]) {
-        UIViewController *rootViewController = window.rootViewController;
-        if (rootViewController == nil) {
-            continue;
-        }
-        Class rootClass = [rootViewController class];
-        NSString *className = NSStringFromClass(rootClass);
-        if ([className hasPrefix:@"LCNP"]) {
-            continue; // 插件自己的 VC 已实现延后，不注入。
-        }
-        if (![self.deferralInstalledClasses containsObject:className]) {
-            [self.deferralInstalledClasses addObject:className];
-            IMP currentImplementation =
-                class_getMethodImplementation(rootClass, selector);
-            if (currentImplementation == baseImplementation) {
-                NSString *types = [NSString stringWithFormat:@"%s@:",
-                                                             @encode(UIRectEdge)];
-                class_addMethod(rootClass, selector,
-                                (IMP)LCNPHostDeferredScreenEdges,
-                                types.UTF8String);
-                [rootViewController
-                    setNeedsUpdateOfScreenEdgesDeferringSystemGestures];
-            }
-            // 类已重写则不交换、不覆盖，尊重 LC 自己的设置。
-        } else if (gateChanged) {
-            [rootViewController
-                setNeedsUpdateOfScreenEdgesDeferringSystemGestures];
-        }
+        [self installDeferralOnViewController:window.rootViewController
+                                        depth:0
+                                  gateChanged:gateChanged];
     }
 }
 
@@ -1083,6 +1150,9 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:
             self.classicHomeWindow = window;
             window.hidden = NO;
             [viewController setNeedsUpdateOfScreenEdgesDeferringSystemGestures];
+            // 给客体应用全部 VC 装门控延后（系统查 key window 的客体 VC，
+            // 不是本 home 条窗口），第一次最底边上滑先给插件。
+            [self installHostGestureDeferralIfNeeded];
         } @catch (NSException *exception) {
             // home 条装不上不影响客体本身。
         }
@@ -1095,6 +1165,8 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:
     }
     if (self.classicHomeWindow != nil) {
         self.classicHomeWindow.hidden = ![LCNPSettings closeGestureEnabled];
+        // 客体每次回前台都补装延后（新 presented/子 VC 类可能还没装）。
+        [self installHostGestureDeferralIfNeeded];
         return;
     }
     [self installClassicHomeBar];

@@ -248,6 +248,7 @@ static BOOL LCNPVersionIsNewer(NSString *candidate, NSString *current) {
 @interface LCNPSettingsViewController ()
     <UIImagePickerControllerDelegate, UINavigationControllerDelegate>
 @property (nonatomic, assign) BOOL checkingUpdate;
+- (void)savePickedWallpaperFromInfo:(NSDictionary *)info;
 @end
 
 @implementation LCNPSettingsViewController
@@ -476,7 +477,13 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
 }
 - (void)imagePickerController:(UIImagePickerController *)picker
 didFinishPickingMediaWithInfo:(NSDictionary *)info {
-    [picker dismissViewControllerAnimated:YES completion:nil];
+    // 先关相册再保存刷新，避免 dismiss 动画期间桌面刷新被盖住/吞掉。
+    __weak typeof(self) weakSelf = self;
+    [picker dismissViewControllerAnimated:YES completion:^{
+        [weakSelf savePickedWallpaperFromInfo:info];
+    }];
+}
+- (void)savePickedWallpaperFromInfo:(NSDictionary *)info {
     @try {
         UIImage *image = info[UIImagePickerControllerOriginalImage];
         if (![image isKindOfClass:[UIImage class]]) return;
@@ -486,8 +493,14 @@ didFinishPickingMediaWithInfo:(NSDictionary *)info {
         if (scale < 1.0) {
             CGSize size = CGSizeMake(image.size.width * scale,
                                      image.size.height * scale);
+            // 必须 scale=1：默认跟随屏幕 scale(3)，2048pt 会渲成 6144px，
+            // 存下后桌面解码上限判没、JPEG 也臃肿，选图等于没生效。
+            UIGraphicsImageRendererFormat *format =
+                [UIGraphicsImageRendererFormat defaultFormat];
+            format.scale = 1.0;
             UIGraphicsImageRenderer *renderer =
-                [[UIGraphicsImageRenderer alloc] initWithSize:size];
+                [[UIGraphicsImageRenderer alloc] initWithSize:size
+                                                       format:format];
             scaled = [renderer imageWithActions:
                 ^(UIGraphicsImageRendererContext *ctx) {
                 [image drawInRect:CGRectMake(0, 0, size.width, size.height)];
@@ -1034,6 +1047,9 @@ static void LCNPStoreSourceVersions(NSArray<NSDictionary *> *apps) {
 /// 不刷就会一直显示旧列表/空白——这是源加载不出的主因之一）。
 /// 已打开某个源时不打断，只重画；出错/空列表时自动重试一次。
 - (void)lcnp_refreshPage {
+    // 切到源页先重读源列表（含 B包内置 Jonny 源置顶合并），
+    // 避免预取时建的旧列表一直显示、内置源不见。
+    self.sourceURLs = LCNPStoredSourceURLStrings();
     if (self.openedSourceURL != nil) {
         if (!self.loadingApps &&
             (self.loadError.length > 0 || self.openedApps.count == 0)) {
@@ -1266,7 +1282,16 @@ titleForFooterInSection:(NSInteger)section {
         NSString *url = self.sourceURLs[indexPath.row];
         NSDictionary *meta = self.sourceMeta[url];
         NSString *host = [NSURL URLWithString:url].host ?: url;
-        NSString *title = [meta[@"name"] length] > 0 ? meta[@"name"] : host;
+#if LCNP_IS_FULL
+        BOOL isBuiltInJonny = [url isEqualToString:
+            @"https://raw.githubusercontent.com/Jonny-Zhou/Source/release/apps.json"];
+#else
+        BOOL isBuiltInJonny = NO;
+#endif
+        // 内置源没拉到名称前也明说是谁，不能只显示 raw.githubusercontent.com，
+        // 否则看起来像没加 Jonny 源。
+        NSString *title = [meta[@"name"] length] > 0 ? meta[@"name"]
+            : (isBuiltInJonny ? @"Jonny 的应用源（内置）" : host);
         NSString *detail = nil;
         if ([meta[@"error"] length] > 0) {
             detail = [NSString stringWithFormat:@"加载失败：%@", meta[@"error"]];
@@ -1274,7 +1299,9 @@ titleForFooterInSection:(NSInteger)section {
             detail = [NSString stringWithFormat:@"%@ · %ld 个应用", host,
                       (long)[meta[@"count"] integerValue]];
         } else {
-            detail = [NSString stringWithFormat:@"%@ · 正在检查…", host];
+            detail = isBuiltInJonny
+                ? @"内置源 · 正在检查…"
+                : [NSString stringWithFormat:@"%@ · 正在检查…", host];
         }
         UIImage *fallback = LCNPSymbolSquareImage(@"globe",
                                                   [UIColor systemBlueColor]);

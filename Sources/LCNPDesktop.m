@@ -541,6 +541,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 @property (nonatomic, weak) LCNPAppIconView *folderCandidateView;
 @property (nonatomic, assign) NSTimeInterval folderCandidateSince;
 @property (nonatomic, assign) BOOL folderArmed;
+@property (nonatomic, assign) CGPoint lastDragPoint;
 @property (nonatomic, assign) BOOL sourcesPrefetchStarted;
 #endif
 @property (nonatomic, strong) UITapGestureRecognizer *editBlankTapGesture;
@@ -697,7 +698,9 @@ oppositeMultitask:(BOOL)currentlyMultitask;
         NSData *data = [LCNPSettings customWallpaperData];
         UIImage *image = data.length > 0 && data.length <= 16 * 1024 * 1024
             ? [UIImage imageWithData:data] : nil;
-        if (image != nil && (image.size.width > 4096 || image.size.height > 4096)) image = nil;
+        // 上限按像素算：旧包选图渲染 scale 没设 1，存下的是 6144px 图，
+        // 4096 上限会把已存背景判没；放宽到 8192 兼容已存图，新图已按 scale=1 存。
+        if (image != nil && (image.size.width > 8192 || image.size.height > 8192)) image = nil;
         self.wallpaperImageView.image = image;
         self.wallpaperImageView.hidden = image == nil;
     } @catch (NSException *exception) {
@@ -745,6 +748,10 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     self.pageControl.pageIndicatorTintColor =
         [UIColor colorWithWhite:1.0 alpha:0.38];
     self.pageControl.hidesForSinglePage = YES;
+#if LCNP_IS_FULL
+    // B包：圆点与搜索同槽，平时藏起，翻页时搜索变圆点。
+    self.pageControl.alpha = 0.0;
+#endif
     [self.pageControl addTarget:self
                          action:@selector(handlePageControlChanged:)
                forControlEvents:UIControlEventValueChanged];
@@ -967,6 +974,8 @@ oppositeMultitask:(BOOL)currentlyMultitask;
             }
         }
         if (isDesktopPage) {
+            // 切回桌面时重读自定义背景，设置页选图后不靠通知也能生效。
+            [self reloadCustomWallpaper];
             [self.view setNeedsLayout];
         }
     } @catch (NSException *exception) {
@@ -1050,10 +1059,21 @@ oppositeMultitask:(BOOL)currentlyMultitask;
 
     CGFloat pageControlHeight = 18.0;
     CGFloat pageControlY = pillY - 2.0 - pageControlHeight;
+#if LCNP_IS_FULL
+    // B包圆点占搜索胶囊同一槽位（同 Y 居中），翻页时原地变圆点；
+    // 网格高度按胶囊顶算，不再给圆点单独留一行。
+    pageControlY = pillY + (pillHeight - pageControlHeight) / 2.0;
+#endif
     self.pageControl.frame = CGRectMake(0.0, pageControlY, width, pageControlHeight);
+    [self.contentView bringSubviewToFront:self.pageControl];
+    [self.contentView bringSubviewToFront:self.searchPillView];
 
     CGFloat scrollTop = safe.top + hintHeight + 10.0;
+#if LCNP_IS_FULL
+    CGFloat scrollHeight = MAX(120.0, pillY - 8.0 - scrollTop);
+#else
     CGFloat scrollHeight = MAX(120.0, pageControlY - scrollTop);
+#endif
     self.scrollView.frame = CGRectMake(0.0, scrollTop, width, scrollHeight);
     self.emptyLabel.frame = CGRectMake(32.0, scrollTop + scrollHeight / 2.0 - 30.0,
                                        width - 64.0, 60.0);
@@ -1529,23 +1549,27 @@ oppositeMultitask:(BOOL)currentlyMultitask;
 }
 
 #if LCNP_IS_FULL
-- (void)scrollViewWillBeginDragging:(UIScrollView *)scrollView {
-    if (scrollView != self.scrollView || self.pageControl.numberOfPages <= 1) return;
+- (void)showPageDotsForPaging {
+    if (self.pageControl.numberOfPages <= 1) return;
+    [self.contentView bringSubviewToFront:self.pageControl];
     [UIView animateWithDuration:0.25 animations:^{
         self.searchPillView.alpha = 0.0;
         self.searchPillView.transform = CGAffineTransformMakeScale(0.8, 0.8);
         self.pageControl.alpha = 1.0;
     }];
 }
+- (void)scrollViewWillBeginDragging:(UIScrollView *)scrollView {
+    if (scrollView != self.scrollView) return;
+    [self showPageDotsForPaging];
+}
 - (void)restoreSearchPillSoon {
-    if (self.editingDesktop) return;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
-        if (self.scrollView.isDragging || self.scrollView.isDecelerating ||
-            self.editingDesktop) return;
+        if (self.scrollView.isDragging || self.scrollView.isDecelerating) return;
         [UIView animateWithDuration:0.25 animations:^{
             self.searchPillView.alpha = 1.0;
             self.searchPillView.transform = CGAffineTransformIdentity;
+            self.pageControl.alpha = 0.0;
         }];
     });
 }
@@ -1553,6 +1577,14 @@ oppositeMultitask:(BOOL)currentlyMultitask;
 - (void)scrollViewDidScroll:(UIScrollView *)scrollView {
     if (scrollView == self.scrollView) {
         [self updateCurrentPageFromScroll];
+#if LCNP_IS_FULL
+        // willBeginDragging 偶尔不来（图标手势接管后滚动等）时，
+        // 只要正在拖/减速就把搜索变圆点，不靠单一回调。
+        if ((scrollView.isDragging || scrollView.isDecelerating) &&
+            self.pageControl.alpha < 1.0) {
+            [self showPageDotsForPaging];
+        }
+#endif
     }
 }
 
@@ -2415,20 +2447,63 @@ oppositeMultitask:(BOOL)currentlyMultitask {
 
 #if LCNP_IS_FULL
     // 拖到另一图标中心停留：武装文件夹，期间不换位。
+    // 判定点用克隆中心（不是手指点，手指与图标中心有偏移），半径放宽到 36pt，
+    // 且接近中心时先停换位，避免目标图标被换位挤走永远对不上。
+    CGPoint dragPoint = clone.center;
+    self.lastDragPoint = dragPoint;
     LCNPAppIconView *candidate = nil;
+    CGFloat bestDistance = 36.0;
     for (LCNPAppIconView *v in self.pageIconViews) {
         if (v == self.dragSourceIconView || v.app == nil) continue;
         CGRect frame = [v convertRect:[v iconImageFrameInBounds] toView:self.view];
-        CGRect center = CGRectInset(frame, 14.0, 14.0);
-        if (CGRectContainsPoint(center, point)) { candidate = v; break; }
+        CGPoint center = CGPointMake(CGRectGetMidX(frame), CGRectGetMidY(frame));
+        CGFloat distance = hypot(dragPoint.x - center.x, dragPoint.y - center.y);
+        if (distance < bestDistance) {
+            bestDistance = distance;
+            candidate = v;
+        }
     }
     if (candidate != nil) {
         if (self.folderCandidateView != candidate) {
+            self.folderCandidateView.alpha = 1.0;
+            self.folderCandidateView.transform = CGAffineTransformIdentity;
             self.folderCandidateView = candidate;
             self.folderCandidateSince = now;
             self.folderArmed = NO;
+            // 手指停住不动时没有 Changed 事件，靠计时器到点武装，
+            // 不能只在拖动事件里比时间（旧逻辑停留再久也不触发）。
+            __weak typeof(self) weakSelf = self;
+            __weak LCNPAppIconView *weakCandidate = candidate;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                         (int64_t)(0.5 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                LCNPAppIconView *c = weakCandidate;
+                if (strongSelf == nil || c == nil ||
+                    strongSelf.folderCandidateView != c ||
+                    strongSelf.dragCloneView == nil ||
+                    strongSelf.draggingApp == nil ||
+                    strongSelf.folderArmed) {
+                    return;
+                }
+                CGRect f = [c convertRect:[c iconImageFrameInBounds]
+                                   toView:strongSelf.view];
+                CGPoint ctr = CGPointMake(CGRectGetMidX(f), CGRectGetMidY(f));
+                CGPoint last = strongSelf.lastDragPoint;
+                if (hypot(last.x - ctr.x, last.y - ctr.y) > 44.0) {
+                    return;
+                }
+                strongSelf.folderArmed = YES;
+                c.alpha = 0.75;
+                c.transform = CGAffineTransformMakeScale(1.18, 1.18);
+                if (@available(iOS 10.0, *)) {
+                    [[[UIImpactFeedbackGenerator alloc]
+                        initWithStyle:UIImpactFeedbackStyleMedium] impactOccurred];
+                }
+            });
         } else if (now - self.folderCandidateSince > 0.45 && !self.folderArmed) {
             self.folderArmed = YES;
+            candidate.alpha = 0.75;
             candidate.transform = CGAffineTransformMakeScale(1.18, 1.18);
             if (@available(iOS 10.0, *)) {
                 [[[UIImpactFeedbackGenerator alloc]
@@ -2437,13 +2512,18 @@ oppositeMultitask:(BOOL)currentlyMultitask {
         }
         return;
     }
-    if (self.folderCandidateView != nil) {
+    if (self.folderCandidateView != nil && !self.folderArmed) {
+        self.folderCandidateView.alpha = 1.0;
         self.folderCandidateView.transform = CGAffineTransformIdentity;
         self.folderCandidateView = nil;
-        self.folderArmed = NO;
     }
+    // 已武装时小幅移出不取消，松手时再按距离判定（见 endDrag）。
 #endif
+#if LCNP_IS_FULL
+    NSInteger targetIndex = [self dragTargetIndexAtPoint:clone.center];
+#else
     NSInteger targetIndex = [self dragTargetIndexAtPoint:point];
+#endif
     NSInteger currentIndex = (NSInteger)[self.apps indexOfObject:self.draggingApp];
     if (targetIndex < 0 || currentIndex == NSNotFound ||
         targetIndex == currentIndex) {
@@ -2474,10 +2554,21 @@ oppositeMultitask:(BOOL)currentlyMultitask {
 
 - (void)endDragAtPoint:(CGPoint)point cancelled:(BOOL)cancelled {
 #if LCNP_IS_FULL
-    if (!cancelled && self.folderArmed && self.folderCandidateView.app != nil &&
+    BOOL armedInRange = NO;
+    if (self.folderArmed && self.folderCandidateView != nil) {
+        CGRect f = [self.folderCandidateView
+            convertRect:[self.folderCandidateView iconImageFrameInBounds]
+                 toView:self.view];
+        CGPoint ctr = CGPointMake(CGRectGetMidX(f), CGRectGetMidY(f));
+        CGPoint last = self.dragCloneView != nil
+            ? self.dragCloneView.center : point;
+        armedInRange = hypot(last.x - ctr.x, last.y - ctr.y) <= 52.0;
+    }
+    if (!cancelled && armedInRange && self.folderCandidateView.app != nil &&
         self.draggingApp != nil) {
         LCNPAppModel *target = self.folderCandidateView.app;
         LCNPAppModel *moving = self.draggingApp;
+        self.folderCandidateView.alpha = 1.0;
         self.folderCandidateView.transform = CGAffineTransformIdentity;
         self.folderCandidateView = nil;
         self.folderArmed = NO;
@@ -2505,6 +2596,7 @@ oppositeMultitask:(BOOL)currentlyMultitask {
         return;
     }
     if (self.folderCandidateView != nil) {
+        self.folderCandidateView.alpha = 1.0;
         self.folderCandidateView.transform = CGAffineTransformIdentity;
         self.folderCandidateView = nil;
         self.folderArmed = NO;
@@ -2559,6 +2651,7 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     [clone removeFromSuperview];
     source.alpha = 1.0;
 #if LCNP_IS_FULL
+    self.folderCandidateView.alpha = 1.0;
     self.folderCandidateView.transform = CGAffineTransformIdentity;
     self.folderCandidateView = nil;
     self.folderArmed = NO;
