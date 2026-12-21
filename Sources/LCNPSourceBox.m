@@ -30,6 +30,8 @@ static NSString *const LCNPSBSortKey = @"sourceBox.sortMode.v2";
 static NSString *const LCNPSBLegacySortKey = @"sourceBox.sortMode.v1";
 static NSString *const LCNPSBSortAscendingKey = @"sourceBox.sortAscending.v1";
 static NSString *const LCNPSBUDIDKey = @"sourceBox.deviceUDID.v1";
+// 已激活源登记：与源列表分开存，删源不删登记，重新添加同一源自动恢复。
+static NSString *const LCNPSBActivationsKey = @"sourceBox.activations.v1";
 static NSString *const LCNPSBBIDAliasKey = @"sourceBox.bundleIDAliases.v1";
 
 static NSString *LCNPSBString(id value) {
@@ -569,6 +571,8 @@ static NSDictionary *LCNPSBInspectIPAFile(NSURL *fileURL) {
     NSMutableDictionary<NSString *, NSMutableArray<NSURLSessionDataTask *> *> *_tasks;
     NSMutableDictionary<NSString *, NSMutableDictionary *> *_speedSamples;
     NSMutableDictionary<NSString *, NSFileHandle *> *_segmentHandles;
+    NSMutableDictionary<NSString *, NSNumber *> *_hostCooldownUntil;
+    NSMutableDictionary<NSString *, NSNumber *> *_hostConcurrencyLimit;
     dispatch_queue_t _queue;
     UIBackgroundTaskIdentifier _backgroundTask;
     NSTimer *_notifyTimer;
@@ -589,11 +593,13 @@ static NSDictionary *LCNPSBInspectIPAFile(NSURL *fileURL) {
         _tasks = [NSMutableDictionary dictionary];
         _speedSamples = [NSMutableDictionary dictionary];
         _segmentHandles = [NSMutableDictionary dictionary];
+        _hostCooldownUntil = [NSMutableDictionary dictionary];
+        _hostConcurrencyLimit = [NSMutableDictionary dictionary];
         _queue = dispatch_queue_create("LCNPSourceBox.download", DISPATCH_QUEUE_SERIAL);
         _backgroundTask = UIBackgroundTaskInvalid;
         NSURLSessionConfiguration *configuration =
             [NSURLSessionConfiguration defaultSessionConfiguration];
-        configuration.HTTPMaximumConnectionsPerHost = 16;
+        configuration.HTTPMaximumConnectionsPerHost = 8;
         configuration.timeoutIntervalForRequest = 60.0;
         configuration.timeoutIntervalForResource = 24 * 60 * 60;
         configuration.allowsCellularAccess = YES;
@@ -634,6 +640,9 @@ static NSDictionary *LCNPSBInspectIPAFile(NSURL *fileURL) {
                     job[@"state"] = @"paused";
                     job[@"errorMessage"] = @"下载已暂停，点继续可断点续传";
                 }
+                // 退避时间是进程内状态，重启后不该继续挡着排队任务。
+                [job removeObjectForKey:@"retryNotBefore"];
+                [job removeObjectForKey:@"segmentRetryNotBefore"];
                 [_jobs addObject:job];
             }
         }
@@ -647,6 +656,8 @@ static NSDictionary *LCNPSBInspectIPAFile(NSURL *fileURL) {
         for (NSDictionary *job in _jobs) {
             NSMutableDictionary *copy = [job mutableCopy];
             [copy removeObjectForKey:@"speed"];
+            [copy removeObjectForKey:@"retryNotBefore"];
+            [copy removeObjectForKey:@"segmentRetryNotBefore"];
             [plain addObject:copy];
         }
         NSData *data = [NSJSONSerialization dataWithJSONObject:plain options:0 error:NULL];
@@ -672,6 +683,118 @@ static NSDictionary *LCNPSBInspectIPAFile(NSURL *fileURL) {
         if ([job[@"id"] isEqualToString:jobID]) return job;
     }
     return nil;
+}
+
+
+- (NSString *)hostForJob:(NSDictionary *)job {
+    NSURL *url = [NSURL URLWithString:
+        LCNPSBString(job[@"finalURLString"]) ?: LCNPSBString(job[@"urlString"]) ?: @""];
+    return url.host.lowercaseString ?: @"";
+}
+
+// 每任务默认 4 路；被限流后逐级减半到 1 路单流兜底，
+// 降下来的路数记在任务上，续传也保持低并发，不再一上来冲服务器。
+- (NSInteger)segmentConcurrencyForJob:(NSDictionary *)job {
+    NSInteger value = [job[@"segmentConcurrency"] integerValue];
+    if (value <= 0) value = 4;
+    value = MIN(4, MAX(1, value));
+    // 同主机刚被限流降过路数，新任务也按降下来的路数开，
+    // 不让每个新任务都重新冲一遍 429（进程内记忆，重启恢复默认）。
+    NSInteger hostLimit = [_hostConcurrencyLimit[[self hostForJob:job]] integerValue];
+    if (hostLimit > 0) value = MIN(value, hostLimit);
+    return value;
+}
+
+- (NSTimeInterval)retryAfterSecondsFromResponse:(NSHTTPURLResponse *)http {
+    NSString *raw = nil;
+    for (NSString *key in http.allHeaderFields) {
+        if ([key.lowercaseString isEqualToString:@"retry-after"]) {
+            raw = [NSString stringWithFormat:@"%@", http.allHeaderFields[key]];
+            break;
+        }
+    }
+    if (raw.length == 0) return 0;
+    NSTimeInterval seconds = raw.doubleValue;
+    if (seconds > 0) return MIN(seconds, 120.0);
+    NSDateFormatter *formatter = [[NSDateFormatter alloc] init];
+    formatter.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+    formatter.timeZone = [NSTimeZone timeZoneWithAbbreviation:@"GMT"];
+    formatter.dateFormat = @"EEE, dd MMM yyyy HH:mm:ss zzz";
+    NSDate *date = [formatter dateFromString:raw];
+    if (date != nil) return MIN(MAX(0.0, date.timeIntervalSinceNow), 120.0);
+    return 0;
+}
+
+- (void)closeSegmentHandlesForJobID:(NSString *)jobID {
+    NSString *prefix = [NSString stringWithFormat:@"%@|", jobID ?: @""];
+    for (NSString *key in [_segmentHandles.allKeys copy]) {
+        if ([key hasPrefix:prefix]) {
+            [_segmentHandles[key] closeFile];
+            [_segmentHandles removeObjectForKey:key];
+        }
+    }
+}
+
+- (void)schedulePumpAfter:(NSTimeInterval)delay {
+    if (delay <= 0) return;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(delay * NSEC_PER_SEC)),
+                   _queue, ^{
+        [weakSelf pumpQueue];
+    });
+}
+
+// HTTP 429：不是下载坏了，是服务器嫌连接太密。停掉本任务全部连接、
+// 并发减半（4→2→1 单路兜底）、按 Retry-After 或指数退避等一会再续传，
+// 同一主机其他任务也一起冷却，避免刚降下来又被别的任务冲限流。
+// 已下分段全保留，退避结束只补缺口。连续限流 6 次才标失败等手动重试。
+- (void)handleRateLimitForJob:(NSMutableDictionary *)job
+                   retryAfter:(NSTimeInterval)retryAfter {
+    if (job == nil) return;
+    NSString *state = job[@"state"];
+    if ([state isEqualToString:@"paused"] || [state isEqualToString:@"failed"] ||
+        [state isEqualToString:@"completed"]) return;
+    // 同一轮多个分段同时吃 429，只处理第一次，后面的看到已排队退避就跳过。
+    if ([state isEqualToString:@"queued"] &&
+        [job[@"retryNotBefore"] doubleValue] > [NSDate date].timeIntervalSince1970) return;
+    NSInteger count = [job[@"rateLimitCount"] integerValue] + 1;
+    job[@"rateLimitCount"] = @(count);
+    NSInteger concurrency = MAX(1, [self segmentConcurrencyForJob:job] / 2);
+    job[@"segmentConcurrency"] = @(concurrency);
+    for (NSURLSessionDataTask *task in _tasks[job[@"id"]] ?: @[]) [task cancel];
+    [_tasks removeObjectForKey:job[@"id"]];
+    [self closeSegmentHandlesForJobID:job[@"id"]];
+    [job removeObjectForKey:@"segmentRetryNotBefore"];
+    if (count > 6) {
+        job[@"state"] = @"failed";
+        job[@"stateChangedAt"] = @([NSDate date].timeIntervalSince1970);
+        [job removeObjectForKey:@"retryNotBefore"];
+        job[@"errorMessage"] = @"下载失败（服务器限流 HTTP 429），稍后再重试";
+        [self saveJobs];
+        LCNPSBPostChanged();
+        [self pumpQueue];
+        return;
+    }
+    NSTimeInterval backoff = MIN(45.0, 3.0 * pow(2.0, count - 1));
+    NSTimeInterval delay = MAX(retryAfter, backoff) +
+        (NSTimeInterval)arc4random_uniform(1000) / 1000.0;
+    NSTimeInterval until = [NSDate date].timeIntervalSince1970 + delay;
+    job[@"state"] = @"queued";
+    job[@"stateChangedAt"] = @([NSDate date].timeIntervalSince1970);
+    job[@"retryNotBefore"] = @(until);
+    job[@"errorMessage"] = [NSString stringWithFormat:
+        @"服务器限流，%ld 秒后自动重试（已降为 %ld 路）",
+        (long)ceil(delay), (long)concurrency];
+    NSString *host = [self hostForJob:job];
+    if (host.length > 0) {
+        _hostCooldownUntil[host] = @(until);
+        _hostConcurrencyLimit[host] = @(concurrency);
+    }
+    [self saveJobs];
+    LCNPSBPostChanged();
+    [self schedulePumpAfter:delay + 0.05];
+    [self pumpQueue];
 }
 
 - (NSURL *)finalFileURLForJob:(NSDictionary *)job {
@@ -833,13 +956,24 @@ static NSDictionary *LCNPSBInspectIPAFile(NSURL *fileURL) {
 
 - (void)pumpQueue {
     [self reviveZombieJobs];
-    // 多线程下载：最多 2 个任务并行，每任务 8 路分段连接。
-    // 用户刚点的安装优先，其余按入队先后。
+    // 多线程下载：最多 2 个任务并行，每任务默认 4 路分段连接，
+    // 被服务器限流（429）后逐级降到 1 路。用户刚点的安装优先。
+    // 退避中/同主机冷却中的任务先跳过，到点自动再泵，不占并发位。
+    NSTimeInterval now = [NSDate date].timeIntervalSince1970;
+    NSTimeInterval earliestWake = 0;
     while ([self activeDownloadCount] < 2) {
         NSMutableDictionary *next = nil;
         double bestPriority = 0;
         for (NSMutableDictionary *job in [_jobs reverseObjectEnumerator]) {
             if (![job[@"state"] isEqualToString:@"queued"]) continue;
+            NSTimeInterval notBefore = [job[@"retryNotBefore"] doubleValue];
+            NSString *host = [self hostForJob:job];
+            NSTimeInterval hostUntil = [_hostCooldownUntil[host] doubleValue];
+            NSTimeInterval wake = MAX(notBefore, hostUntil);
+            if (wake > now) {
+                if (earliestWake == 0 || wake < earliestWake) earliestWake = wake;
+                continue;
+            }
             double priority = [job[@"priorityAt"] doubleValue];
             if (next == nil || priority > bestPriority) {
                 next = job;
@@ -847,8 +981,13 @@ static NSDictionary *LCNPSBInspectIPAFile(NSURL *fileURL) {
             }
         }
         if (next == nil) break;
+        [next removeObjectForKey:@"retryNotBefore"];
+        if ([[next[@"errorMessage"] description] hasPrefix:@"服务器限流"]) {
+            [next removeObjectForKey:@"errorMessage"];
+        }
         [self startJob:next];
     }
+    if (earliestWake > now) [self schedulePumpAfter:earliestWake - now + 0.05];
 }
 
 - (void)updateJob:(NSDictionary *)job values:(NSDictionary *)values {
@@ -911,6 +1050,11 @@ static NSDictionary *LCNPSBInspectIPAFile(NSURL *fileURL) {
             NSHTTPURLResponse *http = [response isKindOfClass:[NSHTTPURLResponse class]]
                 ? (NSHTTPURLResponse *)response : nil;
             NSInteger status = http.statusCode;
+            if (status == 429) {
+                [strongSelf handleRateLimitForJob:target
+                    retryAfter:[strongSelf retryAfterSecondsFromResponse:http]];
+                return;
+            }
             if (error != nil || (status != 206 && status != 200)) {
                 target[@"state"] = @"failed";
                 target[@"errorMessage"] = status > 0
@@ -954,9 +1098,10 @@ static NSDictionary *LCNPSBInspectIPAFile(NSURL *fileURL) {
     if (total <= 0 || !acceptsRanges) {
         [segments addObject:@{@"start": @0, @"end": @-1}];
     } else {
-        // 约 8MB 一段、最多 16 段并行；小文件不硬拆。
+        // 约 4MB 一段、最多拆 4 段；同时开几路由 segmentConcurrency
+        // 控制（默认 4，限流后降到 2/1，未开的分段排队等空位）。
         long long segmentSize = 4LL * 1024 * 1024;
-        NSInteger count = (NSInteger)MIN(8, MAX(1, (total + segmentSize - 1) / segmentSize));
+        NSInteger count = (NSInteger)MIN(4, MAX(1, (total + segmentSize - 1) / segmentSize));
         long long each = (total + count - 1) / count;
         for (NSInteger i = 0; i < count; i++) {
             long long start = i * each;
@@ -966,6 +1111,18 @@ static NSDictionary *LCNPSBInspectIPAFile(NSURL *fileURL) {
         }
     }
     job[@"segments"] = segments;
+}
+
+- (BOOL)segmentCompleteForJob:(NSDictionary *)job index:(NSUInteger)index {
+    NSArray *segments = job[@"segments"];
+    if (index >= segments.count) return YES;
+    NSDictionary *segment = segments[index];
+    long long start = [segment[@"start"] longLongValue];
+    long long end = [segment[@"end"] longLongValue];
+    if (end < start) return NO;
+    NSURL *file = [[self jobDirectory:job[@"id"]] URLByAppendingPathComponent:
+        [NSString stringWithFormat:@"seg-%lu.part", (unsigned long)index]];
+    return [self fileSizeAtURL:file] >= end - start + 1;
 }
 
 - (void)beginSegmentsForJob:(NSMutableDictionary *)job {
@@ -980,19 +1137,65 @@ static NSDictionary *LCNPSBInspectIPAFile(NSURL *fileURL) {
         [self pumpQueue];
         return;
     }
+    job[@"state"] = @"downloading";
+    job[@"stateChangedAt"] = @([NSDate date].timeIntervalSince1970);
+    if (_tasks[jobID] == nil) _tasks[jobID] = [NSMutableArray array];
+    _speedSamples[jobID] = [@{@"bytes": @([self downloadedBytesForJob:job]),
+                                @"time": @([NSDate date].timeIntervalSince1970),
+                                @"speed": @0} mutableCopy];
+    [self saveJobs];
+    LCNPSBPostChanged();
+    [self scheduleSegmentsForJob:job];
+}
+
+// 按当前并发上限开分段：默认 4 路，限流降到 2/1 路时其余分段
+// 排队等空位，一段完成再补下一段；1 路就是严格单流兜底。
+- (void)scheduleSegmentsForJob:(NSMutableDictionary *)job {
+    if (job == nil || ![job[@"state"] isEqualToString:@"downloading"]) return;
+    NSString *jobID = job[@"id"];
+    NSTimeInterval retryAt = [job[@"segmentRetryNotBefore"] doubleValue];
+    NSTimeInterval now = [NSDate date].timeIntervalSince1970;
+    if (retryAt > now) {
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                     (int64_t)((retryAt - now + 0.05) * NSEC_PER_SEC)),
+                       _queue, ^{
+            NSMutableDictionary *target = [weakSelf jobWithID:jobID];
+            if (target != nil) {
+                [target removeObjectForKey:@"segmentRetryNotBefore"];
+                [weakSelf scheduleSegmentsForJob:target];
+            }
+        });
+        return;
+    }
+    NSURL *url = [NSURL URLWithString:
+        LCNPSBString(job[@"finalURLString"]) ?: LCNPSBString(job[@"urlString"]) ?: @""];
+    if (url == nil) return;
     NSArray *segments = job[@"segments"];
     NSURL *directory = [self jobDirectory:jobID];
-    NSMutableArray<NSURLSessionDataTask *> *tasks = [NSMutableArray array];
+    NSMutableArray<NSURLSessionDataTask *> *tasks = _tasks[jobID];
+    if (tasks == nil) {
+        tasks = [NSMutableArray array];
+        _tasks[jobID] = tasks;
+    }
+    NSMutableSet<NSNumber *> *activeIndexes = [NSMutableSet set];
+    for (NSURLSessionDataTask *task in tasks) {
+        NSArray<NSString *> *parts = [task.taskDescription componentsSeparatedByString:@"|"];
+        if (parts.count >= 2) [activeIndexes addObject:@(parts[1].integerValue)];
+    }
+    NSInteger limit = [self segmentConcurrencyForJob:job];
     BOOL allComplete = YES;
     for (NSUInteger i = 0; i < segments.count; i++) {
+        if ([self segmentCompleteForJob:job index:i]) continue;
+        allComplete = NO;
+        if ((NSInteger)tasks.count >= limit) continue;
+        if ([activeIndexes containsObject:@(i)]) continue;
         NSDictionary *segment = segments[i];
         long long start = [segment[@"start"] longLongValue];
         long long end = [segment[@"end"] longLongValue];
         NSURL *file = [directory URLByAppendingPathComponent:
             [NSString stringWithFormat:@"seg-%lu.part", (unsigned long)i]];
         long long written = [self fileSizeAtURL:file];
-        if (end >= start && written >= end - start + 1) continue;
-        allComplete = NO;
         NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
         request.timeoutInterval = 60.0;
         [request setValue:@"LC-iOSNative/1 SourceBox" forHTTPHeaderField:@"User-Agent"];
@@ -1005,24 +1208,20 @@ static NSDictionary *LCNPSBInspectIPAFile(NSURL *fileURL) {
         } else if (written > 0) {
             // 服务器不支持断点：单流只能重下这一段，不假装续传。
             [[NSFileManager defaultManager] removeItemAtURL:file error:NULL];
+            written = 0;
         }
         NSURLSessionDataTask *task = [_session dataTaskWithRequest:request];
-        task.taskDescription = [NSString stringWithFormat:@"%@|%lu", jobID, (unsigned long)i];
+        // 第三段记开工时已写字节，完成时判断这一趟有没有真进展。
+        task.taskDescription = [NSString stringWithFormat:@"%@|%lu|%lld",
+            jobID, (unsigned long)i, written];
         [tasks addObject:task];
+        [activeIndexes addObject:@(i)];
+        [task resume];
     }
-    if (allComplete) {
+    if (allComplete && tasks.count == 0) {
+        [_tasks removeObjectForKey:jobID];
         [self finishJobIfComplete:job];
-        return;
     }
-    job[@"state"] = @"downloading";
-    job[@"stateChangedAt"] = @([NSDate date].timeIntervalSince1970);
-    _tasks[jobID] = tasks;
-    _speedSamples[jobID] = [@{@"bytes": @([self downloadedBytesForJob:job]),
-                                @"time": @([NSDate date].timeIntervalSince1970),
-                                @"speed": @0} mutableCopy];
-    [self saveJobs];
-    LCNPSBPostChanged();
-    for (NSURLSessionDataTask *task in tasks) [task resume];
 }
 
 - (void)pauseJob:(NSDictionary *)job {
@@ -1031,15 +1230,14 @@ static NSDictionary *LCNPSBInspectIPAFile(NSURL *fileURL) {
     target[@"state"] = @"paused";
     target[@"stateChangedAt"] = @([NSDate date].timeIntervalSince1970);
     [target removeObjectForKey:@"priorityAt"];
+    [target removeObjectForKey:@"retryNotBefore"];
+    [target removeObjectForKey:@"segmentRetryNotBefore"];
+    if ([[target[@"errorMessage"] description] hasPrefix:@"服务器限流"]) {
+        [target removeObjectForKey:@"errorMessage"];
+    }
     for (NSURLSessionDataTask *task in _tasks[target[@"id"]] ?: @[]) [task cancel];
     [_tasks removeObjectForKey:target[@"id"]];
-    NSString *handlePrefix = [NSString stringWithFormat:@"%@|", target[@"id"]];
-    for (NSString *key in [_segmentHandles.allKeys copy]) {
-        if ([key hasPrefix:handlePrefix]) {
-            [_segmentHandles[key] closeFile];
-            [_segmentHandles removeObjectForKey:key];
-        }
-    }
+    [self closeSegmentHandlesForJobID:target[@"id"]];
     [self saveJobs];
     LCNPSBPostChanged();
     [self pumpQueue];
@@ -1069,6 +1267,11 @@ static NSDictionary *LCNPSBInspectIPAFile(NSURL *fileURL) {
     target[@"state"] = @"queued";
     target[@"stateChangedAt"] = @([NSDate date].timeIntervalSince1970);
     target[@"priorityAt"] = @([NSDate date].timeIntervalSince1970);
+    // 手动重试重新计数（并发保持已降下来的路数，不再冲限流）。
+    target[@"retryCount"] = @0;
+    target[@"rateLimitCount"] = @0;
+    [target removeObjectForKey:@"retryNotBefore"];
+    [target removeObjectForKey:@"segmentRetryNotBefore"];
     [target removeObjectForKey:@"errorMessage"];
     [self saveJobs];
     LCNPSBPostChanged();
@@ -1079,6 +1282,7 @@ static NSDictionary *LCNPSBInspectIPAFile(NSURL *fileURL) {
     NSString *jobID = job[@"id"];
     for (NSURLSessionDataTask *task in _tasks[jobID] ?: @[]) [task cancel];
     [_tasks removeObjectForKey:jobID];
+    [self closeSegmentHandlesForJobID:jobID];
     NSMutableDictionary *target = [self jobWithID:jobID];
     if (target != nil) [_jobs removeObject:target];
     if (deleteFiles) {
@@ -1204,9 +1408,14 @@ didReceiveResponse:(NSURLResponse *)response
     if (status != 200 && status != 206) {
         completionHandler(NSURLSessionResponseCancel);
         NSArray<NSString *> *parts = [dataTask.taskDescription componentsSeparatedByString:@"|"];
+        NSTimeInterval retryAfter = [self retryAfterSecondsFromResponse:http];
         dispatch_async(_queue, ^{
             NSMutableDictionary *job = [self jobWithID:parts.firstObject];
-            if (job == nil || [job[@"state"] isEqualToString:@"paused"]) return;
+            if (job == nil || ![job[@"state"] isEqualToString:@"downloading"]) return;
+            if (status == 429) {
+                [self handleRateLimitForJob:job retryAfter:retryAfter];
+                return;
+            }
             job[@"state"] = @"failed";
             job[@"errorMessage"] = [NSString stringWithFormat:@"下载失败（HTTP %ld）", (long)status];
             for (NSURLSessionDataTask *task in self->_tasks[job[@"id"]] ?: @[]) [task cancel];
@@ -1229,7 +1438,11 @@ didReceiveResponse:(NSURLResponse *)response
     NSUInteger segmentIndex = (NSUInteger)parts[1].integerValue;
     dispatch_async(_queue, ^{
         NSMutableDictionary *job = [self jobWithID:jobID];
-        if (job == nil || [job[@"state"] isEqualToString:@"paused"]) return;
+        if (job == nil || ![job[@"state"] isEqualToString:@"downloading"]) return;
+        // 真收到数据说明这条路通了，连续失败/限流计数清零，
+        // 下次再被限流从短退避重新算（并发保持已降路数）。
+        if ([job[@"retryCount"] integerValue] > 0) job[@"retryCount"] = @0;
+        if ([job[@"rateLimitCount"] integerValue] > 0) job[@"rateLimitCount"] = @0;
         NSURL *file = [[self jobDirectory:jobID] URLByAppendingPathComponent:
             [NSString stringWithFormat:@"seg-%lu.part", (unsigned long)segmentIndex]];
         if (![[NSFileManager defaultManager] fileExistsAtPath:file.path]) {
@@ -1274,45 +1487,79 @@ didReceiveResponse:(NSURLResponse *)response
               task:(NSURLSessionTask *)task
 didCompleteWithError:(NSError *)error {
     NSArray<NSString *> *parts = [task.taskDescription componentsSeparatedByString:@"|"];
-    if (parts.count != 2) return;
+    if (parts.count < 2) return;
     NSString *jobID = parts[0];
+    NSUInteger segmentIndex = (NSUInteger)parts[1].integerValue;
+    long long writtenAtStart = parts.count >= 3 ? [parts[2] longLongValue] : 0;
     dispatch_async(_queue, ^{
         NSString *handleKey = [NSString stringWithFormat:@"%@|%@", jobID, parts[1]];
         [self->_segmentHandles[handleKey] closeFile];
         [self->_segmentHandles removeObjectForKey:handleKey];
         NSMutableDictionary *job = [self jobWithID:jobID];
         if (job == nil) return;
-        if ([job[@"state"] isEqualToString:@"paused"] ||
-            [job[@"state"] isEqualToString:@"failed"]) return;
+        // 暂停/失败/限流退避时取消掉的任务回调到这里直接忽略，
+        // 状态已由暂停/失败/429 处理定好，不重复处理。
+        if (![job[@"state"] isEqualToString:@"downloading"]) return;
         NSMutableArray *tasks = self->_tasks[jobID];
         [tasks removeObject:(NSURLSessionDataTask *)task];
-        if (error != nil && error.code != NSURLErrorCancelled) {
-            // 单段失败先自动重试一次整任务续传；仍失败才标失败，
-            // 已下分段保留，点重试只补缺口。
+        job[@"stateChangedAt"] = @([NSDate date].timeIntervalSince1970);
+        NSArray *segments = job[@"segments"];
+        NSDictionary *segment = segmentIndex < segments.count
+            ? segments[segmentIndex] : nil;
+        BOOL openEnded = segment != nil &&
+            [segment[@"end"] longLongValue] < [segment[@"start"] longLongValue];
+        long long jobTotal = [job[@"totalBytes"] longLongValue];
+        BOOL openEndedComplete = openEnded &&
+            (jobTotal <= 0 || [self downloadedBytesForJob:job] >= jobTotal);
+        if (error == nil && openEndedComplete) {
+            // 不支持分段的单流下完就是整包完成。
+            for (NSURLSessionDataTask *other in tasks) [other cancel];
+            [self->_tasks removeObjectForKey:jobID];
+            [self finishJobIfComplete:job];
+            return;
+        }
+        BOOL segmentDone = [self segmentCompleteForJob:job index:segmentIndex];
+        NSURL *file = [[self jobDirectory:jobID] URLByAppendingPathComponent:
+            [NSString stringWithFormat:@"seg-%lu.part", (unsigned long)segmentIndex]];
+        BOOL madeProgress = [self fileSizeAtURL:file] > writtenAtStart;
+        if (openEnded && !openEndedComplete &&
+            !LCNPSBBool(job[@"acceptsRanges"], NO)) {
+            // 不支持断点又被截断：重下也只会截在同一处，计入重试上限。
+            madeProgress = NO;
+        }
+        if (!segmentDone && (error != nil || !madeProgress) &&
+            error.code != NSURLErrorCancelled) {
+            // 单段失败/无进展：只退避重试这一段，其他分段照常下；
+            // 连续 3 次无进展才标失败，已下分段保留点重试补缺口。
             NSInteger retries = [job[@"retryCount"] integerValue];
-            if (retries < 2) {
+            if (retries < 3) {
                 job[@"retryCount"] = @(retries + 1);
-                for (NSURLSessionDataTask *other in tasks) [other cancel];
-                [self->_tasks removeObjectForKey:jobID];
-                job[@"state"] = @"queued";
+                NSTimeInterval delay = 2.0 * (retries + 1);
+                job[@"segmentRetryNotBefore"] =
+                    @([NSDate date].timeIntervalSince1970 + delay);
                 [self saveJobs];
                 LCNPSBPostChanged();
-                [self pumpQueue];
+                [self scheduleSegmentsForJob:job];
                 return;
             }
             job[@"state"] = @"failed";
             job[@"errorMessage"] = error.localizedDescription ?: @"下载失败";
             for (NSURLSessionDataTask *other in tasks) [other cancel];
             [self->_tasks removeObjectForKey:jobID];
+            [self closeSegmentHandlesForJobID:jobID];
             [self saveJobs];
             LCNPSBPostChanged();
             [self pumpQueue];
             return;
         }
-        if (tasks.count == 0) {
-            [self->_tasks removeObjectForKey:jobID];
-            [self finishJobIfComplete:job];
+        if (error != nil && error.code == NSURLErrorCancelled) {
+            // 非暂停/限流引起的取消（状态仍在下载）：补位调度续上。
+            [self scheduleSegmentsForJob:job];
+            return;
         }
+        // 本段完成或有进展但被服务器提前断开：补空位/续传缺口，
+        // 全部下完时 scheduleSegments 内部走合并完成。
+        [self scheduleSegmentsForJob:job];
     });
 }
 
@@ -1518,6 +1765,10 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
 - (NSInteger)enqueueLocalFiles:(NSArray<NSURL *> *)fileURLs;
 - (void)dispatchJob:(NSDictionary *)job;
 - (void)checkPendingDispatches;
+- (NSString *)activationKeyForURLString:(NSString *)urlString;
+- (BOOL)applySavedActivationToRecord:(NSMutableDictionary *)record;
+- (void)rememberActivationForRecord:(NSDictionary *)record
+                               udid:(NSString *)udid code:(NSString *)code;
 - (NSString *)unlockStateForRecord:(NSDictionary *)record;
 - (nullable NSString *)effectiveUDIDForRecord:(NSDictionary *)record;
 - (void)setUDID:(NSString *)udid forRecord:(NSDictionary *)record;
@@ -1560,6 +1811,7 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     NSDictionary *_aliasesCache;
     NSString *_udidCache;
     BOOL _udidCacheLoaded;
+    NSMutableDictionary<NSString *, NSNumber *> *_fetchUsedUDID;
     NSUInteger _rebuildToken;
     NSMutableArray *_refreshQueue;
     NSInteger _activeRefreshes;
@@ -1590,6 +1842,7 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         _fetchData = [NSMutableDictionary dictionary];
         _fetchCandidates = [NSMutableDictionary dictionary];
         _fetchCompletions = [NSMutableDictionary dictionary];
+        _fetchUsedUDID = [NSMutableDictionary dictionary];
         _dispatchQueue = [NSMutableArray array];
         _refreshQueue = [NSMutableArray array];
         _progressPostedAt = [NSMutableDictionary dictionary];
@@ -1727,17 +1980,35 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         if ([storedMetadata isKindOfClass:[NSDictionary class]]) {
             _metadata = [storedMetadata mutableCopy];
         }
-        // 插件在 LC 宿主内：LC 已添加的源直接进列表，不让大哥再导入一遍。
+        // 已激活登记：旧记录带解锁码的先登记；删过又加回的按登记恢复
+        // UDID/解锁码/商店标记，首刷就带 UDID 读取已激活状态，不用再激活。
         BOOL changed = NO;
+        for (NSMutableDictionary *record in _records) {
+            NSString *code = LCNPSBString(record[@"unlockCode"]);
+            NSString *udid = LCNPSBString(record[@"udid"]) ?:
+                LCNPSBString([self storedObjectForKey:LCNPSBUDIDKey]);
+            if (code.length > 0 && udid.length > 0) {
+                [self rememberActivationForRecord:record udid:udid code:code];
+            }
+            if ([self applySavedActivationToRecord:record]) {
+                [record removeObjectForKey:@"etag"];
+                [record removeObjectForKey:@"lastModified"];
+                record[@"lastFetchedAt"] = @0;
+                changed = YES;
+            }
+        }
+        // 插件在 LC 宿主内：LC 已添加的源直接进列表，不让大哥再导入一遍。
         for (NSString *url in [self hostSourceURLs]) {
             if ([self recordWithURL:url] == nil) {
-                [_records addObject:[@{
+                NSMutableDictionary *record = [@{
                     @"id": [NSUUID UUID].UUIDString,
                     @"urlString": url,
                     @"isLocalFile": @NO,
                     @"enabled": @YES,
                     @"addedAt": @([NSDate date].timeIntervalSince1970),
-                } mutableCopy]];
+                } mutableCopy];
+                [self applySavedActivationToRecord:record];
+                [_records addObject:record];
                 changed = YES;
             }
         }
@@ -2326,6 +2597,7 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
             @"version": latest[@"version"] ?: @"",
             @"downloadURL": latest[@"downloadURL"] ?: @"",
             @"sourceName": best[@"sourceName"] ?: @"",
+        @"sourceTint": app[@"tintColor"] ?: best[@"sourceTint"] ?: @"",
         } mutableCopy];
         if (app[@"iconURL"] != nil) info[@"iconURL"] = app[@"iconURL"];
         if (latest[@"localizedDescription"] != nil) {
@@ -2775,9 +3047,11 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
             @"enabled": @YES,
             @"addedAt": @([NSDate date].timeIntervalSince1970),
         } mutableCopy];
+        // 激活过又删掉重加：恢复登记，首刷带 UDID 直接读已激活内容。
+        BOOL restored = [self applySavedActivationToRecord:record];
         [_records addObject:record];
         [results addObject:@{@"link": link, @"outcome": @"added",
-                             @"label": @"已添加"}];
+                             @"label": restored ? @"已添加 · 已恢复激活" : @"已添加"}];
         [self refreshRecord:record force:YES completion:nil];
     }
     if (results.count > 0) {
@@ -2800,6 +3074,7 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
             @"enabled": @YES,
             @"addedAt": @([NSDate date].timeIntervalSince1970),
         } mutableCopy];
+        [self applySavedActivationToRecord:record];
         [_records addObject:record];
         added++;
         [self refreshRecord:record force:YES completion:nil];
@@ -2839,6 +3114,7 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
 }
 
 - (void)deleteRecord:(NSDictionary *)record {
+    // 只删源本身；已激活登记保留，重新添加自动恢复，不用再激活。
     NSMutableDictionary *target = [self recordWithID:record[@"id"]];
     if (target == nil) return;
     [_records removeObject:target];
@@ -2890,6 +3166,7 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         !LCNPSBBool(target[@"isLocalFile"], NO);
     if (urlChanged) {
         target[@"urlString"] = cleanURL;
+        [self applySavedActivationToRecord:target];
         [target removeObjectForKey:@"etag"];
         [target removeObjectForKey:@"lastModified"];
         [target removeObjectForKey:@"lastError"];
@@ -2965,7 +3242,9 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     NSURL *url = [NSURL URLWithString:record[@"urlString"] ?: @""];
     if (url == nil) return nil;
     NSString *udid = [self effectiveUDIDForRecord:record];
-    if (![self isStoreRecord:record] || udid.length == 0) return url;
+    if ((![self isStoreRecord:record] &&
+         LCNPSBString(record[@"unlockCode"]).length == 0) ||
+        udid.length == 0) return url;
     NSURLComponents *components = [NSURLComponents componentsWithURL:url
                                              resolvingAgainstBaseURL:NO];
     NSMutableArray<NSURLQueryItem *> *items =
@@ -3064,6 +3343,8 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         return;
     }
     _activeRefreshes++;
+    _fetchUsedUDID[recordID] = @([fetchURL.query ?: @""
+        containsString:@"udid="]);
     [_refreshing addObject:recordID];
     _refreshProgress[recordID] = @0;
     _fetchData[recordID] = [NSMutableData data];
@@ -3142,6 +3423,7 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     NSArray *completions = [_fetchCompletions[recordID] copy];
     [_fetchCompletions removeObjectForKey:recordID];
     if (status == 304) {
+        [_fetchUsedUDID removeObjectForKey:recordID];
         record[@"lastFetchedAt"] = @([NSDate date].timeIntervalSince1970);
         [record removeObjectForKey:@"lastError"];
         [record removeObjectForKey:@"lastErrorDetail"];
@@ -3169,7 +3451,30 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
                     self->_refreshFinishedAt[recordID] = [NSDate date];
                     [self saveRecords];
                     [self rebuildCatalog];
+                    // 新加的商店源首刷没带 UDID（还不知道是商店源）：已填
+                    // UDID 且服务器已激活过时，立刻带 UDID 重读一次，
+                    // 直接读到已解锁内容，不用再走激活。只补读一次，
+                    // 第二次已带 UDID 不会循环。
+                    BOOL usedUDID = [self->_fetchUsedUDID[recordID] boolValue];
+                    [self->_fetchUsedUDID removeObjectForKey:recordID];
+                    BOOL hasLocked = NO;
+                    for (NSDictionary *app in payload[@"apps"] ?: @[]) {
+                        NSDictionary *latest = [app[@"versions"] firstObject];
+                        if (LCNPSBBool(app[@"locked"], NO) ||
+                            LCNPSBBool(latest[@"locked"], NO)) {
+                            hasLocked = YES;
+                            break;
+                        }
+                    }
+                    if (!usedUDID && LCNPSBBool(payload[@"isStore"], NO) &&
+                        [self effectiveUDIDForRecord:record].length > 0 &&
+                        hasLocked) {
+                        [record removeObjectForKey:@"etag"];
+                        [record removeObjectForKey:@"lastModified"];
+                        [self refreshRecord:record force:YES completion:nil];
+                    }
                 } else {
+                    [self->_fetchUsedUDID removeObjectForKey:recordID];
                     record[@"lastError"] = parseError ?: @"源数据解析失败";
                     record[@"lastErrorDetail"] = [NSString stringWithFormat:
                         @"%@\n地址：%@", parseError ?: @"源数据解析失败",
@@ -3182,6 +3487,7 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         });
         return;
     } else {
+        [_fetchUsedUDID removeObjectForKey:recordID];
         record[@"lastError"] = errorMessage ?: @"刷新失败";
         record[@"lastErrorDetail"] = [NSString stringWithFormat:
             @"%@\n地址：%@", errorMessage ?: @"刷新失败", record[@"urlString"] ?: @""];
@@ -3260,6 +3566,70 @@ didCompleteWithError:(NSError *)error {
 
 #pragma mark UDID 解锁
 
+
+- (NSString *)activationKeyForURLString:(NSString *)urlString {
+    NSURLComponents *components = [NSURLComponents
+        componentsWithString:LCNPSBTrim(urlString ?: @"")];
+    if (components.host.length == 0) return nil;
+    components.scheme = components.scheme.lowercaseString;
+    components.host = components.host.lowercaseString;
+    components.fragment = nil;
+    NSMutableArray<NSURLQueryItem *> *items = [NSMutableArray array];
+    for (NSURLQueryItem *item in components.queryItems ?: @[]) {
+        NSString *name = item.name.lowercaseString;
+        if (![name isEqualToString:@"udid"] && ![name isEqualToString:@"code"]) {
+            [items addObject:item];
+        }
+    }
+    components.queryItems = items.count > 0 ? items : nil;
+    NSString *path = components.path ?: @"";
+    while (path.length > 1 && [path hasSuffix:@"/"]) {
+        path = [path substringToIndex:path.length - 1];
+    }
+    components.path = path;
+    return components.string;
+}
+
+- (NSMutableDictionary *)savedActivations {
+    id stored = [self storedObjectForKey:LCNPSBActivationsKey];
+    return [stored isKindOfClass:[NSDictionary class]]
+        ? [stored mutableCopy] : [NSMutableDictionary dictionary];
+}
+
+- (void)rememberActivationForRecord:(NSDictionary *)record
+                               udid:(NSString *)udid code:(NSString *)code {
+    NSString *key = [self activationKeyForURLString:record[@"urlString"]];
+    NSString *cleanUDID = LCNPSBTrim(udid ?: @"");
+    NSString *cleanCode = [LCNPSBTrim(code ?: @"") uppercaseString];
+    if (key.length == 0 || cleanUDID.length == 0 || cleanCode.length == 0) return;
+    NSMutableDictionary *activations = [self savedActivations];
+    NSDictionary *old = activations[key];
+    if ([old[@"udid"] isEqualToString:cleanUDID] &&
+        [old[@"code"] isEqualToString:cleanCode]) return;
+    activations[key] = @{@"udid": cleanUDID, @"code": cleanCode,
+                         @"activatedAt": @([NSDate date].timeIntervalSince1970)};
+    [self storeObject:activations forKey:LCNPSBActivationsKey];
+}
+
+- (BOOL)applySavedActivationToRecord:(NSMutableDictionary *)record {
+    NSString *key = [self activationKeyForURLString:record[@"urlString"]];
+    NSDictionary *saved = key.length > 0 ? [self savedActivations][key] : nil;
+    NSString *udid = LCNPSBString(saved[@"udid"]);
+    NSString *code = LCNPSBString(saved[@"code"]);
+    if (udid.length == 0 || code.length == 0) return NO;
+    BOOL changed = ![record[@"udid"] isEqualToString:udid] ||
+                   ![record[@"unlockCode"] isEqualToString:code] ||
+                   !LCNPSBBool(record[@"isStore"], NO);
+    record[@"udid"] = udid;
+    record[@"unlockCode"] = code;
+    // 先标商店源，首刷就带 UDID 读取服务器已激活状态。
+    record[@"isStore"] = @YES;
+    _udidCacheLoaded = YES;
+    _udidCache = udid;
+    [self storeObject:udid forKey:LCNPSBUDIDKey];
+    return changed;
+}
+
 - (NSString *)effectiveUDIDForRecord:(NSDictionary *)record {
     if (!_udidCacheLoaded) {
         _udidCacheLoaded = YES;
@@ -3295,6 +3665,9 @@ didCompleteWithError:(NSError *)error {
             ? [NSString stringWithFormat:@"已绑定 · %ld 个应用可下载 · %ld 个待解锁",
                 (long)downloadable, (long)locked]
             : [NSString stringWithFormat:@"已绑定 · %ld 个应用可下载", (long)downloadable];
+    }
+    if (LCNPSBString(record[@"unlockCode"]).length > 0) {
+        return @"已激活 · 刷新后读取已解锁内容";
     }
     return @"已填写 UDID · 尚未解锁（需要解锁码绑定）";
 }
@@ -3355,10 +3728,26 @@ didCompleteWithError:(NSError *)error {
                     initWithData:[data subdataWithRange:NSMakeRange(0, MIN(data.length, 200))]
                         encoding:NSUTF8StringEncoding] ?: @"");
             }
+            BOOL hasDownloadable = NO;
+            for (NSDictionary *app in payload[@"apps"] ?: @[]) {
+                NSDictionary *latest = [app[@"versions"] firstObject];
+                if (!LCNPSBBool(app[@"locked"], NO) &&
+                    ![latest[@"locked"] boolValue] &&
+                    [strongSelf isValidDownloadURL:latest[@"downloadURL"]]) {
+                    hasDownloadable = YES;
+                    break;
+                }
+            }
             if ([message containsString:@"成功"] ||
                 [payload[@"apps"] count] > 0) {
                 NSMutableDictionary *target = [strongSelf recordWithID:record[@"id"]];
                 if (target != nil) target[@"unlockCode"] = cleanCode;
+                // 登记已激活：删源重加自动恢复，不用再激活。
+                if ([message containsString:@"成功"] || hasDownloadable) {
+                    [strongSelf rememberActivationForRecord:record
+                                                       udid:cleanUDID
+                                                       code:cleanCode];
+                }
                 if ([payload[@"apps"] count] > 0 && target != nil) {
                     target[@"udid"] = cleanUDID;
                     strongSelf->_udidCacheLoaded = YES;
@@ -3417,6 +3806,7 @@ didCompleteWithError:(NSError *)error {
         @"totalBytes": targetVersion[@"size"] ?: @0,
         @"iconURL": app[@"iconURL"] ?: @"",
         @"sourceName": best[@"sourceName"] ?: @"",
+        @"sourceTint": app[@"tintColor"] ?: best[@"sourceTint"] ?: @"",
         @"fileName": fileName,
         @"isAPK": @(isAPK),
         @"userInitiated": @YES,
@@ -3469,6 +3859,7 @@ didCompleteWithError:(NSError *)error {
         @"fileName": [NSString stringWithFormat:@"%@.%@",
             name.length > 0 ? name : @"app", isAPK ? @"apk" : @"ipa"],
         @"isAPK": @(isAPK),
+        @"sourceName": @"链接下载",
         @"isLinkDownload": @YES,
     }];
 }
@@ -3507,6 +3898,7 @@ didCompleteWithError:(NSError *)error {
                 @"totalBytes": size ?: @0,
                 @"fileName": fileName,
                 @"isAPK": @(isAPK),
+                @"sourceName": @"本地文件",
                 @"isLocalFile": @YES,
                 @"state": @"completed",
                 @"dispatchState": @"deferred",
@@ -4072,6 +4464,10 @@ static void LCNPSBStyleCard(UIView *card) {
     UIGestureRecognizerDelegate>
 @property (nonatomic, copy) void (^onTap)(void);
 @property (nonatomic, copy) UIMenu * (^menuProvider)(void);
+/// 关掉后不挂 UIContextMenuInteraction，长按不弹菜单、不抢拖动手势
+/// （软件源卡长按只拖动换位用）。
+@property (nonatomic, assign) BOOL contextMenuEnabled;
+@property (nonatomic, strong) UIContextMenuInteraction *contextMenuInteraction;
 @end
 
 @implementation LCNPSBCardView
@@ -4087,8 +4483,27 @@ static void LCNPSBStyleCard(UIView *card) {
     tap.cancelsTouchesInView = NO;
     tap.delegate = self;
     [self addGestureRecognizer:tap];
-    [self addInteraction:[[UIContextMenuInteraction alloc] initWithDelegate:self]];
+    _contextMenuEnabled = YES;
+    _contextMenuInteraction =
+        [[UIContextMenuInteraction alloc] initWithDelegate:self];
+    [self addInteraction:_contextMenuInteraction];
     return self;
+}
+
+- (void)setContextMenuEnabled:(BOOL)contextMenuEnabled {
+    if (_contextMenuEnabled == contextMenuEnabled) return;
+    _contextMenuEnabled = contextMenuEnabled;
+    if (contextMenuEnabled) {
+        if (_contextMenuInteraction == nil) {
+            _contextMenuInteraction =
+                [[UIContextMenuInteraction alloc] initWithDelegate:self];
+        }
+        if (![self.interactions containsObject:_contextMenuInteraction]) {
+            [self addInteraction:_contextMenuInteraction];
+        }
+    } else if (_contextMenuInteraction != nil) {
+        [self removeInteraction:_contextMenuInteraction];
+    }
 }
 
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
@@ -4201,6 +4616,7 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
                     compact:(BOOL)compact update:(BOOL)isUpdate;
 - (void)handlePillTapForEntry:(NSDictionary *)entry;
 - (void)showToast:(NSString *)text;
+- (void)showCopyToast:(NSString *)text;
 - (void)finishSourceDragInTable:(UITableView *)table cancelled:(BOOL)cancelled;
 - (void)updateSourceDragInTable:(UITableView *)table point:(CGPoint)point;
 - (BOOL)beginSourceDragInTable:(UITableView *)table point:(CGPoint)point;
@@ -4470,7 +4886,7 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
                              UIViewAutoresizingFlexibleHeight;
     [pageView addSubview:table];
     if (page == 0) {
-        // 长按源卡后拖动直接换位；长按停住不拖仍出原菜单。
+        // 长按源卡只拖动换位，不弹菜单（源卡已关 context menu）。
         UILongPressGestureRecognizer *drag = [[UILongPressGestureRecognizer alloc]
             initWithTarget:self action:@selector(handleSourceDrag:)];
         drag.minimumPressDuration = 0.3;
@@ -4761,7 +5177,7 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
         [sourceRows addObject:@{@"kind": @"footer",
             @"text": _editingSources
                 ? @"拖动右侧手柄调整顺序 · 点「完成」保存"
-                : @"点按源查看应用 · 开关可暂停使用该源 · 长按拖动调整顺序 · 长按停住更多操作"}];
+                : @"点按源查看应用 · 开关可暂停使用该源 · 长按拖动调整顺序 · 左滑删除"}];
     }
     if (_page == 0) _rowsByPage[0] = sourceRows;
     NSInteger refreshing = 0;
@@ -4953,7 +5369,7 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
         [button setTitleColor:selected ? [UIColor whiteColor] : [UIColor labelColor]
                      forState:UIControlStateNormal];
         button.backgroundColor = selected
-            ? [UIColor colorWithWhite:0.12 alpha:1.0]
+            ? [UIColor systemBlueColor]
             : [UIColor secondarySystemGroupedBackgroundColor];
         button.layer.cornerRadius = 21.0;
         button.layer.cornerCurve = kCACornerCurveContinuous;
@@ -4995,7 +5411,7 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
     UIImpactFeedbackGenerator *feedback = [[UIImpactFeedbackGenerator alloc]
         initWithStyle:UIImpactFeedbackStyleMedium];
     [feedback impactOccurred];
-    [self showToast:@"已复制源链接"];
+    [self showCopyToast:@"已复制源链接"];
 }
 
 - (BOOL)clipboardHasProbableLink {
@@ -5096,13 +5512,41 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
 
 - (BOOL)tableView:(UITableView *)tableView
 canEditRowAtIndexPath:(NSIndexPath *)indexPath {
-    if (tableView.tag != 0 || !_editingSources) return NO;
+    // 源行常开可编辑：普通模式左滑出删除按钮，编辑模式出删除圈+手柄。
+    if (tableView.tag != 0) return NO;
+    if (indexPath.row >= (NSInteger)_rowsByPage[0].count) return NO;
     return [_rowsByPage[0][indexPath.row][@"kind"] isEqualToString:@"source"];
 }
 
 - (BOOL)tableView:(UITableView *)tableView
 canMoveRowAtIndexPath:(NSIndexPath *)indexPath {
-    return [self tableView:tableView canEditRowAtIndexPath:indexPath];
+    // 手柄排序只在编辑模式；普通模式长按拖动走自实现手势。
+    return _editingSources &&
+        [self tableView:tableView canEditRowAtIndexPath:indexPath];
+}
+
+/// 源行左滑删除按钮（普通模式）；全滑不直接删，必须点按钮。
+- (UISwipeActionsConfiguration *)tableView:(UITableView *)tableView
+trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (tableView.tag != 0 || _editingSources || _sourceDragActive) return nil;
+    if (indexPath.row >= (NSInteger)_rowsByPage[0].count) return nil;
+    NSDictionary *row = _rowsByPage[0][indexPath.row];
+    if (![row[@"kind"] isEqualToString:@"source"]) return nil;
+    NSDictionary *record = row[@"record"];
+    __weak typeof(self) weakSelf = self;
+    UIContextualAction *delete = [UIContextualAction
+        contextualActionWithStyle:UIContextualActionStyleDestructive
+        title:@"删除"
+        handler:^(UIContextualAction *action, UIView *sourceView,
+                  void (^completionHandler)(BOOL)) {
+            completionHandler(NO);
+            [weakSelf confirmDeleteRecord:record];
+        }];
+    delete.image = LCNPSBSymbol(@"trash", 18.0, [UIColor whiteColor]);
+    UISwipeActionsConfiguration *config =
+        [UISwipeActionsConfiguration configurationWithActions:@[delete]];
+    config.performsFirstActionWithFullSwipe = NO;
+    return config;
 }
 
 - (void)tableView:(UITableView *)tableView
@@ -5165,7 +5609,7 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
     [_store applyRecordOrder:ids];
 }
 
-/// 长按源卡拖动换位：按住停住仍出原长按菜单，移动超过阈值才开始拖。
+/// 长按源卡拖动换位：长按只拖动、不弹菜单，移动超过阈值开始拖。
 /// UITableView 没有 UICollectionView 的 interactive movement，
 /// 这里自实现：快照跟手 + moveRowAtIndexPath 逐行换位，松手保存顺序。
 - (void)handleSourceDrag:(UILongPressGestureRecognizer *)recognizer {
@@ -5558,6 +6002,8 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
                          width:(CGFloat)width height:(CGFloat)height {
     LCNPSBCardView *card = [[LCNPSBCardView alloc]
         initWithFrame:CGRectMake(0, 0, width, height)];
+    // 源长按只拖动换位，不弹菜单；删除走左滑按钮。
+    card.contextMenuEnabled = NO;
     NSDictionary *payload = _store.payloads[record[@"id"]];
     UIColor *tint = LCNPSBColorFromHex(payload[@"tintColor"] ?:
         _store.metadata[record[@"id"]][@"tintColor"]);
@@ -5616,42 +6062,6 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
             return;
         }
         [strongSelf openSourceDetail:record];
-    };
-    card.menuProvider = ^UIMenu *{
-        __strong typeof(weakSelf) strongSelf = weakSelf;
-        NSMutableArray *children = [NSMutableArray array];
-        [children addObject:[UIAction actionWithTitle:@"复制地址"
-            image:LCNPSBSymbol(@"doc.on.doc", 14, nil) identifier:nil
-            handler:^(__kindof UIAction *action) {
-                [UIPasteboard generalPasteboard].string = record[@"urlString"];
-                [strongSelf showToast:@"已复制源地址"];
-            }]];
-        [children addObject:[UIAction actionWithTitle:@"编辑"
-            image:LCNPSBSymbol(@"pencil", 14, nil) identifier:nil
-            handler:^(__kindof UIAction *action) {
-                [strongSelf presentEditSource:record];
-            }]];
-        [children addObject:[UIAction actionWithTitle:@"刷新"
-            image:LCNPSBSymbol(@"arrow.clockwise", 14, nil) identifier:nil
-            handler:^(__kindof UIAction *action) {
-                [strongSelf.store refreshRecord:record force:YES completion:nil];
-            }]];
-        if (LCNPSBString(record[@"lastError"]).length > 0) {
-            [children addObject:[UIAction actionWithTitle:@"查看刷新错误"
-                image:LCNPSBSymbol(@"exclamationmark.triangle", 14, nil)
-                identifier:nil handler:^(__kindof UIAction *action) {
-                    [strongSelf presentSourceError:record];
-                }]];
-        }
-        UIAction *delete = [UIAction actionWithTitle:@"删除"
-            image:LCNPSBSymbol(@"trash", 14, nil) identifier:nil
-            handler:^(__kindof UIAction *action) {
-                [strongSelf confirmDeleteRecord:record];
-            }];
-        delete.attributes = UIMenuElementAttributesDestructive;
-        [children addObject:delete];
-        return [UIMenu menuWithTitle:[strongSelf.store sourceNameForRecord:record]
-                            children:children];
     };
     return card;
 }
@@ -5921,7 +6331,7 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
                 image:LCNPSBSymbol(@"link", 14, nil) identifier:nil
                 handler:^(__kindof UIAction *action) {
                     [UIPasteboard generalPasteboard].string = latest[@"downloadURL"];
-                    [strongSelf showToast:@"已复制下载链接"];
+                    [strongSelf showCopyToast:@"已复制下载链接"];
                 }]];
         }
         if (installed != nil) {
@@ -6013,11 +6423,11 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
     NSString *state = job[@"state"];
     BOOL active = ![state isEqualToString:@"completed"] &&
                   ![state isEqualToString:@"failed"];
-    // 整行布局：上半区图标+名称+大小，下半区进度/操作按钮，
-    // 三个区域互不重叠；compact 参数保留兼容，下载卡不再用紧凑排版。
+    // 整行布局跟应用列表一致：名称 / 版本·大小 / 来源圆点，
+    // 下半区进度/操作按钮，互不重叠；compact 保留兼容不用紧凑排版。
     (void)compact;
     LCNPSBIconView *icon = [[LCNPSBIconView alloc]
-        initWithFrame:CGRectMake(14.0, 14.0, 54.0, 54.0)];
+        initWithFrame:CGRectMake(14.0, 10.0, 54.0, 54.0)];
     [icon configureWithURLString:job[@"iconURL"] name:job[@"appName"]
                             tint:[UIColor systemBlueColor]
                        localPath:job[@"localIconPath"]];
@@ -6026,33 +6436,81 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
     CGFloat textWidth = MAX(0.0, width - textX - 14.0);
     UILabel *name = LCNPSBLabel(job[@"appName"], 16.0,
                                 UIFontWeightSemibold, [UIColor labelColor]);
-    name.frame = CGRectMake(textX, 14.0, textWidth, 22.0);
+    name.frame = CGRectMake(textX, 8.0, textWidth, 21.0);
     [card addSubview:name];
     long long total = [job[@"totalBytes"] longLongValue];
     long long downloaded = [[LCNPSBDownloadEngine sharedEngine]
         downloadedBytesForJob:job];
     long long jobSpeed = [[LCNPSBDownloadEngine sharedEngine] speedForJob:job];
-    NSString *detail = nil;
-    if (active) {
-        detail = [NSString stringWithFormat:@"%@ / %@%@",
-            LCNPSBBytes(downloaded), LCNPSBBytes(total),
-            jobSpeed > 0
-                ? [NSString stringWithFormat:@" · %@", LCNPSBSpeed(jobSpeed)]
-                : @""];
-    } else if ([state isEqualToString:@"failed"]) {
-        detail = LCNPSBString(job[@"errorMessage"]) ?: @"下载失败";
-    } else {
-        detail = [NSString stringWithFormat:@"%@ · %@ · %@",
-            LCNPSBString(job[@"version"]).length > 0 ? job[@"version"] : @"本地文件",
-            LCNPSBBytes(total), [self dispatchTextForJob:job]];
+    // 版本号和来源跟应用列表一样显示；旧任务没存来源时按包名回目录里找。
+    NSString *versionText = LCNPSBString(job[@"version"]);
+    NSString *sourceText = LCNPSBString(job[@"sourceName"]);
+    NSString *sourceTint = LCNPSBString(job[@"sourceTint"]);
+    if (sourceText.length == 0 && LCNPSBString(job[@"bundleIdentifier"]).length > 0) {
+        for (NSDictionary *entry in [_store catalogEntries]) {
+            NSDictionary *match = nil;
+            for (NSDictionary *member in [_store membersForEntry:entry]) {
+                if (match == nil &&
+                    [member[@"app"][@"bundleIdentifier"]
+                        isEqualToString:job[@"bundleIdentifier"]]) {
+                    match = member;
+                }
+            }
+            if (match != nil) {
+                sourceText = match[@"sourceName"];
+                sourceTint = match[@"app"][@"tintColor"] ?: match[@"sourceTint"];
+                if (versionText.length == 0) {
+                    versionText = [[match[@"app"][@"versions"] firstObject][@"version"]
+                        description];
+                }
+                break;
+            }
+        }
     }
-    UILabel *detailLabel = LCNPSBLabel(detail, 12.0, UIFontWeightRegular,
-        [state isEqualToString:@"failed"] ||
-        [job[@"dispatchState"] isEqualToString:@"failed"]
-            ? [UIColor systemRedColor] : [UIColor secondaryLabelColor]);
-    detailLabel.numberOfLines = 2;
-    detailLabel.frame = CGRectMake(textX, 38.0, textWidth, 30.0);
-    [card addSubview:detailLabel];
+    if (sourceText.length == 0) {
+        sourceText = LCNPSBBool(job[@"isLinkDownload"], NO) ? @"链接下载"
+            : LCNPSBBool(job[@"isLocalFile"], NO) ? @"本地文件" : @"未知来源";
+    }
+    NSString *versionLine = nil;
+    if (active && total > 0) {
+        versionLine = [NSString stringWithFormat:@"%@ · %@ / %@",
+            versionText.length > 0 ? versionText : @"?",
+            LCNPSBBytes(downloaded), LCNPSBBytes(total)];
+    } else if (!active && ![state isEqualToString:@"failed"]) {
+        versionLine = [NSString stringWithFormat:@"%@ · %@ · %@",
+            versionText.length > 0 ? versionText : @"本地文件",
+            LCNPSBBytes(total), [self dispatchTextForJob:job]];
+    } else {
+        versionLine = [NSString stringWithFormat:@"%@ · %@",
+            versionText.length > 0 ? versionText : @"?",
+            LCNPSBBytes(total > 0 ? total : downloaded)];
+    }
+    UILabel *versionLabel = LCNPSBLabel(versionLine, 12.0, UIFontWeightRegular,
+                                        [UIColor secondaryLabelColor]);
+    versionLabel.frame = CGRectMake(textX, 30.0, textWidth, 16.0);
+    [card addSubview:versionLabel];
+    UILabel *sourceChip = LCNPSBSourceChipLabel(sourceText,
+        LCNPSBColorFromHex(sourceTint), NO);
+    sourceChip.frame = CGRectMake(textX, 47.0, textWidth, 16.0);
+    [card addSubview:sourceChip];
+    // 错误/限流退避单独一行，不再挤掉版本和来源。
+    NSString *notice = nil;
+    UIColor *noticeColor = [UIColor systemRedColor];
+    if ([state isEqualToString:@"failed"]) {
+        notice = LCNPSBString(job[@"errorMessage"]) ?: @"下载失败";
+    } else if ([LCNPSBString(job[@"errorMessage"]) hasPrefix:@"服务器限流"]) {
+        notice = job[@"errorMessage"];
+        noticeColor = [UIColor systemOrangeColor];
+    } else if (active && jobSpeed > 0) {
+        notice = LCNPSBSpeed(jobSpeed);
+        noticeColor = [UIColor secondaryLabelColor];
+    }
+    if (notice.length > 0) {
+        UILabel *noticeLabel = LCNPSBLabel(notice, 11.5, UIFontWeightMedium,
+                                           noticeColor);
+        noticeLabel.frame = CGRectMake(textX, 63.0, textWidth, 15.0);
+        [card addSubview:noticeLabel];
+    }
     __weak typeof(self) weakSelf = self;
     LCNPSBDownloadEngine *engine = [LCNPSBDownloadEngine sharedEngine];
     if (active) {
@@ -6161,6 +6619,46 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
         [UIView animateWithDuration:0.3 delay:1.6 options:0
                          animations:^{ toast.alpha = 0.0; }
                          completion:^(BOOL done) { [toast removeFromSuperview]; }];
+    }];
+}
+
+/// 复制成功提示：顶部蓝色液态玻璃胶囊，白字；不挡触摸，
+/// 与源导航/底部导航选中蓝底统一。其他提示仍走底部 showToast。
+- (void)showCopyToast:(NSString *)text {
+    for (UIView *old in [self.view.subviews copy]) {
+        if (old.tag == 741001) [old removeFromSuperview];
+    }
+    UIVisualEffectView *toast = LCNPCreateLiquidGlassView(19.0);
+    toast.tag = 741001;
+    toast.userInteractionEnabled = NO;
+    toast.backgroundColor =
+        [[UIColor systemBlueColor] colorWithAlphaComponent:0.72];
+    UILabel *label = LCNPSBLabel(text, 14.0, UIFontWeightSemibold,
+                                 [UIColor whiteColor]);
+    label.textAlignment = NSTextAlignmentCenter;
+    CGSize size = [text sizeWithAttributes:@{NSFontAttributeName: label.font}];
+    CGFloat toastWidth = MIN(self.view.bounds.size.width - 48.0,
+                             size.width + 36.0);
+    CGFloat top = self.view.safeAreaInsets.top + 10.0;
+    toast.frame = CGRectMake((self.view.bounds.size.width - toastWidth) / 2.0,
+                             top - 8.0, toastWidth, 38.0);
+    label.frame = toast.bounds;
+    label.autoresizingMask =
+        UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [toast.contentView addSubview:label];
+    toast.alpha = 0.0;
+    [self.view addSubview:toast];
+    [UIView animateWithDuration:0.22 animations:^{
+        toast.alpha = 1.0;
+        CGRect frame = toast.frame;
+        frame.origin.y = top;
+        toast.frame = frame;
+    } completion:^(BOOL finished) {
+        [UIView animateWithDuration:0.3 delay:1.6 options:0
+                         animations:^{ toast.alpha = 0.0; }
+                         completion:^(BOOL done) {
+            [toast removeFromSuperview];
+        }];
     }];
 }
 
@@ -7599,7 +8097,7 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [alert addAction:[UIAlertAction actionWithTitle:@"复制错误"
         style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
             [UIPasteboard generalPasteboard].string = detail;
-            [weakSelf showToast:@"已复制"];
+            [weakSelf showCopyToast:@"已复制"];
         }]];
     [alert addAction:[UIAlertAction actionWithTitle:@"重试"
         style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {

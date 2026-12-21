@@ -5780,8 +5780,23 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     [self.view addSubview:overlay];
     self.searchOverlayView = overlay;
 
+    // 灰色蒙版压暗背景：浅色壁纸上白字才看得清；只加搜索页，
+    // 文件夹/切换器同款玻璃背景不动。蒙版在最底，不挡触摸。
+    UIView *dimView = [[UIView alloc] initWithFrame:overlay.bounds];
+    dimView.backgroundColor = [UIColor colorWithWhite:0.22 alpha:0.46];
+    dimView.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                               UIViewAutoresizingFlexibleHeight;
+    dimView.userInteractionEnabled = NO;
+    [overlay.contentView addSubview:dimView];
+
     self.searchTextField = [[UITextField alloc] initWithFrame:CGRectZero];
-    self.searchTextField.placeholder = @"搜索应用";
+    self.searchTextField.attributedPlaceholder =
+        [[NSAttributedString alloc] initWithString:@"搜索应用"
+                                        attributes:@{
+        NSForegroundColorAttributeName:
+            [UIColor colorWithWhite:1.0 alpha:0.72],
+        NSFontAttributeName: [UIFont systemFontOfSize:16.0],
+    }];
     self.searchTextField.font = [UIFont systemFontOfSize:16.0];
     self.searchTextField.textColor = [UIColor whiteColor];
     self.searchTextField.tintColor = [UIColor whiteColor];
