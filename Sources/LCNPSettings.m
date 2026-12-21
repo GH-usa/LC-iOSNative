@@ -6,7 +6,7 @@
 #import "LCNPSettings.h"
 #import "LCNPDesktop.h"
 #import "LCNPFloatingBall.h"
-#import <math.h>
+#import "LCNPGuest.h"
 #import <objc/message.h>
 #import <dlfcn.h>
 #import <mach-o/dyld.h>
@@ -238,11 +238,13 @@ static NSInteger LCNPDesktopLayoutDensityCache = -1;
             }
         }
     } @catch (NSException *exception) {}
-    LCNPDesktopLayoutDensityCache = 0;
-    return 0;
+    // 两个 defaults 都没有有效存值 = 未选过：默认舒适，只缓存不落盘，
+    // 避免把未选误记成已选；已保存的选择在上面优先返回，不覆盖。
+    LCNPDesktopLayoutDensityCache = 1;
+    return 1;
 }
 + (void)setDesktopLayoutDensity:(NSInteger)density {
-    NSInteger valid = (density >= 0 && density <= 3) ? density : 0;
+    NSInteger valid = (density >= 0 && density <= 3) ? density : 1;
     LCNPDesktopLayoutDensityCache = valid;
     @try {
         NSString *key = [LCNPDefaultsPrefix
@@ -415,23 +417,22 @@ static UIImage *LCNPSymbolSquareImage(NSString *symbol, UIColor *color) {
             CGRectMake(0.0, 0.0, size.width, size.height) cornerRadius:6.5];
         [(color ?: [UIColor systemBlueColor]) setFill];
         [path fill];
-        if (@available(iOS 13.0, *)) {
-            UIImageSymbolConfiguration *configuration =
-                [UIImageSymbolConfiguration
-                    configurationWithPointSize:16.0
-                                        weight:UIImageSymbolWeightMedium];
-            UIImage *symbolImage = [[UIImage systemImageNamed:symbol
-                                            withConfiguration:configuration]
-                imageWithTintColor:[UIColor whiteColor]
-                     renderingMode:UIImageRenderingModeAlwaysOriginal];
-            if (symbolImage != nil) {
-                CGSize symbolSize = symbolImage.size;
-                [symbolImage drawInRect:CGRectMake(
-                    (size.width - symbolSize.width) / 2.0,
-                    (size.height - symbolSize.height) / 2.0,
-                    symbolSize.width, symbolSize.height)];
-            }
+        UIImageSymbolConfiguration *configuration =
+            [UIImageSymbolConfiguration
+                configurationWithPointSize:16.0
+                                    weight:UIImageSymbolWeightMedium];
+        UIImage *symbolImage = [[UIImage systemImageNamed:symbol
+                                        withConfiguration:configuration]
+            imageWithTintColor:[UIColor whiteColor]
+                 renderingMode:UIImageRenderingModeAlwaysOriginal];
+        if (symbolImage != nil) {
+            CGSize symbolSize = symbolImage.size;
+            [symbolImage drawInRect:CGRectMake(
+                (size.width - symbolSize.width) / 2.0,
+                (size.height - symbolSize.height) / 2.0,
+                symbolSize.width, symbolSize.height)];
         }
+
     }];
     if (image != nil) {
         cache[key] = image;
@@ -499,7 +500,6 @@ static void LCNPApplyNativeTableStyle(UITableViewController *controller,
     (void)subtitle;
 }
 
-
 #pragma mark - 设置页
 
 @interface LCNPSettingsViewController ()
@@ -520,9 +520,8 @@ static void LCNPApplyNativeTableStyle(UITableViewController *controller,
     UIBarButtonItem *back = [[UIBarButtonItem alloc]
         initWithTitle:@"桌面" style:UIBarButtonItemStylePlain
                target:self action:@selector(handleBackToDesktop)];
-    if (@available(iOS 13.0, *)) {
-        back.image = [UIImage systemImageNamed:@"chevron.backward"];
-    }
+    back.image = [UIImage systemImageNamed:@"chevron.backward"];
+
     self.navigationItem.leftBarButtonItem = back;
 }
 
@@ -1147,7 +1146,6 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
 @property (nonatomic, copy) void (^onAction)(void);
 @property (nonatomic, copy) void (^onMore)(void);
 @property (nonatomic, assign) BOOL expanded;
-@property (nonatomic, assign) BOOL showsSeparator;
 @property (nonatomic, assign) BOOL needsMore;
 /// 0 单行整卡 1 首行 2 中间行 3 末行：一张白卡多行，只首末圆角。
 @property (nonatomic, assign) NSInteger cardPosition;
@@ -1269,7 +1267,6 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
     [self.actionButton setTitle:actionTitle
                        forState:UIControlStateNormal];
     self.expanded = expanded;
-    self.showsSeparator = showsSeparator;
     self.separatorView.hidden = !showsSeparator;
     self.cardPosition = cardPosition;
     CGFloat descriptionWidth = MAX(120.0,
@@ -1439,14 +1436,13 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
     glass.frame = CGRectMake(0.0, 0.0, 44.0, 44.0);
     glass.userInteractionEnabled = NO;
     [button addSubview:glass];
-    if (@available(iOS 13.0, *)) {
-        UIImageSymbolConfiguration *configuration =
-            [UIImageSymbolConfiguration configurationWithPointSize:17.0
-                                                            weight:UIImageSymbolWeightSemibold];
-        [button setImage:[UIImage systemImageNamed:symbol
-                                 withConfiguration:configuration]
-                forState:UIControlStateNormal];
-    }
+    UIImageSymbolConfiguration *configuration =
+        [UIImageSymbolConfiguration configurationWithPointSize:17.0
+                                                        weight:UIImageSymbolWeightSemibold];
+    [button setImage:[UIImage systemImageNamed:symbol
+                             withConfiguration:configuration]
+            forState:UIControlStateNormal];
+
     // 玻璃层是子视图会盖住按钮图标：图标置顶并用深色，浅底才看得见。
     button.tintColor = [UIColor colorWithWhite:0.15 alpha:1.0];
     if (button.imageView != nil) {
@@ -1886,8 +1882,6 @@ static BOOL LCNPModuleSigned(NSString *path, BOOL isFolder) {
     }
 }
 
-
-
 /// 模块是否已加载进当前进程（dyld 镜像名单里有同名 dylib/framework）。
 /// 已加载运行的哪怕文件已被改名停用，本次运行里它就是开着的，开关须显示开。
 static BOOL LCNPModuleIsLoaded(NSString *baseName) {
@@ -1926,10 +1920,9 @@ static UIImage *LCNPSideStoreIconImage(void) {
     dispatch_once(&onceToken, ^{
         @try {
             BOOL dark = NO;
-            if (@available(iOS 13.0, *)) {
-                dark = UITraitCollection.currentTraitCollection
-                           .userInterfaceStyle == UIUserInterfaceStyleDark;
-            }
+            dark = UITraitCollection.currentTraitCollection
+                       .userInterfaceStyle == UIUserInterfaceStyleDark;
+
             NSURL *documents = [NSFileManager.defaultManager
                 URLsForDirectory:NSDocumentDirectory
                        inDomains:NSUserDomainMask].firstObject;
@@ -1995,6 +1988,8 @@ static UIImage *LCNPSideStoreIconImage(void) {
 - (void)handleImportModule;
 - (void)handleNewModuleFolder;
 - (NSURL *)primaryTweakDirectoryURL;
+- (void)migrateSharedOnlyModulesToNativeDirectory;
+- (void)patchImportedModuleAtURL:(NSURL *)url;
 @end
 
 @implementation LCNPModulesViewController
@@ -2019,6 +2014,7 @@ static UIImage *LCNPSideStoreIconImage(void) {
     [super viewWillAppear:animated];
     // 设置推入时也要显示右上角入口；每次出现都重装。
     [self installModuleBarButtons];
+    [self migrateSharedOnlyModulesToNativeDirectory];
     [self reloadModules];
 }
 
@@ -2144,55 +2140,96 @@ static UIImage *LCNPSideStoreIconImage(void) {
     sign.accessibilityLabel = @"全部签名";
 
     UIBarButtonItem *add = nil;
-    if (@available(iOS 14.0, *)) {
-        __weak typeof(self) weakSelf = self;
-        UIMenu *addMenu = [UIMenu menuWithTitle:@"" children:@[
-            [UIAction actionWithTitle:@"导入模块"
-                                image:[UIImage systemImageNamed:
-                                           @"square.and.arrow.down"]
-                           identifier:nil
-                              handler:^(UIAction *action) {
-                [weakSelf handleImportModule];
-            }],
-            [UIAction actionWithTitle:@"新建文件夹"
-                                image:[UIImage systemImageNamed:@"folder.badge.plus"]
-                           identifier:nil
-                              handler:^(UIAction *action) {
-                [weakSelf handleNewModuleFolder];
-            }],
-        ]];
-        add = [[UIBarButtonItem alloc]
-            initWithImage:[[UIImage systemImageNamed:@"plus"]
-                              imageByApplyingSymbolConfiguration:barSymbol]
-                    style:UIBarButtonItemStylePlain
-                   target:nil action:nil];
-        add.menu = addMenu;
-        add.accessibilityLabel = @"添加模块";
-    } else {
-        add = [[UIBarButtonItem alloc]
-            initWithBarButtonSystemItem:UIBarButtonSystemItemAdd
-                                 target:self
-                                 action:@selector(handleImportModule)];
-        add.accessibilityLabel = @"导入模块";
-    }
+    __weak typeof(self) weakSelf = self;
+    UIMenu *addMenu = [UIMenu menuWithTitle:@"" children:@[
+        [UIAction actionWithTitle:@"导入模块"
+                            image:[UIImage systemImageNamed:
+                                       @"square.and.arrow.down"]
+                       identifier:nil
+                          handler:^(UIAction *action) {
+            [weakSelf handleImportModule];
+        }],
+        [UIAction actionWithTitle:@"新建文件夹"
+                            image:[UIImage systemImageNamed:@"folder.badge.plus"]
+                       identifier:nil
+                          handler:^(UIAction *action) {
+            [weakSelf handleNewModuleFolder];
+        }],
+    ]];
+    add = [[UIBarButtonItem alloc]
+        initWithImage:[[UIImage systemImageNamed:@"plus"]
+                          imageByApplyingSymbolConfiguration:barSymbol]
+                style:UIBarButtonItemStylePlain
+               target:nil action:nil];
+    add.menu = addMenu;
+    add.accessibilityLabel = @"添加模块";
+
     self.navigationItem.rightBarButtonItems = @[add, sign];
 }
 
 - (void)handleOpenSideStore {
     // 照原版 openSideStore：启动内置 SideStore（builtinSideStore），
     // 不是 sidestore:// 外跳；起不来再退 sidestore://，还不行中文提示。
+    // 必须走桌面进应用同一套前置：此前只拼 URL 打开，桌面回首页锁定
+    // （homeDesktopPinned）没解除，SideStore 客体在桌面窗口底下起来后
+    // 轮询又把桌面顶回来，用户看到的不是 SS 页面；桌面窗口还是 key
+    // window 时多任务客体父 VC 也会挂错。先解锁锁定、还 key 再启动。
+    NSURL *frameworkURL = [NSBundle.mainBundle.bundleURL
+        URLByAppendingPathComponent:@"Frameworks/SideStoreApp.framework"];
+    BOOL builtinExists = [[NSFileManager defaultManager]
+        fileExistsAtPath:frameworkURL.path];
     __weak typeof(self) weakSelf = self;
-    [LCNPEnv launchAppWithFolderName:@"builtinSideStore"
-                          completion:^(BOOL success) {
-        if (success) return;
+    void (^openExternalSideStore)(void) = ^{
         NSURL *url = [NSURL URLWithString:@"sidestore://"];
         [[UIApplication sharedApplication] openURL:url options:@{}
             completionHandler:^(BOOL opened) {
                 if (!opened) {
+                    [[LCNPDesktopManager sharedManager] reclaimKeyWindow];
                     LCNPShowAlert(weakSelf, @"打不开 SideStore",
                         @"当前 LC 没有 SideStore 入口，请回 LC 原生界面切换。");
                 }
             }];
+    };
+    if (!builtinExists) {
+        openExternalSideStore();
+        return;
+    }
+    // 合成 SideStore 模型供客体匹配：已在前台/已最小化保活的原客体
+    // 直接唤回，不重复 launch（同桌面点图标口径）。
+    LCNPAppModel *sideStore = [[LCNPAppModel alloc] init];
+    sideStore.folderName = @"builtinSideStore";
+    sideStore.displayName = @"SideStore";
+    sideStore.bundleId =
+        [NSBundle bundleWithURL:frameworkURL].bundleIdentifier ?: @"";
+    sideStore.versionString = @"";
+    sideStore.appURL = frameworkURL;
+    sideStore.dataUUID = @"";
+    sideStore.folderMemberNames = @[];
+    [[LCNPDesktopManager sharedManager] prepareForGuestLaunch:sideStore];
+    if ([[LCNPGuestManager sharedManager]
+            activateRunningGuestForApp:sideStore]) {
+        [[LCNPGuestManager sharedManager]
+            minimizeVisibleGuestsExceptApp:sideStore];
+        return;
+    }
+    [[LCNPGuestManager sharedManager]
+        minimizeVisibleGuestsExceptApp:sideStore];
+    if ([[LCNPGuestManager sharedManager]
+            restoreHiddenGuestForApp:sideStore iconFrame:CGRectZero]) {
+        return;
+    }
+    // 内置 SideStore 容器由 LC 自己管，清掉可能残留的插件选中容器，
+    // 免得启动 URL 带上旧 container-folder-name 被 LC 路由到别处。
+    NSUserDefaults *pluginDefaults = [LCNPEnv pluginDefaults];
+    [pluginDefaults removeObjectForKey:
+        [LCNPDefaultsPrefix stringByAppendingString:
+            @"selectedContainer.builtinSideStore"]];
+    [pluginDefaults synchronize];
+    [[LCNPDesktopManager sharedManager] resignKeyToNativeWindow];
+    [LCNPEnv launchAppWithFolderName:@"builtinSideStore"
+                          completion:^(BOOL success) {
+        if (success) return;
+        openExternalSideStore();
     }];
 }
 
@@ -2397,6 +2434,7 @@ static UIImage *LCNPSideStoreIconImage(void) {
                                            error:&error];
         if (scoped) [url stopAccessingSecurityScopedResource];
         if (copied) {
+            [self patchImportedModuleAtURL:destination];
             [imported addObject:name];
         } else {
             [failed addObject:name];
@@ -2419,10 +2457,6 @@ static UIImage *LCNPSideStoreIconImage(void) {
                       [failed componentsJoinedByString:@"、"]]
                 : @"没有选中可导入的 .dylib / .framework 模块。");
     }
-}
-
-- (void)documentPickerWasCancelled:
-    (UIDocumentPickerViewController *)controller {
 }
 
 - (void)handleNewModuleFolder {
@@ -2480,19 +2514,24 @@ static UIImage *LCNPSideStoreIconImage(void) {
     [sender endRefreshing];
 }
 
-/// 全局 Tweaks 目录候选：应用组 LiveContainer/Tweaks 与私有 Documents/Tweaks。
+/// 全局 Tweaks 目录候选：私有 Documents/Tweaks 在前、应用组
+/// LiveContainer/Tweaks 在后。LC 原生模块页（LCTweaksView）与
+/// loadTweaksToSelf 只认 Documents/Tweaks（LCPath.tweakPath），
+/// 导入/新建必须落这里，原生页才看得见、重启才加载；应用组目录
+/// 只作共享应用的副本一并列出/签名/启停/删除，不能作导入落点
+/// （此前导入落应用组：插件页看得见、原生页看不见、重启不加载）。
 - (NSArray<NSURL *> *)tweakDirectoryURLs {
     NSMutableArray<NSURL *> *urls = [NSMutableArray array];
     @try {
-        NSURL *sharedApps = [LCNPEnv sharedApplicationsURL];
-        if (sharedApps != nil) {
-            NSURL *tweaks = [[sharedApps URLByDeletingLastPathComponent]
-                URLByAppendingPathComponent:@"Tweaks" isDirectory:YES];
-            [urls addObject:tweaks];
-        }
         NSURL *privateApps = [LCNPEnv privateApplicationsURL];
         if (privateApps != nil) {
             NSURL *tweaks = [[privateApps URLByDeletingLastPathComponent]
+                URLByAppendingPathComponent:@"Tweaks" isDirectory:YES];
+            [urls addObject:tweaks];
+        }
+        NSURL *sharedApps = [LCNPEnv sharedApplicationsURL];
+        if (sharedApps != nil) {
+            NSURL *tweaks = [[sharedApps URLByDeletingLastPathComponent]
                 URLByAppendingPathComponent:@"Tweaks" isDirectory:YES];
             if (![urls containsObject:tweaks]) {
                 [urls addObject:tweaks];
@@ -2502,6 +2541,87 @@ static UIImage *LCNPSideStoreIconImage(void) {
         // 读不到目录给空状态。
     }
     return urls;
+}
+
+/// 照 LC 原生导入（LCTweaksView.startInstallTweak）：落盘后给模块
+/// 补 @executable_path/../../Tweaks 的 rpath，依赖同目录模块时才
+/// 找得到。宿主符号在才调，找不到不拦导入。
+- (void)patchImportedModuleAtURL:(NSURL *)url {
+    @try {
+        NSURL *file = url;
+        NSString *base = url.lastPathComponent;
+        if ([base hasSuffix:@".disabled"]) {
+            base = [base substringToIndex:base.length - @".disabled".length];
+        }
+        if ([base hasSuffix:@".framework"]) {
+            NSBundle *bundle = [NSBundle bundleWithURL:url];
+            file = bundle.executableURL ?:
+                [url URLByAppendingPathComponent:
+                    [base stringByDeletingPathExtension]];
+        }
+        if (file == nil) return;
+        typedef void (^LCNPParseCallback)(const char *, void *, int, void *,
+                                          uint64_t);
+        typedef id (*LCNPParseFn)(const char *, BOOL, LCNPParseCallback);
+        typedef void (*LCNPPatchFn)(const char *, void *);
+        LCNPParseFn parse = (LCNPParseFn)dlsym(RTLD_DEFAULT, "LCParseMachO");
+        LCNPPatchFn patch = (LCNPPatchFn)dlsym(RTLD_DEFAULT,
+                                               "LCPatchAddRPath");
+        if (parse == NULL || patch == NULL) return;
+        parse(file.path.UTF8String, NO,
+              ^(const char *path, void *header, int fd, void *filePtr,
+                uint64_t size) {
+                  patch(path, header);
+              });
+    } @catch (NSException *exception) {
+    }
+}
+
+/// 旧版导入误落应用组 Tweaks 的顶层 .dylib/.framework（原生页
+/// 看不见、重启不加载）：补一份到原生 Documents/Tweaks 并补 rpath，
+/// 应用组副本保留（共享应用仍从那边加载，启停/删除双目录同步）。
+/// 文件夹与 TweakLoader 不动，避免改变既有共享文件夹口径。
+- (void)migrateSharedOnlyModulesToNativeDirectory {
+    @try {
+        NSArray<NSURL *> *directories = [self tweakDirectoryURLs];
+        if (directories.count < 2) return;
+        NSURL *nativeDirectory = directories.firstObject;
+        NSURL *sharedDirectory = directories[1];
+        NSFileManager *fileManager = [NSFileManager defaultManager];
+        [fileManager createDirectoryAtURL:nativeDirectory
+              withIntermediateDirectories:YES attributes:nil error:NULL];
+        NSArray<NSURL *> *entries = [fileManager
+            contentsOfDirectoryAtURL:sharedDirectory
+          includingPropertiesForKeys:@[NSURLIsDirectoryKey]
+                             options:NSDirectoryEnumerationSkipsHiddenFiles
+                               error:NULL];
+        for (NSURL *entry in entries) {
+            NSString *name = entry.lastPathComponent;
+            NSString *base = [name hasSuffix:@".disabled"]
+                ? [name substringToIndex:name.length - @".disabled".length]
+                : name;
+            if ([base isEqualToString:@"TweakLoader.dylib"] ||
+                (![base hasSuffix:@".dylib"] &&
+                 ![base hasSuffix:@".framework"])) {
+                continue;
+            }
+            NSURL *destination =
+                [nativeDirectory URLByAppendingPathComponent:name];
+            NSString *alternateName = [name hasSuffix:@".disabled"]
+                ? base : [name stringByAppendingString:@".disabled"];
+            NSURL *alternate =
+                [nativeDirectory URLByAppendingPathComponent:alternateName];
+            if ([fileManager fileExistsAtPath:destination.path] ||
+                [fileManager fileExistsAtPath:alternate.path]) {
+                continue;
+            }
+            // 不补 rpath：副本已签名，改 Mach-O 会弄失效签名；
+            // 原样复制保留签名，重启即可加载。需要 rpath 的模块
+            // 重新从本页导入（导入时补 rpath 后再签名，照原生顺序）。
+            [fileManager copyItemAtURL:entry toURL:destination error:NULL];
+        }
+    } @catch (NSException *exception) {
+    }
 }
 
 - (void)reloadModules {
@@ -2728,7 +2848,6 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
         LCNPShowAlert(self, folder[@"name"] ?: @"文件夹", message);
     }
 }
-
 
 // 左滑删除照 LC 原版 List.onDelete：红色「删除」，点下直接删
 // （无二次确认；长按菜单删除同样直接删），文件夹整目录删。
@@ -4181,7 +4300,6 @@ titleForFooterInSection:(NSInteger)section {
                                          app:targetApp]) {
                     targetApp.isHidden = NO;
                 }
-                targetApp.isLocked = NO;
                 [weakSelf notifyChanged];
             }];
             return;
@@ -4215,7 +4333,6 @@ titleForFooterInSection:(NSInteger)section {
             [self writeFailed:sender];
             return;
         }
-        if ([key isEqualToString:@"isLocked"]) self.app.isLocked = on;
         if ([key isEqualToString:@"isHidden"]) {
             self.app.isHidden = on;
             if (on && self.app.folderName.length > 0) {
@@ -4228,7 +4345,6 @@ titleForFooterInSection:(NSInteger)section {
                                                self.app.folderName}];
             }
         }
-        if ([key isEqualToString:@"isJITNeeded"]) self.app.isJITNeeded = on;
         [self notifyChanged];
     } @catch (NSException *exception) {
         sender.on = !sender.isOn;

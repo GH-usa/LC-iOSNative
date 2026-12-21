@@ -29,6 +29,7 @@ typedef NS_ENUM(NSInteger, LCNPDesktopLayoutMode) {
 + (LCNPDesktopLayoutMode)desktopLayoutMode;
 + (NSString *)nameForDesktopLayoutMode:(LCNPDesktopLayoutMode)mode;
 /// 布局密度（三合一式）：0 标准 / 1 舒适 / 2 紧凑 / 3 超紧凑。
+/// 未保存过选择时默认舒适；已保存的选择不覆盖。
 + (NSInteger)desktopLayoutDensity;
 + (NSString *)nameForDesktopLayoutDensity:(NSInteger)density;
 + (CGFloat)desktopLayoutDensityFactor;

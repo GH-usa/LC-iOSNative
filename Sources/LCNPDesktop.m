@@ -173,9 +173,6 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 @property (nonatomic, assign) BOOL isNativeDesktopIcon;
 @property (nonatomic, assign, readonly) BOOL cardStyle;
 /// 是否 Dock 里的图标（与桌面一样抖动、减号删除、可拖动进出 Dock）。
-@property (nonatomic, assign) BOOL isDockIcon;
-@property (nonatomic, assign) NSInteger dockIndex;
-@property (nonatomic, copy) NSString *folderRepresentativeFolderName;
 /// 显式文件夹显示名：非 nil 才按文件夹渲染（桌面/Dock 代表格）；
 /// nil 一律按普通应用渲染。成员模型与代表共用同一对象，绝不能靠
 /// app.folderMemberNames 判断，否则面板里代表成员会变成空白“文件夹”。
@@ -299,14 +296,13 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     self.minusButton = [UIButton buttonWithType:UIButtonTypeCustom];
     self.minusButton.backgroundColor = [UIColor colorWithWhite:0.96 alpha:1.0];
     self.minusButton.layer.cornerRadius = 11.0;
-    if (@available(iOS 13.0, *)) {
-        UIImageSymbolConfiguration *configuration =
-            [UIImageSymbolConfiguration configurationWithPointSize:11.0
-                                                            weight:UIImageSymbolWeightBold];
-        [self.minusButton setImage:[UIImage systemImageNamed:@"minus"
-                                           withConfiguration:configuration]
-                          forState:UIControlStateNormal];
-    }
+    UIImageSymbolConfiguration *configuration =
+        [UIImageSymbolConfiguration configurationWithPointSize:11.0
+                                                        weight:UIImageSymbolWeightBold];
+    [self.minusButton setImage:[UIImage systemImageNamed:@"minus"
+                                       withConfiguration:configuration]
+                      forState:UIControlStateNormal];
+
     self.minusButton.tintColor = [UIColor colorWithWhite:0.15 alpha:1.0];
     self.minusButton.hidden = YES;
     [self.minusButton addTarget:self
@@ -814,7 +810,6 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 @property (nonatomic, strong) LCNPSettingsViewController *settingsViewController;
 @property (nonatomic, strong) LCNPAppUpdatesViewController *appUpdatesViewController;
 @property (nonatomic, strong) UIView *longPressMenuOverlayView;
-@property (nonatomic, weak) LCNPAppIconView *longPressMenuIconView;
 @property (nonatomic, assign) CGPoint longPressMenuStartPoint;
 #pragma mark 长按菜单 / 编辑桌面状态
 @property (nonatomic, assign, getter=isEditingDesktop) BOOL editingDesktop;
@@ -859,7 +854,6 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 /// 只藏/只解选中的那个：藏一个不连带其他已显示的隐藏应用一起消失，
 /// 解锁一个后其余隐藏应用重新藏回，不再用全局开关一藏全藏、一露全露。
 @property (nonatomic, strong) NSMutableSet<NSString *> *revealedHiddenNames;
-#if LCNP_IS_FULL
 @property (nonatomic, weak) LCNPAppIconView *folderCandidateView;
 @property (nonatomic, assign) CGPoint folderCandidateCenter;
 @property (nonatomic, assign) BOOL folderArmed;
@@ -867,14 +861,11 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 @property (nonatomic, assign) BOOL sourcesPrefetchStarted;
 - (CGPoint)dragIconCenter;
 - (void)clearFolderCandidate;
-#endif
 @property (nonatomic, strong) UITapGestureRecognizer *editBlankTapGesture;
 - (void)selectTab:(NSInteger)tab;
 - (void)reloadCustomWallpaper;
-#if LCNP_IS_FULL
 - (void)refreshBlueDots;
 - (void)openFolderForIconView:(LCNPAppIconView *)iconView;
-#endif
 - (void)applyModuleSettings;
 /// 长按图标全程处理（菜单 / 拖进编辑）。
 - (void)handleIconLongPress:(LCNPAppIconView *)iconView
@@ -915,10 +906,8 @@ oppositeMultitask:(BOOL)currentlyMultitask;
 - (NSArray<LCNPAppModel *> *)dockDisplayApps;
 - (void)saveDockOrder;
 - (void)closeFolderOverlayAnimated:(BOOL)animated;
-#if LCNP_IS_FULL
 - (NSString *)folderDisplayNameForApp:(LCNPAppModel *)app;
 - (void)renameFolderForApp:(LCNPAppModel *)app;
-#endif
 - (void)ensureDockOrder;
 - (NSArray<LCNPAppModel *> *)folderRepresentativesFromAllApps:
     (NSArray<LCNPAppModel *> *)all;
@@ -1096,7 +1085,6 @@ oppositeMultitask:(BOOL)currentlyMultitask;
 - (BOOL)prefersHomeIndicatorAutoHidden {
     return NO;
 }
-
 
 - (void)viewDidLoad {
     [super viewDidLoad];
@@ -1310,10 +1298,8 @@ oppositeMultitask:(BOOL)currentlyMultitask;
         [UIColor colorWithWhite:1.0 alpha:0.38];
     self.pageControl.hidesForSinglePage = YES;
     self.pageControl.userInteractionEnabled = NO;
-#if LCNP_IS_FULL
-    // B包：圆点与搜索同槽，平时藏起，翻页时搜索变圆点。
+    // 圆点与搜索同槽，平时藏起，翻页时搜索变圆点。
     self.pageControl.alpha = 0.0;
-#endif
     [self.pageControl addTarget:self
                          action:@selector(handlePageControlChanged:)
                forControlEvents:UIControlEventValueChanged];
@@ -1328,14 +1314,13 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     self.appCountView.isAccessibilityElement = YES;
     self.appCountView.accessibilityTraits = UIAccessibilityTraitButton;
     self.appCountIconView = [[UIImageView alloc] initWithFrame:CGRectZero];
-    if (@available(iOS 13.0, *)) {
-        UIImageSymbolConfiguration *configuration =
-            [UIImageSymbolConfiguration configurationWithPointSize:11.0
-                                                            weight:UIImageSymbolWeightMedium];
-        self.appCountIconView.image =
-            [UIImage systemImageNamed:@"house.fill"
-                    withConfiguration:configuration];
-    }
+    UIImageSymbolConfiguration *configuration =
+        [UIImageSymbolConfiguration configurationWithPointSize:11.0
+                                                        weight:UIImageSymbolWeightMedium];
+    self.appCountIconView.image =
+        [UIImage systemImageNamed:@"house.fill"
+                withConfiguration:configuration];
+
     self.appCountIconView.tintColor =
         [UIColor colorWithWhite:1.0 alpha:0.92];
     self.appCountIconView.contentMode = UIViewContentModeScaleAspectFit;
@@ -1371,13 +1356,12 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     pill.accessibilityTraits = UIAccessibilityTraitButton;
 
     UIImageView *iconView = [[UIImageView alloc] initWithFrame:CGRectZero];
-    if (@available(iOS 13.0, *)) {
-        UIImageSymbolConfiguration *configuration =
-            [UIImageSymbolConfiguration configurationWithPointSize:12.0
-                                                            weight:UIImageSymbolWeightSemibold];
-        iconView.image = [UIImage systemImageNamed:@"magnifyingglass"
-                                 withConfiguration:configuration];
-    }
+    UIImageSymbolConfiguration *configuration =
+        [UIImageSymbolConfiguration configurationWithPointSize:12.0
+                                                        weight:UIImageSymbolWeightSemibold];
+    iconView.image = [UIImage systemImageNamed:@"magnifyingglass"
+                             withConfiguration:configuration];
+
     iconView.tintColor = [UIColor colorWithWhite:1.0 alpha:0.92];
     iconView.contentMode = UIViewContentModeScaleAspectFit;
     iconView.tag = 1001;
@@ -1602,9 +1586,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     // 每步隔离：壁纸/蓝点异常不能挡住布局重建（此前整段一个 @try，
     // 前面抛错后面重建就不跑，表现为选布局桌面无效）。
     @try { [self reloadCustomWallpaper]; } @catch (NSException *e) {}
-#if LCNP_IS_FULL
     @try { [self refreshBlueDots]; } @catch (NSException *e) {}
-#endif
     @try {
         self.dockView.hidden = ![LCNPSettings dockEnabled];
         self.searchPillView.hidden = ![LCNPSettings searchEnabled];
@@ -2070,7 +2052,6 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     return model;
 }
 
-
 /// 插件「软件源」/「模块」伪应用图标：严格照设置页图上样式——
 /// 软件源青色底白色书架（books.vertical.fill），模块紫色底白色拼图
 /// （puzzlepiece.extension.fill），与设置行同符号同色。
@@ -2144,7 +2125,6 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     });
     return model;
 }
-
 
 #pragma mark 隐藏应用（照 LC 原生：三击底部应用数量验证后显示在桌面）
 
@@ -2362,7 +2342,6 @@ oppositeMultitask:(BOOL)currentlyMultitask;
                 placed = YES;
             }
         }
-#if LCNP_IS_FULL
         if (!placed) {
             for (NSArray *members in [[self folderMap] allValues]) {
                 if ([members containsObject:pseudo.folderName]) {
@@ -2371,7 +2350,6 @@ oppositeMultitask:(BOOL)currentlyMultitask;
                 }
             }
         }
-#endif
         if (!placed) [unplaced addObject:pseudo];
     }
     if (unplaced.count > 0) {
@@ -2389,10 +2367,8 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     }
     [self ensureDockOrder];
     self.apps = [self displayAppsFromAllApps:ordered];
-#if LCNP_IS_FULL
     [self computeBlueDots];
     [self startSourcesPrefetchIfNeeded];
-#endif
     if (self.dragCloneView != nil) {
         self.needsRebuild = YES;
         return;
@@ -2535,7 +2511,6 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     return members;
 }
 
-#if LCNP_IS_FULL
 - (NSDictionary<NSString *, NSArray<NSString *> *> *)folderMap {
     @try {
         id stored = [[LCNPEnv pluginDefaults] objectForKey:
@@ -2802,10 +2777,9 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     [more addSubview:moreGlass];
     more.tintColor = [UIColor whiteColor];
     more.accessibilityLabel = @"文件夹菜单";
-    if (@available(iOS 13.0, *)) {
-        [more setImage:[UIImage systemImageNamed:@"ellipsis"]
-              forState:UIControlStateNormal];
-    }
+    [more setImage:[UIImage systemImageNamed:@"ellipsis"]
+          forState:UIControlStateNormal];
+
     [more addTarget:self action:@selector(handleFolderMoreTap:)
         forControlEvents:UIControlEventTouchUpInside];
     [overlay addSubview:more];
@@ -2844,7 +2818,6 @@ oppositeMultitask:(BOOL)currentlyMultitask;
         // folderDisplayName=nil 保证图标/名称是它自己，不是空白文件夹。
         memberView.nativeIconSide = 60.0;
         memberView.folderMembers = @[];
-        memberView.folderRepresentativeFolderName = nil;
         memberView.folderDisplayName = nil;
         [memberView configureWithApp:member showsLabel:YES];
         memberView.onTap = ^(LCNPAppIconView *tapped) {
@@ -2919,7 +2892,6 @@ oppositeMultitask:(BOOL)currentlyMultitask;
             symbol:@"xmark" destructive:NO handler:^{}],
     ]];
 }
-#endif
 - (NSInteger)rowCountForScrollHeight:(CGFloat)scrollHeight {
     CGFloat factor = [LCNPSettings desktopLayoutDensityFactor];
     NSInteger rows = (NSInteger)floor(scrollHeight / (92.0 * factor));
@@ -3035,15 +3007,11 @@ oppositeMultitask:(BOOL)currentlyMultitask;
             LCNPNativeIconSideForScreenWidth(pageWidth);
         iconView.isNativeDesktopIcon =
             layoutMode == LCNPDesktopLayoutModeNative;
-#if LCNP_IS_FULL
         if (app.folderMemberNames.count > 1) {
             iconView.folderMembers = [self folderMembersForApp:app];
-            iconView.folderRepresentativeFolderName = app.folderName;
             iconView.folderDisplayName = [self folderDisplayNameForApp:app];
         }
-#endif
         [iconView configureWithApp:app showsLabel:YES];
-        iconView.isDockIcon = NO;
         iconView.onTap = ^(LCNPAppIconView *tapped) {
             [weakSelf handleIconTap:tapped];
         };
@@ -3254,16 +3222,11 @@ oppositeMultitask:(BOOL)currentlyMultitask;
                 initWithFrame:CGRectMake(index * slotWidth, 0.0,
                                          slotWidth, dockHeight)];
             iconView.nativeIconSide = 60.0;
-            iconView.isDockIcon = YES;
-            iconView.dockIndex = index;
-#if LCNP_IS_FULL
             if (app.folderMemberNames.count > 1) {
                 iconView.folderMembers = [self folderMembersForApp:app];
-                iconView.folderRepresentativeFolderName = app.folderName;
                 iconView.folderDisplayName =
                     [self folderDisplayNameForApp:app];
             }
-#endif
             [iconView configureWithApp:app showsLabel:NO];
             [iconView refreshIconFromCache];
             iconView.userInteractionEnabled = YES;
@@ -3324,7 +3287,6 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     self.pageControl.currentPage = page;
 }
 
-#if LCNP_IS_FULL
 - (void)updateSearchPillAndPageDotsAnimated:(BOOL)animated {
     BOOL searchEnabled = [LCNPSettings searchEnabled];
     BOOL multiplePages = self.pageControl.numberOfPages > 1;
@@ -3398,7 +3360,6 @@ oppositeMultitask:(BOOL)currentlyMultitask;
         [self updateSearchPillAndPageDotsAnimated:YES];
     });
 }
-#endif
 - (void)scrollViewDidScroll:(UIScrollView *)scrollView {
     if (scrollView.tag == 7001) {
         CGFloat pageWidth = CGRectGetWidth(scrollView.bounds);
@@ -3412,14 +3373,12 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     }
     if (scrollView == self.scrollView) {
         [self updateCurrentPageFromScroll];
-#if LCNP_IS_FULL
         // willBeginDragging 偶尔不来（图标手势接管后滚动等）时，
         // 只要正在拖/减速就把搜索变圆点，不靠单一回调。
         if ((scrollView.isDragging || scrollView.isDecelerating) &&
             self.pageControl.alpha < 1.0) {
             [self showPageDotsForPaging];
         }
-#endif
     }
 }
 
@@ -3427,9 +3386,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     if (scrollView == self.scrollView) {
         [self updateCurrentPageFromScroll];
         [self saveCurrentPage];
-#if LCNP_IS_FULL
         [self restoreSearchPillSoon];
-#endif
     }
 }
 
@@ -3438,9 +3395,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     if (scrollView == self.scrollView && !decelerate) {
         [self updateCurrentPageFromScroll];
         [self saveCurrentPage];
-#if LCNP_IS_FULL
         [self restoreSearchPillSoon];
-#endif
     }
 }
 
@@ -3448,9 +3403,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     if (scrollView == self.scrollView) {
         [self updateCurrentPageFromScroll];
         [self saveCurrentPage];
-#if LCNP_IS_FULL
         [self restoreSearchPillSoon];
-#endif
     }
 }
 
@@ -3458,16 +3411,12 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     CGFloat pageWidth = CGRectGetWidth(self.scrollView.bounds);
     if (pageWidth <= 0) return;
     self.currentPage = sender.currentPage;
-#if LCNP_IS_FULL
     [self showPageDotsForPaging];
-#endif
     [self updateDesktopScrollEnabled];
     [self.scrollView setContentOffset:CGPointMake(sender.currentPage * pageWidth, 0.0)
                              animated:YES];
     [self saveCurrentPage];
-#if LCNP_IS_FULL
     [self restoreSearchPillSoon];
-#endif
 }
 
 - (CGRect)frameInWindowForIconView:(LCNPAppIconView *)iconView {
@@ -3548,7 +3497,6 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     // 分页滚动与图标/空白手势不并行：左右滑优先翻页。
     return NO;
 }
-
 
 #pragma mark 长按玻璃菜单（原生液态玻璃，选项保持原有）
 
@@ -3653,14 +3601,13 @@ oppositeMultitask:(BOOL)currentlyMultitask;
         symbolView.contentMode = UIViewContentModeScaleAspectFit;
         symbolView.tintColor = destructive ? [UIColor systemRedColor]
                                            : [UIColor labelColor];
-        if (@available(iOS 13.0, *)) {
-            UIImageSymbolConfiguration *configuration =
-                [UIImageSymbolConfiguration configurationWithPointSize:23.0
-                                                                weight:UIImageSymbolWeightRegular];
-            symbolView.image =
-                [UIImage systemImageNamed:action[@"symbol"] ?: @"app"
-                        withConfiguration:configuration];
-        }
+        UIImageSymbolConfiguration *configuration =
+            [UIImageSymbolConfiguration configurationWithPointSize:23.0
+                                                            weight:UIImageSymbolWeightRegular];
+        symbolView.image =
+            [UIImage systemImageNamed:action[@"symbol"] ?: @"app"
+                    withConfiguration:configuration];
+
         symbolView.userInteractionEnabled = NO;
         [row addSubview:symbolView];
         UILabel *label = [[UILabel alloc]
@@ -3709,7 +3656,6 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     [self.view addSubview:overlay];
     [self.view bringSubviewToFront:overlay];
     self.longPressMenuOverlayView = overlay;
-    self.longPressMenuIconView = iconView;
     if (UIAccessibilityIsReduceMotionEnabled()) {
         overlay.alpha = 1.0;
         clone.transform = CGAffineTransformMakeScale(1.18, 1.18);
@@ -3736,7 +3682,6 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     UIView *overlay = self.longPressMenuOverlayView;
     if (overlay == nil) return;
     self.longPressMenuOverlayView = nil;
-    self.longPressMenuIconView = nil;
     if (animated && !UIAccessibilityIsReduceMotionEnabled()) {
         [UIView animateWithDuration:0.20 animations:^{
             overlay.alpha = 0.0;
@@ -4370,7 +4315,6 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     [self presentViewController:navigation animated:YES completion:nil];
 }
 
-
 - (UIButton *)makeEditGlassCapsuleWithSymbol:(NSString *)symbol
                                        label:(NSString *)label
                                       action:(SEL)action {
@@ -4385,14 +4329,13 @@ oppositeMultitask:(BOOL)currentlyMultitask {
                              UIViewAutoresizingFlexibleHeight;
     glass.userInteractionEnabled = NO;
     [button insertSubview:glass atIndex:0];
-    if (@available(iOS 13.0, *)) {
-        UIImageSymbolConfiguration *configuration =
-            [UIImageSymbolConfiguration configurationWithPointSize:19.0
-                                                            weight:UIFontWeightSemibold];
-        [button setImage:[UIImage systemImageNamed:symbol
-                                 withConfiguration:configuration]
-                forState:UIControlStateNormal];
-    }
+    UIImageSymbolConfiguration *configuration =
+        [UIImageSymbolConfiguration configurationWithPointSize:19.0
+                                                        weight:UIFontWeightSemibold];
+    [button setImage:[UIImage systemImageNamed:symbol
+                             withConfiguration:configuration]
+            forState:UIControlStateNormal];
+
     button.tintColor = [UIColor whiteColor];
     button.imageView.layer.shadowColor = [UIColor blackColor].CGColor;
     button.imageView.layer.shadowOpacity = 0.35;
@@ -4433,12 +4376,11 @@ oppositeMultitask:(BOOL)currentlyMultitask {
             LCNPSaveCustomOrder(self.apps);
         }
         [self saveDockOrder];
-        if (@available(iOS 10.0, *)) {
-            UIImpactFeedbackGenerator *feedback =
-                [[UIImpactFeedbackGenerator alloc]
-                    initWithStyle:UIImpactFeedbackStyleLight];
-            [feedback impactOccurred];
-        }
+        UIImpactFeedbackGenerator *feedback =
+            [[UIImpactFeedbackGenerator alloc]
+                initWithStyle:UIImpactFeedbackStyleLight];
+        [feedback impactOccurred];
+
         // 先按当前 Dock 顺序重建一遍再设编辑态：Dock 格子若因 bounds
         // 为零/刷新被清掉，长按空白进编辑时商店/设置也要一起抖。
         @try { [self rebuildDock]; } @catch (NSException *exception) {}
@@ -4541,12 +4483,11 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     if (app == nil || self.presentedViewController != nil) {
         return;
     }
-    if (@available(iOS 10.0, *)) {
-        UIImpactFeedbackGenerator *feedback =
-            [[UIImpactFeedbackGenerator alloc]
-                initWithStyle:UIImpactFeedbackStyleLight];
-        [feedback impactOccurred];
-    }
+    UIImpactFeedbackGenerator *feedback =
+        [[UIImpactFeedbackGenerator alloc]
+            initWithStyle:UIImpactFeedbackStyleLight];
+    [feedback impactOccurred];
+
     // 减号 = 删除确认（真删应用+数据），桌面与 Dock 一致。
     if (app.folderMemberNames.count > 1) {
         [self showLongPressDeleteSheetForIconView:iconView];
@@ -4662,7 +4603,6 @@ oppositeMultitask:(BOOL)currentlyMultitask {
                 ? LCNPNativeIconSideForScreenWidth(
                       CGRectGetWidth(strongSelf.scrollView.bounds))
                 : 60.0;
-            view.isDockIcon = !showsLabel;
             view.showsLabel = showsLabel;
             if (view.superview != targetSuperview) {
                 CGRect converted = [view convertRect:view.bounds
@@ -4727,17 +4667,14 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     self.dragPreviewGridApps = self.dragOriginalGridApps;
     self.dragPreviewDockApps = self.dragOriginalDockApps;
     self.lastEdgeFlipTime = 0;
-#if LCNP_IS_FULL
     [self clearFolderCandidate];
-#endif
     // 原位隐藏只留空位，克隆跟手，避免重叠出两个图标。
     iconView.alpha = 0.0;
-    if (@available(iOS 10.0, *)) {
-        UIImpactFeedbackGenerator *feedback =
-            [[UIImpactFeedbackGenerator alloc]
-                initWithStyle:UIImpactFeedbackStyleMedium];
-        [feedback impactOccurred];
-    }
+    UIImpactFeedbackGenerator *feedback =
+        [[UIImpactFeedbackGenerator alloc]
+            initWithStyle:UIImpactFeedbackStyleMedium];
+    [feedback impactOccurred];
+
     [UIView animateWithDuration:0.22 delay:0.0
          usingSpringWithDamping:0.8 initialSpringVelocity:0.3
                         options:UIViewAnimationOptionBeginFromCurrentState
@@ -4795,7 +4732,6 @@ oppositeMultitask:(BOOL)currentlyMultitask {
                                               : self.gridCellHeight);
 }
 
-#if LCNP_IS_FULL
 /// 被拖图标的图标中心（克隆是整格快照，格中心比图标中心低约 20pt，
 /// 用格中心判定会永远偏离目标图标中心）。
 - (CGPoint)dragIconCenter {
@@ -4909,7 +4845,6 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     self.folderCandidateCenter = CGPointZero;
     self.folderArmed = NO;
 }
-#endif
 
 - (void)updateDragAtPoint:(CGPoint)point {
     UIView *clone = self.dragCloneView;
@@ -4943,16 +4878,12 @@ oppositeMultitask:(BOOL)currentlyMultitask {
                 targetPage * CGRectGetWidth(self.scrollView.bounds), 0.0)
                                      animated:YES];
             [self saveCurrentPage];
-#if LCNP_IS_FULL
             [self showPageDotsForPaging];
-#endif
-            if (@available(iOS 10.0, *)) {
-                [[[UISelectionFeedbackGenerator alloc] init] selectionChanged];
-            }
+            [[[UISelectionFeedbackGenerator alloc] init] selectionChanged];
+
         }
     }
 
-#if LCNP_IS_FULL
     // 原生拖叠：靠近目标原始中心记候选但不冻结让位，
     // 停留约 0.35 秒武装成文件夹；快速划过就是换位。
     CGPoint dragPoint = [self dragIconCenter];
@@ -4996,11 +4927,10 @@ oppositeMultitask:(BOOL)currentlyMultitask {
                 }
                 c.alpha = 0.78;
                 c.transform = CGAffineTransformMakeScale(1.18, 1.18);
-                if (@available(iOS 10.0, *)) {
-                    [[[UIImpactFeedbackGenerator alloc]
-                        initWithStyle:UIImpactFeedbackStyleMedium]
-                        impactOccurred];
-                }
+                [[[UIImpactFeedbackGenerator alloc]
+                    initWithStyle:UIImpactFeedbackStyleMedium]
+                    impactOccurred];
+
             });
         }
         if (self.folderArmed) {
@@ -5017,7 +4947,6 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     } else if (self.folderCandidateView != nil) {
         [self clearFolderCandidate];
     }
-#endif
 
     // 让位判定用克隆格中心（图标中心偏上，上下拖会一早一晚不对称）；
     // 文件夹候选仍用图标中心。计算预览：网格/Dock 换位、进出 Dock。
@@ -5090,9 +5019,8 @@ oppositeMultitask:(BOOL)currentlyMultitask {
         self.dragPreviewGridApps = previewGrid;
         self.dragPreviewDockApps = previewDock;
         [self layoutDragPreviewAnimated];
-        if (@available(iOS 10.0, *)) {
-            [[[UISelectionFeedbackGenerator alloc] init] selectionChanged];
-        }
+        [[[UISelectionFeedbackGenerator alloc] init] selectionChanged];
+
     }
 }
 
@@ -5168,7 +5096,6 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     if (clone == nil) {
         return;
     }
-#if LCNP_IS_FULL
     BOOL armedInRange = NO;
     if (!cancelled && self.folderArmed &&
         self.folderCandidateView != nil) {
@@ -5206,7 +5133,6 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     if (self.folderCandidateView != nil) {
         [self clearFolderCandidate];
     }
-#endif
     NSArray<LCNPAppModel *> *previewGrid = cancelled
         ? self.dragOriginalGridApps : self.dragPreviewGridApps;
     NSArray<LCNPAppModel *> *previewDock = cancelled
@@ -5267,9 +5193,7 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     [self updateDesktopScrollEnabled];
     [clone removeFromSuperview];
     source.alpha = 1.0;
-#if LCNP_IS_FULL
     [self clearFolderCandidate];
-#endif
     if (clone != nil) {
         [self rebuildGridAndDock];
     }
@@ -5320,12 +5244,10 @@ oppositeMultitask:(BOOL)currentlyMultitask {
         if (iconView.app == nil || self.editingDesktop) {
             return;
         }
-#if LCNP_IS_FULL
         if (iconView.app.folderMemberNames.count > 1) {
             [self openFolderForIconView:iconView];
             return;
         }
-#endif
         if (iconView.app.isPluginSettings) {
             [self selectTab:3];
             return;
@@ -5735,21 +5657,17 @@ oppositeMultitask:(BOOL)currentlyMultitask {
 }
 
 - (void)textFieldDidBeginEditing:(UITextField *)textField {
-#if LCNP_IS_FULL
     if (textField == self.folderTitleField) {
         dispatch_async(dispatch_get_main_queue(), ^{
             [textField selectAll:nil];
         });
     }
-#endif
 }
 
 - (void)textFieldDidEndEditing:(UITextField *)textField {
-#if LCNP_IS_FULL
     if (textField == self.folderTitleField) {
         [self commitFolderTitleField:textField];
     }
-#endif
 }
 
 - (NSInteger)tableView:(UITableView *)tableView
@@ -5867,6 +5785,10 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     self.view.backgroundColor = [UIColor clearColor];
 
     UIVisualEffectView *pill = LCNPCreateLiquidGlassView(20.0);
+    // 回 LC 原生界面后的切换桌面按钮改蓝色：蓝 tint 放在玻璃内容层
+    // （模糊之上、高光描边之下），白字不变，原生浅色界面上也看得清。
+    pill.contentView.backgroundColor =
+        [[UIColor systemBlueColor] colorWithAlphaComponent:0.92];
     pill.frame = self.view.bounds;
     pill.autoresizingMask = UIViewAutoresizingFlexibleWidth |
                             UIViewAutoresizingFlexibleHeight;

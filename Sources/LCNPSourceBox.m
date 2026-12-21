@@ -17,7 +17,6 @@
 #import <objc/message.h>
 #import <zlib.h>
 #import <objc/runtime.h>
-#import <math.h>
 #import <string.h>
 
 static NSString *const LCNPSBChangedNotification = @"LCNPSourceBoxChanged";
@@ -29,7 +28,6 @@ static NSString *const LCNPSBShowFilteredKey = @"sourceBox.showFiltered.v1";
 static NSString *const LCNPSBLayoutKey = @"sourceBox.layoutMode.v1";
 static NSString *const LCNPSBSortKey = @"sourceBox.sortMode.v1";
 static NSString *const LCNPSBUDIDKey = @"sourceBox.deviceUDID.v1";
-static NSString *const LCNPSBClipboardKey = @"sourceBox.clipboardPromptedChange.v1";
 static NSString *const LCNPSBBIDAliasKey = @"sourceBox.bundleIDAliases.v1";
 
 static NSString *LCNPSBString(id value) {
@@ -78,24 +76,11 @@ static NSString *LCNPSBBytes(long long value) {
                                            countStyle:NSByteCountFormatterCountStyleFile];
 }
 
-static NSString *LCNPSBDownloadedBytes(long long value) {
-    if (value <= 0) return @"0 KB";
-    return [NSByteCountFormatter stringFromByteCount:value
-                                           countStyle:NSByteCountFormatterCountStyleFile];
-}
-
 static NSString *LCNPSBSpeed(double value) {
     if (value <= 0) return @"";
     return [NSString stringWithFormat:@"%@/s",
         [NSByteCountFormatter stringFromByteCount:(long long)value
                                        countStyle:NSByteCountFormatterCountStyleFile]];
-}
-
-static NSString *LCNPSBSpeedShort(double value) {
-    if (value <= 0) return @"";
-    if (value >= 1000000.0) return [NSString stringWithFormat:@"%.1fM/s", value / 1000000.0];
-    if (value >= 1000.0) return [NSString stringWithFormat:@"%.0fK/s", value / 1000.0];
-    return [NSString stringWithFormat:@"%.0fB/s", value];
 }
 
 static NSString *LCNPSBElapsed(NSTimeInterval seconds) {
@@ -148,22 +133,6 @@ static UIColor *LCNPSBColorFromHex(NSString *hex) {
     return [UIColor colorWithRed:((value >> 16) & 0xFF) / 255.0
                            green:((value >> 8) & 0xFF) / 255.0
                             blue:(value & 0xFF) / 255.0 alpha:1.0];
-}
-
-static UIColor *LCNPSBFallbackTint(NSString *seed) {
-    NSArray<UIColor *> *palette = @[
-        [UIColor colorWithRed:0.48 green:0.36 blue:1.0 alpha:1.0],
-        [UIColor colorWithRed:0.85 green:0.30 blue:0.52 alpha:1.0],
-        [UIColor colorWithRed:0.04 green:0.55 blue:1.0 alpha:1.0],
-        [UIColor colorWithRed:0.65 green:0.20 blue:0.95 alpha:1.0],
-        [UIColor colorWithRed:0.0 green:0.55 blue:0.55 alpha:1.0],
-        [UIColor colorWithRed:0.95 green:0.55 blue:0.10 alpha:1.0],
-    ];
-    NSUInteger hash = 0;
-    for (NSUInteger i = 0; i < seed.length; i++) {
-        hash = (hash * 31 + [seed characterAtIndex:i]) & 0x7fffffff;
-    }
-    return palette[hash % palette.count];
 }
 
 static NSString *LCNPSBNormalizedName(NSString *name) {
@@ -239,17 +208,16 @@ static void LCNPSBPostChanged(void) {
 }
 
 static UIImage *LCNPSBSymbol(NSString *name, CGFloat size, UIColor *color) {
-    if (@available(iOS 13.0, *)) {
-        UIImageSymbolConfiguration *configuration =
-            [UIImageSymbolConfiguration configurationWithPointSize:size
-                                                            weight:UIImageSymbolWeightMedium];
-        UIImage *image = [UIImage systemImageNamed:name withConfiguration:configuration];
-        if (color != nil) {
-            image = [image imageWithTintColor:color
-                                renderingMode:UIImageRenderingModeAlwaysOriginal];
-        }
-        return image;
+    UIImageSymbolConfiguration *configuration =
+        [UIImageSymbolConfiguration configurationWithPointSize:size
+                                                        weight:UIImageSymbolWeightMedium];
+    UIImage *image = [UIImage systemImageNamed:name withConfiguration:configuration];
+    if (color != nil) {
+        image = [image imageWithTintColor:color
+                            renderingMode:UIImageRenderingModeAlwaysOriginal];
     }
+    return image;
+
     return nil;
 }
 
@@ -261,31 +229,6 @@ static UILabel *LCNPSBLabel(NSString *text, CGFloat size, UIFontWeight weight, U
     label.numberOfLines = 1;
     label.lineBreakMode = NSLineBreakByTruncatingTail;
     return label;
-}
-
-static UIButton *LCNPSBGlassButton(NSString *title, NSString *symbol) {
-    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
-    button.backgroundColor = [UIColor colorWithDynamicProvider:
-        ^UIColor *(UITraitCollection *traits) {
-            return traits.userInterfaceStyle == UIUserInterfaceStyleDark
-                ? [UIColor colorWithWhite:1.0 alpha:0.14]
-                : [UIColor colorWithWhite:1.0 alpha:0.66];
-        }];
-    button.layer.cornerRadius = 21.0;
-    button.layer.borderWidth = 1.0;
-    button.layer.borderColor = [UIColor colorWithWhite:0.5 alpha:0.16].CGColor;
-    button.tintColor = [UIColor labelColor];
-    [button setTitleColor:[UIColor labelColor] forState:UIControlStateNormal];
-    if (title.length > 0) {
-        [button setTitle:title forState:UIControlStateNormal];
-        button.titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightMedium];
-        button.contentEdgeInsets = UIEdgeInsetsMake(0, 18, 0, 18);
-    }
-    if (symbol.length > 0) {
-        [button setImage:LCNPSBSymbol(symbol, 18, [UIColor labelColor])
-                forState:UIControlStateNormal];
-    }
-    return button;
 }
 
 static UIButton *LCNPSBBlueCapsule(NSString *title, NSString *symbol) {
@@ -313,7 +256,6 @@ static UIButton *LCNPSBBlueCapsule(NSString *title, NSString *symbol) {
 - (nullable UIImage *)cachedImageForURLString:(nullable NSString *)urlString;
 - (void)loadImageForURLString:(nullable NSString *)urlString
                    completion:(void (^)(UIImage *_Nullable image))completion;
-- (void)prefetchURLStrings:(NSArray<NSString *> *)urlStrings;
 @end
 
 @implementation LCNPSBIconCache {
@@ -434,13 +376,6 @@ static UIButton *LCNPSBBlueCapsule(NSString *title, NSString *symbol) {
             for (void (^waiter)(UIImage *) in waiters) waiter(image);
         });
     });
-}
-
-- (void)prefetchURLStrings:(NSArray<NSString *> *)urlStrings {
-    NSUInteger count = MIN(urlStrings.count, 48);
-    for (NSUInteger i = 0; i < count; i++) {
-        [self loadImageForURLString:urlStrings[i] completion:nil];
-    }
 }
 
 @end
@@ -1424,7 +1359,6 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSArray<NSDictionary *> *> *sourceEntries;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, LCNPAppModel *> *installedByBundleID;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, LCNPAppModel *> *installedByNameKey;
-@property (nonatomic, assign) BOOL cacheLoaded;
 @property (nonatomic, copy, nullable) NSString *globalError;
 + (instancetype)sharedStore;
 - (void)loadIfNeeded;
@@ -1451,7 +1385,6 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
 - (NSArray<NSDictionary *> *)entriesForRecord:(NSDictionary *)record newest:(BOOL)newest;
 - (NSDictionary *)bestEntryForEntry:(NSDictionary *)entry;
 - (NSArray<NSDictionary *> *)membersForEntry:(NSDictionary *)entry;
-- (NSString *)sourceSummaryForEntry:(NSDictionary *)entry;
 - (nullable LCNPAppModel *)installedAppForEntry:(NSDictionary *)entry;
 - (NSDictionary *)installStateForEntry:(NSDictionary *)entry;
 - (NSArray<NSDictionary *> *)visibleUpdates;
@@ -1693,7 +1626,6 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
             }
         }
         dispatch_async(dispatch_get_main_queue(), ^{
-            self->_cacheLoaded = YES;
             [self rebuildCatalog];
             [self autoRefreshIfNeeded];
         });
@@ -2279,17 +2211,6 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         }
     }
     return best;
-}
-
-- (NSString *)sourceSummaryForEntry:(NSDictionary *)entry {
-    NSMutableSet *sources = [NSMutableSet set];
-    for (NSDictionary *member in [self membersForEntry:entry]) {
-        [sources addObject:member[@"sourceID"] ?: @""];
-    }
-    NSString *primary = [self bestEntryForEntry:entry][@"sourceName"] ?: @"";
-    return sources.count > 1
-        ? [NSString stringWithFormat:@"%@ · %lu 个源", primary, (unsigned long)sources.count]
-        : primary;
 }
 
 - (NSArray<NSDictionary *> *)entriesForRecord:(NSDictionary *)record newest:(BOOL)newest {

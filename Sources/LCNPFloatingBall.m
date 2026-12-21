@@ -560,10 +560,9 @@ static const NSTimeInterval LCNPBallDoubleTapWindow = 0.32;
 }
 
 - (void)ballActionFeedback {
-    if (@available(iOS 10.0, *)) {
-        [[[UIImpactFeedbackGenerator alloc]
-            initWithStyle:UIImpactFeedbackStyleLight] impactOccurred];
-    }
+    [[[UIImpactFeedbackGenerator alloc]
+        initWithStyle:UIImpactFeedbackStyleLight] impactOccurred];
+
     if (!UIAccessibilityIsReduceMotionEnabled()) {
         [UIView animateWithDuration:0.12 animations:^{
             self.ball.transform = CGAffineTransformMakeScale(1.12, 1.12);

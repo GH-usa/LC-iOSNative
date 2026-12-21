@@ -34,13 +34,8 @@ build() {
   echo "Sources: ${sources[*]}"
 
   rm -f "$OUTPUT"
-  local variant output
-  for pair in "2:$OUTPUT"; do
-  variant="${pair%%:*}"; output="${pair#*:}"
-  echo "Variant ${variant} -> ${output}"
   set -x
   xcrun --sdk iphoneos clang \
-    -DLCNP_VARIANT="${variant}" \
     -isysroot "$sdk_path" \
     -arch arm64 \
     -miphoneos-version-min=16.0 \
@@ -60,15 +55,14 @@ build() {
     -lz \
     -I Sources \
     "${sources[@]}" \
-    -o "$output"
+    -o "$OUTPUT"
   local clang_status=$?
   set +x
-  if [[ $clang_status -ne 0 || ! -f "$output" ]]; then
-    echo "error: clang link failed variant ${variant} (exit ${clang_status})" >&2
+  if [[ $clang_status -ne 0 || ! -f "$OUTPUT" ]]; then
+    echo "error: clang link failed (exit ${clang_status})" >&2
     return 1
   fi
-  strip -x "$output" || true
-  done
+  strip -x "$OUTPUT" || true
   
   ls -l dist/
   echo "BUILD OK -> ${OUTPUT}"

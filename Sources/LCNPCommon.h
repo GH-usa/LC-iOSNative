@@ -7,10 +7,6 @@
 #import <UIKit/UIKit.h>
 
 NS_ASSUME_NONNULL_BEGIN
-#ifndef LCNP_VARIANT
-#define LCNP_VARIANT 1
-#endif
-#define LCNP_IS_FULL (LCNP_VARIANT == 2)
 
 /// 插件版本号（显示用）。
 extern NSString *const LCNPVersion;
@@ -41,14 +37,12 @@ extern NSString *const LCNPDefaultsPrefix;
 @property (nonatomic, copy) NSString *dataUUID;
 /// LCAppInfo 里的 lastLaunched，没有为 nil。
 @property (nonatomic, copy, nullable) NSDate *lastLaunched;
-@property (nonatomic, assign) BOOL isLocked;
 /// LC 里隐藏的应用（isHidden）：未解锁时桌面/Dock/搜索/文件夹都不露，
 /// 三击桌面底部应用数量验证后才显示在桌面（照 LC 原生）。
 @property (nonatomic, assign) BOOL isHidden;
-@property (nonatomic, assign) BOOL isJITNeeded;
 /// 是否来自私有目录（同名时私有优先）。
 @property (nonatomic, assign) BOOL isFromPrivateDirectory;
-/// B包文件夹：成员 folderName 列表（空=普通应用）。
+/// 文件夹：成员 folderName 列表（空=普通应用）。
 @property (nonatomic, copy) NSArray<NSString *> *folderMemberNames;
 /// 已更新未打开：标题左边蓝色小圆点（原生 iOS 口径，不用红数字冒充）。
 @property (nonatomic, assign) BOOL hasUpdatedBlueDot;

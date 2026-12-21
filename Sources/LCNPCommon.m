@@ -114,7 +114,6 @@ NSString *LCNPStringFromObject(id object) {
     }
 }
 
-
 #pragma mark - 液态玻璃材质
 
 /// 液态玻璃视图：UIVisualEffectView + 内侧折射高光渐变层。
@@ -506,14 +505,13 @@ return self.isPluginSettings || self.isPluginAppStore ||
         CGSize size = CGSizeMake(180.0, 180.0);
         UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:size];
         UIImage *symbol = nil;
-        if (@available(iOS 13.0, *)) {
-            UIImageSymbolConfiguration *configuration =
-                [UIImageSymbolConfiguration configurationWithPointSize:84.0
-                                                                weight:UIImageSymbolWeightRegular];
-            symbol = [UIImage systemImageNamed:@"app.fill" withConfiguration:configuration];
-            symbol = [symbol imageWithTintColor:[UIColor whiteColor]
-                                  renderingMode:UIImageRenderingModeAlwaysOriginal];
-        }
+        UIImageSymbolConfiguration *configuration =
+            [UIImageSymbolConfiguration configurationWithPointSize:84.0
+                                                            weight:UIImageSymbolWeightRegular];
+        symbol = [UIImage systemImageNamed:@"app.fill" withConfiguration:configuration];
+        symbol = [symbol imageWithTintColor:[UIColor whiteColor]
+                              renderingMode:UIImageRenderingModeAlwaysOriginal];
+
         UIImage *result = [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
             CGRect rect = CGRectMake(0.0, 0.0, size.width, size.height);
             [[UIColor colorWithRed:0.30 green:0.36 blue:0.72 alpha:1.0] setFill];
@@ -544,7 +542,6 @@ return self.isPluginSettings || self.isPluginAppStore ||
 }
 
 @end
-
 
 #pragma mark - 更新蓝点 / 更新记录 / 源应用信息
 
@@ -1132,7 +1129,6 @@ void LCNPMarkAppOpenedForUpdates(LCNPAppModel *app) {
     }
 }
 
-
 + (NSString *)lcAppInfoPathForApp:(LCNPAppModel *)app {
     if (app == nil || app.appURL == nil) {
         return nil;
@@ -1279,7 +1275,6 @@ void LCNPMarkAppOpenedForUpdates(LCNPAppModel *app) {
         return NO;
     }
     app.isHidden = YES;
-    app.isLocked = YES;
     return YES;
 }
 
@@ -1299,7 +1294,6 @@ void LCNPMarkAppOpenedForUpdates(LCNPAppModel *app) {
         return NO;
     }
     app.isHidden = NO;
-    app.isLocked = NO;
     return YES;
 }
 
@@ -1494,10 +1488,6 @@ void LCNPMarkAppOpenedForUpdates(LCNPAppModel *app) {
         model.lastLaunched = [lastLaunched isKindOfClass:[NSDate class]]
             ? (NSDate *)lastLaunched : nil;
         model.isHidden = [self boolValueFromObject:lcInfo[@"isHidden"]];
-        // 照 LC：隐藏应用一律按锁定处理，打开走 LC 验证。
-        model.isLocked = [self boolValueFromObject:lcInfo[@"isLocked"]] ||
-            model.isHidden;
-        model.isJITNeeded = [self boolValueFromObject:lcInfo[@"isJITNeeded"]];
         model.isFromPrivateDirectory = fromPrivate;
         return model;
     } @catch (NSException *exception) {

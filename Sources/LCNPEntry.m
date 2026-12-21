@@ -2,8 +2,6 @@
 // LC原生插件（LC-iOSNative）v1
 // 入口：延迟后按宿主 / 经典客体 / 其他分流，全程防御，绝不闪退。
 
-#import <Foundation/Foundation.h>
-#import <UIKit/UIKit.h>
 #import "LCNPCommon.h"
 #import "LCNPDesktop.h"
 #import "LCNPGuest.h"
