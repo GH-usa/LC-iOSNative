@@ -189,6 +189,8 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 @interface LCNPAppIconView : UIView
 @property (nonatomic, strong) LCNPAppModel *app;
 @property (nonatomic, assign) BOOL showsLabel;
+/// 三合一 iOS 桌面网格卡片样式（2 列玻璃卡片，图标左、名称/版本右）。
+@property (nonatomic, assign) BOOL cardStyle;
 /// 是否 Dock 里的图标（与桌面一样抖动、减号删除、可拖动进出 Dock）。
 @property (nonatomic, assign) BOOL isDockIcon;
 @property (nonatomic, assign) NSInteger dockIndex;
@@ -220,7 +222,9 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 @property (nonatomic, strong) UIVisualEffectView *folderPreviewView;
 @property (nonatomic, strong) UIView *glassHighlightView;
 @property (nonatomic, strong) CAGradientLayer *glassGradient;
+@property (nonatomic, strong) UIVisualEffectView *cardView;
 @property (nonatomic, strong) UILabel *nameLabel;
+@property (nonatomic, strong) UILabel *versionLabel;
 @property (nonatomic, strong) UIButton *minusButton;
 @property (nonatomic, strong) UILabel *badgeLabel;
 @property (nonatomic, strong) UIPanGestureRecognizer *dragPan;
@@ -237,6 +241,21 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     }
     self.didSetup = YES;
     self.backgroundColor = [UIColor clearColor];
+
+    // 三合一桌面网格玻璃卡片底（cardOpacity 0.50 口径），原生桌面隐藏。
+    UIBlurEffect *cardBlur = [UIBlurEffect
+        effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialLight];
+    self.cardView = [[UIVisualEffectView alloc] initWithEffect:cardBlur];
+    self.cardView.layer.cornerRadius = 26.0;
+    self.cardView.clipsToBounds = YES;
+    self.cardView.layer.borderWidth = 0.5;
+    self.cardView.layer.borderColor =
+        [UIColor colorWithWhite:1.0 alpha:0.45].CGColor;
+    self.cardView.backgroundColor =
+        [UIColor colorWithWhite:1.0 alpha:0.28];
+    self.cardView.userInteractionEnabled = NO;
+    self.cardView.hidden = YES;
+    [self addSubview:self.cardView];
 
     self.iconImageView = [[UIImageView alloc] initWithFrame:CGRectZero];
     self.iconImageView.contentMode = UIViewContentModeScaleAspectFill;
@@ -304,6 +323,15 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     self.nameLabel.userInteractionEnabled = NO;
     [self addSubview:self.nameLabel];
 
+    self.versionLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    self.versionLabel.font = [UIFont systemFontOfSize:13.5];
+    self.versionLabel.textColor = [UIColor colorWithWhite:1.0 alpha:0.65];
+    self.versionLabel.numberOfLines = 1;
+    self.versionLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    self.versionLabel.userInteractionEnabled = NO;
+    self.versionLabel.hidden = YES;
+    [self addSubview:self.versionLabel];
+
     // 编辑模式左上角减号徽标（iOS 原生：浅色圆底 + 深色减号 + 轻阴影）。
     self.minusButton = [UIButton buttonWithType:UIButtonTypeCustom];
     self.minusButton.backgroundColor = [UIColor colorWithWhite:0.96 alpha:1.0];
@@ -341,9 +369,9 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     longPress.minimumPressDuration = 0.45;
     // 非编辑时只允许小幅移动：左右滑翻页时手势及时失败，把滚动还给分页；
     // 进编辑后放宽到可拖动（见 setEditing）。
-    longPress.allowableMovement = 12.0;
+    longPress.allowableMovement = 8.0;
     longPress.cancelsTouchesInView = YES;
-    // 长按图标直接进 iOS 抖动拖动（不用 LC 菜单）。
+    // 长按图标直接进 iOS 抖动拖动（不用 LC 菜单）；左右滑超 8pt 先失败给分页。
     longPress.enabled = YES;
     self.editLongPress = longPress;
     [self addGestureRecognizer:longPress];
@@ -402,6 +430,15 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     }
 }
 
+- (void)setCardStyle:(BOOL)cardStyle {
+    _cardStyle = cardStyle;
+    if (self.didSetup) {
+        self.cardView.hidden = !cardStyle;
+        self.versionLabel.hidden = !cardStyle;
+        [self setNeedsLayout];
+    }
+}
+
 - (void)setEditing:(BOOL)editing {
     [self setupIfNeeded];
     _editing = editing;
@@ -409,7 +446,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     self.minusButton.hidden = !editing;
     self.dragPan.enabled = editing;
     self.editLongPress.enabled = YES;
-    self.editLongPress.allowableMovement = editing ? 1000.0 : 12.0;
+    self.editLongPress.allowableMovement = editing ? 1000.0 : 8.0;
     if (editing) {
         [self startJiggle];
     } else {
@@ -463,6 +500,10 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     }
     self.nameLabel.text = isFolder ? @"文件夹" : app.displayName;
     self.nameLabel.hidden = !showsLabel;
+    self.versionLabel.text = app.versionString.length > 0
+        ? app.versionString : app.bundleId;
+    self.versionLabel.hidden = !self.cardStyle || !showsLabel;
+    self.cardView.hidden = !self.cardStyle;
 #if LCNP_IS_FULL
     NSInteger badge = app.badgeCount;
     self.badgeLabel.hidden = badge <= 0;
@@ -502,6 +543,12 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 
 - (CGRect)iconImageFrameInBounds {
     [self setupIfNeeded];
+    if (self.cardStyle) {
+        // 三合一桌面网格：图标 58，左距 14，垂直居中。
+        CGFloat side = MIN(58.0, MAX(40.0, CGRectGetHeight(self.bounds) - 24.0));
+        return CGRectMake(14.0, (CGRectGetHeight(self.bounds) - side) / 2.0,
+                          side, side);
+    }
     CGFloat side = 60.0;
     CGFloat x = (CGRectGetWidth(self.bounds) - side) / 2.0;
     CGFloat y = self.showsLabel ? 4.0 : (CGRectGetHeight(self.bounds) - side) / 2.0;
@@ -532,10 +579,27 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
             mini.layer.cornerRadius = miniSide * 0.24;
         }
     }
-    CGFloat labelY = CGRectGetMaxY(self.iconImageView.frame) + 3.0;
-    CGFloat labelHeight = MAX(0.0, CGRectGetHeight(self.bounds) - labelY);
-    self.nameLabel.frame = CGRectMake(2.0, labelY,
-                                      CGRectGetWidth(self.bounds) - 4.0, labelHeight);
+    self.cardView.frame = self.bounds;
+    if (self.cardStyle) {
+        // 三合一桌面网格文字：名称 17 半粗、版本 13.5，图标右侧左对齐。
+        CGFloat textX = CGRectGetMaxX(self.iconImageView.frame) + 12.0;
+        CGFloat textW = MAX(40.0, CGRectGetWidth(self.bounds) - textX - 10.0);
+        CGFloat midY = CGRectGetHeight(self.bounds) / 2.0;
+        self.nameLabel.font = [UIFont systemFontOfSize:17.0
+                                                weight:UIFontWeightSemibold];
+        self.nameLabel.textAlignment = NSTextAlignmentLeft;
+        self.nameLabel.numberOfLines = 1;
+        self.nameLabel.frame = CGRectMake(textX, midY - 24.0, textW, 24.0);
+        self.versionLabel.frame = CGRectMake(textX, midY + 2.0, textW, 20.0);
+    } else {
+        self.nameLabel.font = [UIFont systemFontOfSize:12.0];
+        self.nameLabel.textAlignment = NSTextAlignmentCenter;
+        self.nameLabel.numberOfLines = 2;
+        CGFloat labelY = CGRectGetMaxY(self.iconImageView.frame) + 3.0;
+        CGFloat labelHeight = MAX(0.0, CGRectGetHeight(self.bounds) - labelY);
+        self.nameLabel.frame = CGRectMake(2.0, labelY,
+                                          CGRectGetWidth(self.bounds) - 4.0, labelHeight);
+    }
     CGRect iconFrame = self.iconImageView.frame;
     [self bringSubviewToFront:self.minusButton];
     self.minusButton.frame = CGRectMake(CGRectGetMinX(iconFrame) - 8.0,
@@ -606,6 +670,28 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     }
 }
 
+@end
+
+#pragma mark - 桌面分页滚动视图
+
+/// 编辑模式手势分工：按住图标拖动归图标拖动，空白处左右滑归分页。
+/// 非编辑模式一律分页优先。只拦 pan 的开始，不改 UIScrollView 内部 delegate。
+@interface LCNPDesktopScrollView : UIScrollView
+@property (nonatomic, copy) BOOL (^shouldBlockPanAtContentPoint)(CGPoint point);
+@end
+
+@implementation LCNPDesktopScrollView
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gestureRecognizer {
+    if (gestureRecognizer == self.panGestureRecognizer &&
+        self.shouldBlockPanAtContentPoint != nil) {
+        // locationInView: 对 scrollView 返回含 contentOffset 的内容坐标。
+        CGPoint point = [gestureRecognizer locationInView:self];
+        if (self.shouldBlockPanAtContentPoint(point)) {
+            return NO;
+        }
+    }
+    return [super gestureRecognizerShouldBegin:gestureRecognizer];
+}
 @end
 
 #pragma mark - 桌面视图控制器
@@ -687,14 +773,22 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 @property (nonatomic, assign) NSInteger gridRows;
 @property (nonatomic, assign) CGFloat gridCellWidth;
 @property (nonatomic, assign) CGFloat gridCellHeight;
+/// 网格原点/格子实际尺寸（gridCell* 存步距，含间距；原生桌面原点 0、格=步距）。
+@property (nonatomic, assign) CGFloat gridOriginX;
+@property (nonatomic, assign) CGFloat gridOriginY;
+@property (nonatomic, assign) CGFloat gridItemWidth;
+@property (nonatomic, assign) CGFloat gridItemHeight;
 @property (nonatomic, strong) UILongPressGestureRecognizer *blankLongPressGesture;
 @property (nonatomic, strong) NSArray<LCNPAppModel *> *allApps;
 #if LCNP_IS_FULL
 @property (nonatomic, weak) LCNPAppIconView *folderCandidateView;
+@property (nonatomic, assign) CGPoint folderCandidateCenter;
 @property (nonatomic, assign) NSTimeInterval folderCandidateSince;
 @property (nonatomic, assign) BOOL folderArmed;
 @property (nonatomic, assign) CGPoint lastDragPoint;
 @property (nonatomic, assign) BOOL sourcesPrefetchStarted;
+- (CGPoint)dragIconCenter;
+- (void)clearFolderCandidate;
 #endif
 @property (nonatomic, strong) UITapGestureRecognizer *editBlankTapGesture;
 - (void)selectTab:(NSInteger)tab;
@@ -808,7 +902,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
         [[UILongPressGestureRecognizer alloc] initWithTarget:self
                                                       action:@selector(handleBlankLongPress:)];
     blankLongPress.minimumPressDuration = 0.55;
-    blankLongPress.allowableMovement = 12.0;
+    blankLongPress.allowableMovement = 8.0;
     blankLongPress.cancelsTouchesInView = YES;
     blankLongPress.delegate = self;
     self.blankLongPressGesture = blankLongPress;
@@ -945,7 +1039,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     self.hintLabel.hidden = ![LCNPEnv isSanHeYiPresent];
     [self.contentView addSubview:self.hintLabel];
 
-    self.scrollView = [[UIScrollView alloc] initWithFrame:CGRectZero];
+    self.scrollView = [[LCNPDesktopScrollView alloc] initWithFrame:CGRectZero];
     self.scrollView.pagingEnabled = YES;
     self.scrollView.showsHorizontalScrollIndicator = NO;
     self.scrollView.showsVerticalScrollIndicator = NO;
@@ -953,14 +1047,29 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     self.scrollView.delegate = self;
     self.scrollView.alwaysBounceHorizontal = YES;
     self.scrollView.alwaysBounceVertical = NO;
-    self.scrollView.directionalLockEnabled = YES;
+    self.scrollView.directionalLockEnabled = NO;
     self.scrollView.contentInsetAdjustmentBehavior =
         UIScrollViewContentInsetAdjustmentNever;
     self.scrollView.contentInset = UIEdgeInsetsZero;
     self.scrollView.scrollIndicatorInsets = UIEdgeInsetsZero;
-    self.scrollView.delaysContentTouches = YES;
+    self.scrollView.delaysContentTouches = NO;
     self.scrollView.canCancelContentTouches = YES;
     self.scrollView.panGestureRecognizer.cancelsTouchesInView = YES;
+    __weak typeof(self) weakSelfForScroll = self;
+    ((LCNPDesktopScrollView *)self.scrollView).shouldBlockPanAtContentPoint =
+        ^BOOL(CGPoint point) {
+        __strong typeof(weakSelfForScroll) strongSelf = weakSelfForScroll;
+        if (strongSelf == nil || !strongSelf.editingDesktop ||
+            strongSelf.dragCloneView != nil) {
+            return NO;
+        }
+        for (LCNPAppIconView *iconView in strongSelf.pageIconViews) {
+            if (CGRectContainsPoint(iconView.frame, point)) {
+                return YES;
+            }
+        }
+        return NO;
+    };
     [self.contentView addSubview:self.scrollView];
 
     self.emptyLabel = [[UILabel alloc] initWithFrame:CGRectZero];
@@ -1076,11 +1185,19 @@ oppositeMultitask:(BOOL)currentlyMultitask;
         button.tag = (NSInteger)index;
         [button setTitle:tabs[index][@"title"] forState:UIControlStateNormal];
         button.titleLabel.font = [UIFont systemFontOfSize:11.0
-                                                   weight:UIFontWeightMedium];
+                                                   weight:UIFontWeightSemibold];
+        // 背景保持透明，只靠加粗白字 + 深色阴影抗壁纸冲淡。
+        button.titleLabel.shadowColor =
+            [UIColor colorWithWhite:0.0 alpha:0.55];
+        button.titleLabel.shadowOffset = CGSizeMake(0.0, 1.0);
+        button.imageView.layer.shadowColor = [UIColor blackColor].CGColor;
+        button.imageView.layer.shadowOpacity = 0.45;
+        button.imageView.layer.shadowRadius = 2.0;
+        button.imageView.layer.shadowOffset = CGSizeMake(0.0, 1.0);
         if (@available(iOS 13.0, *)) {
             UIImageSymbolConfiguration *configuration =
                 [UIImageSymbolConfiguration configurationWithPointSize:20.0
-                                                                weight:UIImageSymbolWeightRegular];
+                                                                weight:UIImageSymbolWeightSemibold];
             [button setImage:[UIImage systemImageNamed:tabs[index][@"symbol"]
                                      withConfiguration:configuration]
                     forState:UIControlStateNormal];
@@ -1128,11 +1245,13 @@ oppositeMultitask:(BOOL)currentlyMultitask;
         BOOL selected = button.tag == self.selectedTab;
         button.tintColor = selected
             ? [UIColor whiteColor]
-            : [UIColor colorWithWhite:1.0 alpha:0.55];
+            : [UIColor colorWithWhite:1.0 alpha:0.82];
         [button setTitleColor:button.tintColor forState:UIControlStateNormal];
+        [button setTitleShadowColor:[UIColor colorWithWhite:0.0 alpha:0.55]
+                           forState:UIControlStateNormal];
         button.backgroundColor = [UIColor clearColor];
         button.titleLabel.font = [UIFont systemFontOfSize:11.0
-            weight:selected ? UIFontWeightSemibold : UIFontWeightMedium];
+            weight:UIFontWeightSemibold];
     }
 }
 
@@ -1227,7 +1346,8 @@ oppositeMultitask:(BOOL)currentlyMultitask;
         if (![LCNPSettings searchEnabled]) {
             [self hideSearchOverlay];
         }
-        [self rebuildDock];
+        // 布局切换/开关变化都要按新每页数量重建网格与分页圆点。
+        [self rebuildGridAndDock];
         [self updateSearchPillAndPageDotsAnimated:NO];
         [self.view setNeedsLayout];
     } @catch (NSException *exception) {
@@ -1277,8 +1397,12 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     CGFloat dockHeight = dockEnabled ? 84.0 : 0.0;
     CGFloat dockWidth = MIN(width - 24.0, 360.0);
     CGFloat dockY = tabBarTop - 10.0 - dockHeight;
+    CGRect oldDockFrame = self.dockView.frame;
     self.dockView.frame = CGRectMake((width - dockWidth) / 2.0, dockY,
                                      dockWidth, dockHeight);
+    if (!CGRectEqualToRect(oldDockFrame, self.dockView.frame)) {
+        self.needsRebuild = YES;
+    }
 
     BOOL searchEnabled = [LCNPSettings searchEnabled];
     CGFloat pillWidth = 76.0;
@@ -1313,7 +1437,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
         self.needsRebuild = YES;
     }
     self.scrollView.scrollEnabled =
-        !self.editingDesktop && self.selectedTab == 0 &&
+        self.dragCloneView == nil && self.selectedTab == 0 &&
         self.searchOverlayView.hidden && self.folderOverlayView == nil;
     if (self.folderOverlayView != nil) {
         self.folderOverlayView.frame = bounds;
@@ -1414,6 +1538,10 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     return result;
 }
 
+- (NSString *)dockOrderInitializedKey {
+    return [LCNPDefaultsPrefix stringByAppendingString:@"dockOrderInitialized"];
+}
+
 - (void)ensureDockOrder {
     NSArray<LCNPAppModel *> *representatives =
         [self folderRepresentativesFromAllApps:self.allApps ?: @[]];
@@ -1422,9 +1550,27 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     for (LCNPAppModel *app in representatives) {
         if (app.folderName.length > 0) byFolder[app.folderName] = app;
     }
-    id stored = [[LCNPEnv pluginDefaults] objectForKey:[self dockOrderKey]];
-    if (![stored isKindOfClass:[NSArray class]]) {
-        NSMutableArray<NSString *> *names = [NSMutableArray array];
+    NSUserDefaults *defaults = [LCNPEnv pluginDefaults];
+    id stored = [defaults objectForKey:[self dockOrderKey]];
+    BOOL initialized = [defaults boolForKey:[self dockOrderInitializedKey]];
+    NSMutableArray<NSString *> *names = [NSMutableArray array];
+    if ([stored isKindOfClass:[NSArray class]]) {
+        for (id item in (NSArray *)stored) {
+            if ([item isKindOfClass:[NSString class]] &&
+                byFolder[item] != nil && ![names containsObject:item] &&
+                names.count < 4) {
+                [names addObject:item];
+            }
+        }
+    }
+    if (representatives.count == 0) {
+        // 应用还没扫到时绝不把空 Dock 持久化/标记已初始化，
+        // 否则之后应用到了 Dock 仍是空玻璃（真机已现）。
+        self.dockOrderNames = names;
+        return;
+    }
+    if (names.count == 0 && !initialized) {
+        // 首次初始化（含旧版误存的空数组）：最近打开优先，补满 4 个。
         for (NSString *name in LCNPRecentFolderNames()) {
             if (names.count >= 4) break;
             if (byFolder[name] != nil && ![names containsObject:name]) {
@@ -1442,14 +1588,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
         [self saveDockOrder];
         return;
     }
-    NSMutableArray<NSString *> *names = [NSMutableArray array];
-    for (id item in (NSArray *)stored) {
-        if ([item isKindOfClass:[NSString class]] &&
-            byFolder[item] != nil && ![names containsObject:item] &&
-            names.count < 4) {
-            [names addObject:item];
-        }
-    }
+    // 已初始化后用户拖空 Dock 是主动选择，尊重空 Dock 不回填。
     self.dockOrderNames = names;
 }
 
@@ -1458,13 +1597,14 @@ oppositeMultitask:(BOOL)currentlyMultitask;
         NSUserDefaults *defaults = [LCNPEnv pluginDefaults];
         [defaults setObject:self.dockOrderNames ?: @[]
                      forKey:[self dockOrderKey]];
+        [defaults setBool:YES forKey:[self dockOrderInitializedKey]];
         [defaults synchronize];
     } @catch (NSException *exception) {
     }
 }
 
 - (NSArray<LCNPAppModel *> *)dockDisplayApps {
-    if (self.dockOrderNames == nil) {
+    if (self.dockOrderNames == nil || self.dockOrderNames.count == 0) {
         [self ensureDockOrder];
     }
     NSMutableDictionary<NSString *, LCNPAppModel *> *byFolder =
@@ -1589,7 +1729,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     self.folderOverlayView = nil;
     self.folderOverlayIconView = nil;
     self.scrollView.scrollEnabled =
-        !self.editingDesktop && self.selectedTab == 0 &&
+        self.dragCloneView == nil && self.selectedTab == 0 &&
         self.searchOverlayView.hidden;
     if (animated && !UIAccessibilityIsReduceMotionEnabled()) {
         [UIView animateWithDuration:0.24 animations:^{
@@ -1860,17 +2000,44 @@ oppositeMultitask:(BOOL)currentlyMultitask;
 
     CGFloat pageWidth = CGRectGetWidth(self.scrollView.bounds);
     CGFloat pageHeight = CGRectGetHeight(self.scrollView.bounds);
-    NSInteger columns = 4;
-    NSInteger rows = [self rowCountForScrollHeight:pageHeight];
+    BOOL cardGrid = [LCNPSettings desktopLayoutMode] ==
+        LCNPDesktopLayoutModeSanHeYiGrid;
+    NSInteger columns;
+    NSInteger rows;
+    CGFloat originX, originY, itemWidth, itemHeight, pitchX, pitchY;
+    if (cardGrid) {
+        // 三合一 iOS 桌面网格规格：2 列、图标 58、间距 14、行距 16、
+        // 边距左右 16/上 12/下 22、卡高 max(92, 58+24)=92。
+        columns = 2;
+        originX = 16.0; originY = 12.0;
+        itemWidth = floor((pageWidth - 32.0 - 14.0) / 2.0);
+        itemHeight = 92.0;
+        pitchX = itemWidth + 14.0;
+        pitchY = itemHeight + 16.0;
+        rows = (NSInteger)floor((pageHeight - originY - 22.0 + 16.0) / pitchY);
+        rows = MAX(3, MIN(8, rows));
+    } else {
+        columns = 4;
+        rows = [self rowCountForScrollHeight:pageHeight];
+        originX = 0.0; originY = 0.0;
+        itemWidth = pageWidth / (CGFloat)columns;
+        itemHeight = pageHeight / (CGFloat)rows;
+        pitchX = itemWidth;
+        pitchY = itemHeight;
+    }
     NSInteger perPage = columns * rows;
     self.gridColumns = columns;
     self.gridRows = rows;
-    self.gridCellWidth = pageWidth / (CGFloat)columns;
-    self.gridCellHeight = pageHeight / (CGFloat)rows;
+    self.gridCellWidth = pitchX;
+    self.gridCellHeight = pitchY;
+    self.gridOriginX = originX;
+    self.gridOriginY = originY;
+    self.gridItemWidth = itemWidth;
+    self.gridItemHeight = itemHeight;
     NSInteger pageCount = self.apps.count == 0
         ? 1 : (NSInteger)ceil((double)self.apps.count / (double)perPage);
-    CGFloat cellWidth = pageWidth / (CGFloat)columns;
-    CGFloat cellHeight = pageHeight / (CGFloat)rows;
+    CGFloat cellWidth = itemWidth;
+    CGFloat cellHeight = itemHeight;
 
     __weak typeof(self) weakSelf = self;
     for (NSInteger index = 0; index < (NSInteger)self.apps.count; index++) {
@@ -1880,8 +2047,9 @@ oppositeMultitask:(BOOL)currentlyMultitask;
         NSInteger row = position / columns;
         NSInteger column = position % columns;
         LCNPAppIconView *iconView = [[LCNPAppIconView alloc] initWithFrame:
-            CGRectMake(page * pageWidth + column * cellWidth, row * cellHeight,
-                       cellWidth, cellHeight)];
+            CGRectMake(page * pageWidth + originX + column * pitchX,
+                       originY + row * pitchY, cellWidth, cellHeight)];
+        iconView.cardStyle = cardGrid;
         if (app.folderMemberNames.count > 1) {
             iconView.folderMembers = [self folderMembersForApp:app];
             iconView.folderRepresentativeFolderName = app.folderName;
@@ -1983,8 +2151,10 @@ oppositeMultitask:(BOOL)currentlyMultitask;
             enqueue(member);
         }
     }
-    NSInteger perPage = 4 * [self rowCountForScrollHeight:
-        CGRectGetHeight(self.scrollView.bounds)];
+    NSInteger perPage = self.gridColumns > 0 && self.gridRows > 0
+        ? self.gridColumns * self.gridRows
+        : 4 * [self rowCountForScrollHeight:
+            CGRectGetHeight(self.scrollView.bounds)];
     if (perPage > 0 && self.apps.count > 0) {
         NSInteger start = self.currentPage * perPage;
         if (start < 0) {
@@ -2984,8 +3154,10 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     }
     @try {
         self.editingDesktop = YES;
-        // 编辑中锁分页滚动（拖到边缘由插件翻页），退出恢复左右滑。
-        self.scrollView.scrollEnabled = NO;
+        // 编辑中也能左右滑翻页（空白处滑动；按图标拖动走图标拖动/边缘翻页）。
+        self.scrollView.scrollEnabled =
+            self.selectedTab == 0 && self.searchOverlayView.hidden &&
+            self.folderOverlayView == nil;
         // 首次进编辑就把当前顺序冻成自定义排序，之后新应用追加末尾。
         if (LCNPCustomOrderFolderNames().count == 0) {
             LCNPSaveCustomOrder(self.apps);
@@ -3246,7 +3418,7 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     self.scrollView.scrollEnabled = NO;
     UIView *clone = [iconView snapshotViewAfterScreenUpdates:NO];
     if (clone == nil) {
-        self.scrollView.scrollEnabled = !self.editingDesktop;
+        self.scrollView.scrollEnabled = YES;
         return;
     }
     CGRect cellFrame = [iconView convertRect:iconView.bounds toView:self.view];
@@ -3270,6 +3442,9 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     self.dragPreviewGridApps = self.dragOriginalGridApps;
     self.dragPreviewDockApps = self.dragOriginalDockApps;
     self.lastEdgeFlipTime = 0;
+#if LCNP_IS_FULL
+    [self clearFolderCandidate];
+#endif
     // 原位隐藏只留空位，克隆跟手，避免重叠出两个图标。
     iconView.alpha = 0.0;
     if (@available(iOS 10.0, *)) {
@@ -3302,8 +3477,12 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     NSInteger pageCount = MAX(1, self.pageControl.numberOfPages);
     page = MAX(0, MIN(page, pageCount - 1));
     CGFloat pageLocalX = contentX - page * pageWidth;
-    NSInteger column = (NSInteger)floor(pageLocalX / self.gridCellWidth);
-    NSInteger row = (NSInteger)floor(contentY / self.gridCellHeight);
+    NSInteger column = (NSInteger)floor(
+        (pageLocalX - self.gridOriginX + self.gridCellWidth / 2.0) /
+        self.gridCellWidth);
+    NSInteger row = (NSInteger)floor(
+        (contentY - self.gridOriginY + self.gridCellHeight / 2.0) /
+        self.gridCellHeight);
     column = MAX(0, MIN(column, columns - 1));
     row = MAX(0, MIN(row, rows - 1));
     return page * columns * rows + row * columns + column;
@@ -3318,10 +3497,120 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     NSInteger position = perPage > 0 ? index % perPage : 0;
     NSInteger row = position / columns;
     NSInteger column = position % columns;
-    return CGRectMake(page * pageWidth + column * self.gridCellWidth,
-                      row * self.gridCellHeight,
-                      self.gridCellWidth, self.gridCellHeight);
+    return CGRectMake(page * pageWidth + self.gridOriginX +
+                          column * self.gridCellWidth,
+                      self.gridOriginY + row * self.gridCellHeight,
+                      self.gridItemWidth > 0 ? self.gridItemWidth
+                                             : self.gridCellWidth,
+                      self.gridItemHeight > 0 ? self.gridItemHeight
+                                              : self.gridCellHeight);
 }
+
+#if LCNP_IS_FULL
+/// 被拖图标的图标中心（克隆是整格快照，格中心比图标中心低约 20pt，
+/// 用格中心判定会永远偏离目标图标中心）。
+- (CGPoint)dragIconCenter {
+    UIView *clone = self.dragCloneView;
+    if (clone == nil) return CGPointZero;
+    LCNPAppIconView *source = self.dragSourceIconView;
+    if (source == nil) return clone.center;
+    CGRect iconFrame = [source iconImageFrameInBounds];
+    CGFloat scale = fabs(clone.transform.a) > 0.01 ? fabs(clone.transform.a) : 1.0;
+    return CGPointMake(clone.center.x +
+        (CGRectGetMidX(iconFrame) - CGRectGetWidth(source.bounds) / 2.0) * scale,
+        clone.center.y +
+        (CGRectGetMidY(iconFrame) - CGRectGetHeight(source.bounds) / 2.0) * scale);
+}
+
+- (LCNPAppIconView *)dragIconViewForApp:(LCNPAppModel *)app {
+    for (LCNPAppIconView *view in [self allDragIconViews]) {
+        if (view != self.dragSourceIconView &&
+            [view.app.folderName isEqualToString:app.folderName]) {
+            return view;
+        }
+    }
+    return nil;
+}
+
+/// 目标在拖动开始时原始槽位的图标中心。绝不能用当前预览位置判定：
+/// 预览让位先把目标挤走，再按挤走后的位置找候选永远追不上（真机已现）。
+- (CGPoint)originalIconCenterForApp:(LCNPAppModel *)app isDock:(BOOL)isDock {
+    if (isDock) {
+        NSInteger index = [self indexOfApp:app
+                                   inArray:self.dragOriginalDockApps ?: @[]];
+        if (index == NSNotFound) return CGPointMake(-1000.0, -1000.0);
+        CGRect slot = [self dockSlotFrameInDockForIndex:index];
+        CGRect frame = [self.dockView.contentView convertRect:slot
+                                                       toView:self.view];
+        return CGPointMake(CGRectGetMidX(frame), CGRectGetMidY(frame));
+    }
+    NSInteger index = [self indexOfApp:app
+                               inArray:self.dragOriginalGridApps ?: @[]];
+    if (index == NSNotFound) return CGPointMake(-1000.0, -1000.0);
+    CGRect cell = [self cellFrameInScrollForIndex:index];
+    CGRect frame = [self.scrollView convertRect:cell toView:self.view];
+    if ([LCNPSettings desktopLayoutMode] ==
+        LCNPDesktopLayoutModeSanHeYiGrid) {
+        // 卡片图标在左侧居中：x = 14 + 58/2，y = 卡高/2。
+        return CGPointMake(CGRectGetMinX(frame) + 43.0, CGRectGetMidY(frame));
+    }
+    // 原生网格图标在格内顶部：y = 4 + 60/2。
+    return CGPointMake(CGRectGetMidX(frame), CGRectGetMinY(frame) + 34.0);
+}
+
+/// 靠近目标原始中心 48pt 内冻结让位（在进入目标格触发挤开之前），
+/// 已锁定候选 58pt 内不丢（迟滞）；停留 0.35 秒武装，快速划过则换位。
+- (LCNPAppIconView *)folderCandidateAtPoint:(CGPoint)point
+                                     center:(CGPoint *)outCenter {
+    if (self.folderCandidateView != nil &&
+        hypot(point.x - self.folderCandidateCenter.x,
+              point.y - self.folderCandidateCenter.y) <= 58.0) {
+        if (outCenter != NULL) *outCenter = self.folderCandidateCenter;
+        return self.folderCandidateView;
+    }
+    CGRect dockFrame = [self.dockView convertRect:self.dockView.bounds
+                                           toView:self.view];
+    BOOL overDock = [LCNPSettings dockEnabled] && !self.dockView.hidden &&
+        CGRectContainsPoint(CGRectInset(dockFrame, -6.0, -12.0), point);
+    NSArray<LCNPAppModel *> *apps = overDock
+        ? (self.dragOriginalDockApps ?: @[])
+        : (self.dragOriginalGridApps ?: @[]);
+    LCNPAppIconView *candidate = nil;
+    CGPoint candidateCenter = CGPointZero;
+    CGFloat bestDistance = 48.0;
+    for (LCNPAppModel *app in apps) {
+        if ([app.folderName isEqualToString:self.draggingApp.folderName]) {
+            continue;
+        }
+        CGPoint center = [self originalIconCenterForApp:app isDock:overDock];
+        if (!overDock &&
+            !CGRectContainsPoint(CGRectInset(self.scrollView.frame, -2.0, -2.0),
+                                 center)) {
+            continue;
+        }
+        CGFloat distance = hypot(point.x - center.x, point.y - center.y);
+        if (distance < bestDistance) {
+            LCNPAppIconView *view = [self dragIconViewForApp:app];
+            if (view == nil) continue;
+            bestDistance = distance;
+            candidate = view;
+            candidateCenter = center;
+        }
+    }
+    if (candidate != nil && outCenter != NULL) {
+        *outCenter = candidateCenter;
+    }
+    return candidate;
+}
+
+- (void)clearFolderCandidate {
+    self.folderCandidateView.alpha = 1.0;
+    self.folderCandidateView.transform = CGAffineTransformIdentity;
+    self.folderCandidateView = nil;
+    self.folderCandidateCenter = CGPointZero;
+    self.folderArmed = NO;
+}
+#endif
 
 - (void)updateDragAtPoint:(CGPoint)point {
     UIView *clone = self.dragCloneView;
@@ -3355,6 +3644,9 @@ oppositeMultitask:(BOOL)currentlyMultitask {
                 targetPage * CGRectGetWidth(self.scrollView.bounds), 0.0)
                                      animated:YES];
             [self saveCurrentPage];
+#if LCNP_IS_FULL
+            [self showPageDotsForPaging];
+#endif
             if (@available(iOS 10.0, *)) {
                 [[[UISelectionFeedbackGenerator alloc] init] selectionChanged];
             }
@@ -3362,40 +3654,24 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     }
 
 #if LCNP_IS_FULL
-    // 拖到另一图标中心停留约 0.45 秒：武装文件夹，期间冻结让位，
-    // 目标图标不被挤走；快速划过则继续换位。
-    CGPoint dragPoint = clone.center;
+    // 原生拖叠：靠近目标原始中心先冻结让位、目标不被挤走，
+    // 停留约 0.35 秒武装成文件夹；快速划过（未武装就离开）才换位。
+    CGPoint dragPoint = [self dragIconCenter];
     self.lastDragPoint = dragPoint;
-    LCNPAppIconView *candidate = nil;
-    CGFloat bestDistance = 36.0;
-    for (LCNPAppIconView *view in [self allDragIconViews]) {
-        if (view == self.dragSourceIconView || view.app == nil ||
-            view.alpha <= 0.01) {
-            continue;
-        }
-        CGRect frame = [view convertRect:[view iconImageFrameInBounds]
-                                  toView:self.view];
-        if (!CGRectIntersectsRect(frame, self.view.bounds)) continue;
-        CGPoint center = CGPointMake(CGRectGetMidX(frame),
-                                     CGRectGetMidY(frame));
-        CGFloat distance = hypot(dragPoint.x - center.x,
-                                 dragPoint.y - center.y);
-        if (distance < bestDistance) {
-            bestDistance = distance;
-            candidate = view;
-        }
-    }
+    CGPoint candidateCenter = CGPointZero;
+    LCNPAppIconView *candidate =
+        [self folderCandidateAtPoint:dragPoint center:&candidateCenter];
     if (candidate != nil) {
         if (self.folderCandidateView != candidate) {
-            self.folderCandidateView.alpha = 1.0;
-            self.folderCandidateView.transform = CGAffineTransformIdentity;
+            [self clearFolderCandidate];
             self.folderCandidateView = candidate;
+            self.folderCandidateCenter = candidateCenter;
             self.folderCandidateSince = now;
             self.folderArmed = NO;
             __weak typeof(self) weakSelf = self;
             __weak LCNPAppIconView *weakCandidate = candidate;
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                         (int64_t)(0.45 * NSEC_PER_SEC)),
+                                         (int64_t)(0.35 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
                 __strong typeof(weakSelf) strongSelf = weakSelf;
                 LCNPAppIconView *c = weakCandidate;
@@ -3406,12 +3682,9 @@ oppositeMultitask:(BOOL)currentlyMultitask {
                     strongSelf.folderArmed) {
                     return;
                 }
-                CGRect f = [c convertRect:[c iconImageFrameInBounds]
-                                   toView:strongSelf.view];
-                CGPoint ctr = CGPointMake(CGRectGetMidX(f),
-                                          CGRectGetMidY(f));
+                CGPoint ctr = strongSelf.folderCandidateCenter;
                 CGPoint last = strongSelf.lastDragPoint;
-                if (hypot(last.x - ctr.x, last.y - ctr.y) > 44.0) return;
+                if (hypot(last.x - ctr.x, last.y - ctr.y) > 54.0) return;
                 strongSelf.folderArmed = YES;
                 c.alpha = 0.78;
                 c.transform = CGAffineTransformMakeScale(1.18, 1.18);
@@ -3422,7 +3695,7 @@ oppositeMultitask:(BOOL)currentlyMultitask {
                 }
             });
         }
-        // 候选期间预览回到原始布局，目标位置稳定。
+        // 候选期间预览回到原始布局，目标回到原槽位并稳定不动。
         if ([self dragPreviewChangedToGrid:self.dragOriginalGridApps
                                       dock:self.dragOriginalDockApps]) {
             self.dragPreviewGridApps = self.dragOriginalGridApps;
@@ -3431,11 +3704,11 @@ oppositeMultitask:(BOOL)currentlyMultitask {
         }
         return;
     }
-    if (self.folderCandidateView != nil && !self.folderArmed) {
-        self.folderCandidateView.alpha = 1.0;
-        self.folderCandidateView.transform = CGAffineTransformIdentity;
-        self.folderCandidateView = nil;
+    if (self.folderCandidateView != nil) {
+        [self clearFolderCandidate];
     }
+#else
+    CGPoint dragPoint = clone.center;
 #endif
 
     // 计算预览：网格换位 / Dock 换位 / 进出 Dock（Dock 满时末位回网格）。
@@ -3457,11 +3730,11 @@ oppositeMultitask:(BOOL)currentlyMultitask {
                                            toView:self.view];
     BOOL overDock = [LCNPSettings dockEnabled] && !self.dockView.hidden &&
         CGRectContainsPoint(CGRectInset(dockFrame, -6.0, -12.0),
-                            clone.center);
+                            dragPoint);
     if (overDock) {
         CGFloat slotWidth = CGRectGetWidth(dockFrame) / 4.0;
         NSInteger dockIndex = slotWidth > 0
-            ? (NSInteger)floor((clone.center.x -
+            ? (NSInteger)floor((dragPoint.x -
                                 CGRectGetMinX(dockFrame)) / slotWidth)
             : 0;
         dockIndex = MAX(0, MIN(dockIndex, (NSInteger)dockWithout.count));
@@ -3490,8 +3763,8 @@ oppositeMultitask:(BOOL)currentlyMultitask {
         previewDock = newDock;
     } else if (CGRectContainsPoint(
                    CGRectInset(self.scrollView.frame, 0.0, -12.0),
-                   clone.center)) {
-        NSInteger targetIndex = [self dragTargetIndexAtPoint:clone.center];
+                   dragPoint)) {
+        NSInteger targetIndex = [self dragTargetIndexAtPoint:dragPoint];
         if (targetIndex >= 0) {
             targetIndex = MAX(0, MIN(targetIndex,
                                      (NSInteger)gridWithout.count));
@@ -3580,12 +3853,10 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     BOOL armedInRange = NO;
     if (!cancelled && self.folderArmed &&
         self.folderCandidateView != nil) {
-        CGRect f = [self.folderCandidateView
-            convertRect:[self.folderCandidateView iconImageFrameInBounds]
-                 toView:self.view];
-        CGPoint ctr = CGPointMake(CGRectGetMidX(f), CGRectGetMidY(f));
-        armedInRange = hypot(clone.center.x - ctr.x,
-                             clone.center.y - ctr.y) <= 52.0;
+        CGPoint iconCenter = [self dragIconCenter];
+        CGPoint ctr = self.folderCandidateCenter;
+        armedInRange = hypot(iconCenter.x - ctr.x,
+                             iconCenter.y - ctr.y) <= 58.0;
     }
     if (armedInRange && self.folderCandidateView.app != nil &&
         self.draggingApp != nil) {
@@ -3593,14 +3864,11 @@ oppositeMultitask:(BOOL)currentlyMultitask {
         LCNPAppModel *moving = self.draggingApp;
         CGRect targetFrame = [self.folderCandidateView
             convertRect:self.folderCandidateView.bounds toView:self.view];
-        self.folderCandidateView.alpha = 1.0;
-        self.folderCandidateView.transform = CGAffineTransformIdentity;
-        self.folderCandidateView = nil;
-        self.folderArmed = NO;
+        [self clearFolderCandidate];
         self.dragCloneView = nil;
         self.dragSourceIconView = nil;
         self.draggingApp = nil;
-        self.scrollView.scrollEnabled = !self.editingDesktop;
+        self.scrollView.scrollEnabled = YES;
         __weak typeof(self) weakSelf = self;
         [UIView animateWithDuration:0.28 delay:0
              usingSpringWithDamping:0.86 initialSpringVelocity:0.2
@@ -3617,10 +3885,7 @@ oppositeMultitask:(BOOL)currentlyMultitask {
         return;
     }
     if (self.folderCandidateView != nil) {
-        self.folderCandidateView.alpha = 1.0;
-        self.folderCandidateView.transform = CGAffineTransformIdentity;
-        self.folderCandidateView = nil;
-        self.folderArmed = NO;
+        [self clearFolderCandidate];
     }
 #endif
     NSArray<LCNPAppModel *> *previewGrid = cancelled
@@ -3634,7 +3899,7 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     self.dragSourceIconView = nil;
     LCNPAppModel *moving = self.draggingApp;
     self.draggingApp = nil;
-    self.scrollView.scrollEnabled = !self.editingDesktop;
+    self.scrollView.scrollEnabled = YES;
     if (!cancelled) {
         // 松手落位持久化：Dock 顺序与网格顺序分别保存。
         NSMutableArray *dockNames = [NSMutableArray array];
@@ -3681,15 +3946,12 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     self.dragSourceIconView = nil;
     self.draggingApp = nil;
     self.scrollView.scrollEnabled =
-        !self.editingDesktop && self.selectedTab == 0 &&
-        self.searchOverlayView.hidden && self.folderOverlayView == nil;
+        self.selectedTab == 0 && self.searchOverlayView.hidden &&
+        self.folderOverlayView == nil;
     [clone removeFromSuperview];
     source.alpha = 1.0;
 #if LCNP_IS_FULL
-    self.folderCandidateView.alpha = 1.0;
-    self.folderCandidateView.transform = CGAffineTransformIdentity;
-    self.folderCandidateView = nil;
-    self.folderArmed = NO;
+    [self clearFolderCandidate];
 #endif
     if (clone != nil) {
         [self rebuildGridAndDock];

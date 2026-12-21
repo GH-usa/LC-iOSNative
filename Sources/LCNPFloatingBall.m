@@ -4,9 +4,11 @@
 // FloatingMenu/LCFloatingMenu.m 与三合一现行手势口径）：
 // - 球径 72、玻璃球 + 白环 + 红色小圆点（球径 15%、0.5 秒闪烁）、常态透明度 0.72；
 // - 闲置 3 秒淡化到 35%，闲置 5 秒贴边吸附露半颗；
-// - 单击开悬浮坞（宽 80、图标 56、房子回桌面），双击回插件桌面，
-//   三击切上一个应用，长按进插件设置（本插件无三合一的新/iPhone/iPad 布局，
-//   双击/三击/长按按桌面/切换/设置映射）；淡化后长按或直接拖动移动，松手贴边。
+// - 桌面与应用内都显示（设置开关控制）；单击开悬浮坞（宽 80、图标 56、房子回桌面），
+//   双击回插件桌面，三击切上一个应用，长按进插件设置（本插件无三合一的
+//   新/iPhone/iPad 布局，双击/三击/长按按桌面/切换/设置映射）；
+//   直接拖动移动（淡化/吸附态也一样），松手贴边。手势用单一触摸状态机判定，
+//   不再让单击/双击/三击/长按/拖动五个识别器互相 require-to-fail 吞手势。
 // 只搬悬浮球/坞核心，不带三合一布局、主题、源、更新等无关功能。
 
 #import "LCNPFloatingBall.h"
@@ -34,6 +36,7 @@ static CGFloat LCNPClamp(CGFloat value, CGFloat low, CGFloat high) {
 @interface LCNPFloatingWindow : UIWindow
 @property (nonatomic, weak) UIView *ballView;
 @property (nonatomic, weak) UIView *panelView;
+@property (nonatomic, copy) void (^onOutsidePanelTouch)(void);
 @end
 
 @implementation LCNPFloatingWindow
@@ -53,45 +56,55 @@ static CGFloat LCNPClamp(CGFloat value, CGFloat low, CGFloat high) {
             return [super hitTest:point withEvent:event] ?: view;
         }
     }
+    if (self.panelView != nil && self.onOutsidePanelTouch != nil) {
+        // 点坞外收起坞，触摸本身仍穿透到桌面/应用。
+        void (^handler)(void) = self.onOutsidePanelTouch;
+        dispatch_async(dispatch_get_main_queue(), ^{ handler(); });
+    }
     return nil;
 }
 @end
 
-#pragma mark - 拖动门槛 pan（移动超 8pt 才开始，轻点不误拖）
+#pragma mark - 球体触摸视图（单一状态机入口）
 
-@interface LCNPBallPanGestureRecognizer : UIPanGestureRecognizer
+/// 球的全部触摸只从这里进管理器：单击/双击/三击/长按/拖动由同一状态机
+/// 按时间与位移判定，避免多个手势识别器互相等待失败导致只有单击可达。
+@interface LCNPBallView : UIView
+@property (nonatomic, copy) void (^onTouchesBegan)(NSSet<UITouch *> *touches, UIEvent *event);
+@property (nonatomic, copy) void (^onTouchesMoved)(NSSet<UITouch *> *touches, UIEvent *event);
+@property (nonatomic, copy) void (^onTouchesEnded)(NSSet<UITouch *> *touches, UIEvent *event);
+@property (nonatomic, copy) void (^onTouchesCancelled)(NSSet<UITouch *> *touches, UIEvent *event);
+@property (nonatomic, copy) void (^onAccessibilityActivate)(void);
 @end
 
-@implementation LCNPBallPanGestureRecognizer {
-    CGPoint _touchStart;
-    BOOL _tracking;
-}
+@implementation LCNPBallView
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    [super touchesBegan:touches withEvent:event];
-    _touchStart = [touches.anyObject locationInView:self.view];
-    _tracking = touches.count == 1;
+    if (self.onTouchesBegan != nil) self.onTouchesBegan(touches, event);
 }
 - (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    if (self.state == UIGestureRecognizerStatePossible && _tracking) {
-        CGPoint point = [touches.anyObject locationInView:self.view];
-        if (hypot(point.x - _touchStart.x, point.y - _touchStart.y) <= 8.0) {
-            return;
-        }
-    }
-    [super touchesMoved:touches withEvent:event];
+    if (self.onTouchesMoved != nil) self.onTouchesMoved(touches, event);
 }
-- (void)reset {
-    [super reset];
-    _tracking = NO;
+- (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    if (self.onTouchesEnded != nil) self.onTouchesEnded(touches, event);
+}
+- (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    if (self.onTouchesCancelled != nil) self.onTouchesCancelled(touches, event);
+}
+- (BOOL)accessibilityActivate {
+    if (self.onAccessibilityActivate != nil) {
+        self.onAccessibilityActivate();
+        return YES;
+    }
+    return [super accessibilityActivate];
 }
 @end
 
 #pragma mark - 管理器
 
-@interface LCNPFloatingBallManager () <UIGestureRecognizerDelegate>
+@interface LCNPFloatingBallManager ()
 @property (nonatomic, strong) LCNPFloatingWindow *window;
 @property (nonatomic, strong) UIViewController *rootViewController;
-@property (nonatomic, strong) UIButton *ball;
+@property (nonatomic, strong) LCNPBallView *ball;
 @property (nonatomic, strong) UIVisualEffectView *panel;
 @property (nonatomic, strong) UIScrollView *panelScrollView;
 @property (nonatomic, strong) NSArray<LCNPAppModel *> *panelApps;
@@ -111,7 +124,19 @@ static CGFloat LCNPClamp(CGFloat value, CGFloat low, CGFloat high) {
 @property (nonatomic, assign) BOOL panSnapRestored;
 @property (nonatomic, assign) CGPoint panStartPoint;
 @property (nonatomic, assign) CGPoint panOriginalCenter;
-@property (nonatomic, assign) BOOL holdDragArmed;
+@property (nonatomic, weak) UITouch *activeTouch;
+@property (nonatomic, assign) CGPoint touchStartPoint;
+@property (nonatomic, assign) BOOL touchMovedBeyondThreshold;
+@property (nonatomic, assign) BOOL longPressFired;
+@property (nonatomic, assign) NSInteger pendingTapCount;
+@property (nonatomic, assign) NSTimeInterval lastTapEndedAt;
+@property (nonatomic, assign) NSUInteger tapGeneration;
+@property (nonatomic, assign) NSUInteger longPressGeneration;
+- (void)ballTouchesBegan:(NSSet<UITouch *> *)touches;
+- (void)ballTouchesMoved:(NSSet<UITouch *> *)touches;
+- (void)ballTouchesEnded:(NSSet<UITouch *> *)touches;
+- (void)ballTouchesCancelled:(NSSet<UITouch *> *)touches;
+- (void)performSingleTap;
 @end
 
 @implementation LCNPFloatingBallManager
@@ -138,9 +163,7 @@ static CGFloat LCNPClamp(CGFloat value, CGFloat low, CGFloat high) {
     dispatch_async(dispatch_get_main_queue(), ^{
         @try {
             self.hostGuestVisible = guestVisible;
-            if (!guestVisible) {
-                [self closePanelAnimated:NO];
-            }
+            // 桌面与应用内都显示：客体显隐只更新状态，不再隐藏球/关坞。
             [self refreshVisibility];
         } @catch (NSException *exception) {
             // 悬浮球异常不影响客体/桌面。
@@ -186,9 +209,8 @@ static CGFloat LCNPClamp(CGFloat value, CGFloat low, CGFloat high) {
 }
 
 - (BOOL)shouldShow {
-    if (![LCNPSettings floatingBallEnabled]) return NO;
-    if (self.classicMode) return YES;
-    return self.hostGuestVisible;
+    // 只受设置开关控制：宿主桌面、多任务客体、经典客体都显示。
+    return [LCNPSettings floatingBallEnabled];
 }
 
 - (void)refreshVisibility {
@@ -238,6 +260,10 @@ static CGFloat LCNPClamp(CGFloat value, CGFloat low, CGFloat high) {
     self.window = window;
     [self buildBall];
     window.ballView = self.ball;
+    __weak typeof(self) weakSelf = self;
+    window.onOutsidePanelTouch = ^{
+        [weakSelf closePanelAnimated:YES];
+    };
     // 不 makeKey：不抢客体键盘/焦点，只显示。
     window.hidden = NO;
     return YES;
@@ -246,9 +272,11 @@ static CGFloat LCNPClamp(CGFloat value, CGFloat low, CGFloat high) {
 #pragma mark 球体
 
 - (void)buildBall {
-    UIButton *ball = [UIButton buttonWithType:UIButtonTypeCustom];
-    ball.frame = CGRectMake(0, 0, LCNPBallDiameter, LCNPBallDiameter);
+    LCNPBallView *ball = [[LCNPBallView alloc]
+        initWithFrame:CGRectMake(0, 0, LCNPBallDiameter, LCNPBallDiameter)];
     ball.alpha = LCNPBallNormalAlpha;
+    ball.isAccessibilityElement = YES;
+    ball.accessibilityTraits = UIAccessibilityTraitButton;
     ball.accessibilityLabel = @"悬浮球";
     ball.accessibilityHint = @"单击开悬浮坞，双击回桌面，三击切上一个应用，长按进设置";
     ball.layer.shadowColor = [UIColor blackColor].CGColor;
@@ -308,39 +336,22 @@ static CGFloat LCNPClamp(CGFloat value, CGFloat low, CGFloat high) {
         [core addAnimation:pulse forKey:@"LCNPBallBlink"];
     }
 
-    UITapGestureRecognizer *tripleTap = [[UITapGestureRecognizer alloc]
-        initWithTarget:self action:@selector(handleTripleTap:)];
-    tripleTap.numberOfTapsRequired = 3;
-    UITapGestureRecognizer *doubleTap = [[UITapGestureRecognizer alloc]
-        initWithTarget:self action:@selector(handleDoubleTap:)];
-    doubleTap.numberOfTapsRequired = 2;
-    UITapGestureRecognizer *singleTap = [[UITapGestureRecognizer alloc]
-        initWithTarget:self action:@selector(handleSingleTap:)];
-    singleTap.numberOfTapsRequired = 1;
-    [doubleTap requireGestureRecognizerToFail:tripleTap];
-    [singleTap requireGestureRecognizerToFail:doubleTap];
-    [singleTap requireGestureRecognizerToFail:tripleTap];
-
-    UILongPressGestureRecognizer *hold = [[UILongPressGestureRecognizer alloc]
-        initWithTarget:self action:@selector(handleHold:)];
-    hold.minimumPressDuration = 1.0;
-    hold.allowableMovement = 10.0;
-    hold.delegate = self;
-
-    LCNPBallPanGestureRecognizer *pan = [[LCNPBallPanGestureRecognizer alloc]
-        initWithTarget:self action:@selector(handlePan:)];
-    pan.delegate = self;
-    pan.delaysTouchesBegan = NO;
-    pan.delaysTouchesEnded = NO;
-    pan.cancelsTouchesInView = YES;
-
-    for (UITapGestureRecognizer *tap in @[singleTap, doubleTap, tripleTap]) {
-        [tap requireGestureRecognizerToFail:hold];
-        [tap requireGestureRecognizerToFail:pan];
-        [ball addGestureRecognizer:tap];
-    }
-    [ball addGestureRecognizer:hold];
-    [ball addGestureRecognizer:pan];
+    __weak typeof(self) weakSelf = self;
+    ball.onTouchesBegan = ^(NSSet<UITouch *> *touches, UIEvent *event) {
+        [weakSelf ballTouchesBegan:touches];
+    };
+    ball.onTouchesMoved = ^(NSSet<UITouch *> *touches, UIEvent *event) {
+        [weakSelf ballTouchesMoved:touches];
+    };
+    ball.onTouchesEnded = ^(NSSet<UITouch *> *touches, UIEvent *event) {
+        [weakSelf ballTouchesEnded:touches];
+    };
+    ball.onTouchesCancelled = ^(NSSet<UITouch *> *touches, UIEvent *event) {
+        [weakSelf ballTouchesCancelled:touches];
+    };
+    ball.onAccessibilityActivate = ^{
+        [weakSelf performSingleTap];
+    };
 
     [self.rootViewController.view addSubview:ball];
     self.ball = ball;
@@ -438,10 +449,142 @@ static CGFloat LCNPClamp(CGFloat value, CGFloat low, CGFloat high) {
     }];
 }
 
-#pragma mark 手势动作
+#pragma mark 手势状态机（单击/双击/三击/长按/拖动）
 
-- (void)handleSingleTap:(UITapGestureRecognizer *)recognizer {
-    if (recognizer.state != UIGestureRecognizerStateEnded) return;
+// 旧实现五识别器互相 require-to-fail，且淡化/吸附后（闲置 3/5 秒即进入）
+// 长按被改成“武装拖动”不进设置，真机只剩单击可达。现统一判定：
+// - 位移 >10pt 立即拖动（任何状态，含淡化/吸附）；
+// - 静止满 0.6 秒长按进设置（任何状态，不再被淡化/吸附吞掉）；
+// - 松手计数，0.38 秒内连点累计，单/双延迟确认、三击立即触发。
+static const CGFloat LCNPBallDragThreshold = 10.0;
+static const NSTimeInterval LCNPBallTapWindow = 0.38;
+static const NSTimeInterval LCNPBallLongPressDuration = 0.6;
+
+- (void)ballTouchesBegan:(NSSet<UITouch *> *)touches {
+    if (self.activeTouch != nil || touches.count == 0) return;
+    UITouch *touch = touches.anyObject;
+    self.activeTouch = touch;
+    self.touchStartPoint = [touch locationInView:self.rootViewController.view];
+    self.touchMovedBeyondThreshold = NO;
+    self.longPressFired = NO;
+    // 新一击到来先取消待确认的单/双击，避免先开坞再执行双击。
+    self.tapGeneration += 1;
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    if (now - self.lastTapEndedAt > LCNPBallTapWindow + 0.15) {
+        self.pendingTapCount = 0;
+    }
+    [self.fadeTimer invalidate];
+    [self.snapTimer invalidate];
+    self.longPressGeneration += 1;
+    NSUInteger generation = self.longPressGeneration;
+    __weak typeof(self) weakSelf = self;
+    __weak UITouch *weakTouch = touch;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(LCNPBallLongPressDuration * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf == nil ||
+            strongSelf.longPressGeneration != generation ||
+            strongSelf.activeTouch != weakTouch ||
+            strongSelf.panning ||
+            strongSelf.touchMovedBeyondThreshold) {
+            return;
+        }
+        strongSelf.longPressFired = YES;
+        strongSelf.pendingTapCount = 0;
+        [strongSelf performLongPress];
+    });
+}
+
+- (void)ballTouchesMoved:(NSSet<UITouch *> *)touches {
+    UITouch *touch = self.activeTouch;
+    if (touch == nil || ![touches containsObject:touch]) return;
+    CGPoint point = [touch locationInView:self.rootViewController.view];
+    if (self.longPressFired) return;
+    if (!self.panning) {
+        CGFloat distance = hypot(point.x - self.touchStartPoint.x,
+                                 point.y - self.touchStartPoint.y);
+        if (distance <= LCNPBallDragThreshold) return;
+        self.touchMovedBeyondThreshold = YES;
+        self.pendingTapCount = 0;
+        self.longPressGeneration += 1;
+        self.tapGeneration += 1;
+        [self beginPanAtPoint:self.touchStartPoint];
+    }
+    [self movePanToPoint:point];
+}
+
+- (void)ballTouchesEnded:(NSSet<UITouch *> *)touches {
+    UITouch *touch = self.activeTouch;
+    if (touch == nil || ![touches containsObject:touch]) return;
+    CGPoint point = [touch locationInView:self.rootViewController.view];
+    self.activeTouch = nil;
+    self.longPressGeneration += 1;
+    if (self.panning) {
+        [self movePanToPoint:point];
+        [self endPanCancelled:NO];
+        self.pendingTapCount = 0;
+        return;
+    }
+    if (self.longPressFired) {
+        self.longPressFired = NO;
+        self.pendingTapCount = 0;
+        [self scheduleFadeAndSnap];
+        return;
+    }
+    CGFloat distance = hypot(point.x - self.touchStartPoint.x,
+                             point.y - self.touchStartPoint.y);
+    if (distance > LCNPBallDragThreshold) {
+        self.pendingTapCount = 0;
+        [self scheduleFadeAndSnap];
+        return;
+    }
+    self.pendingTapCount += 1;
+    self.lastTapEndedAt = [NSDate timeIntervalSinceReferenceDate];
+    if (self.pendingTapCount >= 3) {
+        self.pendingTapCount = 0;
+        self.tapGeneration += 1;
+        [self performTripleTap];
+        return;
+    }
+    self.tapGeneration += 1;
+    NSUInteger generation = self.tapGeneration;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(LCNPBallTapWindow * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf == nil ||
+            strongSelf.tapGeneration != generation ||
+            strongSelf.activeTouch != nil) {
+            return;
+        }
+        NSInteger count = strongSelf.pendingTapCount;
+        strongSelf.pendingTapCount = 0;
+        if (count >= 2) {
+            [strongSelf performDoubleTap];
+        } else if (count == 1) {
+            [strongSelf performSingleTap];
+        }
+    });
+}
+
+- (void)ballTouchesCancelled:(NSSet<UITouch *> *)touches {
+    if (self.activeTouch == nil ||
+        ![touches containsObject:self.activeTouch]) return;
+    self.activeTouch = nil;
+    self.longPressGeneration += 1;
+    self.tapGeneration += 1;
+    self.pendingTapCount = 0;
+    self.longPressFired = NO;
+    if (self.panning) {
+        [self endPanCancelled:YES];
+    } else {
+        [self scheduleFadeAndSnap];
+    }
+}
+
+- (void)performSingleTap {
     [self wakeBall];
     if (self.panelOpen) {
         [self closePanelAnimated:YES];
@@ -450,15 +593,13 @@ static CGFloat LCNPClamp(CGFloat value, CGFloat low, CGFloat high) {
     }
 }
 
-- (void)handleDoubleTap:(UITapGestureRecognizer *)recognizer {
-    if (recognizer.state != UIGestureRecognizerStateEnded) return;
+- (void)performDoubleTap {
     [self wakeBall];
     [self closePanelAnimated:NO];
     [self returnToDesktop];
 }
 
-- (void)handleTripleTap:(UITapGestureRecognizer *)recognizer {
-    if (recognizer.state != UIGestureRecognizerStateEnded) return;
+- (void)performTripleTap {
     [self wakeBall];
     [self closePanelAnimated:NO];
     if (self.classicMode) {
@@ -467,126 +608,93 @@ static CGFloat LCNPClamp(CGFloat value, CGFloat low, CGFloat high) {
         return;
     }
     if (![[LCNPGuestManager sharedManager] switchToPreviousGuest]) {
-        // 没有上一个客体就开坞选应用，不做无反应手势。
+        // 桌面上/没有上一个客体就开坞选应用，不做无反应手势。
         [self openPanel];
     }
 }
 
-- (void)handleHold:(UILongPressGestureRecognizer *)recognizer {
-    if (recognizer.state == UIGestureRecognizerStateBegan) {
-        if (@available(iOS 10.0, *)) {
-            [[[UIImpactFeedbackGenerator alloc]
-                initWithStyle:UIImpactFeedbackStyleMedium] impactOccurred];
-        }
-        if (self.faded || self.snapped) {
-            // 淡化/吸附后长按武装拖动，不进设置（同三合一）。
-            self.holdDragArmed = YES;
-            [self wakeBall];
-            [UIView animateWithDuration:0.18 animations:^{
-                self.ball.transform = CGAffineTransformMakeScale(1.07, 1.07);
-            }];
-            return;
-        }
-        [self wakeBall];
-        [self closePanelAnimated:NO];
-        [self openSettings];
-    } else if (recognizer.state == UIGestureRecognizerStateEnded ||
-               recognizer.state == UIGestureRecognizerStateCancelled ||
-               recognizer.state == UIGestureRecognizerStateFailed) {
-        if (self.holdDragArmed && !self.panning) {
-            [UIView animateWithDuration:0.18 animations:^{
-                self.ball.transform = CGAffineTransformIdentity;
-            }];
-            [self scheduleFadeAndSnap];
-        }
-        self.holdDragArmed = NO;
+- (void)performLongPress {
+    if (@available(iOS 10.0, *)) {
+        [[[UIImpactFeedbackGenerator alloc]
+            initWithStyle:UIImpactFeedbackStyleMedium] impactOccurred];
     }
+    // 淡化/吸附态长按也进设置；拖动改由位移触发，不再占用长按。
+    [self wakeBall];
+    [self closePanelAnimated:NO];
+    [self openSettings];
 }
 
-- (void)handlePan:(UIPanGestureRecognizer *)recognizer {
-    CGPoint point = [recognizer locationInView:self.rootViewController.view];
-    if (recognizer.state == UIGestureRecognizerStateBegan) {
-        self.panning = YES;
-        self.panWasSnapped = self.snapped;
-        self.panSnapRestored = NO;
-        self.panStartPoint = point;
-        self.panOriginalCenter = self.ball.center;
-        [self.fadeTimer invalidate];
-        [self.snapTimer invalidate];
-        self.faded = NO;
-        self.ball.alpha = 1.0;
-        [self closePanelAnimated:NO];
-        [UIView animateWithDuration:0.18 animations:^{
-            self.ball.transform = CGAffineTransformMakeScale(1.07, 1.07);
-        }];
-    } else if (recognizer.state == UIGestureRecognizerStateChanged) {
-        if (!self.panning) return;
-        CGPoint move = CGPointMake(point.x - self.panStartPoint.x,
-                                   point.y - self.panStartPoint.y);
-        CGRect bounds = self.window.bounds;
-        UIEdgeInsets safe = self.window.safeAreaInsets;
-        CGFloat half = LCNPBallDiameter / 2.0;
-        CGFloat minY = MAX(60.0, safe.top + 6.0) + half;
-        CGFloat maxY = MAX(minY,
-            CGRectGetHeight(bounds) - MAX(36.0, safe.bottom + 8.0) - half);
-        if (self.panWasSnapped && !self.panSnapRestored) {
-            CGFloat inward = self.onLeft ? move.x : -move.x;
-            if (inward > 14.0 && fabs(move.x) > fabs(move.y)) {
-                self.panSnapRestored = YES;
-                self.snapped = NO;
-                [self layoutBallAnimated:NO];
-                self.panStartPoint = point;
-                self.panOriginalCenter = self.ball.center;
-            } else {
-                CGFloat centerX = self.onLeft ? 0.0 : CGRectGetWidth(bounds);
-                self.ball.center = CGPointMake(centerX,
-                    LCNPClamp(self.panOriginalCenter.y + move.y, minY, maxY));
-            }
-            return;
-        }
-        CGFloat minX = half + 2.0;
-        CGFloat maxX = MAX(minX, CGRectGetWidth(bounds) - half - 2.0);
-        self.ball.center = CGPointMake(
-            LCNPClamp(self.panOriginalCenter.x + move.x, minX, maxX),
-            LCNPClamp(self.panOriginalCenter.y + move.y, minY, maxY));
-    } else if (recognizer.state == UIGestureRecognizerStateEnded ||
-               recognizer.state == UIGestureRecognizerStateCancelled ||
-               recognizer.state == UIGestureRecognizerStateFailed) {
-        BOOL wasPanning = self.panning;
-        self.panning = NO;
-        self.holdDragArmed = NO;
-        if (!wasPanning) return;
-        if (recognizer.state == UIGestureRecognizerStateEnded) {
-            if (!(self.panWasSnapped && !self.panSnapRestored)) {
-                self.onLeft =
-                    self.ball.center.x < CGRectGetWidth(self.window.bounds) / 2.0;
-            }
-            CGFloat height = CGRectGetHeight(self.window.bounds);
-            if (height > 0) {
-                self.centerYRatio =
-                    LCNPClamp(self.ball.center.y / height, 0.12, 0.88);
-            }
-            [self saveBallPosition];
-        }
-        self.snapped = self.panWasSnapped && !self.panSnapRestored &&
-            recognizer.state == UIGestureRecognizerStateEnded;
-        [UIView animateWithDuration:0.18 animations:^{
-            self.ball.transform = CGAffineTransformIdentity;
-            self.ball.alpha = LCNPBallNormalAlpha;
-        }];
-        [self layoutBallAnimated:YES];
-        [self scheduleFadeAndSnap];
-    }
+- (void)beginPanAtPoint:(CGPoint)point {
+    self.panning = YES;
+    self.panWasSnapped = self.snapped;
+    self.panSnapRestored = NO;
+    self.panStartPoint = point;
+    self.panOriginalCenter = self.ball.center;
+    [self.fadeTimer invalidate];
+    [self.snapTimer invalidate];
+    self.faded = NO;
+    self.ball.alpha = 1.0;
+    [self closePanelAnimated:NO];
+    [UIView animateWithDuration:0.18 animations:^{
+        self.ball.transform = CGAffineTransformMakeScale(1.07, 1.07);
+    }];
 }
 
-- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
-shouldRecognizeSimultaneouslyWithGestureRecognizer:
-    (UIGestureRecognizer *)otherGestureRecognizer {
-    // 淡化后长按武装拖动时，长按与拖动要能同时识别。
-    return ([gestureRecognizer isKindOfClass:[UILongPressGestureRecognizer class]] &&
-            [otherGestureRecognizer isKindOfClass:[UIPanGestureRecognizer class]]) ||
-           ([gestureRecognizer isKindOfClass:[UIPanGestureRecognizer class]] &&
-            [otherGestureRecognizer isKindOfClass:[UILongPressGestureRecognizer class]]);
+- (void)movePanToPoint:(CGPoint)point {
+    if (!self.panning) return;
+    CGPoint move = CGPointMake(point.x - self.panStartPoint.x,
+                               point.y - self.panStartPoint.y);
+    CGRect bounds = self.window.bounds;
+    UIEdgeInsets safe = self.window.safeAreaInsets;
+    CGFloat half = LCNPBallDiameter / 2.0;
+    CGFloat minY = MAX(60.0, safe.top + 6.0) + half;
+    CGFloat maxY = MAX(minY,
+        CGRectGetHeight(bounds) - MAX(36.0, safe.bottom + 8.0) - half);
+    if (self.panWasSnapped && !self.panSnapRestored) {
+        CGFloat inward = self.onLeft ? move.x : -move.x;
+        if (inward > 14.0 && fabs(move.x) > fabs(move.y)) {
+            self.panSnapRestored = YES;
+            self.snapped = NO;
+            [self layoutBallAnimated:NO];
+            self.panStartPoint = point;
+            self.panOriginalCenter = self.ball.center;
+        } else {
+            CGFloat centerX = self.onLeft ? 0.0 : CGRectGetWidth(bounds);
+            self.ball.center = CGPointMake(centerX,
+                LCNPClamp(self.panOriginalCenter.y + move.y, minY, maxY));
+        }
+        return;
+    }
+    CGFloat minX = half + 2.0;
+    CGFloat maxX = MAX(minX, CGRectGetWidth(bounds) - half - 2.0);
+    self.ball.center = CGPointMake(
+        LCNPClamp(self.panOriginalCenter.x + move.x, minX, maxX),
+        LCNPClamp(self.panOriginalCenter.y + move.y, minY, maxY));
+}
+
+- (void)endPanCancelled:(BOOL)cancelled {
+    BOOL wasPanning = self.panning;
+    self.panning = NO;
+    if (!wasPanning) return;
+    if (!cancelled) {
+        if (!(self.panWasSnapped && !self.panSnapRestored)) {
+            self.onLeft =
+                self.ball.center.x < CGRectGetWidth(self.window.bounds) / 2.0;
+        }
+        CGFloat height = CGRectGetHeight(self.window.bounds);
+        if (height > 0) {
+            self.centerYRatio =
+                LCNPClamp(self.ball.center.y / height, 0.12, 0.88);
+        }
+        [self saveBallPosition];
+    }
+    self.snapped = self.panWasSnapped && !self.panSnapRestored && !cancelled;
+    [UIView animateWithDuration:0.18 animations:^{
+        self.ball.transform = CGAffineTransformIdentity;
+        self.ball.alpha = LCNPBallNormalAlpha;
+    }];
+    [self layoutBallAnimated:YES];
+    [self scheduleFadeAndSnap];
 }
 
 #pragma mark 核心动作

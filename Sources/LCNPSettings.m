@@ -54,6 +54,31 @@ static NSString *const LCNPReleasesAPIURLString =
 + (void)setFloatingBallEnabled:(BOOL)enabled { [self setBool:enabled forKey:@"module.floatingBall"]; }
 + (void)setDockEnabled:(BOOL)enabled { [self setBool:enabled forKey:@"module.dock"]; }
 + (void)setSearchEnabled:(BOOL)enabled { [self setBool:enabled forKey:@"module.search"]; }
++ (LCNPDesktopLayoutMode)desktopLayoutMode {
+    @try {
+        id value = [[LCNPEnv pluginDefaults] objectForKey:
+            [LCNPDefaultsPrefix stringByAppendingString:@"desktop.layoutMode"]];
+        if ([value isKindOfClass:[NSNumber class]] &&
+            [value integerValue] == LCNPDesktopLayoutModeSanHeYiGrid) {
+            return LCNPDesktopLayoutModeSanHeYiGrid;
+        }
+    } @catch (NSException *exception) {}
+    return LCNPDesktopLayoutModeNative;
+}
++ (void)setDesktopLayoutMode:(LCNPDesktopLayoutMode)mode {
+    @try {
+        NSUserDefaults *defaults = [LCNPEnv pluginDefaults];
+        [defaults setInteger:(mode == LCNPDesktopLayoutModeSanHeYiGrid
+            ? LCNPDesktopLayoutModeSanHeYiGrid : LCNPDesktopLayoutModeNative)
+                      forKey:[LCNPDefaultsPrefix
+                          stringByAppendingString:@"desktop.layoutMode"]];
+        [defaults synchronize];
+    } @catch (NSException *exception) {}
+}
++ (NSString *)nameForDesktopLayoutMode:(LCNPDesktopLayoutMode)mode {
+    return mode == LCNPDesktopLayoutModeSanHeYiGrid
+        ? @"iOS 桌面网格" : @"原生桌面";
+}
 + (NSURL *)customWallpaperFileURL {
     @try {
         // 优先应用组容器：宿主与经典客体看到同一份；取不到退回 Documents。
@@ -342,7 +367,7 @@ static BOOL LCNPVersionIsNewer(NSString *candidate, NSString *current) {
         @{@"title": @"进应用动画", @"detail": @"点图标放大进入应用；关掉直接打开",
           @"key": @"launchAnimation", @"symbol": @"arrow.up.left.and.arrow.down.right",
           @"color": [UIColor systemPurpleColor]},
-        @{@"title": @"悬浮球", @"detail": @"应用内显示；单击开坞、双击回桌面、三击切上一个应用、长按进设置",
+        @{@"title": @"悬浮球", @"detail": @"桌面与应用内都显示；单击开坞、双击回桌面、三击切上一个应用、长按进设置",
           @"key": @"floatingBall", @"symbol": @"circle.circle.fill",
           @"color": [UIColor systemOrangeColor]},
         @{@"title": @"Dock", @"detail": @"桌面底部玻璃 Dock", @"key": @"dock",
@@ -409,7 +434,7 @@ titleForFooterInSection:(NSInteger)section {
 - (NSInteger)tableView:(UITableView *)tableView
  numberOfRowsInSection:(NSInteger)section {
     if (section == 0) return (NSInteger)[self switchRows].count;
-    if (section == 1) return 2;
+    if (section == 1) return 3;
     if (section == 2) return 3;
     return 2;
 }
@@ -438,6 +463,16 @@ titleForFooterInSection:(NSInteger)section {
     if (indexPath.section == 1) {
         BOOL hasWallpaper = [LCNPSettings customWallpaperData].length > 0;
         if (indexPath.row == 0) {
+            LCNPDesktopLayoutMode mode = [LCNPSettings desktopLayoutMode];
+            LCNPConfigureNativeCell(cell,
+                LCNPSymbolSquareImage(@"square.grid.3x3.fill",
+                                      [UIColor systemBlueColor]),
+                @"桌面布局",
+                mode == LCNPDesktopLayoutModeSanHeYiGrid
+                    ? @"iOS 桌面网格 · 2 列玻璃卡片"
+                    : @"原生桌面 · 4 列图标");
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        } else if (indexPath.row == 1) {
             LCNPConfigureNativeCell(cell,
                 LCNPSymbolSquareImage(@"photo.fill", [UIColor systemPinkColor]),
                 @"自定义背景", hasWallpaper ? @"已设置，点按更换" : @"默认渐变，点按从相册选");
@@ -508,8 +543,10 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     @try {
         if (indexPath.section == 1 && indexPath.row == 0) {
-            [self pickWallpaper];
+            [self pickDesktopLayout];
         } else if (indexPath.section == 1 && indexPath.row == 1) {
+            [self pickWallpaper];
+        } else if (indexPath.section == 1 && indexPath.row == 2) {
             if (![LCNPSettings setCustomWallpaperData:nil]) {
                 LCNPShowAlert(self, @"恢复失败", @"去掉自定义背景失败，请重试。");
                 return;
@@ -527,6 +564,37 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     } @catch (NSException *exception) {
         // 点按异常不崩。
     }
+}
+
+#pragma mark 桌面布局
+- (void)pickDesktopLayout {
+    LCNPDesktopLayoutMode current = [LCNPSettings desktopLayoutMode];
+    UIAlertController *sheet = [UIAlertController
+        alertControllerWithTitle:@"桌面布局"
+                         message:@"原生桌面 4 列图标；iOS 桌面网格为三合一的 2 列玻璃卡片，应用少时也会溢出到第二屏。"
+                  preferredStyle:UIAlertControllerStyleActionSheet];
+    __weak typeof(self) weakSelf = self;
+    for (NSNumber *value in @[@(LCNPDesktopLayoutModeNative),
+                              @(LCNPDesktopLayoutModeSanHeYiGrid)]) {
+        LCNPDesktopLayoutMode mode = (LCNPDesktopLayoutMode)value.integerValue;
+        NSString *title = [LCNPSettings nameForDesktopLayoutMode:mode];
+        if (mode == current) title = [@"✓ " stringByAppendingString:title];
+        [sheet addAction:[UIAlertAction actionWithTitle:title
+            style:UIAlertActionStyleDefault
+          handler:^(UIAlertAction *action) {
+            [LCNPSettings setDesktopLayoutMode:mode];
+            [[LCNPDesktopManager sharedManager] applyModuleSettings];
+            [weakSelf.tableView reloadData];
+        }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消"
+        style:UIAlertActionStyleCancel handler:nil]];
+    // iPad 弹框锚点，避免无锚点崩溃。
+    sheet.popoverPresentationController.sourceView = self.tableView;
+    sheet.popoverPresentationController.sourceRect =
+        [self.tableView rectForRowAtIndexPath:
+            [NSIndexPath indexPathForRow:0 inSection:1]];
+    [self presentViewController:sheet animated:YES completion:nil];
 }
 
 #pragma mark 自定义背景

@@ -8,6 +8,12 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+/// 桌面布局：原生 iOS 桌面 / 三合一 iOS 桌面网格（2 列玻璃卡片）。
+typedef NS_ENUM(NSInteger, LCNPDesktopLayoutMode) {
+    LCNPDesktopLayoutModeNative = 0,
+    LCNPDesktopLayoutModeSanHeYiGrid = 1,
+};
+
 /// 模块开关。全部默认开；读取防御性，任何异常按开处理，绝不因开关判断闪退。
 @interface LCNPSettings : NSObject
 
@@ -16,12 +22,15 @@ NS_ASSUME_NONNULL_BEGIN
 + (BOOL)floatingBallEnabled;
 + (BOOL)dockEnabled;
 + (BOOL)searchEnabled;
++ (LCNPDesktopLayoutMode)desktopLayoutMode;
++ (NSString *)nameForDesktopLayoutMode:(LCNPDesktopLayoutMode)mode;
 
 + (void)setDesktopEnabled:(BOOL)enabled;
 + (void)setLaunchAnimationEnabled:(BOOL)enabled;
 + (void)setFloatingBallEnabled:(BOOL)enabled;
 + (void)setDockEnabled:(BOOL)enabled;
 + (void)setSearchEnabled:(BOOL)enabled;
++ (void)setDesktopLayoutMode:(LCNPDesktopLayoutMode)mode;
 + (nullable NSData *)customWallpaperData;
 /// 保存/清除自定义背景。图片写文件（不塞 NSUserDefaults，避免大图同步失败），
 /// 成功返回 YES，调用方失败时给中文提示。
