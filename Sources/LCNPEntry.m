@@ -24,11 +24,7 @@ static void LCNPEntryAttempt(void) {
             LCNPEntryInstalled = YES;
             // 插件默认多任务：宿主一进来就打开 LC 全局多任务启动，
             // 未单独指定为否/经典模式的应用都多客体保活。
-            NSUserDefaults *standard = [NSUserDefaults standardUserDefaults];
-            if (![standard boolForKey:@"LCLaunchInMultitaskMode"]) {
-                [standard setBool:YES forKey:@"LCLaunchInMultitaskMode"];
-                [standard synchronize];
-            }
+            [LCNPEnv ensureMultitaskLaunchDefaultsWithVirtualWindow:NO];
             [[LCNPDesktopManager sharedManager] installDesktop];
             [[LCNPGuestManager sharedManager] startHostMonitoring];
             return;

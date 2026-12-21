@@ -132,6 +132,15 @@ extern NSString *const LCNPDefaultsPrefix;
 /// 取不到应用组时退回 standardUserDefaults）。永不返回 nil。
 + (NSUserDefaults *)pluginDefaults;
 
+/// 多任务启动兜底（兼容官方/单 LC/二合一及新旧 LC）：把
+/// LCLaunchInMultitaskMode、LCLaunchMultitaskMaximized 写进全部
+/// 可能被读的 defaults 域（standard、应用组、lcUserDefaults/
+/// lcSharedDefaults），任一版本读哪域都拿到。virtualWindow=YES 时
+/// 再把 LCMultitaskMode 写 0（虚拟窗口）：桌面/切换卡/最大化只在
+/// 虚拟窗口成立，原生窗口模式下客体不归插件管。只在插件桌面
+/// 启动应用前传 YES，宿主入口传 NO 不改用户模式选择。
++ (void)ensureMultitaskLaunchDefaultsWithVirtualWindow:(BOOL)virtualWindow;
+
 /// 前台 UIWindowScene，取不到返回 nil。
 + (nullable UIWindowScene *)foregroundWindowScene;
 /// 全部场景里的全部 window（含本插件自己的）。

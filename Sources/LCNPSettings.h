@@ -1,6 +1,6 @@
 // LCNPSettings.h
 // LC原生插件（LC-iOSNative）v1
-// 功能开关（存插件自己的 defaults；悬浮球默认关、其余默认开）与
+// 功能开关（存插件自己的 defaults；全部默认开）与
 // iOS 原生列表风设置界面、更新检查。
 
 #import <Foundation/Foundation.h>
@@ -20,8 +20,8 @@ typedef NS_ENUM(NSInteger, LCNPDesktopLayoutMode) {
     LCNPDesktopLayoutModeNativeList = 8,     // 原版列表
 };
 
-/// 功能开关（桌面默认常开、无开关）。悬浮球未选过时默认关、已选尊重存值，
-/// 其余默认开；读取防御性，任何异常按各自默认处理，绝不因开关判断闪退。
+/// 功能开关（桌面默认常开、无开关）。全部未选过时默认开、已选尊重存值，
+/// 悬浮球已手动关过保持关；读取防御性，任何异常按各自默认处理，绝不因开关判断闪退。
 @interface LCNPSettings : NSObject
 
 + (BOOL)launchAnimationEnabled;
@@ -39,7 +39,7 @@ typedef NS_ENUM(NSInteger, LCNPDesktopLayoutMode) {
 + (void)setLaunchAnimationEnabled:(BOOL)enabled;
 + (void)setFloatingBallEnabled:(BOOL)enabled;
 /// 原悬浮球外观/闲置设置（旧键名，尊重旧存值）：大小默认 44（36–72，与竖列图标同大）、
-/// 不透明度默认 72%（62%–100%）、闲置淡化默认开（等待 3 秒、淡到 65%）、
+/// 不透明度默认 54%（54%–100%，未选过默认 54%，已选尊重存值）、闲置淡化默认开（等待 3 秒、淡到 65%）、
 /// 贴边露半默认开（等待 5 秒）、红点闪烁默认开。
 + (CGFloat)floatingBallDiameter;
 + (CGFloat)floatingBallOpacity;
@@ -83,7 +83,7 @@ typedef NS_ENUM(NSInteger, LCNPDesktopLayoutMode) {
 @end
 
 /// 设置页（iOS 原生分组列表风）：功能开关（悬浮球入口与开关）、检查更新、
-/// 当前版本与仓库地址、回 LC 原生界面。桌面「设置」图标点开，
+/// 当前版本与仓库地址、LC 原生界面。桌面「设置」图标点开，
 /// 软件源/模块桌面伪应用进入、返回回桌面；设置里的软件源/模块入口先不删，
 /// 代码保留但隐藏不显示（见 LCNPSettingsShowSourceModuleEntries）；左上角回桌面。
 @interface LCNPSettingsViewController : UITableViewController

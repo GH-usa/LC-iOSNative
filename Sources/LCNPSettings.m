@@ -56,9 +56,9 @@ static const BOOL LCNPSettingsShowSourceModuleEntries = NO;
 }
 
 + (BOOL)launchAnimationEnabled { return [self boolForKey:@"module.launchAnimation"]; }
-// 悬浮球未选过时默认关闭；用户已选过则尊重存值。
+// 悬浮球未选过时默认开启；用户已手动关过则尊重存值。
 + (BOOL)floatingBallEnabled {
-    return [self boolForKey:@"module.floatingBall" defaultValue:NO];
+    return [self boolForKey:@"module.floatingBall" defaultValue:YES];
 }
 + (BOOL)dockEnabled { return [self boolForKey:@"module.dock"]; }
 + (BOOL)searchEnabled { return [self boolForKey:@"module.search"]; }
@@ -116,7 +116,7 @@ static const BOOL LCNPSettingsShowSourceModuleEntries = NO;
 }
 + (CGFloat)floatingBallOpacity {
     return [self doubleForKey:@"floatingBall.opacity"
-                 defaultValue:0.72 min:0.62 max:1.0];
+                 defaultValue:0.54 min:0.54 max:1.0];
 }
 + (BOOL)floatingBallIdleFadeEnabled {
     return [self boolForKey:@"floatingBall.idleFadeEnabled"];
@@ -145,7 +145,7 @@ static const BOOL LCNPSettingsShowSourceModuleEntries = NO;
              forKey:@"floatingBall.diameter"];
 }
 + (void)setFloatingBallOpacity:(CGFloat)opacity {
-    [self setDouble:LCNPClamp(opacity, 0.62, 1.0)
+    [self setDouble:LCNPClamp(opacity, 0.54, 1.0)
              forKey:@"floatingBall.opacity"];
 }
 + (void)setFloatingBallIdleFadeEnabled:(BOOL)enabled {
@@ -1160,8 +1160,9 @@ titleForFooterInSection:(NSInteger)section {
 - (NSInteger)tableView:(UITableView *)tableView
  numberOfRowsInSection:(NSInteger)section {
     if (section == 0) {
+        // 悬浮球入口 + 功能开关 + 隐藏应用说明。
         return [self sourceModuleEntryCount] + 1
-            + (NSInteger)[self switchRows].count;
+            + (NSInteger)[self switchRows].count + 1;
     }
     if (section == 1) return 5;
     if (section == 2) return (NSInteger)[self updateRows].count;
@@ -1191,6 +1192,16 @@ titleForFooterInSection:(NSInteger)section {
             LCNPConfigureNativeCell(cell,
                 LCNPSymbolSquareImage(@"circle.circle.fill", [UIColor systemOrangeColor]),
                 @"悬浮球", @"单击竖列、双击切换卡、长按关闭全部");
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            return cell;
+        }
+        if (indexPath.row == entryCount + 1
+                + (NSInteger)[self switchRows].count) {
+            LCNPConfigureNativeCell(cell,
+                LCNPSymbolSquareImage(@"eye.slash.fill",
+                    [UIColor systemGrayColor]),
+                @"隐藏应用",
+                @"长按隐藏；三击应用数量验证后显示");
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
             return cell;
         }
@@ -1245,7 +1256,7 @@ titleForFooterInSection:(NSInteger)section {
             LCNPConfigureNativeCell(cell,
                 LCNPSymbolSquareImage(@"gearshape.2.fill",
                     [UIColor systemBlueColor]),
-                @"LiveContainer 原生设置",
+                @"原生设置",
                 @"免JIT、多任务、JIT、外观、杂项与开发者设置");
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         }
@@ -1326,7 +1337,7 @@ titleForFooterInSection:(NSInteger)section {
         LCNPConfigureNativeCell(cell,
             LCNPSymbolSquareImage(@"arrow.uturn.backward.circle.fill",
                 [UIColor systemOrangeColor]),
-            @"回 LC 原生界面", @"隐藏插件桌面，点浮动「桌面」按钮可回来");
+            @"LC 原生界面", @"隐藏插件桌面，点浮动「桌面」按钮可回来");
     } else if (indexPath.row == 1) {
         LCNPConfigureNativeCell(cell,
             LCNPSymbolSquareImage(@"app.badge.fill",
@@ -1379,6 +1390,13 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
             } else if (indexPath.row == entryCount
                        && self.onOpenFloatingBall != nil) {
                 self.onOpenFloatingBall();
+            } else if (indexPath.row == entryCount + 1
+                       + (NSInteger)[self switchRows].count) {
+                LCNPShowAlert(self, @"隐藏应用",
+                    @"隐藏：长按桌面上的应用，点「隐藏应用」。隐藏后应用同时锁定，未显示时桌面、Dock、搜索和文件夹里都不出现。\n\n"
+                    @"显示：回到桌面，连续三击搜索胶囊下方的「小房子 + 应用数量」那一行（不是三击搜索胶囊），通过 Face ID、Touch ID 或设备密码验证后，隐藏应用会临时显示在桌面，可点按打开。\n\n"
+                    @"取消隐藏：临时显示时长按要恢复的应用，点「解锁隐藏应用」，只取消这一个应用的隐藏和锁定，其余隐藏应用会重新藏回。\n\n"
+                    @"严格隐藏：在「设置 → 外观 → 原生设置 → 杂项」打开「严格隐藏模式」后，隐藏应用不留占位或入口，只能三击应用数量验证后显示和启动。");
             }
             return;
         }
@@ -2756,7 +2774,7 @@ didFinishPickingMediaWithInfo:(NSDictionary *)info {
     UISlider *slider = nil;
     if (indexPath.section == 0) {
         NSArray *rows = @[
-            @[@"显示悬浮球", @"桌面、多任务与经典模式都显示，未选过默认关"],
+            @[@"显示悬浮球", @"桌面、多任务与经典模式都显示，未选过默认开"],
             @[@"单击", @"展开/收起竖列（运行应用、加号、首页）"],
             @[@"双击", @"打开应用切换卡，竖列留在右侧"],
             @[@"长按", @"按住 0.5 秒关闭全部应用并回桌面"],
@@ -2782,7 +2800,7 @@ didFinishPickingMediaWithInfo:(NSDictionary *)info {
             title = @"不透明度";
             detail = [NSString stringWithFormat:@"%.0f%%",
                 [LCNPSettings floatingBallOpacity] * 100.0];
-            slider.minimumValue = 0.62; slider.maximumValue = 1.0;
+            slider.minimumValue = 0.54; slider.maximumValue = 1.0;
             slider.value = [LCNPSettings floatingBallOpacity]; slider.tag = 201;
         }
     } else if (indexPath.section == 2) {
@@ -2866,7 +2884,7 @@ didFinishPickingMediaWithInfo:(NSDictionary *)info {
 
 @end
 
-#pragma mark - LiveContainer 原生设置（同 defaults 逐项补齐）
+#pragma mark - 原生设置（同 defaults 逐项补齐）
 
 // 对照 LCSettingsView / LCMultitaskSettingView：能写的开关、选择、
 // 文本、滑杆全部写 LC 同一 defaults（standard 或应用组，键名原样）；
@@ -2886,7 +2904,7 @@ didFinishPickingMediaWithInfo:(NSDictionary *)info {
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    LCNPApplyNativeTableStyle(self, @"LiveContainer 原生设置", nil);
+    LCNPApplyNativeTableStyle(self, @"原生设置", nil);
     self.navigationItem.largeTitleDisplayMode =
         UINavigationItemLargeTitleDisplayModeNever;
 }
@@ -3360,7 +3378,7 @@ didFinishPickingMediaWithInfo:(NSDictionary *)info {
             preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"取消"
         style:UIAlertActionStyleCancel handler:nil]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"回 LC 原生界面"
+    [alert addAction:[UIAlertAction actionWithTitle:@"LC 原生界面"
         style:UIAlertActionStyleDefault
         handler:^(UIAlertAction *action) {
             [[LCNPDesktopManager sharedManager]

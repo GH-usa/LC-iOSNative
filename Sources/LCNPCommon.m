@@ -142,8 +142,12 @@ NSString *LCNPStringFromObject(id object) {
 static UIVisualEffect *LCNPLiquidGlassEffect(BOOL backdrop) {
     @try {
         Class glassClass = NSClassFromString(@"UIGlassEffect");
-        if (glassClass != Nil) {
-            id effect = [[glassClass alloc] init];
+        SEL factory = NSSelectorFromString(@"effectWithStyle:");
+        if (glassClass != Nil && [glassClass respondsToSelector:factory]) {
+            // UIGlassEffectStyleRegular = 0；iOS 26+ 才有此类，
+            // 18 及更旧取不到类直接走下面超薄材质退路。
+            id effect = ((id (*)(id, SEL, NSInteger))objc_msgSend)(
+                glassClass, factory, 0);
             // UIGlassEffect 属性跨版本防御设置：清透、不要灰 tint。
             @try {
                 [effect setValue:[UIColor colorWithWhite:1.0 alpha:0.06]
@@ -1333,6 +1337,53 @@ void LCNPMarkAppOpenedForUpdates(LCNPAppModel *app) {
         // 落到 standard。
     }
     return [NSUserDefaults standardUserDefaults];
+}
+
++ (void)ensureMultitaskLaunchDefaultsWithVirtualWindow:(BOOL)virtualWindow {
+    @try {
+        NSMutableArray<NSUserDefaults *> *domains = [NSMutableArray array];
+        void (^addDomain)(id) = ^(id candidate) {
+            if ([candidate isKindOfClass:[NSUserDefaults class]] &&
+                ![domains containsObject:candidate]) {
+                [domains addObject:candidate];
+            }
+        };
+        addDomain([NSUserDefaults standardUserDefaults]);
+        addDomain([self pluginDefaults]);
+        addDomain([self hostGroupDefaults]);
+        // 官方 LC 的 lcUserDefaults（=standard）/ lcSharedDefaults
+        // （=应用组 suite）分类方法，旧版/二合一没有就跳过。
+        addDomain(LCNPCallObjectClassMethod(@"NSUserDefaults",
+                                            @"lcUserDefaults"));
+        addDomain(LCNPCallObjectClassMethod(@"NSUserDefaults",
+                                            @"lcSharedDefaults"));
+        addDomain(LCNPCallObjectClassMethod(@"LCUtils",
+                                            @"appGroupUserDefault"));
+        NSString *groupId = LCNPStringFromObject(
+            LCNPCallObjectClassMethod(@"LCSharedUtils", @"appGroupID"));
+        if (groupId.length > 0) {
+            addDomain([[NSUserDefaults alloc] initWithSuiteName:groupId]);
+        }
+        for (NSUserDefaults *defaults in domains) {
+            @try {
+                if (![defaults boolForKey:@"LCLaunchInMultitaskMode"]) {
+                    [defaults setBool:YES
+                               forKey:@"LCLaunchInMultitaskMode"];
+                }
+                if (![defaults boolForKey:@"LCLaunchMultitaskMaximized"]) {
+                    [defaults setBool:YES
+                               forKey:@"LCLaunchMultitaskMaximized"];
+                }
+                if (virtualWindow &&
+                    [defaults integerForKey:@"LCMultitaskMode"] != 0) {
+                    [defaults setInteger:0 forKey:@"LCMultitaskMode"];
+                }
+                [defaults synchronize];
+            } @catch (NSException *exception) {
+            }
+        }
+    } @catch (NSException *exception) {
+    }
 }
 
 + (NSUserDefaults *)hostGroupDefaults {

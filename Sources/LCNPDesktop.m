@@ -3996,20 +3996,12 @@ oppositeMultitask:(BOOL)currentlyMultitask;
         if (specified == 1 || [info[@"classicMode"] boolValue]) {
             return; // 尊重明确的单应用经典/非多任务选择
         }
-        // LC 的 shouldLaunchInMultitaskMode 在未指定时读 standard 的
-        // LCLaunchInMultitaskMode。插件启动前把它打开，桌面/Dock/文件夹/
-        // 搜索/布局卡全部走同一入口，多客体保活、布局能列全部运行应用。
-        NSUserDefaults *standard = [NSUserDefaults standardUserDefaults];
-        if (![standard boolForKey:@"LCLaunchInMultitaskMode"]) {
-            [standard setBool:YES forKey:@"LCLaunchInMultitaskMode"];
-            [standard synchronize];
-        }
-        NSUserDefaults *plugin = [LCNPEnv pluginDefaults];
-        if (plugin != standard &&
-            ![plugin boolForKey:@"LCLaunchInMultitaskMode"]) {
-            [plugin setBool:YES forKey:@"LCLaunchInMultitaskMode"];
-            [plugin synchronize];
-        }
+        // 官方最新版读 standard 的 LCLaunchInMultitaskMode /
+        // LCLaunchMultitaskMaximized、应用组的 LCMultitaskMode；
+        // 旧版/二合一读域可能不同。统一多域兜底写：多任务开、
+        // 最大化开、虚拟窗口（原生窗口客体不归插件桌面/切换卡管，
+        // 未最大化小窗四周会露出 LC 原版列表看着像回原版）。
+        [LCNPEnv ensureMultitaskLaunchDefaultsWithVirtualWindow:YES];
     } @catch (NSException *exception) {
         // 写不下也不挡启动；shouldLaunch 口径仍按默认多任务显示。
     }
@@ -4467,7 +4459,7 @@ oppositeMultitask:(BOOL)currentlyMultitask {
                    identifier:nil handler:^(__kindof UIAction *action) {
                     [weakSelf handleEditSettingsTap];
                 }],
-                [UIAction actionWithTitle:@"回 LC 原生界面"
+                [UIAction actionWithTitle:@"LC 原生界面"
                     image:[UIImage systemImageNamed:@"arrow.uturn.backward"]
                    identifier:nil handler:^(__kindof UIAction *action) {
                     [weakSelf handleEditNativeTap];
@@ -5401,6 +5393,11 @@ oppositeMultitask:(BOOL)currentlyMultitask {
             if (success) {
                 [[LCNPDesktopManager sharedManager] noteAppLaunched:app];
             } else {
+                if (![[LCNPGuestManager sharedManager]
+                        hasVisibleGuestWindow]) {
+                    [[LCNPDesktopManager sharedManager]
+                        showDesktopAfterGuestDismissed];
+                }
                 [[LCNPDesktopManager sharedManager] reclaimKeyWindow];
                 [weakSelf showMessage:@"启动失败，请回 LC 原生界面重试"];
             }
@@ -5550,6 +5547,11 @@ oppositeMultitask:(BOOL)currentlyMultitask {
                 return;
             }
             if (!success) {
+                if (![[LCNPGuestManager sharedManager]
+                        hasVisibleGuestWindow]) {
+                    [[LCNPDesktopManager sharedManager]
+                        showDesktopAfterGuestDismissed];
+                }
                 [[LCNPDesktopManager sharedManager] reclaimKeyWindow];
                 [strongSelf reverseLaunchAnimationToRect:iconFrame];
                 [strongSelf showMessage:@"启动失败，请回 LC 原生界面重试"];
@@ -6108,6 +6110,11 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
            selector:@selector(handleDidBecomeActive)
                name:UIApplicationDidBecomeActiveNotification
              object:nil];
+    [[NSNotificationCenter defaultCenter]
+        addObserver:self
+           selector:@selector(handleDidBecomeActive)
+               name:UIApplicationWillEnterForegroundNotification
+             object:nil];
 }
 
 - (void)handleDidBecomeActive {
@@ -6127,6 +6134,19 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
         @try {
             [self.desktopViewController prepareForForegroundReturn];
         } @catch (NSException *exception) {
+        }
+        // 前台恢复必回桌面：原版窗口可能在后台期间被顶成 key/盖住桌面。
+        if (![[LCNPGuestManager sharedManager] hasVisibleGuestWindow]) {
+            self.desktopWindow.windowLevel = UIWindowLevelNormal + 1.0;
+            self.desktopWindow.alpha = 1.0;
+            [self.desktopWindow makeKeyAndVisible];
+        }
+    } else if (self.mode == LCNPDesktopModeAutoHiddenByGuest ||
+               self.mode == LCNPDesktopModeUnderGuest) {
+        // 客体在后台已关/最小化、轮询没赶上：前台当场恢复，不等下一轮。
+        if (![[LCNPGuestManager sharedManager] hasVisibleGuestWindow]) {
+            [self showDesktopAfterGuestDismissed];
+            return;
         }
     }
     [self refreshApps];
@@ -6393,7 +6413,10 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
             // UnderGuest 是上滑过程中主动露出的，不藏。
         } else {
             if (self.mode == LCNPDesktopModeAutoHiddenByGuest ||
-                self.mode == LCNPDesktopModeUnderGuest) {
+                self.mode == LCNPDesktopModeUnderGuest ||
+                (self.mode == LCNPDesktopModeVisible &&
+                 (self.desktopWindow.hidden ||
+                  self.desktopWindow.alpha <= 0.01))) {
                 [self showDesktopAfterGuestDismissed];
             }
         }
