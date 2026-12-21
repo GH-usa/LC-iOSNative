@@ -13,6 +13,19 @@ static CGFloat LCNPClamp(CGFloat value, CGFloat low, CGFloat high) {
     return MAX(low, MIN(high, value));
 }
 
+/// 极简图标（iOS 原生桌面）几何：照原生主屏幕一排四个占满屏宽。
+/// 390pt 宽机型图标 64、左右边距约 27、图标间距约 26.7；
+/// 375pt 机型图标 60、边距/间距均 27；更宽机型图标封顶 64，
+/// 多出的宽度摊进边距与间距，始终四列贴满整行、不留大空边。
+static CGFloat LCNPNativeIconSideForScreenWidth(CGFloat width) {
+    if (width >= 390.0) return 64.0;
+    if (width >= 340.0) return 60.0;
+    return 56.0;
+}
+static CGFloat LCNPNativeEdgeMarginForScreenWidth(CGFloat width) {
+    return LCNPClamp(width * 0.069, 24.0, 32.0);
+}
+
 #pragma mark - 最近打开记录
 
 static NSArray<NSString *> *LCNPRecentFolderNames(void) {
@@ -156,6 +169,10 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 @property (nonatomic, assign) BOOL showsLabel;
 /// 四套布局（极简图标无卡片，其余玻璃卡片）。
 @property (nonatomic, assign) LCNPDesktopLayoutMode layoutMode;
+/// 极简图标边长（桌面按屏宽 56/60/64；Dock/文件夹成员固定 60 不动）。
+@property (nonatomic, assign) CGFloat nativeIconSide;
+/// 是否桌面极简格（只有它用原生大图标几何；Dock/文件夹成员保持原样）。
+@property (nonatomic, assign) BOOL isNativeDesktopIcon;
 @property (nonatomic, assign, readonly) BOOL cardStyle;
 /// 是否 Dock 里的图标（与桌面一样抖动、减号删除、可拖动进出 Dock）。
 @property (nonatomic, assign) BOOL isDockIcon;
@@ -402,6 +419,13 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     }
 }
 
+- (void)setNativeIconSide:(CGFloat)nativeIconSide {
+    _nativeIconSide = nativeIconSide;
+    if (self.didSetup) {
+        [self setNeedsLayout];
+    }
+}
+
 - (void)setEditing:(BOOL)editing {
     [self setupIfNeeded];
     _editing = editing;
@@ -546,9 +570,17 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
             }
         }
     }
-    CGFloat side = 60.0;
+    CGFloat side = self.nativeIconSide > 0.0
+        ? LCNPClamp(self.nativeIconSide, 56.0, 64.0) : 64.0;
+    side = MIN(side, MAX(40.0, CGRectGetWidth(self.bounds) - 8.0));
     CGFloat x = (CGRectGetWidth(self.bounds) - side) / 2.0;
-    CGFloat y = self.showsLabel ? 4.0 : (CGRectGetHeight(self.bounds) - side) / 2.0;
+    // 带标题时图标+标题整组在格内垂直居中（行高随密度/屏高均摊，
+    // 固定贴顶会在行距大时下方留空、与原生行距感不一致）。
+    CGFloat y = !self.showsLabel
+        ? (CGRectGetHeight(self.bounds) - side) / 2.0
+        : (self.isNativeDesktopIcon
+               ? MAX(2.0, (CGRectGetHeight(self.bounds) - side - 19.0) / 2.0)
+               : 4.0);
     return CGRectMake(x, y, side, side);
 }
 
@@ -558,6 +590,11 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     self.iconImageView.frame = [self iconImageFrameInBounds];
     self.folderPreviewView.frame = self.iconImageView.frame;
     self.glassHighlightView.frame = self.iconImageView.frame;
+    CGFloat iconCornerRadius = self.isNativeDesktopIcon
+        ? CGRectGetWidth(self.iconImageView.frame) * 0.225 : 13.2;
+    self.iconImageView.layer.cornerRadius = iconCornerRadius;
+    self.folderPreviewView.layer.cornerRadius = iconCornerRadius;
+    self.glassHighlightView.layer.cornerRadius = iconCornerRadius;
     self.glassGradient.frame = self.glassHighlightView.bounds;
     {
         CGRect previewBounds = self.folderPreviewView.bounds;
@@ -2635,6 +2672,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
                        row * cellHeight, cellWidth, cellHeight)];
         // 成员一律普通应用渲染：代表成员与文件夹共用同一模型对象，
         // folderDisplayName=nil 保证图标/名称是它自己，不是空白文件夹。
+        memberView.nativeIconSide = 60.0;
         memberView.folderMembers = @[];
         memberView.folderRepresentativeFolderName = nil;
         memberView.folderDisplayName = nil;
@@ -2771,12 +2809,32 @@ oppositeMultitask:(BOOL)currentlyMultitask;
         pitchY = availableHeight / (CGFloat)rows;
         if (pitchY < basePitchY) pitchY = basePitchY;
     } else {
+        // 极简图标照 iOS 原生主屏幕：一排四个占满屏宽。
+        // 图标 64（390 宽）/60（375 宽），左右边距约 27，
+        // 图标间距由屏宽反算（390 宽约 26.7），不按屏宽四等分
+        // 把图标摊稀（旧版边距只有约 19、间距约 37，看着不原生）。
+        // 格宽=步距（含半个间距），标题/点按区随格走；
+        // 原点左移半个间距差，使首尾图标外缘正好落在边距上。
         columns = 4;
         rows = [self rowCountForScrollHeight:pageHeight];
-        originX = 0.0; originY = 0.0;
-        itemWidth = pageWidth / (CGFloat)columns;
+        CGFloat iconSide = LCNPNativeIconSideForScreenWidth(pageWidth);
+        CGFloat edgeMargin =
+            LCNPNativeEdgeMarginForScreenWidth(pageWidth);
+        CGFloat iconGap = (pageWidth - edgeMargin * 2.0 -
+                           iconSide * (CGFloat)columns) /
+                          (CGFloat)(columns - 1);
+        if (iconGap < 16.0) {
+            iconSide = floor((pageWidth - edgeMargin * 2.0 - 48.0) /
+                             (CGFloat)columns);
+            iconGap = (pageWidth - edgeMargin * 2.0 -
+                       iconSide * (CGFloat)columns) /
+                      (CGFloat)(columns - 1);
+        }
+        pitchX = iconSide + iconGap;
+        itemWidth = pitchX;
+        originX = edgeMargin - iconGap / 2.0;
+        originY = 0.0;
         itemHeight = pageHeight / (CGFloat)rows;
-        pitchX = itemWidth;
         pitchY = itemHeight;
     }
     NSInteger perPage = columns * rows;
@@ -2804,6 +2862,10 @@ oppositeMultitask:(BOOL)currentlyMultitask;
             CGRectMake(page * pageWidth + originX + column * pitchX,
                        originY + row * pitchY, cellWidth, cellHeight)];
         iconView.layoutMode = layoutMode;
+        iconView.nativeIconSide =
+            LCNPNativeIconSideForScreenWidth(pageWidth);
+        iconView.isNativeDesktopIcon =
+            layoutMode == LCNPDesktopLayoutModeNative;
 #if LCNP_IS_FULL
         if (app.folderMemberNames.count > 1) {
             iconView.folderMembers = [self folderMembersForApp:app];
@@ -3025,6 +3087,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
             LCNPAppIconView *iconView = [[LCNPAppIconView alloc]
                 initWithFrame:CGRectMake(index * slotWidth, 0.0,
                                          slotWidth, dockHeight)];
+            iconView.nativeIconSide = 60.0;
             iconView.isDockIcon = YES;
             iconView.dockIndex = index;
 #if LCNP_IS_FULL
@@ -4777,8 +4840,12 @@ oppositeMultitask:(BOOL)currentlyMultitask {
         CGFloat inset = layoutMode == LCNPDesktopLayoutModeNativeList ? 40.0 : 43.0;
         return CGPointMake(CGRectGetMinX(frame) + inset, CGRectGetMidY(frame));
     }
-    // 原生网格图标在格内顶部：y = 4 + 60/2。
-    return CGPointMake(CGRectGetMidX(frame), CGRectGetMinY(frame) + 34.0);
+    // 原生网格图标+标题整组在格内垂直居中，中心随图标边长算。
+    CGFloat iconSide = LCNPNativeIconSideForScreenWidth(pageWidth);
+    CGFloat iconTop = MAX(2.0,
+        (CGRectGetHeight(frame) - iconSide - 19.0) / 2.0);
+    return CGPointMake(CGRectGetMidX(frame),
+                       CGRectGetMinY(frame) + iconTop + iconSide / 2.0);
 }
 
 /// 靠近目标原始中心 30pt 内记为文件夹候选，但不冻结让位：
@@ -5291,8 +5358,10 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     }
     if (CGRectIsEmpty(iconFrame)) {
         CGRect dockFrame = [self dockFrameInWindow];
-        iconFrame = CGRectMake(CGRectGetMidX(dockFrame) - 30.0,
-                               CGRectGetMidY(dockFrame) - 30.0, 60.0, 60.0);
+        CGFloat fallbackSide = 60.0;
+        iconFrame = CGRectMake(CGRectGetMidX(dockFrame) - fallbackSide / 2.0,
+                               CGRectGetMidY(dockFrame) - fallbackSide / 2.0,
+                               fallbackSide, fallbackSide);
     }
 
     // 插件主动进应用：先解除回首页桌面锁定并清最小化标记，
@@ -5369,10 +5438,11 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     UIView *clone = [[UIView alloc] initWithFrame:iconFrame];
     clone.backgroundColor = [UIColor clearColor];
     clone.clipsToBounds = YES;
-    clone.layer.cornerRadius = 13.2;
+    clone.layer.cornerRadius = CGRectGetWidth(iconFrame) * 0.225;
     clone.layer.cornerCurve = kCACornerCurveContinuous;
     clone.userInteractionEnabled = NO;
-    UIVisualEffectView *cloneGlass = LCNPCreateLiquidGlassView(13.2);
+    UIVisualEffectView *cloneGlass =
+        LCNPCreateLiquidGlassView(CGRectGetWidth(iconFrame) * 0.225);
     cloneGlass.frame = clone.bounds;
     cloneGlass.autoresizingMask = UIViewAutoresizingFlexibleWidth |
                                   UIViewAutoresizingFlexibleHeight;
@@ -5383,7 +5453,7 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     cloneIcon.image = [app iconImage];
     cloneIcon.contentMode = UIViewContentModeScaleAspectFill;
     cloneIcon.clipsToBounds = YES;
-    cloneIcon.layer.cornerRadius = 13.2;
+    cloneIcon.layer.cornerRadius = CGRectGetWidth(iconFrame) * 0.225;
     cloneIcon.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin |
                                  UIViewAutoresizingFlexibleRightMargin |
                                  UIViewAutoresizingFlexibleTopMargin |
@@ -5466,7 +5536,7 @@ oppositeMultitask:(BOOL)currentlyMultitask {
                         options:UIViewAnimationOptionBeginFromCurrentState
                      animations:^{
         clone.frame = iconFrame;
-        clone.layer.cornerRadius = 13.2;
+        clone.layer.cornerRadius = CGRectGetWidth(iconFrame) * 0.225;
         weakSelf.contentView.transform = CGAffineTransformIdentity;
         weakSelf.contentView.alpha = 1.0;
         weakSelf.wallpaperView.transform = CGAffineTransformIdentity;

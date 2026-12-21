@@ -3290,10 +3290,12 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
             style:UIAlertActionStyleCancel handler:nil]];
         [alert addAction:[UIAlertAction actionWithTitle:@"保存"
             style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-                weakSelf->_values[key] =
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                if (strongSelf == nil) return;
+                strongSelf->_values[key] =
                     alert.textFields.firstObject.text ?: @"";
-                [weakSelf saveValues];
-                [weakSelf.tableView reloadData];
+                [strongSelf saveValues];
+                [strongSelf.tableView reloadData];
             }]];
         [self presentViewController:alert animated:YES completion:nil];
         return;
@@ -3320,9 +3322,11 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
                     ? [@"✓ " stringByAppendingString:optionTitle] : optionTitle
                 style:UIAlertActionStyleDefault
                 handler:^(UIAlertAction *action) {
-                    weakSelf->_values[key] = optionValue;
-                    [weakSelf saveValues];
-                    [weakSelf.tableView reloadData];
+                    __strong typeof(weakSelf) strongSelf = weakSelf;
+                    if (strongSelf == nil) return;
+                    strongSelf->_values[key] = optionValue;
+                    [strongSelf saveValues];
+                    [strongSelf.tableView reloadData];
                 }]];
         }
         [sheet addAction:[UIAlertAction actionWithTitle:@"取消"
@@ -3634,32 +3638,35 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
             alertControllerWithTitle:row[@"title"] message:nil
                       preferredStyle:UIAlertControllerStyleAlert];
         [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
             field.text = isIDFV
                 ? LCNPStringFromObject(
-                      [weakSelf containerInfo][@"spoofedIdentifierForVendor"])
-                : weakSelf->_container[@"name"];
+                      [strongSelf containerInfo][@"spoofedIdentifierForVendor"])
+                : (strongSelf != nil ? strongSelf->_container[@"name"] : @"");
         }];
         [alert addAction:[UIAlertAction actionWithTitle:@"取消"
             style:UIAlertActionStyleCancel handler:nil]];
         [alert addAction:[UIAlertAction actionWithTitle:@"保存"
             style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                if (strongSelf == nil) return;
                 NSString *text = alert.textFields.firstObject.text ?: @"";
                 if (isIDFV) {
                     NSUUID *uuid = [[NSUUID alloc] initWithUUIDString:text];
                     if (uuid == nil) {
-                        LCNPShowAlert(weakSelf, @"无效的 IDFV",
+                        LCNPShowAlert(strongSelf, @"无效的 IDFV",
                                       @"请输入一个有效的 UUID。");
                         return;
                     }
-                    LCNPWriteContainerInfo(weakSelf->_app, weakSelf->_container,
+                    LCNPWriteContainerInfo(strongSelf->_app, strongSelf->_container,
                         @{@"spoofedIdentifierForVendor": uuid.UUIDString});
                 } else if (text.length > 0) {
-                    weakSelf->_container[@"name"] = text;
+                    strongSelf->_container[@"name"] = text;
                     NSMutableArray<NSDictionary *> *containers =
                         [NSMutableArray array];
-                    for (NSDictionary *item in LCNPRawContainers(weakSelf->_app)) {
+                    for (NSDictionary *item in LCNPRawContainers(strongSelf->_app)) {
                         if ([item[@"folderName"]
-                                isEqualToString:[weakSelf folderName]]) {
+                                isEqualToString:[strongSelf folderName]]) {
                             NSMutableDictionary *copy = [item mutableCopy];
                             copy[@"name"] = text;
                             [containers addObject:copy];
@@ -3667,11 +3674,11 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
                             [containers addObject:item];
                         }
                     }
-                    LCNPSetContainers(weakSelf->_app, containers);
-                    LCNPWriteContainerInfo(weakSelf->_app, weakSelf->_container,
+                    LCNPSetContainers(strongSelf->_app, containers);
+                    LCNPWriteContainerInfo(strongSelf->_app, strongSelf->_container,
                                            @{@"name": text});
                 }
-                [weakSelf notifyChanged];
+                [strongSelf notifyChanged];
             }]];
         [self presentViewController:alert animated:YES completion:nil];
     } else if ([kind isEqualToString:@"preferences"]) {
@@ -3712,7 +3719,9 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
         [self confirmTitle:@"删除数据"
                    message:@"你确定要删除该容器的所有数据吗？"
                    handler:^{
-            NSURL *url = LCNPContainerURL(weakSelf->_app, weakSelf->_container);
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (strongSelf == nil) return;
+            NSURL *url = LCNPContainerURL(strongSelf->_app, strongSelf->_container);
             NSFileManager *fm = [NSFileManager defaultManager];
             for (NSString *name in
                  [fm contentsOfDirectoryAtPath:url.path error:NULL]) {
@@ -3720,7 +3729,7 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
                 [fm removeItemAtURL:[url URLByAppendingPathComponent:name]
                               error:NULL];
             }
-            [weakSelf notifyChanged];
+            [strongSelf notifyChanged];
         }];
     } else if ([kind isEqualToString:@"cleanKeychain"]) {
         [self confirmTitle:@"清除钥匙串"
@@ -3748,11 +3757,13 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
         [self confirmTitle:@"移除容器"
                    message:@"你确定要删除此容器吗？"
                    handler:^{
-            NSURL *url = LCNPContainerURL(weakSelf->_app, weakSelf->_container);
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (strongSelf == nil) return;
+            NSURL *url = LCNPContainerURL(strongSelf->_app, strongSelf->_container);
             if (url != nil) {
                 [[NSFileManager defaultManager] removeItemAtURL:url error:NULL];
             }
-            [weakSelf unbind];
+            [strongSelf unbind];
         }];
     }
 }
