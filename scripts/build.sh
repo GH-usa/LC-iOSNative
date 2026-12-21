@@ -47,6 +47,7 @@ build_variant() {
     -framework Foundation \
     -framework CoreGraphics \
     -framework QuartzCore \
+    -framework ImageIO \
     -weak_framework PhotosUI \
     -Wl,-needed_framework,Security \
     -I Sources \

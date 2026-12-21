@@ -11,6 +11,7 @@
 // 引用 PHPicker* 类，全部 NSClassFromString 动态取类：框架缺失/类取不到
 // 时只弹中文提示，绝不因强依赖在启动加载 dylib 时就闪退。
 #import <objc/message.h>
+#import <ImageIO/ImageIO.h>
 
 NSString *const LCNPBadgeCountsChangedNotification =
     @"LCNPBadgeCountsChangedNotification";
@@ -76,6 +77,9 @@ static NSString *const LCNPReleasesAPIURLString =
 }
 
 + (nullable UIImage *)customWallpaperImage {
+    // 调用方在后台队列调这里（桌面 reloadWallpaper）：用 ImageIO
+    // 缩略图接口在后台强制解码并限长边 2048，回主线程铺图时
+    // 不再触发懒解码。imageWithData: 只建壳、解码拖到显示那一刻。
     @try {
         id data = [[LCNPEnv pluginDefaults] objectForKey:[self wallpaperDefaultsKey]];
         // 长度上限防异常大图在首启解码时内存硬崩（正常存的是压过的 JPEG）。
@@ -84,11 +88,33 @@ static NSString *const LCNPReleasesAPIURLString =
             [(NSData *)data length] > 32 * 1024 * 1024) {
             return nil;
         }
-        UIImage *image = [UIImage imageWithData:(NSData *)data];
-        if (image == nil || image.size.width <= 0 || image.size.height <= 0 ||
-            image.size.width > 8192.0 || image.size.height > 8192.0) {
+        CGImageSourceRef source =
+            CGImageSourceCreateWithData((__bridge CFDataRef)(NSData *)data, NULL);
+        if (source == NULL) {
             return nil;
         }
+        NSDictionary *options = @{
+            (NSString *)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+            (NSString *)kCGImageSourceCreateThumbnailWithTransform: @YES,
+            (NSString *)kCGImageSourceThumbnailMaxPixelSize: @2048,
+            (NSString *)kCGImageSourceShouldCacheImmediately: @YES,
+        };
+        CGImageRef decoded = CGImageSourceCreateThumbnailAtIndex(
+            source, 0, (__bridge CFDictionaryRef)options);
+        CFRelease(source);
+        if (decoded == NULL) {
+            return nil;
+        }
+        size_t width = CGImageGetWidth(decoded);
+        size_t height = CGImageGetHeight(decoded);
+        if (width == 0 || height == 0 || width > 4096 || height > 4096) {
+            CGImageRelease(decoded);
+            return nil;
+        }
+        UIImage *image = [UIImage imageWithCGImage:decoded
+                                             scale:1.0
+                                       orientation:UIImageOrientationUp];
+        CGImageRelease(decoded);
         return image;
     } @catch (NSException *exception) {
         return nil;

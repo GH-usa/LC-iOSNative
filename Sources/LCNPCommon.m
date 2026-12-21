@@ -3,8 +3,6 @@
 
 #import "LCNPCommon.h"
 #import <objc/message.h>
-#import <objc/runtime.h>
-#import <string.h>
 
 NSString *const LCNPVersion = @"1";
 NSString *const LCNPDisplayName = @"LC原生插件（LC-iOSNative）";
@@ -125,27 +123,51 @@ static NSCache<NSString *, UIImage *> *LCNPIconCache(void) {
     return cache;
 }
 
-static NSInteger LCNPPreferredIconStyle(void) {
-    // style 0 浅色、1 深色。桌面壁纸偏深，深色模式下用深色图标，其余浅色。
-    // UIScreen/traitCollection 是 UIKit，只在主线程读并缓存；后台只用上次主线程取好的值，
-    // 还没取过时按浅色 0 处理，绝不在后台碰 UIKit。
-    static NSInteger cachedStyle = 0;
-    static BOOL hasCachedStyle = NO;
-    @synchronized ([LCNPAppModel class]) {
-        if ([NSThread isMainThread]) {
-            @try {
-                UIUserInterfaceStyle style =
-                    UIScreen.mainScreen.traitCollection.userInterfaceStyle;
-                cachedStyle = style == UIUserInterfaceStyleDark ? 1 : 0;
-                hasCachedStyle = YES;
-            } @catch (NSException *exception) {
-                if (!hasCachedStyle) {
-                    cachedStyle = 0;
-                }
-            }
+
+/// 有上限地读 plist 字典：异常包的大/坏 plist 不整文件硬读，超限或
+/// 解析失败返回 nil，调用方跳过该包/走兜底。
+static NSDictionary *LCNPReadPlistDictionary(NSString *path,
+                                             NSUInteger maxBytes) {
+    @try {
+        if (path.length == 0 || maxBytes == 0) {
+            return nil;
         }
-        return cachedStyle;
+        NSFileManager *fileManager = [NSFileManager defaultManager];
+        NSDictionary *attributes =
+            [fileManager attributesOfItemAtPath:path error:NULL];
+        if (![attributes[NSFileType] isEqualToString:NSFileTypeRegular]) {
+            return nil;
+        }
+        NSNumber *size = attributes[NSFileSize];
+        if (![size isKindOfClass:[NSNumber class]] ||
+            size.unsignedLongLongValue == 0 ||
+            size.unsignedLongLongValue > maxBytes) {
+            return nil;
+        }
+        NSData *data = [NSData dataWithContentsOfFile:path
+                                              options:NSDataReadingMappedIfSafe
+                                                error:NULL];
+        if (data.length == 0 || data.length > maxBytes) {
+            return nil;
+        }
+        id plist = [NSPropertyListSerialization
+            propertyListWithData:data
+                         options:NSPropertyListImmutable
+                          format:NULL
+                           error:NULL];
+        return [plist isKindOfClass:[NSDictionary class]]
+            ? (NSDictionary *)plist : nil;
+    } @catch (NSException *exception) {
+        return nil;
     }
+}
+
+static NSString *LCNPCappedString(id object, NSUInteger maxLength) {
+    NSString *string = LCNPStringFromObject(object);
+    if (string.length > maxLength) {
+        return [string substringToIndex:maxLength];
+    }
+    return string;
 }
 
 @interface LCNPAppModel ()
@@ -160,7 +182,7 @@ static NSInteger LCNPPreferredIconStyle(void) {
 @implementation LCNPAppModel
 
 - (NSString *)iconCacheKey {
-    return [NSString stringWithFormat:@"%@|%ld", self.folderName ?: @"", (long)LCNPPreferredIconStyle()];
+    return self.folderName ?: @"";
 }
 
 - (UIImage *)cachedIconImage {
@@ -173,7 +195,7 @@ static NSInteger LCNPPreferredIconStyle(void) {
         return cached;
     }
     if (![NSThread isMainThread]) {
-        // 私有图标生成与占位图绘制都是 UIKit，后台不加载，只给占位（未生成过则空图）。
+        // 包内图标解码与占位图绘制都在主线程做，后台只给占位（未生成过则空图）。
         return [self placeholderIconImage];
     }
     UIImage *image = [self loadIconImage];
@@ -189,49 +211,15 @@ static NSInteger LCNPPreferredIconStyle(void) {
 }
 
 - (UIImage *)loadIconImage {
-    // 第一级：私有类方法 generateIconForBundleURL:style:hasBorder:
+    // 只读包内图标文件。隔离已证明完整版在扫描/填充段闪退，私有
+    // 图标生成走 IconServices，异常包可能硬崩且 @try 救不了，
+    // 完整版彻底停用、不再调用。
+    // Assets.car 里没有散装图标文件的应用显示占位图。
     @try {
-        SEL selector = NSSelectorFromString(@"generateIconForBundleURL:style:hasBorder:");
-        // 私有方法硬崩 @try 救不了：调用前核对包路径存在、方法签名形状
-        // （返回对象、参数 NSURL/整数/BOOL），对不上就走包内图标文件兜底。
-        Method method = class_getClassMethod([UIImage class], selector);
-        const char *encoding = method != NULL
-            ? method_getTypeEncoding(method) : NULL;
-        BOOL encodingOK = encoding != NULL && encoding[0] == '@' &&
-            strstr(encoding, "@") != NULL;
-        BOOL bundleExists = self.appURL != nil &&
-            [[NSFileManager defaultManager]
-                fileExistsAtPath:self.appURL.path];
-        if (bundleExists && encodingOK &&
-            [UIImage respondsToSelector:selector]) {
-            id (*function)(id, SEL, NSURL *, NSInteger, BOOL) =
-                (id (*)(id, SEL, NSURL *, NSInteger, BOOL))objc_msgSend;
-            id result = function((id)[UIImage class], selector, self.appURL,
-                                 LCNPPreferredIconStyle(), NO);
-            if ([result isKindOfClass:[UIImage class]]) {
-                UIImage *image = (UIImage *)result;
-                if (image.CGImage != NULL &&
-                    image.size.width > 0 && image.size.height > 0 &&
-                    image.size.width <= 1024.0 &&
-                    image.size.height <= 1024.0) {
-                    return image;
-                }
-            }
-        }
+        return [self iconImageFromBundleFiles];
     } @catch (NSException *exception) {
-        // 落到下一级兜底。
+        return nil;
     }
-
-    // 第二级：读包内 Info.plist 的图标文件。
-    @try {
-        UIImage *fromFiles = [self iconImageFromBundleFiles];
-        if (fromFiles != nil) {
-            return fromFiles;
-        }
-    } @catch (NSException *exception) {
-        // 落到占位图。
-    }
-    return nil;
 }
 
 - (UIImage *)iconImageFromBundleFiles {
@@ -239,10 +227,7 @@ static NSInteger LCNPPreferredIconStyle(void) {
         return nil;
     }
     NSString *infoPath = [[self.appURL URLByAppendingPathComponent:@"Info.plist"] path];
-    NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:infoPath];
-    if (![info isKindOfClass:[NSDictionary class]]) {
-        return nil;
-    }
+    NSDictionary *info = LCNPReadPlistDictionary(infoPath, 2 * 1024 * 1024) ?: @{};
 
     NSMutableArray<NSString *> *names = [NSMutableArray array];
     NSDictionary *icons = info[@"CFBundleIcons"];
@@ -272,11 +257,37 @@ static NSInteger LCNPPreferredIconStyle(void) {
         [names addObject:(NSString *)singleFile];
     }
 
+    NSDictionary *padIcons = info[@"CFBundleIcons~ipad"];
+    if ([padIcons isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *primary = padIcons[@"CFBundlePrimaryIcon"];
+        if ([primary isKindOfClass:[NSDictionary class]]) {
+            id files = primary[@"CFBundleIconFiles"];
+            if ([files isKindOfClass:[NSArray class]]) {
+                for (id item in (NSArray *)files) {
+                    if ([item isKindOfClass:[NSString class]]) {
+                        [names addObject:(NSString *)item];
+                    }
+                }
+            }
+        }
+    }
+    // plist 没写散装图标时试常见文件名；只有 Assets.car 的走占位图。
+    [names addObjectsFromArray:@[
+        @"AppIcon60x60", @"AppIcon76x76", @"AppIcon83.5x83.5",
+        @"AppIcon40x40", @"AppIcon29x29", @"Icon", @"icon",
+    ]];
+    if (names.count > 32) {
+        [names removeObjectsInRange:NSMakeRange(32, names.count - 32)];
+    }
+
     UIImage *best = nil;
     CGFloat bestPixels = 0;
+    NSMutableSet<NSString *> *seenCandidates = [NSMutableSet set];
     NSFileManager *fileManager = [NSFileManager defaultManager];
     for (NSString *name in names) {
-        if (name.length == 0) {
+        // 只认包根目录里的文件名，带路径/过长的异常条目直接跳过。
+        if (name.length == 0 || name.length > 128 ||
+            [name containsString:@"/"] || [name containsString:@"\\"]) {
             continue;
         }
         NSString *base = [name stringByDeletingPathExtension];
@@ -287,12 +298,24 @@ static NSInteger LCNPPreferredIconStyle(void) {
             name,
         ];
         for (NSString *candidate in candidates) {
+            if ([seenCandidates containsObject:candidate]) {
+                continue;
+            }
+            [seenCandidates addObject:candidate];
             NSString *path = [[self.appURL URLByAppendingPathComponent:candidate] path];
-            if (![fileManager fileExistsAtPath:path]) {
+            NSDictionary *attributes =
+                [fileManager attributesOfItemAtPath:path error:NULL];
+            NSNumber *fileSize = attributes[NSFileSize];
+            if (![attributes[NSFileType] isEqualToString:NSFileTypeRegular] ||
+                ![fileSize isKindOfClass:[NSNumber class]] ||
+                fileSize.unsignedLongLongValue == 0 ||
+                fileSize.unsignedLongLongValue > 8 * 1024 * 1024) {
                 continue;
             }
             UIImage *image = [UIImage imageWithContentsOfFile:path];
-            if (image == nil) {
+            if (image == nil || image.CGImage == NULL ||
+                image.size.width <= 0 || image.size.height <= 0 ||
+                image.size.width > 1024.0 || image.size.height > 1024.0) {
                 continue;
             }
             CGFloat pixels = image.size.width * image.scale;
@@ -779,15 +802,20 @@ static NSInteger LCNPPreferredIconStyle(void) {
         *excluded = NO;
     }
     @try {
+        if (appURL == nil || !appURL.isFileURL) {
+            return nil;
+        }
         NSString *folderName = [appURL lastPathComponent];
-        if (folderName.length == 0) {
+        if (folderName.length == 0 || folderName.length > 255) {
+            return nil;
+        }
+        NSDictionary *appAttributes = [[NSFileManager defaultManager]
+            attributesOfItemAtPath:appURL.path error:NULL];
+        if (![appAttributes[NSFileType] isEqualToString:NSFileTypeDirectory]) {
             return nil;
         }
         NSString *infoPath = [[appURL URLByAppendingPathComponent:@"Info.plist"] path];
-        NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:infoPath];
-        if (![info isKindOfClass:[NSDictionary class]]) {
-            info = @{};
-        }
+        NSDictionary *info = LCNPReadPlistDictionary(infoPath, 2 * 1024 * 1024) ?: @{};
         if ([self boolValueFromObject:info[@"LC32BitTranslationLayer"]]) {
             if (excluded != NULL) {
                 *excluded = YES;
@@ -795,10 +823,7 @@ static NSInteger LCNPPreferredIconStyle(void) {
             return nil;
         }
         NSString *lcInfoPath = [[appURL URLByAppendingPathComponent:@"LCAppInfo.plist"] path];
-        NSDictionary *lcInfo = [NSDictionary dictionaryWithContentsOfFile:lcInfoPath];
-        if (![lcInfo isKindOfClass:[NSDictionary class]]) {
-            lcInfo = @{};
-        }
+        NSDictionary *lcInfo = LCNPReadPlistDictionary(lcInfoPath, 1024 * 1024) ?: @{};
         if ([self boolValueFromObject:lcInfo[@"isHidden"]]) {
             if (excluded != NULL) {
                 *excluded = YES;
@@ -806,12 +831,12 @@ static NSInteger LCNPPreferredIconStyle(void) {
             return nil;
         }
 
-        NSString *displayName = LCNPStringFromObject(info[@"CFBundleDisplayName"]);
+        NSString *displayName = LCNPCappedString(info[@"CFBundleDisplayName"], 128);
         if (displayName.length == 0) {
-            displayName = LCNPStringFromObject(info[@"CFBundleName"]);
+            displayName = LCNPCappedString(info[@"CFBundleName"], 128);
         }
         if (displayName.length == 0) {
-            displayName = LCNPStringFromObject(info[@"CFBundleExecutable"]);
+            displayName = LCNPCappedString(info[@"CFBundleExecutable"], 128);
         }
         if (displayName.length == 0) {
             displayName = [folderName stringByDeletingPathExtension];
@@ -820,11 +845,11 @@ static NSInteger LCNPPreferredIconStyle(void) {
         LCNPAppModel *model = [[LCNPAppModel alloc] init];
         model.folderName = folderName;
         model.displayName = displayName;
-        model.bundleId = LCNPStringFromObject(info[@"CFBundleIdentifier"]) ?: @"";
+        model.bundleId = LCNPCappedString(info[@"CFBundleIdentifier"], 256) ?: @"";
         model.versionString =
-            LCNPStringFromObject(info[@"CFBundleShortVersionString"]) ?: @"";
+            LCNPCappedString(info[@"CFBundleShortVersionString"], 64) ?: @"";
         model.appURL = appURL;
-        model.dataUUID = LCNPStringFromObject(lcInfo[@"LCDataUUID"]) ?: @"";
+        model.dataUUID = LCNPCappedString(lcInfo[@"LCDataUUID"], 128) ?: @"";
         id lastLaunched = lcInfo[@"lastLaunched"];
         model.lastLaunched = [lastLaunched isKindOfClass:[NSDate class]]
             ? (NSDate *)lastLaunched : nil;
@@ -846,21 +871,36 @@ static NSInteger LCNPPreferredIconStyle(void) {
     }
     @try {
         NSFileManager *fileManager = [NSFileManager defaultManager];
+        NSError *listError = nil;
         NSArray<NSURL *> *entries =
             [fileManager contentsOfDirectoryAtURL:directoryURL
-                       includingPropertiesForKeys:@[NSURLIsDirectoryKey]
+                       includingPropertiesForKeys:@[NSURLIsDirectoryKey,
+                                                    NSURLIsSymbolicLinkKey]
                                           options:NSDirectoryEnumerationSkipsHiddenFiles
-                                            error:NULL];
+                                            error:&listError];
+        if (![entries isKindOfClass:[NSArray class]] || listError != nil) {
+            return;
+        }
         for (NSURL *entry in entries) {
+          @autoreleasepool {
             @try {
+                if (![entry isKindOfClass:[NSURL class]] || !entry.isFileURL) {
+                    continue;
+                }
                 if ([[entry pathExtension] caseInsensitiveCompare:@"app"] != NSOrderedSame) {
                     continue;
                 }
                 NSNumber *isDirectory = nil;
+                NSNumber *isSymlink = nil;
                 [entry getResourceValue:&isDirectory
                                  forKey:NSURLIsDirectoryKey
                                   error:NULL];
-                if (isDirectory != nil && !isDirectory.boolValue) {
+                [entry getResourceValue:&isSymlink
+                                 forKey:NSURLIsSymbolicLinkKey
+                                  error:NULL];
+                // 符号链接包可能指向目录外/成环，跳过不跟。
+                if (isSymlink.boolValue ||
+                    (isDirectory != nil && !isDirectory.boolValue)) {
                     continue;
                 }
                 NSString *folderName = [entry lastPathComponent];
@@ -883,6 +923,7 @@ static NSInteger LCNPPreferredIconStyle(void) {
             } @catch (NSException *exception) {
                 continue;
             }
+          }
         }
     } @catch (NSException *exception) {
         // 目录不存在等情况直接跳过。
@@ -920,7 +961,7 @@ static NSInteger LCNPPreferredIconStyle(void) {
         return [left.displayName localizedStandardCompare:right.displayName ?: @""];
     }];
 
-    // 不在后台预热图标：图标生成涉及 UIKit 与私有方法，回主线程分片加载（见桌面刷新）。
+    // 不在后台预热图标：包内图标解码回主线程分片加载（见桌面刷新）。
     return [apps copy];
 }
 

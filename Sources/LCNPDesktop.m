@@ -800,6 +800,16 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 @property (nonatomic, assign) BOOL rebuildingGrid;
 @property (nonatomic, assign) BOOL rebuildScheduled;
 @property (nonatomic, assign) NSUInteger gridBuildToken;
+/// 扫描结果分批填充网格的状态（每批少量、批间让出 runloop）。
+@property (nonatomic, assign) BOOL gridFillInProgress;
+@property (nonatomic, assign) NSUInteger gridFillToken;
+@property (nonatomic, assign) NSInteger gridFillNextIndex;
+@property (nonatomic, assign) CGFloat gridFillPageWidth;
+@property (nonatomic, assign) CGFloat gridFillPageHeight;
+@property (nonatomic, assign) NSInteger gridFillColumns;
+@property (nonatomic, assign) NSInteger gridFillRows;
+@property (nonatomic, assign) NSInteger gridFillPerPage;
+@property (nonatomic, assign) NSUInteger deferredBadgeToken;
 @property (nonatomic, assign) NSUInteger iconLoadToken;
 @property (nonatomic, strong) UIView *tabBarView;
 @property (nonatomic, strong) NSMutableArray<UIButton *> *tabButtons;
@@ -873,6 +883,11 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 - (void)rebuildFolderContents;
 - (void)refreshBadges;
 - (void)scheduleRebuildGridAndDock;
+- (void)rebuildGridAndDock;
+- (void)rebuildGridAndDockBatched:(BOOL)batched;
+- (void)fillNextGridBatchWithToken:(NSUInteger)token;
+- (void)finishGridFillWithToken:(NSUInteger)token;
+- (void)scheduleDeferredBadgeRefresh;
 - (void)setupFolderOverlay;
 - (void)layoutFolderOverlay;
 - (void)layoutFolderIconViewsAnimated:(BOOL)animated;
@@ -1798,20 +1813,11 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     // 网格/Dock 重建与图标生成链都不会启动。
     return;
 #endif
-    self.applyingApps = YES;
+    // 只登记扫描结果：文件夹对账延后到下一轮 runloop 的重建开头，
+    // 角标延后到网格分批填充完之后，扫描回调里不同步做重活。
     self.apps = [apps isKindOfClass:[NSArray class]] ? apps : @[];
-    // 角标与文件夹对账分开 @try，任一失败不挡桌面刷新。
-    @try {
-        // 已装版本喂角标重算：更新装好后版本对齐，角标自动消失。
-        [LCNPSettings noteInstalledAppsForBadges:self.apps];
-    } @catch (NSException *exception) {}
-    @try {
-        // 文件夹对账：清理已卸载/隐藏成员、解散单成员、重建桌面项顺序。
-        [self reconcileFoldersAndItems];
-    } @catch (NSException *exception) {}
-    self.applyingApps = NO;
     if (self.dragCloneView != nil) {
-        // 拖动进行中不重建网格打断手势，收尾时再重建。
+        // 拖动进行中不重建网格打断手势，收尾时再重建（对账随重建走）。
         self.needsRebuild = YES;
         return;
     }
@@ -1825,7 +1831,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     self.needsRebuild = YES;
     if (self.isViewLoaded) {
         [self.view setNeedsLayout];
-        // 空桌面先完成一帧，下一轮再填充图标，避免扫描回调里同步建满桌面。
+        // 空桌面先完成一帧，下一轮对账后分批填充图标。
         [self scheduleRebuildGridAndDock];
         if (self.searchOverlayView != nil &&
             (self.searchOverlayView != nil && !self.searchOverlayView.hidden)) {
@@ -1856,22 +1862,58 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         strongSelf.rebuildScheduled = NO;
         if (!strongSelf.initialContentReady) { return; }
         strongSelf.needsRebuild = NO;
-        @try { [strongSelf rebuildGridAndDock]; }
-        @catch (NSException *exception) {}
-        @try { [strongSelf refreshBadges]; }
+        // 扫描/布局触发的重建走分批填充；角标在填充完后延后刷。
+        @try { [strongSelf rebuildGridAndDockBatched:YES]; }
         @catch (NSException *exception) {}
     });
 }
 
+/// 角标延后：网格填充完再把已装版本喂给角标重算并刷新，
+/// 不跟扫描回调/建格挤在同一轮 runloop。令牌防旧一轮覆盖新结果。
+- (void)scheduleDeferredBadgeRefresh {
+    self.deferredBadgeToken += 1;
+    NSUInteger token = self.deferredBadgeToken;
+    NSArray<LCNPAppModel *> *snapshot = self.apps ?: @[];
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(0.25 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        typeof(self) strongSelf = weakSelf;
+        if (strongSelf == nil || token != strongSelf.deferredBadgeToken) {
+            return;
+        }
+        @try {
+            // noteInstalled 会发角标通知；applyingApps 期间 refreshBadges
+            // 直接返回，避免通知与下面显式刷新重复刷两遍。
+            strongSelf.applyingApps = YES;
+            [LCNPSettings noteInstalledAppsForBadges:snapshot];
+            strongSelf.applyingApps = NO;
+            [strongSelf refreshBadges];
+        } @catch (NSException *exception) {
+            strongSelf.applyingApps = NO;
+        }
+    });
+}
+
 - (void)rebuildGridAndDock {
+    // 拖动/文件夹/隐藏等交互路径要立刻拿到完整 pageIconViews，同步全建。
+    [self rebuildGridAndDockBatched:NO];
+}
+
+- (void)rebuildGridAndDockBatched:(BOOL)batched {
     if (self.rebuildingGrid) {
         self.needsRebuild = YES;
         [self scheduleRebuildGridAndDock];
         return;
     }
+    // 新一轮重建作废上一轮未填完的批次。
+    self.gridFillToken += 1;
+    NSUInteger fillToken = self.gridFillToken;
+    self.gridFillInProgress = NO;
     self.rebuildingGrid = YES;
     @try {
     if (self.dragCloneView == nil && self.folderDragCloneView == nil) {
+        // 文件夹对账延后到这里（扫描回调的下一轮 runloop）才做。
         [self reconcileFoldersAndItems];
     }
     if (!self.isViewLoaded || CGRectIsEmpty(self.scrollView.frame)) {
@@ -1894,45 +1936,6 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     self.gridCellHeight = pageHeight / (CGFloat)rows;
     NSInteger pageCount = self.desktopItems.count == 0
         ? 1 : (NSInteger)ceil((double)self.desktopItems.count / (double)perPage);
-    CGFloat cellWidth = pageWidth / (CGFloat)columns;
-    CGFloat cellHeight = pageHeight / (CGFloat)rows;
-
-    __weak typeof(self) weakSelf = self;
-    for (NSInteger index = 0; index < (NSInteger)self.desktopItems.count; index++) {
-        LCNPDesktopItem *item = self.desktopItems[index];
-        NSInteger page = index / perPage;
-        NSInteger position = index % perPage;
-        NSInteger row = position / columns;
-        NSInteger column = position % columns;
-        LCNPAppIconView *iconView = [[LCNPAppIconView alloc] initWithFrame:
-            CGRectMake(page * pageWidth + column * cellWidth, row * cellHeight,
-                       cellWidth, cellHeight)];
-        if (item.isFolder) {
-            [iconView configureWithFolder:item.folder
-                                     apps:[self appsForFolder:item.folder]
-                                showsLabel:YES];
-        } else {
-            [iconView configureWithApp:item.app showsLabel:YES];
-        }
-        iconView.isDockIcon = NO;
-        iconView.onTap = ^(LCNPAppIconView *tapped) {
-            [weakSelf handleIconTap:tapped];
-        };
-        iconView.onLongPressGesture = ^(LCNPAppIconView *pressed,
-                                        UIGestureRecognizer *recognizer) {
-            [weakSelf handleIconLongPress:pressed recognizer:recognizer];
-        };
-        iconView.onDragGesture = ^(LCNPAppIconView *dragged,
-                                   UIGestureRecognizer *recognizer) {
-            [weakSelf handleIconDrag:dragged recognizer:recognizer];
-        };
-        iconView.onMinusTap = ^(LCNPAppIconView *pressed) {
-            [weakSelf handleMinusTapForIconView:pressed];
-        };
-        iconView.editing = self.editingDesktop;
-        [self.scrollView addSubview:iconView];
-        [self.pageIconViews addObject:iconView];
-    }
 
     self.scrollView.contentSize = CGSizeMake(pageWidth * pageCount, pageHeight);
     self.pageControl.numberOfPages = pageCount;
@@ -1955,17 +1958,114 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     [self.scrollView setContentOffset:CGPointMake(self.currentPage * pageWidth, 0.0)
                              animated:NO];
 
+    // Dock 最多 4 个，先建好露出来；网格再分批填。
     [self rebuildDock];
-    [self scheduleIconLoading];
+
+    self.gridFillPageWidth = pageWidth;
+    self.gridFillPageHeight = pageHeight;
+    self.gridFillColumns = columns;
+    self.gridFillRows = rows;
+    self.gridFillPerPage = perPage;
+    self.gridFillNextIndex = 0;
+    if (!batched || self.editingDesktop) {
+        // 同步路径/编辑中一次填完，交互代码拿到的格子是完整的。
+        [self fillNextGridBatchWithToken:fillToken];
+    } else {
+        self.gridFillInProgress = self.desktopItems.count > 0;
+        [self fillNextGridBatchWithToken:fillToken];
+    }
     } @finally {
         self.rebuildingGrid = NO;
     }
 }
 
+/// 分批填充网格：扫描路径每批 8 个、批间让出 runloop（约一帧），
+/// 不在同一轮同步建满全部图标格。同步路径（fillToken 轮次内
+/// gridFillInProgress 为 NO）一次填完。
+- (void)fillNextGridBatchWithToken:(NSUInteger)token {
+    if (token != self.gridFillToken) {
+        return;
+    }
+    NSInteger total = (NSInteger)self.desktopItems.count;
+    NSInteger batchLimit = self.gridFillInProgress ? 8 : total;
+    NSInteger built = 0;
+    CGFloat pageWidth = self.gridFillPageWidth;
+    CGFloat pageHeight = self.gridFillPageHeight;
+    NSInteger columns = MAX(1, self.gridFillColumns);
+    NSInteger rows = MAX(1, self.gridFillRows);
+    NSInteger perPage = MAX(1, self.gridFillPerPage);
+    CGFloat cellWidth = pageWidth / (CGFloat)columns;
+    CGFloat cellHeight = pageHeight / (CGFloat)rows;
+    __weak typeof(self) weakSelf = self;
+    while (self.gridFillNextIndex < total && built < batchLimit) {
+        NSInteger index = self.gridFillNextIndex;
+        self.gridFillNextIndex += 1;
+        built += 1;
+        @try {
+            LCNPDesktopItem *item = self.desktopItems[index];
+            NSInteger page = index / perPage;
+            NSInteger position = index % perPage;
+            NSInteger row = position / columns;
+            NSInteger column = position % columns;
+            LCNPAppIconView *iconView = [[LCNPAppIconView alloc] initWithFrame:
+                CGRectMake(page * pageWidth + column * cellWidth,
+                           row * cellHeight, cellWidth, cellHeight)];
+            if (item.isFolder) {
+                [iconView configureWithFolder:item.folder
+                                         apps:[self appsForFolder:item.folder]
+                                    showsLabel:YES];
+            } else {
+                [iconView configureWithApp:item.app showsLabel:YES];
+            }
+            iconView.isDockIcon = NO;
+            iconView.onTap = ^(LCNPAppIconView *tapped) {
+                [weakSelf handleIconTap:tapped];
+            };
+            iconView.onLongPressGesture = ^(LCNPAppIconView *pressed,
+                                            UIGestureRecognizer *recognizer) {
+                [weakSelf handleIconLongPress:pressed recognizer:recognizer];
+            };
+            iconView.onDragGesture = ^(LCNPAppIconView *dragged,
+                                       UIGestureRecognizer *recognizer) {
+                [weakSelf handleIconDrag:dragged recognizer:recognizer];
+            };
+            iconView.onMinusTap = ^(LCNPAppIconView *pressed) {
+                [weakSelf handleMinusTapForIconView:pressed];
+            };
+            iconView.editing = self.editingDesktop;
+            [self.scrollView addSubview:iconView];
+            [self.pageIconViews addObject:iconView];
+        } @catch (NSException *exception) {
+            // 单个格子建失败跳过，不挡其余填充。
+            continue;
+        }
+    }
+    if (self.gridFillNextIndex < total) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                     (int64_t)(0.016 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            [weakSelf fillNextGridBatchWithToken:token];
+        });
+        return;
+    }
+    [self finishGridFillWithToken:token];
+}
+
+- (void)finishGridFillWithToken:(NSUInteger)token {
+    if (token != self.gridFillToken) {
+        return;
+    }
+    self.gridFillInProgress = NO;
+    @try { [self scheduleIconLoading]; }
+    @catch (NSException *exception) {}
+    // 角标等填充完再延后刷，不跟建格同一轮。
+    [self scheduleDeferredBadgeRefresh];
+}
+
 #pragma mark 图标分片加载（主线程）
 
-/// 图标在主线程分片加载：Dock 与当前页优先，其余随后；每批少量、批间让出主线程，
-/// 桌面先用占位图显示，图标到了再刷新对应格子，不卡死刷新、图标最终能显示。
+/// 包内图标在主线程分片加载：Dock 与当前页优先，其余随后；每批少量、
+/// 批间让出主线程，桌面先用占位图显示，图标到了再刷新对应格子。
 - (void)scheduleIconLoading {
     self.iconLoadToken += 1;
     NSUInteger token = self.iconLoadToken;
@@ -2026,8 +2126,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         return;
     }
     __weak typeof(self) weakSelf = self;
-    // 首帧稳定后再碰私有图标生成，且逐个限速：某个应用图标生成硬崩
-    // 也不会在桌面刚出现、LC 还没稳定时连环触发。
+    // 首帧稳定后再读包内图标文件，且逐个限速；已停用私有图标生成。
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                                  (int64_t)(0.8 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
@@ -2400,6 +2499,9 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         }
         CGPoint point = [recognizer locationInView:self.view];
         if (recognizer.state == UIGestureRecognizerStateBegan) {
+            if (self.gridFillInProgress) {
+                return;
+            }
             if (!self.editingDesktop) {
                 [self enterEditMode];
             }
@@ -2452,7 +2554,8 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 }
 
 - (void)enterEditMode {
-    if (self.editingDesktop || self.launching) {
+    // 网格还在分批填充时格子不全，进编辑会让拖动索引对不上；填完再进。
+    if (self.editingDesktop || self.launching || self.gridFillInProgress) {
         return;
     }
     @try {
