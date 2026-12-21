@@ -122,8 +122,9 @@ static const BOOL LCNPSettingsShowSourceModuleEntries = NO;
     return [self boolForKey:@"floatingBall.idleFadeEnabled"];
 }
 + (NSTimeInterval)floatingBallIdleFadeDelay {
+    // 未选过默认停 5 秒淡化；已选过尊重存值，不覆盖。
     return [self doubleForKey:@"floatingBall.idleFadeDelay"
-                 defaultValue:3.0 min:1.0 max:10.0];
+                 defaultValue:5.0 min:1.0 max:10.0];
 }
 + (CGFloat)floatingBallIdleFadeAlpha {
     // 淡化程度存的是淡化后保留的不透明度比例：默认 65%（淡掉 35%）。
@@ -134,8 +135,9 @@ static const BOOL LCNPSettingsShowSourceModuleEntries = NO;
     return [self boolForKey:@"floatingBall.edgeSnapEnabled"];
 }
 + (NSTimeInterval)floatingBallEdgeSnapDelay {
+    // 未选过默认停 3 秒贴边吸附；已选过尊重存值，不覆盖。
     return [self doubleForKey:@"floatingBall.edgeSnapDelay"
-                 defaultValue:5.0 min:1.0 max:15.0];
+                 defaultValue:3.0 min:1.0 max:15.0];
 }
 + (BOOL)floatingBallRedDotBlinkEnabled {
     return [self boolForKey:@"floatingBall.redDotBlinkEnabled"];
@@ -1201,7 +1203,7 @@ titleForFooterInSection:(NSInteger)section {
                 LCNPSymbolSquareImage(@"eye.slash.fill",
                     [UIColor systemGrayColor]),
                 @"隐藏应用",
-                @"长按隐藏；三击应用数量验证后显示");
+                @"长按隐藏；双击应用数量验证后显示");
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
             return cell;
         }
@@ -1394,9 +1396,9 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
                        + (NSInteger)[self switchRows].count) {
                 LCNPShowAlert(self, @"隐藏应用",
                     @"隐藏：长按桌面上的应用，点「隐藏应用」。隐藏后应用同时锁定，未显示时桌面、Dock、搜索和文件夹里都不出现。\n\n"
-                    @"显示：回到桌面，连续三击搜索胶囊下方的「小房子 + 应用数量」那一行（不是三击搜索胶囊），通过 Face ID、Touch ID 或设备密码验证后，隐藏应用会临时显示在桌面，可点按打开。\n\n"
+                    @"显示：回到桌面，连续点两下搜索胶囊下方的「小房子 + 应用数量」那一行（不是双击搜索胶囊），通过 Face ID、Touch ID 或设备密码验证后，隐藏应用会临时显示在桌面，可点按打开。\n\n"
                     @"取消隐藏：临时显示时长按要恢复的应用，点「解锁隐藏应用」，只取消这一个应用的隐藏和锁定，其余隐藏应用会重新藏回。\n\n"
-                    @"严格隐藏：在「设置 → 外观 → 原生设置 → 杂项」打开「严格隐藏模式」后，隐藏应用不留占位或入口，只能三击应用数量验证后显示和启动。");
+                    @"严格隐藏：在「设置 → 外观 → 原生设置 → 杂项」打开「严格隐藏模式」后，隐藏应用不留占位或入口，只能双击应用数量验证后显示和启动。");
             }
             return;
         }
@@ -2749,16 +2751,16 @@ didFinishPickingMediaWithInfo:(NSDictionary *)info {
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 5; }
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
-    return @[@"开关与手势", @"大小与透明度", @"闲置淡化", @"贴边吸附", @"红点"][section];
+    return @[@"开关与手势", @"大小与透明度", @"贴边吸附", @"闲置淡化", @"红点"][section];
 }
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    if (section == 2) {
-        return @"闲置先淡化，再贴边露半，最后完全隐藏；摸屏幕任意处恢复。竖列展开时不闲置。关掉闲置淡化后不淡化、不贴边、不隐藏。";
+    if (section == 3) {
+        return @"闲置默认停 3 秒先贴边露半，停 5 秒再淡化，最后完全隐藏；摸屏幕任意处恢复。竖列展开时不闲置。关掉闲置淡化后不贴边、不淡化、不隐藏。";
     }
     return nil;
 }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    return [@[@6, @2, @3, @2, @1][section] integerValue];
+    return [@[@6, @2, @2, @3, @1][section] integerValue];
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView
@@ -2805,7 +2807,21 @@ didFinishPickingMediaWithInfo:(NSDictionary *)info {
         }
     } else if (indexPath.section == 2) {
         if (indexPath.row == 0) {
-            title = @"闲置淡化"; detail = @"停一会儿变淡、贴边、隐藏；关掉全停";
+            title = @"贴边吸附"; detail = @"停一会儿先自动贴边露半（默认 3 秒）";
+            toggle = [[UISwitch alloc] init]; toggle.tag = 400;
+            toggle.on = [LCNPSettings floatingBallEdgeSnapEnabled];
+        } else {
+            title = @"等待时间";
+            detail = [NSString stringWithFormat:@"%.0f 秒",
+                [LCNPSettings floatingBallEdgeSnapDelay]];
+            slider = [[UISlider alloc] initWithFrame:CGRectMake(0, 0, 150, 31)];
+            slider.minimumValue = 1; slider.maximumValue = 15;
+            slider.value = [LCNPSettings floatingBallEdgeSnapDelay];
+            slider.tag = 401;
+        }
+    } else if (indexPath.section == 3) {
+        if (indexPath.row == 0) {
+            title = @"闲置淡化"; detail = @"贴边后再变淡、隐藏（默认 5 秒）；关掉全停";
             toggle = [[UISwitch alloc] init]; toggle.tag = 300;
             toggle.on = [LCNPSettings floatingBallIdleFadeEnabled];
         } else {
@@ -2825,20 +2841,6 @@ didFinishPickingMediaWithInfo:(NSDictionary *)info {
                 slider.value = [LCNPSettings floatingBallIdleFadeAlpha];
                 slider.tag = 302;
             }
-        }
-    } else if (indexPath.section == 3) {
-        if (indexPath.row == 0) {
-            title = @"贴边吸附"; detail = @"停一会儿自动贴边露半";
-            toggle = [[UISwitch alloc] init]; toggle.tag = 400;
-            toggle.on = [LCNPSettings floatingBallEdgeSnapEnabled];
-        } else {
-            title = @"等待时间";
-            detail = [NSString stringWithFormat:@"%.0f 秒",
-                [LCNPSettings floatingBallEdgeSnapDelay]];
-            slider = [[UISlider alloc] initWithFrame:CGRectMake(0, 0, 150, 31)];
-            slider.minimumValue = 1; slider.maximumValue = 15;
-            slider.value = [LCNPSettings floatingBallEdgeSnapDelay];
-            slider.tag = 401;
         }
     } else {
         title = @"红点闪烁"; detail = @"悬浮球中心红点呼吸闪烁";
@@ -3156,7 +3158,7 @@ didFinishPickingMediaWithInfo:(NSDictionary *)info {
                 key:@"LCOpenWebPageWithoutAsking" store:@"standard"
                 default:NO symbol:@"safari" color:[UIColor systemTealColor]],
             [self toggleRow:@"严格隐藏模式"
-                detail:@"只能三击应用数量启动隐藏应用"
+                detail:@"只能双击应用数量启动隐藏应用"
                 key:@"LCStrictHiding" store:@"group" default:NO
                 symbol:@"eye.slash.fill" color:[UIColor systemGrayColor]],
             [self toggleRow:@"不签名新App"
@@ -4929,7 +4931,8 @@ static UIImage *LCNPSideStoreIconImage(void) {
                 : @"没有选中可导入的 .dylib / .framework 模块。");
         return;
     }
-    // 导入自动签名，不用再手动点右上角签名；成功失败都中文提示。
+    // 导入自动签名，不用再手动点右上角签名；导入与签名全成功不提示，
+    // 列表刷新即反馈，只有失败才中文报错。
     self.signingModules = YES;
     [self installModuleBarButtons];
     __weak typeof(self) weakSelf = self;
@@ -4941,20 +4944,20 @@ static UIImage *LCNPSideStoreIconImage(void) {
         [strongSelf installModuleBarButtons];
         [strongSelf syncModuleMirrors];
         [strongSelf reloadModules];
-        NSMutableString *message = [NSMutableString stringWithFormat:
-            @"%@ 已导入。", [imported componentsJoinedByString:@"、"]];
-        if (failed.count > 0) {
-            [message appendFormat:@"\n没导入：%@。",
-                [failed componentsJoinedByString:@"、"]];
-        }
-        if (success) {
-            [message appendString:
-                @"已自动签名，下次打开 LC 或进应用时加载。"];
-            LCNPShowAlert(strongSelf, @"已导入并签名", message);
-        } else {
-            [message appendFormat:@"自动签名失败：%@\n模块还在，可点右上角签名图标重试。",
+        if (!success) {
+            NSMutableString *message = [NSMutableString stringWithFormat:
+                @"%@ 已导入。", [imported componentsJoinedByString:@"、"]];
+            if (failed.count > 0) {
+                [message appendFormat:@"\n没导入：%@。",
+                    [failed componentsJoinedByString:@"、"]];
+            }
+            [message appendFormat:@"\n自动签名失败：%@\n模块还在，可点右上角签名图标重试。",
                 errorMessage.length > 0 ? errorMessage : @"签名时出错。"];
             LCNPShowAlert(strongSelf, @"已导入，签名失败", message);
+        } else if (failed.count > 0) {
+            LCNPShowAlert(strongSelf, @"部分没导入",
+                [NSString stringWithFormat:@"没导入：%@。",
+                    [failed componentsJoinedByString:@"、"]]);
         }
     }];
 }

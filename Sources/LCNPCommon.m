@@ -1340,6 +1340,12 @@ void LCNPMarkAppOpenedForUpdates(LCNPAppModel *app) {
 }
 
 + (void)ensureMultitaskLaunchDefaultsWithVirtualWindow:(BOOL)virtualWindow {
+    // 每进程只写一次：以前每次点图标都遍历多域+逐域 synchronize
+    // 同步刷盘，挡在启动动画前。宿主入口(NO)与桌面启动(YES)各一次。
+    static BOOL ensuredPlain = NO;
+    static BOOL ensuredVirtual = NO;
+    if (virtualWindow ? ensuredVirtual : ensuredPlain) return;
+    if (virtualWindow) ensuredVirtual = YES; else ensuredPlain = YES;
     @try {
         NSMutableArray<NSUserDefaults *> *domains = [NSMutableArray array];
         void (^addDomain)(id) = ^(id candidate) {
@@ -1366,24 +1372,29 @@ void LCNPMarkAppOpenedForUpdates(LCNPAppModel *app) {
         }
         for (NSUserDefaults *defaults in domains) {
             @try {
+                BOOL changed = NO;
                 if (![defaults boolForKey:@"LCLaunchInMultitaskMode"]) {
                     [defaults setBool:YES
                                forKey:@"LCLaunchInMultitaskMode"];
+                    changed = YES;
                 }
                 if (![defaults boolForKey:@"LCLaunchMultitaskMaximized"]) {
                     [defaults setBool:YES
                                forKey:@"LCLaunchMultitaskMaximized"];
+                    changed = YES;
                 }
                 if (virtualWindow &&
                     [defaults integerForKey:@"LCMultitaskMode"] != 0) {
                     [defaults setInteger:0 forKey:@"LCMultitaskMode"];
+                    changed = YES;
                 }
                 // 原生灰坞由悬浮竖列替代：折叠坞也藏掉（官方
                 // LCHideCollapsedDock，应用组域读；多域写兼容旧版）。
                 if (![defaults boolForKey:@"LCHideCollapsedDock"]) {
                     [defaults setBool:YES forKey:@"LCHideCollapsedDock"];
+                    changed = YES;
                 }
-                [defaults synchronize];
+                if (changed) [defaults synchronize];
             } @catch (NSException *exception) {
             }
         }

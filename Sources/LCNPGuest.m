@@ -637,6 +637,10 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
     });
 }
 
+- (void)pollNow {
+    [self pollTick];
+}
+
 - (void)pollTick {
     @try {
         for (UIViewController *viewController in
@@ -657,7 +661,12 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
             if (![self isStateForegroundVisible:state]) continue;
             anyVisible = YES;
             [self noteVisibleState:state];
-            if (!state.transitioning &&
+            if (state.lastSnapshotAt <= 0.0) {
+                // 客体刚出现先不截快照：全屏渲染+空白检测是主线程
+                // 重活，压在启动动画上就是白雾卡顿。延后 5 秒再截，
+                // 最小化/切换器路径仍会即时截。
+                state.lastSnapshotAt = now;
+            } else if (!state.transitioning &&
                 now - state.lastSnapshotAt > 5.0) {
                 [self captureSnapshotForState:state];
             }
@@ -886,7 +895,7 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
     [self.transitionWindows addObject:window];
     window.hidden = NO;
     __weak typeof(self) weakSelf = self;
-    [UIView animateWithDuration:0.44 delay:0.0
+    [UIView animateWithDuration:0.34 delay:0.0
          usingSpringWithDamping:0.86 initialSpringVelocity:0.08
                         options:UIViewAnimationOptionBeginFromCurrentState |
                                 UIViewAnimationOptionAllowUserInteraction

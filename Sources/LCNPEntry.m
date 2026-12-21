@@ -16,8 +16,11 @@ static void LCNPEntryAttempt(void) {
             return;
         }
         if ([LCNPEnv isLiveProcess]) {
-            // LiveProcess 里什么都不做，也不再重试。
+            // LiveProcess（多任务客体）里不建桌面/悬浮球，只旁听触摸
+            // 跨进程通知宿主唤回闲置隐藏的悬浮球：客体触摸不进宿主
+            // 事件入口，不装这个在应用里摸任意处球不出来。
             LCNPEntryInstalled = YES;
+            [LCNPFloatingBallManager installLiveProcessTouchListener];
             return;
         }
         if ([LCNPEnv isHostProcess]) {

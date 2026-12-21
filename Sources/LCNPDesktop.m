@@ -787,7 +787,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 @property (nonatomic, strong) UIScrollView *scrollView;
 @property (nonatomic, strong) UIPageControl *pageControl;
 @property (nonatomic, strong) UIView *searchPillView;
-/// 搜索胶囊下方应用数量（小房子图标+数量，三击解锁隐藏应用，照 LC 原生）。
+/// 搜索胶囊下方应用数量（小房子图标+数量，双击解锁隐藏应用）。
 @property (nonatomic, strong) UIView *appCountView;
 @property (nonatomic, strong) UILabel *appCountLabel;
 @property (nonatomic, strong) UIImageView *appCountIconView;
@@ -861,9 +861,9 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 @property (nonatomic, strong) UILongPressGestureRecognizer *blankLongPressGesture;
 @property (nonatomic, strong) NSArray<LCNPAppModel *> *allApps;
 /// LC 隐藏应用：未解锁时桌面/Dock/搜索/文件夹/更新页都不露，
-/// 严格隐藏（LCStrictHiding）时连占位/入口都不露；三击数量验证后显示在桌面。
+/// 严格隐藏（LCStrictHiding）时连占位/入口都不露；双击数量验证后显示在桌面。
 @property (nonatomic, strong) NSArray<LCNPAppModel *> *hiddenApps;
-/// 本次进程内三击验证后临时显示的隐藏应用（按 folderName 逐个记）。
+/// 本次进程内双击验证后临时显示的隐藏应用（按 folderName 逐个记）。
 /// 只藏/只解选中的那个：藏一个不连带其他已显示的隐藏应用一起消失，
 /// 解锁一个后其余隐藏应用重新藏回，不再用全局开关一藏全藏、一露全露。
 @property (nonatomic, strong) NSMutableSet<NSString *> *revealedHiddenNames;
@@ -913,7 +913,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
                                destructive:(BOOL)destructive
                                    handler:(void (^)(void))handler;
 - (LCNPAppModel *)pluginAppStoreAppModel;
-- (void)handleAppCountTripleTap;
+- (void)handleAppCountDoubleTap;
 - (void)updateAppCountLabel;
 - (void)unhideHiddenApp:(LCNPAppModel *)app;
 - (NSArray<LCNPAppModel *> *)dockDisplayApps;
@@ -1353,14 +1353,14 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     self.searchPillView = [self makeSearchPillView];
     [self.contentView addSubview:self.searchPillView];
 
-    // 应用数量在搜索胶囊下方：小房子图标 + 数量，三击解锁隐藏应用。
+    // 应用数量在搜索胶囊下方：小房子图标 + 数量，双击解锁隐藏应用。
     self.appCountView = [[UIView alloc] initWithFrame:CGRectZero];
     self.appCountView.backgroundColor = [UIColor clearColor];
     self.appCountView.isAccessibilityElement = YES;
     self.appCountView.accessibilityTraits = UIAccessibilityTraitButton;
     self.appCountIconView = [[UIImageView alloc] initWithFrame:CGRectZero];
     UIImageSymbolConfiguration *configuration =
-        [UIImageSymbolConfiguration configurationWithPointSize:11.0
+        [UIImageSymbolConfiguration configurationWithPointSize:13.0
                                                         weight:UIImageSymbolWeightMedium];
     self.appCountIconView.image =
         [UIImage systemImageNamed:@"house.fill"
@@ -1376,17 +1376,17 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     [self.appCountView addSubview:self.appCountIconView];
     self.appCountLabel = [[UILabel alloc] initWithFrame:CGRectZero];
     self.appCountLabel.font =
-        [UIFont systemFontOfSize:12.0 weight:UIFontWeightMedium];
+        [UIFont systemFontOfSize:14.0 weight:UIFontWeightMedium];
     self.appCountLabel.textColor =
         [UIColor colorWithWhite:1.0 alpha:0.92];
     self.appCountLabel.shadowColor =
         [UIColor colorWithWhite:0.0 alpha:0.45];
     self.appCountLabel.shadowOffset = CGSizeMake(0.0, 1.0);
     [self.appCountView addSubview:self.appCountLabel];
-    UITapGestureRecognizer *countTripleTap = [[UITapGestureRecognizer alloc]
-        initWithTarget:self action:@selector(handleAppCountTripleTap)];
-    countTripleTap.numberOfTapsRequired = 3;
-    [self.appCountView addGestureRecognizer:countTripleTap];
+    UITapGestureRecognizer *countDoubleTap = [[UITapGestureRecognizer alloc]
+        initWithTarget:self action:@selector(handleAppCountDoubleTap)];
+    countDoubleTap.numberOfTapsRequired = 2;
+    [self.appCountView addGestureRecognizer:countDoubleTap];
     [self.contentView addSubview:self.appCountView];
     [self updateAppCountLabel];
 
@@ -1753,9 +1753,9 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     BOOL searchEnabled = [LCNPSettings searchEnabled];
     CGFloat pillWidth = 76.0;
     CGFloat pillHeight = 30.0;
-    // 数量行在胶囊下方、Dock 上方：小房子+数量居中成组，整行可三击。
-    // 上下各留 8pt 间距，避免三击时误触搜索胶囊或 Dock（原上 2 下 4 太贴）。
-    CGFloat countHeight = 18.0;
+    // 数量行在胶囊下方、Dock 上方：小房子+数量居中成组，整行可双击。
+    // 字号 14、图标 16，行高 22；上下各留 8pt 间距，避免误触胶囊或 Dock。
+    CGFloat countHeight = 22.0;
     CGFloat countTopGap = 8.0;
     CGFloat countBottomGap = 8.0;
     CGFloat countY = dockY - countBottomGap - countHeight;
@@ -1768,14 +1768,14 @@ oppositeMultitask:(BOOL)currentlyMultitask;
                                          countWidth, countHeight);
     [self.appCountLabel sizeToFit];
     CGFloat countLabelWidth = CGRectGetWidth(self.appCountLabel.frame);
-    CGFloat countIconSize = 13.0;
-    CGFloat countGroupWidth = countIconSize + 4.0 + countLabelWidth;
+    CGFloat countIconSize = 16.0;
+    CGFloat countGroupWidth = countIconSize + 5.0 + countLabelWidth;
     CGFloat countGroupX = (countWidth - countGroupWidth) / 2.0;
     self.appCountIconView.frame = CGRectMake(
         countGroupX, (countHeight - countIconSize) / 2.0,
         countIconSize, countIconSize);
     self.appCountLabel.frame = CGRectMake(
-        countGroupX + countIconSize + 4.0, 0.0,
+        countGroupX + countIconSize + 5.0, 0.0,
         countLabelWidth, countHeight);
     [self.contentView bringSubviewToFront:self.appCountView];
     CGFloat pageControlHeight = 18.0;
@@ -2174,7 +2174,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     return model;
 }
 
-#pragma mark 隐藏应用（照 LC 原生：三击底部应用数量验证后显示在桌面）
+#pragma mark 隐藏应用（双击底部应用数量验证后显示在桌面）
 
 - (void)updateAppCountLabel {
     NSInteger count = 0;
@@ -2199,7 +2199,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     return key.length > 0 && [self.revealedHiddenNames containsObject:key];
 }
 
-- (void)handleAppCountTripleTap {
+- (void)handleAppCountDoubleTap {
     BOOL allRevealed = self.hiddenApps.count > 0;
     for (LCNPAppModel *app in self.hiddenApps ?: @[]) {
         if (![self isHiddenAppRevealed:app]) allRevealed = NO;
@@ -2253,7 +2253,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     }
     // 照 LC 原版「隐藏应用」：隐藏即锁定。只藏选中的这个：
     // 把它从临时显示名单摘掉即可，其他已显示的隐藏应用不受影响；
-    // 三击应用数量验证后才再显示，再长按「解锁隐藏应用」取消隐藏。
+    // 双击应用数量验证后才再显示，再长按「解锁隐藏应用」取消隐藏。
     [self.revealedHiddenNames removeObject:[self hiddenAppKey:app]];
     [self exitEditMode];
     if (self.folderOverlayView != nil) {
@@ -2283,7 +2283,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
 - (void)applyApps:(NSArray<LCNPAppModel *> *)apps {
     // 隐藏应用照 LC 原生：未解锁时桌面/Dock/搜索/文件夹/更新页都不露，
     // 严格隐藏（LCStrictHiding）时连占位/入口都不露（本桌面无占位入口，
-    // 未解锁一律不露）；三击数量验证后并入桌面显示。内部重排
+    // 未解锁一律不露）；双击数量验证后并入桌面显示。内部重排
     // applyApps(allApps) 时输入可能不含隐藏应用，保留上一份；
     // 扫描刷新时输入含隐藏应用，以新为准。
     NSMutableArray<LCNPAppModel *> *visibleApps = [NSMutableArray array];
@@ -3348,7 +3348,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     [defaults setInteger:self.currentPage
                   forKey:[LCNPDefaultsPrefix stringByAppendingString:@"currentPage"]];
-    [defaults synchronize];
+    // 不 synchronize：系统会自动落盘，同步刷盘挡启动动画。
 }
 
 - (void)updateCurrentPageFromScroll {
@@ -3960,7 +3960,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
             [weakSelf showMessage:
                 @"创建AppClip 请回 LC 原生界面长按应用操作"];
         }]];
-        // LC 原版隐藏选项：普通应用「隐藏应用」，三击解锁后显示的
+        // LC 原版隐藏选项：普通应用「隐藏应用」，双击解锁后显示的
         // 隐藏应用「解锁隐藏应用」（取消隐藏并解锁）。
         if (app.isHidden) {
             [actions addObject:[self glassMenuActionWithTitle:@"解锁隐藏应用"
@@ -5466,7 +5466,12 @@ oppositeMultitask:(BOOL)currentlyMultitask {
             UIViewAutoresizingFlexibleWidth |
             UIViewAutoresizingFlexibleHeight;
         [desktopBackdrop addSubview:desktopSnapshot];
-        desktopBlur = [[UIVisualEffectView alloc] initWithEffect:nil];
+        // 模糊效果预置、只动画 alpha：动画 effect 本身会逐帧重算
+        // 全屏模糊半径，是白雾卡顿主因之一。
+        desktopBlur = [[UIVisualEffectView alloc] initWithEffect:
+            [UIBlurEffect effectWithStyle:
+                UIBlurEffectStyleSystemUltraThinMaterial]];
+        desktopBlur.alpha = 0.0;
         desktopBlur.frame = desktopBackdrop.bounds;
         desktopBlur.autoresizingMask =
             UIViewAutoresizingFlexibleWidth |
@@ -5507,8 +5512,8 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     self.launchCloneView = clone;
 
     // 图标图初期快速淡出（不跟着矩形一起放大到全屏）。
-    [UIView animateWithDuration:0.18
-                          delay:0.02
+    [UIView animateWithDuration:0.12
+                          delay:0.0
                         options:UIViewAnimationOptionCurveEaseOut
                      animations:^{
         cloneIcon.alpha = 0.0;
@@ -5516,7 +5521,42 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     } completion:nil];
 
     __weak typeof(self) weakSelf = self;
-    [UIView animateWithDuration:0.45
+    // 启动与放大动画并行：以前等 0.45 秒弹簧播完才 openURL，
+    // 再加客体冷启动+0.8 秒轮询，点图标到应用出来约 1 秒白雾。
+    // 现在点下即启动，动画只盖住客体就绪前的空档。
+    [[LCNPDesktopManager sharedManager] resignKeyToNativeWindow];
+    [LCNPEnv launchAppWithFolderName:app.folderName
+                          completion:^(BOOL success) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf == nil || strongSelf.launchToken != token) {
+            return;
+        }
+        if (!success) {
+            if (![[LCNPGuestManager sharedManager]
+                    hasVisibleGuestWindow]) {
+                [[LCNPDesktopManager sharedManager]
+                    showDesktopAfterGuestDismissed];
+            }
+            [[LCNPDesktopManager sharedManager] reclaimKeyWindow];
+            [strongSelf reverseLaunchAnimationToRect:iconFrame];
+            [strongSelf showMessage:@"启动失败，请回 LC 原生界面重试"];
+            return;
+        }
+        [[LCNPDesktopManager sharedManager] noteAppLaunched:app];
+    }];
+    // 客体出现快速轮询：不等 0.8 秒常规轮询，出来立刻藏桌面。
+    for (NSInteger step = 1; step <= 16; step++) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+            (int64_t)(step * 0.08 * NSEC_PER_SEC)),
+            dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) pollSelf = weakSelf;
+            if (pollSelf != nil && pollSelf.launchToken == token &&
+                pollSelf.launching) {
+                [[LCNPGuestManager sharedManager] pollNow];
+            }
+        });
+    }
+    [UIView animateWithDuration:0.32
                           delay:0.0
          usingSpringWithDamping:0.86
           initialSpringVelocity:0.15
@@ -5538,8 +5578,7 @@ oppositeMultitask:(BOOL)currentlyMultitask {
             zoom.tx = (1.0 - scale) * (iconCenter.x - center.x);
             zoom.ty = (1.0 - scale) * (iconCenter.y - center.y);
             desktopBackdrop.transform = zoom;
-            desktopBlur.effect = [UIBlurEffect effectWithStyle:
-                UIBlurEffectStyleSystemUltraThinMaterial];
+            desktopBlur.alpha = 1.0;
         } else {
             weakSelf.contentView.transform =
                 CGAffineTransformMakeScale(1.06, 1.06);
@@ -5547,42 +5586,7 @@ oppositeMultitask:(BOOL)currentlyMultitask {
             weakSelf.wallpaperView.transform =
                 CGAffineTransformMakeScale(1.04, 1.04);
         }
-    } completion:^(BOOL finished) {
-        __strong typeof(weakSelf) animationSelf = weakSelf;
-        if (animationSelf == nil || animationSelf.launchToken != token) {
-            return;
-        }
-        if (!finished) {
-            // 动画被打断就不要照常 launch，复位 launching 并移除克隆图、恢复桌面画面。
-            [animationSelf resetLaunchVisualsAnimated:YES];
-            return;
-        }
-        // 启动前把 key window 还给 LC 原生窗口：LC 多任务启动取
-        // keyWindow.rootViewController 当客体父 VC，桌面是 key window 时
-        // 客体会挂到桌面 VC 下（视图却在 LC 的 hosting 层），容器不一致闪退。
-        // 桌面窗口层级更高仍盖在上面，放大动画不受影响。
-        [[LCNPDesktopManager sharedManager] resignKeyToNativeWindow];
-        [LCNPEnv launchAppWithFolderName:app.folderName
-                              completion:^(BOOL success) {
-            __strong typeof(weakSelf) strongSelf = weakSelf;
-            if (strongSelf == nil || strongSelf.launchToken != token) {
-                return;
-            }
-            if (!success) {
-                if (![[LCNPGuestManager sharedManager]
-                        hasVisibleGuestWindow]) {
-                    [[LCNPDesktopManager sharedManager]
-                        showDesktopAfterGuestDismissed];
-                }
-                [[LCNPDesktopManager sharedManager] reclaimKeyWindow];
-                [strongSelf reverseLaunchAnimationToRect:iconFrame];
-                [strongSelf showMessage:@"启动失败，请回 LC 原生界面重试"];
-                return;
-            }
-            // 成功只记最近打开；3 秒兜底已在启动动画开始时挂好，这里不再重复挂。
-            [[LCNPDesktopManager sharedManager] noteAppLaunched:app];
-        }];
-    }];
+    } completion:nil];
 }
 
 - (void)reverseLaunchAnimationToRect:(CGRect)iconFrame {
@@ -5600,7 +5604,7 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     __weak typeof(self) weakSelf = self;
     // 反向同款：圆角矩形弹簧缩回图标位置，图标图在末段淡回；
     // 桌面快照同步缩小、去模糊，落回原位后移除，露出真实桌面。
-    [UIView animateWithDuration:0.42
+    [UIView animateWithDuration:0.32
                           delay:0.0
          usingSpringWithDamping:0.86
           initialSpringVelocity:0.0
@@ -5610,7 +5614,7 @@ oppositeMultitask:(BOOL)currentlyMultitask {
         clone.layer.cornerRadius = CGRectGetWidth(iconFrame) * 0.225;
         if (desktopBackdrop != nil) {
             desktopBackdrop.transform = CGAffineTransformIdentity;
-            desktopBlur.effect = nil;
+            desktopBlur.alpha = 0.0;
         } else {
             weakSelf.contentView.transform = CGAffineTransformIdentity;
             weakSelf.contentView.alpha = 1.0;

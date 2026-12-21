@@ -1,8 +1,8 @@
 // LCNPFloatingBall.h
 // LC原生插件（LC-iOSNative）v1
-// 悬浮球：原液态玻璃白环红点（默认 44pt，大小/不透明度/闲置淡化/贴边/
+// 悬浮球：原液态玻璃白环红点（默认 44pt，大小/不透明度/贴边/闲置淡化/
 // 红点设置恢复）；单击展开竖列（图标与球同大）、双击应用切换卡、长按关闭全部
-// 应用、拖动四边吸附、闲置淡化→贴边露半→完全隐藏摸屏恢复。
+// 应用、拖动四边吸附、闲置贴边露半→淡化→完全隐藏摸屏恢复。
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
@@ -17,6 +17,9 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)syncHostGuestVisible:(BOOL)guestVisible;
 /// 经典客体进程：安装悬浮球（场景未就绪时等回前台重试）。
 - (void)installClassicFloatingBall;
+/// 多任务客体（LiveProcess）进程：不建界面，只旁听触摸开始并跨进程
+/// 通知宿主唤回闲置隐藏的悬浮球（客体触摸不进宿主进程事件入口）。
++ (void)installLiveProcessTouchListener;
 /// 设置开关变化后即时生效（宿主侧马上显隐；经典客体下次进应用生效）。
 - (void)applyEnabledSetting;
 

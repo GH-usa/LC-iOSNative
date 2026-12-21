@@ -1,13 +1,13 @@
 // LCNPFloatingBall.m
 // LC原生插件（LC-iOSNative）v1
 // 悬浮球：原液态玻璃白环红点外观（照三合一原球：内圈白环+中心红点，
-// 默认 44pt，竖列图标跟随设置大小与球同大，大小/不透明度/闲置淡化/
-// 贴边露半/红点闪烁设置恢复，旧键名尊重旧存值）+ 新功能：
+// 默认 44pt，竖列图标跟随设置大小与球同大，大小/不透明度/贴边露半/
+// 闲置淡化/红点闪烁设置恢复，旧键名尊重旧存值）+ 新功能：
 // - 单击展开/收起竖列（圆图标与球同大、同轴居中，排在球下方/上方），
 //   点图标切换应用、加号开切换卡、首页回插件桌面保活；
 // - 双击开应用切换卡且竖列同屏；长按 0.5 秒关闭全部应用回桌面（中等震动）；
 // - 拖动松手按速度投影吸附左/右/上/下四边；
-// - 闲置先淡化、再贴边露半、最后完全隐藏，摸屏幕任意处恢复。
+// - 闲置先贴边露半、再淡化、最后完全隐藏，摸屏幕任意处恢复。
 
 #import "LCNPFloatingBall.h"
 #import "LCNPCommon.h"
@@ -58,8 +58,8 @@ static UIVisualEffectView *LCNPCreateOriginalBallGlassView(CGFloat diameter) {
 
 typedef NS_ENUM(NSInteger, LCNPFloatingBallIdleStage) {
     LCNPFloatingBallIdleStageNormal = 0,
-    LCNPFloatingBallIdleStageFaded = 1,
-    LCNPFloatingBallIdleStageEdgePeek = 2,
+    LCNPFloatingBallIdleStageEdgePeek = 1,
+    LCNPFloatingBallIdleStageFaded = 2,
     LCNPFloatingBallIdleStageHidden = 3,
 };
 
@@ -133,9 +133,21 @@ typedef NS_ENUM(NSInteger, LCNPFloatingButtonEdge) {
 /// 闲置隐藏后摸屏幕任意处唤回：悬浮窗口本身穿透、收不到别处触摸，
 /// 在 UIApplication 事件入口旁听 touchesBegan（不拦截、不改事件），
 /// 仅开关打开时唤回/重置闲置计时。
+/// 多任务客体是 LiveProcess 独立进程、远程场景呈现：客体里的触摸
+/// 直接进客体进程，宿主 sendEvent: 根本收不到，只钩宿主摸客体任意处
+/// 不唤回。客体进程里插件同样被加载，只装旁听钩子发 Darwin 通知，
+/// 宿主收到再唤回；不建界面、不改事件，不挡客体触摸。
 @interface UIApplication (LCNPFloatingButtonTouch)
 - (void)lcnp_floatingButtonSendEvent:(UIEvent *)event;
 @end
+
+static NSString *const LCNPFloatingBallGuestTouchNotification =
+    @"com.boshao1996.LC-iOSNative.floatingBallGuestTouch";
+/// 本进程是多任务客体：触摸只发跨进程通知，不在本进程找悬浮球。
+static BOOL LCNPFloatingBallIsLiveProcessListener = NO;
+/// sendEvent: 原实现（保存后直调，不用交换：重复装载交换会把钩子
+/// 换回去失效，保存直调最多链式旁听两次，唤回幂等无害）。
+static IMP LCNPFloatingBallOriginalSendEventIMP = NULL;
 
 #pragma mark - 管理器
 
@@ -318,7 +330,7 @@ typedef NS_ENUM(NSInteger, LCNPFloatingButtonEdge) {
     [self installScreenTouchHook];
     if (![LCNPSettings floatingBallIdleFadeEnabled]) {
         // 闲置总开关关：任何路径（改设置/客体轮询/经典客体进程读到新值）
-        // 都立即退出淡化/贴边露半/完全隐藏，计时停，不再排。
+        // 都立即退出贴边露半/淡化/完全隐藏，计时停，不再排。
         [self cancelIdleTimers];
         self.idleHidden = NO;
         self.idleStage = LCNPFloatingBallIdleStageNormal;
@@ -380,17 +392,51 @@ typedef NS_ENUM(NSInteger, LCNPFloatingButtonEdge) {
 
 #pragma mark 闲置隐藏与摸屏唤回
 
-- (void)installScreenTouchHook {
+static void LCNPFloatingBallGuestTouchCallback(
+    CFNotificationCenterRef center, void *observer, CFStringRef name,
+    const void *object, CFDictionaryRef userInfo) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @try {
+            [[LCNPFloatingBallManager sharedManager] noteScreenTouchBegan];
+        } @catch (NSException *exception) {
+        }
+    });
+}
+
+/// 装触摸旁听钩子（每进程一次）。observeGuestTouch=YES 时另收多任务
+/// 客体进程发来的摸屏通知（宿主用；经典客体球在本进程不收免串扰）。
+static void LCNPInstallScreenTouchHook(BOOL observeGuestTouch) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         Method original = class_getInstanceMethod(
             [UIApplication class], @selector(sendEvent:));
         Method hooked = class_getInstanceMethod(
             [UIApplication class], @selector(lcnp_floatingButtonSendEvent:));
-        if (original != NULL && hooked != NULL) {
-            method_exchangeImplementations(original, hooked);
+        if (original != NULL && hooked != NULL &&
+            method_getImplementation(original) !=
+                method_getImplementation(hooked)) {
+            LCNPFloatingBallOriginalSendEventIMP =
+                method_setImplementation(
+                    original, method_getImplementation(hooked));
+        }
+        if (observeGuestTouch) {
+            CFNotificationCenterAddObserver(
+                CFNotificationCenterGetDarwinNotifyCenter(), NULL,
+                LCNPFloatingBallGuestTouchCallback,
+                (__bridge CFStringRef)LCNPFloatingBallGuestTouchNotification,
+                NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
         }
     });
+}
+
++ (void)installLiveProcessTouchListener {
+    // 多任务客体进程：只旁听触摸发通知给宿主，不建管理器/界面。
+    LCNPFloatingBallIsLiveProcessListener = YES;
+    LCNPInstallScreenTouchHook(NO);
+}
+
+- (void)installScreenTouchHook {
+    LCNPInstallScreenTouchHook(!self.classicMode);
 }
 
 - (void)cancelIdleTimers {
@@ -401,6 +447,13 @@ typedef NS_ENUM(NSInteger, LCNPFloatingButtonEdge) {
 }
 
 - (void)noteScreenTouchBegan {
+    if (!self.enabledCached &&
+        (self.idleHidden ||
+         self.idleStage != LCNPFloatingBallIdleStageNormal)) {
+        // 缓存可能过期（设置在别处改过）：闲置态摸屏时复查真开关，
+        // 别因缓存为关把唤回挡掉。
+        self.enabledCached = [LCNPSettings floatingBallEnabled];
+    }
     if (!self.enabledCached) return;
     if (self.idleHidden || self.idleStage != LCNPFloatingBallIdleStageNormal) {
         [self wakeFromIdleHidden];
@@ -412,20 +465,21 @@ typedef NS_ENUM(NSInteger, LCNPFloatingButtonEdge) {
 
 - (void)scheduleIdleHide {
     [self cancelIdleTimers];
-    // 闲置淡化是闲置总开关：关掉后淡化/贴边露半/完全隐藏整条时间线
+    // 闲置淡化是闲置总开关：关掉后贴边露半/淡化/完全隐藏整条时间线
     // 都不排、计时停（以前只停淡化一步，贴边和隐藏照样触发，像没反应）。
     if (!self.enabledCached || self.window == nil || self.idleHidden ||
         self.dockExpanded ||
         ![LCNPSettings floatingBallIdleFadeEnabled]) return;
-    // 闲置时间线：淡化（设置秒）→ 贴边露半（贴边开关开时，设置秒）
-    // → 完全隐藏。完全隐藏取 5 秒与各阶段后 1 秒的最晚者，默认淡化
-    // 3 秒、露半 5 秒、隐藏 6 秒，各设置都真生效不互相 preempt。
-    NSTimeInterval fadeDelay = [LCNPSettings floatingBallIdleFadeDelay];
-    // 顺序固定先淡后贴：贴边等待比淡化短时，贴边至少排在淡化后 1 秒，
-    // 不出现先贴边露半、淡化阶段被跳过/顺序乱。
+    // 闲置时间线：贴边露半（贴边开关开时，设置秒）→ 淡化（设置秒）
+    // → 完全隐藏。完全隐藏取 5 秒与各阶段后 1 秒的最晚者，默认露半
+    // 3 秒、淡化 5 秒、隐藏 6 秒，各设置都真生效不互相 preempt。
     NSTimeInterval edgeDelay = [LCNPSettings floatingBallEdgeSnapEnabled]
-        ? MAX([LCNPSettings floatingBallEdgeSnapDelay], fadeDelay + 1.0)
+        ? [LCNPSettings floatingBallEdgeSnapDelay]
         : 0;
+    // 顺序固定先贴后淡：淡化等待比贴边短时，淡化至少排在贴边后 1 秒，
+    // 不出现先淡化、贴边阶段被跳过/顺序乱。贴边关时淡化按设置秒。
+    NSTimeInterval fadeDelay = [LCNPSettings floatingBallIdleFadeDelay];
+    if (edgeDelay > 0) fadeDelay = MAX(fadeDelay, edgeDelay + 1.0);
     NSTimeInterval hideDelay = LCNPFloatingButtonIdleHideDelay;
     if (fadeDelay > 0) hideDelay = MAX(hideDelay, fadeDelay + 1.0);
     if (edgeDelay > 0) hideDelay = MAX(hideDelay, edgeDelay + 1.0);
@@ -466,8 +520,8 @@ typedef NS_ENUM(NSInteger, LCNPFloatingButtonEdge) {
             weakSelf.idleTimer = timer;
         }
     };
-    addStageTimer(fadeDelay, LCNPFloatingBallIdleStageFaded);
     addStageTimer(edgeDelay, LCNPFloatingBallIdleStageEdgePeek);
+    addStageTimer(fadeDelay, LCNPFloatingBallIdleStageFaded);
     addStageTimer(hideDelay, LCNPFloatingBallIdleStageHidden);
 }
 
@@ -630,8 +684,7 @@ typedef NS_ENUM(NSInteger, LCNPFloatingButtonEdge) {
 - (void)applyBallAlphaAnimated:(BOOL)animated {
     if (self.ball == nil) return;
     CGFloat alpha = [LCNPSettings floatingBallOpacity];
-    if (self.idleStage == LCNPFloatingBallIdleStageFaded ||
-        self.idleStage == LCNPFloatingBallIdleStageEdgePeek) {
+    if (self.idleStage == LCNPFloatingBallIdleStageFaded) {
         if ([LCNPSettings floatingBallIdleFadeEnabled]) {
             alpha *= [LCNPSettings floatingBallIdleFadeAlpha];
         }
@@ -701,7 +754,8 @@ typedef NS_ENUM(NSInteger, LCNPFloatingButtonEdge) {
 - (CGRect)ballRestFrame {
     CGPoint center = [self restCenterForEdge:self.edge ratio:self.edgeRatio];
     CGFloat diameter = [self ballDiameter];
-    if (self.idleStage == LCNPFloatingBallIdleStageEdgePeek &&
+    if ((self.idleStage == LCNPFloatingBallIdleStageEdgePeek ||
+         self.idleStage == LCNPFloatingBallIdleStageFaded) &&
         [LCNPSettings floatingBallIdleFadeEnabled] &&
         [LCNPSettings floatingBallEdgeSnapEnabled] &&
         !self.dockExpanded && self.activeTouch == nil && !self.panning) {
@@ -1338,16 +1392,36 @@ static const CGFloat LCNPdockItemSpacing = 10.0;
         if (event.type == UIEventTypeTouches) {
             for (UITouch *touch in event.allTouches) {
                 if (touch.phase == UITouchPhaseBegan) {
-                    [[LCNPFloatingBallManager sharedManager]
-                        noteScreenTouchBegan];
+                    if (LCNPFloatingBallIsLiveProcessListener) {
+                        // 多任务客体进程：节流发跨进程通知给宿主唤回，
+                        // 本进程不建球、不读设置、不改事件。
+                        static NSTimeInterval lastPostTime = 0;
+                        NSTimeInterval now =
+                            [NSDate timeIntervalSinceReferenceDate];
+                        if (now - lastPostTime >= 0.25) {
+                            lastPostTime = now;
+                            CFNotificationCenterPostNotification(
+                                CFNotificationCenterGetDarwinNotifyCenter(),
+                                (__bridge CFStringRef)
+                                    LCNPFloatingBallGuestTouchNotification,
+                                NULL, NULL, YES);
+                        }
+                    } else {
+                        [[LCNPFloatingBallManager sharedManager]
+                            noteScreenTouchBegan];
+                    }
                     break;
                 }
             }
         }
     } @catch (NSException *exception) {
     }
-    // 方法已与 sendEvent: 交换，这里调的是原实现。
-    [self lcnp_floatingButtonSendEvent:event];
+    // 原实现已保存，直调不拦截、不改事件，客体触摸照常走。
+    if (LCNPFloatingBallOriginalSendEventIMP != NULL) {
+        ((void (*)(id, SEL, UIEvent *))
+            LCNPFloatingBallOriginalSendEventIMP)(
+                self, @selector(sendEvent:), event);
+    }
 }
 
 @end

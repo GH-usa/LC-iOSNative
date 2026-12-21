@@ -39,8 +39,8 @@ typedef NS_ENUM(NSInteger, LCNPDesktopLayoutMode) {
 + (void)setLaunchAnimationEnabled:(BOOL)enabled;
 + (void)setFloatingBallEnabled:(BOOL)enabled;
 /// 原悬浮球外观/闲置设置（旧键名，尊重旧存值）：大小默认 44（36–72，竖列图标跟随同大）、
-/// 不透明度默认 54%（54%–100%，未选过默认 54%，已选尊重存值）、闲置淡化默认开（等待 3 秒、淡到 65%）、
-/// 贴边露半默认开（等待 5 秒）、红点闪烁默认开。
+/// 不透明度默认 54%（54%–100%，未选过默认 54%，已选尊重存值）、贴边露半默认开（等待 3 秒）、
+/// 闲置淡化默认开（等待 5 秒、淡到 65%）、红点闪烁默认开；等待秒数已选过尊重存值。
 + (CGFloat)floatingBallDiameter;
 + (CGFloat)floatingBallOpacity;
 + (BOOL)floatingBallIdleFadeEnabled;
@@ -94,7 +94,7 @@ typedef NS_ENUM(NSInteger, LCNPDesktopLayoutMode) {
 - (void)lcnp_refreshPage;
 @end
 
-/// 悬浮球设置页：开关与手势、大小与不透明度、闲置淡化、贴边露半、红点。
+/// 悬浮球设置页：开关与手势、大小与不透明度、贴边吸附、闲置淡化、红点。
 @interface LCNPFloatingBallSettingsViewController : UITableViewController
 - (void)lcnp_refreshPage;
 @end

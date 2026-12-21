@@ -38,7 +38,7 @@ extern NSString *const LCNPDefaultsPrefix;
 /// LCAppInfo 里的 lastLaunched，没有为 nil。
 @property (nonatomic, copy, nullable) NSDate *lastLaunched;
 /// LC 里隐藏的应用（isHidden）：未解锁时桌面/Dock/搜索/文件夹都不露，
-/// 三击桌面底部应用数量验证后才显示在桌面（照 LC 原生）。
+/// 双击桌面底部应用数量验证后才显示在桌面。
 @property (nonatomic, assign) BOOL isHidden;
 /// 是否来自私有目录（同名时私有优先）。
 @property (nonatomic, assign) BOOL isFromPrivateDirectory;
@@ -100,7 +100,7 @@ extern NSString *const LCNPDefaultsPrefix;
 + (nullable NSURL *)privateApplicationsURL;
 + (nullable NSURL *)sharedApplicationsURL;
 /// 扫描全部应用（同步耗时，须在后台队列调用）。已排序、去重、过滤 32 位翻译层；
-/// 隐藏应用也扫出来并标 isHidden，未解锁时桌面不露，三击数量验证后才显示。
+/// 隐藏应用也扫出来并标 isHidden，未解锁时桌面不露，双击数量验证后才显示。
 /// 后台只做文件/plist 扫描建模，不加载图标；图标回主线程分片加载。
 + (NSArray<LCNPAppModel *> *)scanAppsWithPrivateApplicationsURL:(nullable NSURL *)privateURL
                                      sharedApplicationsURL:(nullable NSURL *)sharedURL;
@@ -112,7 +112,7 @@ extern NSString *const LCNPDefaultsPrefix;
 + (BOOL)hideApp:(LCNPAppModel *)app;
 /// 取消隐藏：isHidden 与 isLocked 一并清掉（照 LC 解锁口径），应用回主桌面。
 + (BOOL)unhideApp:(LCNPAppModel *)app;
-/// 三击应用数量解锁隐藏应用前的锁定验证（照 LC authenticateUser：设备主人验证，
+/// 双击应用数量解锁隐藏应用前的锁定验证（照 LC authenticateUser：设备主人验证，
 /// 面容/触控/密码；没设密码视为通过）。completion 在主线程回调。
 + (void)authenticateHiddenAppsWithCompletion:(void (^)(BOOL success))completion;
 /// 读某应用 LCAppInfo.plist 全部键（读不到返回空字典）。
