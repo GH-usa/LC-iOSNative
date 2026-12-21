@@ -72,8 +72,9 @@ typedef NS_ENUM(NSInteger, LCNPDesktopLayoutMode) {
 - (void)lcnp_refreshPage;
 @end
 
-/// 源页（iOS 原生列表风）：读 LC 已添加的软件源，点源看应用列表并可安装。
-@interface LCNPSourcesViewController : UITableViewController
+/// 软件源管理（照 Jonny SourceBox 四页：软件源 / 软件 / 更新 / 下载）：
+/// 源列表与 LC 已添加源同步，含搜索、多选批量、更新检查、分段下载与派发安装。
+@interface LCNPSourcesViewController : UIViewController
 - (void)lcnp_refreshPage;
 /// 重新拉全部源（App 更新页下拉刷新用）；全部完成（成功或失败）后回调，
 /// 成功时源应用信息已全量存好并广播 LCNPSourceVersionsUpdated。

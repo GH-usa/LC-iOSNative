@@ -38,6 +38,9 @@ extern NSString *const LCNPDefaultsPrefix;
 /// LCAppInfo 里的 lastLaunched，没有为 nil。
 @property (nonatomic, copy, nullable) NSDate *lastLaunched;
 @property (nonatomic, assign) BOOL isLocked;
+/// LC 里隐藏的应用（isHidden）：未解锁时桌面/Dock/搜索/文件夹都不露，
+/// 三击桌面底部应用数量验证后才显示在桌面（照 LC 原生）。
+@property (nonatomic, assign) BOOL isHidden;
 @property (nonatomic, assign) BOOL isJITNeeded;
 /// 是否来自私有目录（同名时私有优先）。
 @property (nonatomic, assign) BOOL isFromPrivateDirectory;
@@ -94,7 +97,8 @@ extern NSString *const LCNPDefaultsPrefix;
 /// 私有/共享应用目录（涉及私有 API 与 scheme 判定，须在主线程取好再交给后台扫描）。
 + (nullable NSURL *)privateApplicationsURL;
 + (nullable NSURL *)sharedApplicationsURL;
-/// 扫描全部应用（同步耗时，须在后台队列调用）。已排序、去重、过滤隐藏与 32 位翻译层。
+/// 扫描全部应用（同步耗时，须在后台队列调用）。已排序、去重、过滤 32 位翻译层；
+/// 隐藏应用也扫出来并标 isHidden，未解锁时桌面不露，三击数量验证后才显示。
 /// 后台只做文件/plist 扫描建模，不加载图标；图标回主线程分片加载。
 + (NSArray<LCNPAppModel *> *)scanAppsWithPrivateApplicationsURL:(nullable NSURL *)privateURL
                                      sharedApplicationsURL:(nullable NSURL *)sharedURL;
@@ -104,6 +108,11 @@ extern NSString *const LCNPDefaultsPrefix;
 /// （与 LC 本体 setIsHidden 同一机制，保留其余键，二进制 plist 原子写并回读校验）。
 /// 成功返回 YES；路径异常/写失败/回读不符返回 NO，调用方给中文提示。
 + (BOOL)hideApp:(LCNPAppModel *)app;
+/// 取消隐藏：isHidden 与 isLocked 一并清掉（照 LC 解锁口径），应用回主桌面。
++ (BOOL)unhideApp:(LCNPAppModel *)app;
+/// 三击应用数量解锁隐藏应用前的锁定验证（照 LC authenticateUser：设备主人验证，
+/// 面容/触控/密码；没设密码视为通过）。completion 在主线程回调。
++ (void)authenticateHiddenAppsWithCompletion:(void (^)(BOOL success))completion;
 /// 读某应用 LCAppInfo.plist 全部键（读不到返回空字典）。
 + (NSDictionary *)appInfoDictionaryForApp:(LCNPAppModel *)app;
 /// 写 LCAppInfo.plist 一个键（保留其余键，二进制原子写并回读校验；value 为 nil 则删键）。

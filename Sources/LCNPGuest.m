@@ -35,6 +35,7 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
 /// 最近一次前台快照：最小化保活后切换器卡片仍显示原画面；
 /// 单击回应用页也用它在插件桌面上播放收回图标动画。
 @property (nonatomic, strong) UIImage *snapshotImage;
+@property (nonatomic, strong) UIView *snapshotView;
 @property (nonatomic, assign) NSTimeInterval lastSnapshotAt;
 @end
 
@@ -48,7 +49,6 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
 @property (nonatomic, strong) UIWindow *switcherWindow;
 @property (nonatomic, strong) UIViewController *switcherRootViewController;
 @property (nonatomic, weak) UIScrollView *switcherScrollView;
-@property (nonatomic, weak) UIScrollView *switcherDockScrollView;
 @property (nonatomic, strong) NSArray<LCNPGuestState *> *switcherStates;
 @property (nonatomic, assign) NSInteger switcherSelectedIndex;
 @property (nonatomic, assign) BOOL switcherPresented;
@@ -415,7 +415,7 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
 - (BOOL)snapshotImageLooksBlank:(UIImage *)image {
     if (image == nil || image.CGImage == NULL) return YES;
     // 抽样 16x16：几乎全同色视为截到了空白/纯色底，不能覆盖旧真快照，
-    // 切换器宁可用图标海报也不放空白蓝块/白块。
+    // 空白图不覆盖旧真快照。
     const NSInteger side = 16;
     unsigned char pixels[16 * 16 * 4] = {0};
     CGColorSpaceRef colorSpace = CGColorSpaceCreateDeviceRGB();
@@ -445,6 +445,14 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
         return;
     }
     @try {
+        // 远程场景渲染成图常空白，但 snapshotView 本体带真画面，
+        // 留住它给切换器卡片直接缩放显示。
+        UIView *liveSnapshot = [guestView snapshotViewAfterScreenUpdates:NO];
+        if (liveSnapshot != nil &&
+            !CGRectIsEmpty(liveSnapshot.bounds)) {
+            [liveSnapshot removeFromSuperview];
+            state.snapshotView = liveSnapshot;
+        }
         UIImage *image = [self renderedImageFromView:guestView];
         if ([self snapshotImageLooksBlank:image] &&
             guestView.window != nil) {
@@ -475,7 +483,7 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
             state.lastSnapshotAt = [NSDate timeIntervalSinceReferenceDate];
         }
     } @catch (NSException *exception) {
-        // 快照失败保留旧快照；都没有时切换器用图标海报。
+        // 快照失败保留旧快照。
     }
 }
 
@@ -792,12 +800,11 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
 #pragma mark 原生堆叠应用切换器
 
 // 原生 iOS 上滑停留式切换器：壁纸强模糊背景，近全高大圆角卡左右
-// 重叠堆叠，当前卡居中、邻卡露边，每卡上方小图标 + 应用名，底部只留
-// 模糊 Dock 图标影。横滑吸附切换、点卡进入、上滑卡关闭、点空白回
+// 重叠堆叠，当前卡居中、邻卡露边，每卡上方小图标 + 应用名，底部不放图标排。横滑吸附切换、点卡进入、上滑卡关闭、点空白回
 // 应用页。只列已打开/运行中的客体（含最小化保活），未打开的已安装
 // 应用绝不进卡片；已安装列表仅用于给运行客体匹配图标/名称。
 // 预览用客体快照（前台定期保存、最小化前再截），没有快照用桌面
-// 同源图标海报，绝不空白蓝块。
+// 绝不放图标海报。
 
 - (BOOL)isStateOpenedForSwitcher:(LCNPGuestState *)state {
     @try {
@@ -927,7 +934,6 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
     self.switcherWindow = nil;
     self.switcherRootViewController = nil;
     self.switcherScrollView = nil;
-    self.switcherDockScrollView = nil;
     self.switcherStates = nil;
     if (window != nil && !UIAccessibilityIsReduceMotionEnabled()) {
         [UIView animateWithDuration:0.22 animations:^{
@@ -1012,56 +1018,45 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
     preview.layer.cornerRadius =
         MIN(38.0, MAX(28.0, CGRectGetWidth(frame) * 0.13));
     preview.layer.cornerCurve = kCACornerCurveContinuous;
-    // 预览本体不裁剪，卡片阴影才能露出来；快照/玻璃子层各自圆角裁剪。
     preview.clipsToBounds = NO;
     preview.userInteractionEnabled = NO;
     preview.layer.borderWidth = 0.5;
     preview.layer.borderColor =
         [UIColor colorWithWhite:1.0 alpha:0.45].CGColor;
+    UIView *clip = [[UIView alloc] initWithFrame:preview.bounds];
+    clip.layer.cornerRadius = preview.layer.cornerRadius;
+    clip.layer.cornerCurve = kCACornerCurveContinuous;
+    clip.clipsToBounds = YES;
+    clip.userInteractionEnabled = NO;
+    clip.backgroundColor = [UIColor colorWithWhite:0.08 alpha:1.0];
+    [preview addSubview:clip];
+    // 真实预览：优先活快照视图（前台现截/最小化前留存），
+    // 其次真快照图。绝不放图标海报。
+    UIView *live = nil;
+    if ([self isStateForegroundVisible:state] &&
+        state.guestView != nil) {
+        live = [state.guestView snapshotViewAfterScreenUpdates:NO];
+        if (live != nil) state.snapshotView = live;
+    }
+    if (live == nil) live = state.snapshotView;
+    if (live != nil && !CGRectIsEmpty(live.bounds)) {
+        [live removeFromSuperview];
+        CGFloat scale = MAX(CGRectGetWidth(frame) / CGRectGetWidth(live.bounds),
+                            CGRectGetHeight(frame) / CGRectGetHeight(live.bounds));
+        live.transform = CGAffineTransformMakeScale(scale, scale);
+        live.center = CGPointMake(CGRectGetWidth(frame) / 2.0,
+                                  CGRectGetHeight(frame) / 2.0);
+        live.userInteractionEnabled = NO;
+        [clip addSubview:live];
+        return preview;
+    }
     UIImage *snapshot = state.snapshotImage;
     if (snapshot != nil && ![self snapshotImageLooksBlank:snapshot]) {
         UIImageView *imageView = [[UIImageView alloc] initWithImage:snapshot];
-        imageView.frame = preview.bounds;
-        imageView.autoresizingMask =
-            UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        imageView.frame = clip.bounds;
         imageView.contentMode = UIViewContentModeScaleAspectFill;
-        imageView.layer.cornerRadius = preview.layer.cornerRadius;
-        imageView.layer.cornerCurve = kCACornerCurveContinuous;
-        imageView.clipsToBounds = YES;
-        [preview addSubview:imageView];
-        return preview;
+        [clip addSubview:imageView];
     }
-    // 保活客体没快照：液态玻璃海报 + 大图标 + 名称，不许空白。
-    UIVisualEffectView *glass =
-        LCNPCreateLiquidGlassView(preview.layer.cornerRadius);
-    glass.frame = preview.bounds;
-    glass.autoresizingMask =
-        UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    [preview addSubview:glass];
-    CGFloat iconSize = MIN(104.0, CGRectGetWidth(frame) * 0.36);
-    UIImageView *icon = [[UIImageView alloc]
-        initWithImage:[self iconForSwitcherState:state app:app]];
-    icon.frame = CGRectMake((CGRectGetWidth(frame) - iconSize) / 2.0,
-                            (CGRectGetHeight(frame) - iconSize) / 2.0 - 20.0,
-                            iconSize, iconSize);
-    icon.layer.cornerRadius = iconSize * 0.225;
-    icon.layer.cornerCurve = kCACornerCurveContinuous;
-    icon.clipsToBounds = YES;
-    icon.contentMode = UIViewContentModeScaleAspectFill;
-    [preview addSubview:icon];
-    UILabel *name = [[UILabel alloc] initWithFrame:CGRectMake(
-        20.0, CGRectGetMidY(frame) + iconSize / 2.0 - 8.0,
-        MAX(0.0, CGRectGetWidth(frame) - 40.0), 28.0)];
-    name.text = app.displayName.length > 0 ? app.displayName
-        : (state.title.length > 0 ? state.title : @"应用");
-    name.font = [UIFont systemFontOfSize:19.0 weight:UIFontWeightSemibold];
-    name.textColor = [UIColor whiteColor];
-    name.textAlignment = NSTextAlignmentCenter;
-    name.layer.shadowColor = [UIColor blackColor].CGColor;
-    name.layer.shadowOpacity = 0.35;
-    name.layer.shadowRadius = 6.0;
-    name.layer.shadowOffset = CGSizeZero;
-    [preview addSubview:name];
     return preview;
 }
 
@@ -1077,7 +1072,6 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
         }
     }
     self.switcherScrollView = nil;
-    self.switcherDockScrollView = nil;
     CGRect bounds = self.switcherWindow.bounds;
     rootView.frame = bounds;
     self.switcherBuiltSize = bounds.size;
@@ -1092,8 +1086,7 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
     }
 
     // 背景：插件桌面壁纸本身强模糊（自定义壁纸优先，没有就用桌面
-    // 同款渐变），色彩透出来；底部压一层暗渐变托住模糊 Dock 图标影，
-    // 照原生上滑停留时壁纸虚化、Dock 只剩影子的样子。
+    // 同款渐变），色彩透出来；照原生上滑停留时壁纸虚化的样子。
     UIImage *wallpaper = [self switcherWallpaperImage];
     if (wallpaper != nil) {
         UIImageView *wallpaperView =
@@ -1153,18 +1146,15 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
     backdropTap.name = @"LCNPSwitcherBackdropTap";
     [rootView addGestureRecognizer:backdropTap];
 
-    // 照参考图比例：图标+名称在卡上方，预览近全高；底部只留一排
-    // 模糊 Dock 图标影，不再放搜索胶囊和玻璃 Dock 容器。
-    CGFloat dockHeight = 76.0;
-    CGFloat dockTop = height - safe.bottom - dockHeight - 12.0;
+    // 照参考图比例：图标+名称在卡上方，预览近全高；底部不放图标排。
     CGFloat cardTop = safe.top + (landscape ? 18.0 : 30.0);
-    CGFloat cardBottom = dockTop - (landscape ? 14.0 : 26.0);
+    CGFloat cardBottom = height - safe.bottom - (landscape ? 14.0 : 26.0);
     CGFloat cardWidth = landscape
         ? MIN(width * 0.42, height * 0.62)
-        : MIN(width * 0.60, 300.0);
+        : MIN(width * 0.68, 340.0);
     CGFloat cardHeight = MAX(240.0, cardBottom - cardTop);
     // 步距明显小于卡宽形成左右重叠堆叠，邻卡只露边和上方标题。
-    CGFloat stride = cardWidth * 0.88;
+    CGFloat stride = cardWidth * 0.82;
     self.switcherCardStride = stride;
 
     UIScrollView *scroll = [[UIScrollView alloc] initWithFrame:bounds];
@@ -1194,96 +1184,6 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
     }
     [scroll setContentOffset:CGPointMake(
         self.switcherSelectedIndex * stride, 0.0) animated:NO];
-
-    // 底部 Dock 只剩模糊图标影：无玻璃容器、无搜索胶囊，图标仍可点
-    // 选/进入，但视觉上像原生切换器底下虚化的 Dock。
-    CGFloat dockWidth = MIN(width - safe.left - safe.right - 20.0,
-                            MAX(120.0, count * 72.0 + 16.0));
-    UIView *dock = [[UIView alloc] initWithFrame:CGRectMake(
-        (width - dockWidth) / 2.0, dockTop, dockWidth, dockHeight)];
-    dock.backgroundColor = [UIColor clearColor];
-    [rootView addSubview:dock];
-
-    UIScrollView *dockScroll = [[UIScrollView alloc]
-        initWithFrame:CGRectMake(8.0, 0.0, MAX(0.0, dockWidth - 16.0),
-                                 dockHeight)];
-    dockScroll.showsHorizontalScrollIndicator = NO;
-    dockScroll.showsVerticalScrollIndicator = NO;
-    dockScroll.backgroundColor = [UIColor clearColor];
-    [dock addSubview:dockScroll];
-    self.switcherDockScrollView = dockScroll;
-
-    CGFloat viewportWidth = CGRectGetWidth(dockScroll.bounds);
-    CGFloat fixedSlotWidth = 72.0;
-    BOOL fits = count * fixedSlotWidth <= viewportWidth;
-    CGFloat slotWidth = fits && count > 0
-        ? viewportWidth / count : fixedSlotWidth;
-    dockScroll.contentSize = CGSizeMake(MAX(viewportWidth, count * slotWidth),
-                                        dockHeight);
-    for (NSUInteger index = 0; index < count; index++) {
-        LCNPGuestState *state = self.switcherStates[index];
-        LCNPAppModel *app = [self appForSwitcherState:state];
-        UIView *item = [[UIView alloc] initWithFrame:CGRectMake(
-            index * slotWidth, 0.0, slotWidth, dockHeight)];
-        item.tag = (NSInteger)index;
-        item.layer.name = @"LCNPSwitcherDockItem";
-        NSString *name = app.displayName.length > 0 ? app.displayName
-            : (state.title.length > 0 ? state.title : @"应用");
-        item.isAccessibilityElement = YES;
-        item.accessibilityTraits = UIAccessibilityTraitButton;
-        item.accessibilityLabel = name;
-        item.accessibilityHint = @"点按切换到此应用";
-        CGFloat iconSize = 56.0;
-        UIImageView *icon = [[UIImageView alloc]
-            initWithImage:[self iconForSwitcherState:state app:app]];
-        icon.tag = 9202;
-        icon.frame = CGRectMake((slotWidth - iconSize) / 2.0, 10.0,
-                                iconSize, iconSize);
-        icon.alpha = 0.58;
-        icon.layer.cornerRadius = iconSize * 0.24;
-        icon.layer.cornerCurve = kCACornerCurveContinuous;
-        icon.clipsToBounds = YES;
-        icon.contentMode = UIViewContentModeScaleAspectFill;
-        icon.userInteractionEnabled = NO;
-        [item addSubview:icon];
-        UIView *ring = [[UIView alloc]
-            initWithFrame:CGRectInset(icon.frame, -3.0, -3.0)];
-        ring.tag = 9203;
-        ring.backgroundColor = [UIColor clearColor];
-        ring.layer.cornerRadius = (iconSize + 6.0) * 0.24;
-        ring.layer.cornerCurve = kCACornerCurveContinuous;
-        ring.layer.borderWidth = 2.0;
-        ring.layer.borderColor = [UIColor clearColor].CGColor;
-        ring.userInteractionEnabled = NO;
-        [item addSubview:ring];
-        UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc]
-            initWithTarget:self action:@selector(handleSwitcherDockTap:)];
-        tap.delegate = self;
-        tap.name = @"LCNPSwitcherCardTap";
-        [item addGestureRecognizer:tap];
-        [dockScroll addSubview:item];
-    }
-
-    UIVisualEffectView *dockBlur = [[UIVisualEffectView alloc]
-        initWithEffect:[UIBlurEffect
-            effectWithStyle:UIBlurEffectStyleRegular]];
-    dockBlur.frame = dock.bounds;
-    dockBlur.autoresizingMask =
-        UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    dockBlur.userInteractionEnabled = NO;
-    dockBlur.alpha = 0.62;
-    // 上下边缘渐隐，避免模糊层露出矩形容器边。
-    CAGradientLayer *dockBlurMask = [CAGradientLayer layer];
-    dockBlurMask.frame = dockBlur.bounds;
-    dockBlurMask.colors = @[
-        (id)[UIColor colorWithWhite:1.0 alpha:0.0].CGColor,
-        (id)[UIColor colorWithWhite:1.0 alpha:1.0].CGColor,
-        (id)[UIColor colorWithWhite:1.0 alpha:1.0].CGColor,
-        (id)[UIColor colorWithWhite:1.0 alpha:0.0].CGColor,
-    ];
-    dockBlurMask.locations = @[@0.0, @0.22, @0.78, @1.0];
-    dockBlur.layer.mask = dockBlurMask;
-    [dock addSubview:dockBlur];
 
     [self refreshSwitcherSelectionAnimated:NO];
     if (animated && !UIAccessibilityIsReduceMotionEnabled()) {
@@ -1390,31 +1290,6 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
             changes();
         }
     }
-    for (UIView *item in self.switcherDockScrollView.subviews) {
-        if (![item.layer.name isEqualToString:@"LCNPSwitcherDockItem"]) {
-            continue;
-        }
-        BOOL isSelected = item.tag == selected;
-        UIImageView *icon = (UIImageView *)[item viewWithTag:9202];
-        UIView *ring = [item viewWithTag:9203];
-        void (^changes)(void) = ^{
-            icon.transform = isSelected
-                ? CGAffineTransformMakeScale(1.06, 1.06)
-                : CGAffineTransformIdentity;
-            icon.alpha = isSelected ? 0.72 : 0.52;
-            ring.layer.borderColor = [UIColor clearColor].CGColor;
-        };
-        if (animated && !UIAccessibilityIsReduceMotionEnabled()) {
-            [UIView animateWithDuration:0.22 animations:changes];
-        } else {
-            changes();
-        }
-        if (isSelected && self.switcherDockScrollView != nil &&
-            !self.switcherDockScrollView.isDragging) {
-            [self.switcherDockScrollView scrollRectToVisible:item.frame
-                                                     animated:animated];
-        }
-    }
 }
 
 - (void)scrollSwitcherToIndex:(NSInteger)index animated:(BOOL)animated {
@@ -1453,15 +1328,6 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
 
 - (void)handleSwitcherCardTap:(UITapGestureRecognizer *)gesture {
     [self activateSwitcherStateAtIndex:gesture.view.tag];
-}
-
-- (void)handleSwitcherDockTap:(UITapGestureRecognizer *)gesture {
-    NSInteger index = gesture.view.tag;
-    if (index != self.switcherSelectedIndex) {
-        [self scrollSwitcherToIndex:index animated:YES];
-    } else {
-        [self activateSwitcherStateAtIndex:index];
-    }
 }
 
 - (void)closeSwitcherStateAtIndex:(NSInteger)index {
@@ -1507,13 +1373,7 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
     if ([gestureRecognizer.name isEqualToString:@"LCNPSwitcherBackdropTap"]) {
         UIView *rootView = self.switcherRootViewController.view;
         CGPoint rootPoint = [touch locationInView:rootView];
-        // 底部模糊 Dock 图标在根视图上层，点它们不算点空白。
-        if (self.switcherDockScrollView != nil) {
-            UIView *dock = self.switcherDockScrollView.superview;
-            if (dock != nil && CGRectContainsPoint(dock.frame, rootPoint)) {
-                return NO;
-            }
-        }
+        (void)rootPoint;
         CGPoint point = [touch locationInView:self.switcherScrollView];
         for (UIView *card in self.switcherScrollView.subviews) {
             if (![card.layer.name isEqualToString:@"LCNPSwitcherCard"]) {

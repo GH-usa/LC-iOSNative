@@ -67,6 +67,8 @@ NS_ASSUME_NONNULL_BEGIN
 - (NSArray<LCNPAppModel *> *)installedAppsForSwitcherIconLookup;
 /// 切换器点应用：切换/启动该应用（保活恢复不重启）。
 - (void)launchAppFromFloatingDock:(LCNPAppModel *)app;
+/// 软件源管理长按卸载：真删应用与数据（同桌面减号删除口径）。
+- (void)deleteInstalledAppFromSourceManager:(LCNPAppModel *)app;
 
 @end
 

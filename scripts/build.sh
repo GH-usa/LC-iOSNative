@@ -54,7 +54,11 @@ build() {
     -framework CoreGraphics \
     -framework QuartzCore \
     -framework UniformTypeIdentifiers \
+    -framework LocalAuthentication \
+    -framework AVFoundation \
+    -framework ImageIO \
     -Wl,-needed_framework,Security \
+    -lz \
     -I Sources \
     "${sources[@]}" \
     -o "$output"

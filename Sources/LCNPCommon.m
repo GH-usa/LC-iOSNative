@@ -5,6 +5,7 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import <QuartzCore/QuartzCore.h>
+#import <LocalAuthentication/LocalAuthentication.h>
 
 NSString *const LCNPVersion = @"1";
 NSString *const LCNPDisplayName = @"LC原生插件（LC-iOSNative）";
@@ -303,7 +304,7 @@ static NSInteger LCNPPreferredIconStyle(void) {
 @implementation LCNPAppModel
 
 - (BOOL)isPluginPseudoApp {
-    return self.isPluginSettings || self.isPluginAppStore;
+return self.isPluginSettings || self.isPluginAppStore;
 }
 
 - (NSString *)iconCacheKey {
@@ -655,15 +656,17 @@ void LCNPReconcileInstalledAppsForUpdates(NSArray<LCNPAppModel *> *apps) {
         NSMutableArray *records = LCNPMutableUpdateRecords();
         NSDictionary *sourceInfos = LCNPStoredSourceAppInfos();
         BOOL changed = NO;
-        // V2 基线迁移：旧版误亮蓝点/误记更新记录一次性清掉。
-        // known/lastOpened 已换 V2 键，存量应用首次见到重新记基线不亮点，
-        // 只有迁移之后版本再变化才亮。
-        if (![[LCNPEnv pluginDefaults] boolForKey:
-                LCNPUpdateDefaultsKey(@"blueDotBaselineV2")]) {
-            // 误记的最近更新整批清掉，不只标已打开（更新页仍会列出）。
+        // V3 全清：旧基线已污染（没更新也亮、打开不清），整批作废。
+        // 本次对账把全部存量应用 known=lastOpened=当前版本重记基线，
+        // 更新记录清零；之后只有版本真变新才记记录并亮点。
+        BOOL baselineReset = ![[LCNPEnv pluginDefaults] boolForKey:
+                LCNPUpdateDefaultsKey(@"blueDotBaselineV3")];
+        if (baselineReset) {
             [records removeAllObjects];
+            [known removeAllObjects];
+            [lastOpened removeAllObjects];
             [[LCNPEnv pluginDefaults] setBool:YES forKey:
-                LCNPUpdateDefaultsKey(@"blueDotBaselineV2")];
+                LCNPUpdateDefaultsKey(@"blueDotBaselineV3")];
             changed = YES;
         }
         // 同 bundleId 多份拷贝只按最高版本对账一次，防新旧拷贝
@@ -765,7 +768,19 @@ void LCNPReconcileInstalledAppsForUpdates(NSArray<LCNPAppModel *> *apps) {
                 }
                 changed = YES;
             }
-            app.hasUpdatedBlueDot =
+            // 双门控：有未打开的真更新记录（目标=当前版本）且打开版本
+            // 比当前旧才亮。没记录绝不亮，旧误记清不掉也亮不起来。
+            BOOL hasUnopenedRecord = NO;
+            for (NSDictionary *record in records) {
+                if ([LCNPStringFromObject(record[@"key"]) isEqualToString:key] &&
+                    [LCNPStringFromObject(record[@"toVersion"])
+                        isEqualToString:current] &&
+                    ![record[@"opened"] boolValue]) {
+                    hasUnopenedRecord = YES;
+                    break;
+                }
+            }
+            app.hasUpdatedBlueDot = hasUnopenedRecord &&
                 openedVersion.length > 0 &&
                 LCNPVersionIsNewer(current, openedVersion);
             for (LCNPAppModel *sameKeyApp in groupByKey[key] ?: @[]) {
@@ -789,18 +804,24 @@ void LCNPReconcileInstalledAppsForUpdates(NSArray<LCNPAppModel *> *apps) {
 
 void LCNPMarkAppOpenedForUpdates(LCNPAppModel *app) {
     if (app == nil || app.isPluginPseudoApp) return;
+    @synchronized ([LCNPEnv class]) {
     @try {
-        NSString *key = LCNPUpdateKeyForApp(app);
         NSString *current = app.versionString ?: @"";
-        if (key.length == 0) return;
+        // bundleId 与 folderName 两把键都清：扫描时 bundleId 可能一时
+        // 为空用 folderName 记账，打开时反之，单清一把必漏。
+        NSMutableSet<NSString *> *keys = [NSMutableSet set];
+        if (app.bundleId.length > 0) [keys addObject:app.bundleId];
+        if (app.folderName.length > 0) [keys addObject:app.folderName];
+        if (keys.count == 0) return;
         NSMutableDictionary *lastOpened =
             LCNPMutableDefaultsDictionary(@"lastOpenedVersionsV2");
-        if (current.length > 0) lastOpened[key] = current;
         NSMutableDictionary *known =
             LCNPMutableDefaultsDictionary(@"knownInstalledVersionsV2");
-        if (current.length > 0 &&
-            LCNPStringFromObject(known[key]).length == 0) {
-            known[key] = current;
+        if (current.length > 0) {
+            for (NSString *key in keys) {
+                lastOpened[key] = current;
+                known[key] = current;
+            }
         }
         NSUserDefaults *defaults = [LCNPEnv pluginDefaults];
         [defaults setObject:lastOpened
@@ -811,8 +832,17 @@ void LCNPMarkAppOpenedForUpdates(LCNPAppModel *app) {
         NSMutableArray *records = LCNPMutableUpdateRecords();
         BOOL changed = NO;
         for (NSMutableDictionary *record in records) {
-            if ([LCNPStringFromObject(record[@"key"]) isEqualToString:key] &&
-                ![record[@"opened"] boolValue]) {
+            BOOL match = [keys containsObject:
+                LCNPStringFromObject(record[@"key"]) ?: @""];
+            if (!match && app.bundleId.length > 0) {
+                match = [LCNPStringFromObject(record[@"bundleId"])
+                    isEqualToString:app.bundleId];
+            }
+            if (!match && app.folderName.length > 0) {
+                match = [LCNPStringFromObject(record[@"folderName"])
+                    isEqualToString:app.folderName];
+            }
+            if (match && ![record[@"opened"] boolValue]) {
                 record[@"opened"] = @YES;
                 changed = YES;
             }
@@ -821,6 +851,7 @@ void LCNPMarkAppOpenedForUpdates(LCNPAppModel *app) {
         app.hasUpdatedBlueDot = NO;
     } @catch (NSException *exception) {
         app.hasUpdatedBlueDot = NO;
+    }
     }
 }
 
@@ -1187,7 +1218,52 @@ void LCNPMarkAppOpenedForUpdates(LCNPAppModel *app) {
 }
 
 + (BOOL)hideApp:(LCNPAppModel *)app {
-    return [self setAppInfoValue:@YES forKey:@"isHidden" app:app];
+    // 照 LC：隐藏即锁定，打开/取消隐藏都要先过验证。
+    BOOL hidden = [self setAppInfoValue:@YES forKey:@"isHidden" app:app];
+    if (hidden) {
+        [self setAppInfoValue:@YES forKey:@"isLocked" app:app];
+        app.isHidden = YES;
+        app.isLocked = YES;
+    }
+    return hidden;
+}
+
++ (BOOL)unhideApp:(LCNPAppModel *)app {
+    if (app == nil || app.isPluginPseudoApp) return NO;
+    BOOL unhidden = [self setAppInfoValue:@NO forKey:@"isHidden" app:app];
+    if (unhidden) {
+        // 照 LC 解锁口径：取消隐藏时锁定一并清，应用回主桌面正常打开。
+        [self setAppInfoValue:@NO forKey:@"isLocked" app:app];
+        app.isHidden = NO;
+        app.isLocked = NO;
+    }
+    return unhidden;
+}
+
++ (void)authenticateHiddenAppsWithCompletion:(void (^)(BOOL success))completion {
+    void (^finish)(BOOL) = ^(BOOL success) {
+        if (completion == nil) return;
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(success); });
+    };
+    @try {
+        LAContext *context = [[LAContext alloc] init];
+        NSError *error = nil;
+        if ([context canEvaluatePolicy:LAPolicyDeviceOwnerAuthentication
+                                 error:&error]) {
+            [context evaluatePolicy:LAPolicyDeviceOwnerAuthentication
+                    localizedReason:@"验证后显示已隐藏的应用"
+                              reply:^(BOOL success, NSError *authError) {
+                finish(success);
+            }];
+        } else if (error.code == LAErrorPasscodeNotSet) {
+            // 照 LC：没设密码视为验证通过。
+            finish(YES);
+        } else {
+            finish(NO);
+        }
+    } @catch (NSException *exception) {
+        finish(NO);
+    }
 }
 
 + (NSUserDefaults *)pluginDefaults {
@@ -1331,12 +1407,6 @@ void LCNPMarkAppOpenedForUpdates(LCNPAppModel *app) {
         if (![lcInfo isKindOfClass:[NSDictionary class]]) {
             lcInfo = @{};
         }
-        if ([self boolValueFromObject:lcInfo[@"isHidden"]]) {
-            if (excluded != NULL) {
-                *excluded = YES;
-            }
-            return nil;
-        }
 
         NSString *displayName = LCNPStringFromObject(info[@"CFBundleDisplayName"]);
         if (displayName.length == 0) {
@@ -1360,7 +1430,10 @@ void LCNPMarkAppOpenedForUpdates(LCNPAppModel *app) {
         id lastLaunched = lcInfo[@"lastLaunched"];
         model.lastLaunched = [lastLaunched isKindOfClass:[NSDate class]]
             ? (NSDate *)lastLaunched : nil;
-        model.isLocked = [self boolValueFromObject:lcInfo[@"isLocked"]];
+        model.isHidden = [self boolValueFromObject:lcInfo[@"isHidden"]];
+        // 照 LC：隐藏应用一律按锁定处理，打开走 LC 验证。
+        model.isLocked = [self boolValueFromObject:lcInfo[@"isLocked"]] ||
+            model.isHidden;
         model.isJITNeeded = [self boolValueFromObject:lcInfo[@"isJITNeeded"]];
         model.isFromPrivateDirectory = fromPrivate;
         return model;

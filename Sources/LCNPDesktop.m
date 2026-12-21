@@ -63,6 +63,8 @@ static NSArray<NSString *> *LCNPCustomOrderFolderNames(void) {
         for (id item in (NSArray *)stored) {
             if ([item isKindOfClass:[NSString class]] &&
                 ![(NSString *)item isEqualToString:@""] &&
+                // 旧版「已隐藏」伪应用已删，残留排序记录跳过。
+                ![(NSString *)item isEqualToString:@"__LCNPHiddenApps__.app"] &&
                 ![names containsObject:(NSString *)item]) {
                 [names addObject:(NSString *)item];
             }
@@ -566,14 +568,22 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
             nameFrame.size.width = MAX(30.0, nameFrame.size.width - 12.0);
             self.nameLabel.frame = nameFrame;
         } else {
-            CGSize textSize = [self.nameLabel.text ?: @""
-                sizeWithAttributes:@{NSFontAttributeName: self.nameLabel.font}];
-            CGFloat textWidth = MIN(textSize.width,
-                                    CGRectGetWidth(self.nameLabel.frame));
-            CGFloat dotX = CGRectGetMidX(self.bounds) - textWidth / 2.0 - 12.0;
+            // 蓝点紧贴标题左侧，点+标题居中成组：标题框收窄到文字实宽，
+            // 整组（点 7 + 间距 4 + 文字）居中，短标题点也不会跑到格子左边。
+            CGFloat maxTextWidth = MAX(20.0,
+                CGRectGetWidth(self.bounds) - dotSide - 12.0);
+            CGSize fitted = [self.nameLabel sizeThatFits:
+                CGSizeMake(maxTextWidth, CGFLOAT_MAX)];
+            CGFloat textWidth = MIN(ceil(fitted.width), maxTextWidth);
+            CGFloat groupWidth = dotSide + 4.0 + textWidth;
+            CGFloat groupX = (CGRectGetWidth(self.bounds) - groupWidth) / 2.0;
+            CGRect nameFrame = self.nameLabel.frame;
+            nameFrame.origin.x = groupX + dotSide + 4.0;
+            nameFrame.size.width = textWidth;
+            self.nameLabel.frame = nameFrame;
             self.blueDotView.frame = CGRectMake(
-                MAX(1.0, dotX),
-                CGRectGetMinY(self.nameLabel.frame) + 4.0,
+                groupX,
+                CGRectGetMinY(nameFrame) + 4.0,
                 dotSide, dotSide);
         }
         [self bringSubviewToFront:self.blueDotView];
@@ -685,6 +695,10 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 @property (nonatomic, strong) UIScrollView *scrollView;
 @property (nonatomic, strong) UIPageControl *pageControl;
 @property (nonatomic, strong) UIView *searchPillView;
+/// 搜索胶囊下方应用数量（小房子图标+数量，三击解锁隐藏应用，照 LC 原生）。
+@property (nonatomic, strong) UIView *appCountView;
+@property (nonatomic, strong) UILabel *appCountLabel;
+@property (nonatomic, strong) UIImageView *appCountIconView;
 @property (nonatomic, strong) UIVisualEffectView *dockView;
 @property (nonatomic, strong) UILabel *hintLabel;
 @property (nonatomic, strong) UILabel *emptyLabel;
@@ -752,6 +766,11 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 @property (nonatomic, assign) CGFloat gridItemHeight;
 @property (nonatomic, strong) UILongPressGestureRecognizer *blankLongPressGesture;
 @property (nonatomic, strong) NSArray<LCNPAppModel *> *allApps;
+/// LC 隐藏应用：未解锁时桌面/Dock/搜索/文件夹/更新页都不露，
+/// 严格隐藏（LCStrictHiding）时连占位/入口都不露；三击数量验证后显示在桌面。
+@property (nonatomic, strong) NSArray<LCNPAppModel *> *hiddenApps;
+/// 本次进程内已解锁隐藏应用（照 LC isHiddenAppUnlocked，不重复验证）。
+@property (nonatomic, assign) BOOL hiddenAppsUnlocked;
 #if LCNP_IS_FULL
 @property (nonatomic, weak) LCNPAppIconView *folderCandidateView;
 @property (nonatomic, assign) CGPoint folderCandidateCenter;
@@ -806,6 +825,9 @@ oppositeMultitask:(BOOL)currentlyMultitask;
                                destructive:(BOOL)destructive
                                    handler:(void (^)(void))handler;
 - (LCNPAppModel *)pluginAppStoreAppModel;
+- (void)handleAppCountTripleTap;
+- (void)updateAppCountLabel;
+- (void)unhideHiddenApp:(LCNPAppModel *)app;
 - (NSArray<LCNPAppModel *> *)dockDisplayApps;
 - (void)saveDockOrder;
 - (void)closeFolderOverlayAnimated:(BOOL)animated;
@@ -1212,6 +1234,44 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     self.searchPillView = [self makeSearchPillView];
     [self.contentView addSubview:self.searchPillView];
 
+    // 应用数量在搜索胶囊下方：小房子图标 + 数量，三击解锁隐藏应用。
+    self.appCountView = [[UIView alloc] initWithFrame:CGRectZero];
+    self.appCountView.backgroundColor = [UIColor clearColor];
+    self.appCountView.isAccessibilityElement = YES;
+    self.appCountView.accessibilityTraits = UIAccessibilityTraitButton;
+    self.appCountIconView = [[UIImageView alloc] initWithFrame:CGRectZero];
+    if (@available(iOS 13.0, *)) {
+        UIImageSymbolConfiguration *configuration =
+            [UIImageSymbolConfiguration configurationWithPointSize:11.0
+                                                            weight:UIImageSymbolWeightMedium];
+        self.appCountIconView.image =
+            [UIImage systemImageNamed:@"house.fill"
+                    withConfiguration:configuration];
+    }
+    self.appCountIconView.tintColor =
+        [UIColor colorWithWhite:1.0 alpha:0.92];
+    self.appCountIconView.contentMode = UIViewContentModeScaleAspectFit;
+    self.appCountIconView.layer.shadowColor = [UIColor blackColor].CGColor;
+    self.appCountIconView.layer.shadowOpacity = 0.35;
+    self.appCountIconView.layer.shadowOffset = CGSizeMake(0, 1);
+    self.appCountIconView.layer.shadowRadius = 2.0;
+    [self.appCountView addSubview:self.appCountIconView];
+    self.appCountLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    self.appCountLabel.font =
+        [UIFont systemFontOfSize:12.0 weight:UIFontWeightMedium];
+    self.appCountLabel.textColor =
+        [UIColor colorWithWhite:1.0 alpha:0.92];
+    self.appCountLabel.shadowColor =
+        [UIColor colorWithWhite:0.0 alpha:0.45];
+    self.appCountLabel.shadowOffset = CGSizeMake(0.0, 1.0);
+    [self.appCountView addSubview:self.appCountLabel];
+    UITapGestureRecognizer *countTripleTap = [[UITapGestureRecognizer alloc]
+        initWithTarget:self action:@selector(handleAppCountTripleTap)];
+    countTripleTap.numberOfTapsRequired = 3;
+    [self.appCountView addGestureRecognizer:countTripleTap];
+    [self.contentView addSubview:self.appCountView];
+    [self updateAppCountLabel];
+
     self.dockView = LCNPCreateLiquidGlassView(32.0);
     [self.contentView addSubview:self.dockView];
 }
@@ -1494,10 +1554,28 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     BOOL searchEnabled = [LCNPSettings searchEnabled];
     CGFloat pillWidth = 76.0;
     CGFloat pillHeight = 30.0;
-    CGFloat pillY = dockY - 8.0 - pillHeight;
+    // 数量行在胶囊下方、Dock 上方：小房子+数量居中成组，整行可三击。
+    CGFloat countHeight = 18.0;
+    CGFloat countY = dockY - 4.0 - countHeight;
+    CGFloat pillY = countY - 2.0 - pillHeight;
     self.searchPillView.frame = CGRectMake((width - pillWidth) / 2.0, pillY,
                                            pillWidth, pillHeight);
     [self layoutSearchPillSubviews];
+    CGFloat countWidth = 140.0;
+    self.appCountView.frame = CGRectMake((width - countWidth) / 2.0, countY,
+                                         countWidth, countHeight);
+    [self.appCountLabel sizeToFit];
+    CGFloat countLabelWidth = CGRectGetWidth(self.appCountLabel.frame);
+    CGFloat countIconSize = 13.0;
+    CGFloat countGroupWidth = countIconSize + 4.0 + countLabelWidth;
+    CGFloat countGroupX = (countWidth - countGroupWidth) / 2.0;
+    self.appCountIconView.frame = CGRectMake(
+        countGroupX, (countHeight - countIconSize) / 2.0,
+        countIconSize, countIconSize);
+    self.appCountLabel.frame = CGRectMake(
+        countGroupX + countIconSize + 4.0, 0.0,
+        countLabelWidth, countHeight);
+    [self.contentView bringSubviewToFront:self.appCountView];
     CGFloat pageControlHeight = 18.0;
     CGFloat pageControlY = pillY + (pillHeight - pageControlHeight) / 2.0;
     CGFloat pageControlWidth = MIN(width - 32.0,
@@ -1688,17 +1766,143 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     return model;
 }
 
-- (void)applyApps:(NSArray<LCNPAppModel *> *)apps {
-    NSMutableArray<LCNPAppModel *> *withPseudo =
-        [NSMutableArray arrayWithArray:apps ?: @[]];
-    for (LCNPAppModel *candidate in [withPseudo copy]) {
-        if (candidate.isPluginPseudoApp) [withPseudo removeObject:candidate];
+
+#pragma mark 隐藏应用（照 LC 原生：三击底部应用数量验证后显示在桌面）
+
+- (void)updateAppCountLabel {
+    NSInteger count = 0;
+    for (LCNPAppModel *app in self.allApps ?: @[]) {
+        if (!app.isPluginPseudoApp) count++;
     }
+    self.appCountLabel.text =
+        [NSString stringWithFormat:@"%ld 个应用", (long)count];
+    self.appCountView.accessibilityLabel = self.appCountLabel.text;
+    if (self.isViewLoaded && !CGRectIsEmpty(self.view.bounds)) {
+        [self.view setNeedsLayout];
+    }
+}
+
+- (void)handleAppCountTripleTap {
+    if (self.hiddenApps.count == 0 || self.hiddenAppsUnlocked ||
+        self.launching) {
+        return;
+    }
+    [self exitEditMode];
+    [self hideSearchOverlay];
+    __weak typeof(self) weakSelf = self;
+    [LCNPEnv authenticateHiddenAppsWithCompletion:^(BOOL success) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (!success || strongSelf == nil) return;
+        strongSelf.hiddenAppsUnlocked = YES;
+        // 验证成功：隐藏应用并回桌面列表显示（可正常打开）；
+        // allApps 原不含隐藏应用，合并后重排。
+        NSMutableArray<LCNPAppModel *> *all = [NSMutableArray
+            arrayWithArray:strongSelf.allApps ?: @[]];
+        for (LCNPAppModel *app in strongSelf.hiddenApps ?: @[]) {
+            if (![all containsObject:app]) [all addObject:app];
+        }
+        [strongSelf applyApps:all];
+    }];
+}
+
+- (void)unhideHiddenApp:(LCNPAppModel *)app {
+    if (app == nil) return;
+    if (![LCNPEnv unhideApp:app]) {
+        [self showMessage:@"取消隐藏失败，请回 LC 原生界面重试"];
+        return;
+    }
+    NSMutableArray<LCNPAppModel *> *hidden =
+        [NSMutableArray arrayWithArray:self.hiddenApps ?: @[]];
+    [hidden removeObject:app];
+    self.hiddenApps = hidden;
+    [self applyApps:self.allApps ?: @[]];
+    [[LCNPDesktopManager sharedManager] refreshApps];
+}
+
+- (void)applyApps:(NSArray<LCNPAppModel *> *)apps {
+    // 隐藏应用照 LC 原生：未解锁时桌面/Dock/搜索/文件夹/更新页都不露，
+    // 严格隐藏（LCStrictHiding）时连占位/入口都不露（本桌面无占位入口，
+    // 未解锁一律不露）；三击数量验证后并入桌面显示。内部重排
+    // applyApps(allApps) 时输入可能不含隐藏应用，保留上一份；
+    // 扫描刷新时输入含隐藏应用，以新为准。
+    NSMutableArray<LCNPAppModel *> *visibleApps = [NSMutableArray array];
+    NSMutableArray<LCNPAppModel *> *hiddenApps = [NSMutableArray array];
+    BOOL inputHasHidden = NO;
+    for (LCNPAppModel *candidate in apps ?: @[]) {
+        if (candidate.isPluginPseudoApp) continue;
+        if (candidate.isHidden) {
+            inputHasHidden = YES;
+            [hiddenApps addObject:candidate];
+            if (self.hiddenAppsUnlocked) {
+                [visibleApps addObject:candidate];
+            }
+        } else {
+            [visibleApps addObject:candidate];
+        }
+    }
+    if (!inputHasHidden && self.hiddenApps.count > 0) {
+        // 内部重排：上一份隐藏应用仍在，但若已取消隐藏（isHidden=NO
+        // 且已并入可见列表）就不再保留，避免重复。
+        for (LCNPAppModel *candidate in self.hiddenApps) {
+            if (candidate.isHidden &&
+                ![hiddenApps containsObject:candidate]) {
+                [hiddenApps addObject:candidate];
+            }
+            if (candidate.isHidden && self.hiddenAppsUnlocked &&
+                ![visibleApps containsObject:candidate]) {
+                [visibleApps addObject:candidate];
+            }
+        }
+    }
+    self.hiddenApps = hiddenApps;
+    // 未解锁时隐藏应用不留在 Dock/文件夹里占位（防文件夹预览泄漏）；
+    // 解锁后可正常拖进 Dock/文件夹，不再清。
+    if (!self.hiddenAppsUnlocked && hiddenApps.count > 0) {
+        NSMutableSet<NSString *> *hiddenNames = [NSMutableSet set];
+        for (LCNPAppModel *candidate in hiddenApps) {
+            if (candidate.folderName.length > 0) {
+                [hiddenNames addObject:candidate.folderName];
+            }
+        }
+        NSMutableArray *dockNames = [NSMutableArray
+            arrayWithArray:self.dockOrderNames ?: @[]];
+        NSUInteger dockCountBefore = dockNames.count;
+        [dockNames removeObjectsInArray:hiddenNames.allObjects];
+        if (dockNames.count != dockCountBefore) {
+            self.dockOrderNames = dockNames;
+            [self saveDockOrder];
+        }
+        NSMutableDictionary *map = [NSMutableDictionary
+            dictionaryWithDictionary:[self folderMap]];
+        BOOL mapChanged = NO;
+        for (NSString *key in [map allKeys]) {
+            NSMutableArray *members = [NSMutableArray
+                arrayWithArray:map[key] ?: @[]];
+            NSUInteger before = members.count;
+            [members removeObjectsInArray:hiddenNames.allObjects];
+            if (members.count == before) continue;
+            mapChanged = YES;
+            [map removeObjectForKey:key];
+            if (members.count > 1) {
+                NSString *newKey = [members containsObject:key]
+                    ? key : members.firstObject;
+                map[newKey] = members;
+                if (![newKey isEqualToString:key]) {
+                    [self moveFolderNameFromKey:key toKey:newKey];
+                }
+            } else {
+                [self removeFolderNameForKey:key];
+            }
+        }
+        if (mapChanged) [self saveFolderMap:map];
+    }
+    NSMutableArray<LCNPAppModel *> *withPseudo =
+        [NSMutableArray arrayWithArray:visibleApps];
     [withPseudo addObject:[self pluginSettingsAppModel]];
     [withPseudo addObject:[self pluginAppStoreAppModel]];
     NSArray<LCNPAppModel *> *ordered = LCNPAppsInCustomOrder(withPseudo);
-    NSArray<LCNPAppModel *> *pseudoApps = @[
-        [self pluginSettingsAppModel], [self pluginAppStoreAppModel]];
+    NSMutableArray<LCNPAppModel *> *pseudoApps = [NSMutableArray arrayWithArray:@[
+        [self pluginSettingsAppModel], [self pluginAppStoreAppModel]]];
     NSMutableArray<LCNPAppModel *> *unplaced = [NSMutableArray array];
     for (LCNPAppModel *pseudo in pseudoApps) {
         BOOL placed =
@@ -1732,6 +1936,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
         ordered = front;
     }
     self.allApps = ordered;
+    [self updateAppCountLabel];
     if (self.appUpdatesViewController != nil) {
         self.appUpdatesViewController.installedApps = ordered;
     }
@@ -1897,6 +2102,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
                 NSMutableArray *names = [NSMutableArray array];
                 for (id item in (NSArray *)value) {
                     if ([item isKindOfClass:[NSString class]] &&
+                        ![item isEqualToString:@"__LCNPHiddenApps__.app"] &&
                         ![names containsObject:item]) [names addObject:item];
                 }
                 if (names.count > 1) result[key] = names;
@@ -2513,6 +2719,18 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     for (LCNPAppIconView *iconView in self.dockIconViews) {
         [iconView refreshIconFromCache];
     }
+    for (UIView *overlay in @[self.folderOverlayView ?: [NSNull null]]) {
+        if (![overlay isKindOfClass:[UIView class]]) continue;
+        for (UIView *subview in overlay.subviews) {
+            for (UIView *nested in subview.subviews) {
+                for (UIView *scrollSubview in nested.subviews) {
+                    if ([scrollSubview isKindOfClass:[LCNPAppIconView class]]) {
+                        [(LCNPAppIconView *)scrollSubview refreshIconFromCache];
+                    }
+                }
+            }
+        }
+    }
 }
 
 #pragma mark Dock
@@ -2812,7 +3030,8 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     while (view != nil && view != self.view) {
         if ([view isKindOfClass:[LCNPAppIconView class]] ||
             [view isKindOfClass:[UIControl class]] ||
-            view == self.searchPillView || view == self.dockView ||
+            view == self.searchPillView || view == self.appCountView ||
+            view == self.dockView ||
             view == self.pageControl ||
             view == self.folderOverlayView) {
             return NO;
@@ -3215,6 +3434,12 @@ oppositeMultitask:(BOOL)currentlyMultitask;
             [weakSelf showMessage:
                 @"创建AppClip 请回 LC 原生界面长按应用操作"];
         }]];
+        if (app.isHidden) {
+            [actions addObject:[self glassMenuActionWithTitle:@"取消隐藏"
+                symbol:@"eye.fill" destructive:NO handler:^{
+                [weakSelf unhideHiddenApp:app];
+            }]];
+        }
         [actions addObject:[self glassMenuActionWithTitle:@"应用设置"
             symbol:@"gear" destructive:NO handler:^{
             [weakSelf presentAppSettingsForApp:app];
@@ -3740,6 +3965,10 @@ oppositeMultitask:(BOOL)currentlyMultitask {
         stringByAppendingFormat:@"selectedContainer.%@", folderName]];
     [defaults synchronize];
 
+    NSMutableArray<LCNPAppModel *> *hidden =
+        [NSMutableArray arrayWithArray:self.hiddenApps ?: @[]];
+    [hidden removeObject:app];
+    self.hiddenApps = hidden;
     NSMutableArray<LCNPAppModel *> *all =
         [NSMutableArray arrayWithArray:self.allApps ?: @[]];
     [all removeObject:app];
@@ -5689,6 +5918,11 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
         } @catch (NSException *exception) {
         }
     });
+}
+
+- (void)deleteInstalledAppFromSourceManager:(LCNPAppModel *)app {
+    if (app == nil || app.isPluginPseudoApp) return;
+    [self.desktopViewController deleteApp:app];
 }
 
 #pragma mark 显隐与逃生口
