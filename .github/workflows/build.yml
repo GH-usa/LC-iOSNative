@@ -1,0 +1,85 @@
+name: Build dylib
+
+# 只出测试包 artifact，不发 Release。
+on:
+  push:
+    branches: [main]
+    paths:
+      - "Sources/**"
+      - "scripts/**"
+      - "VERSION"
+      - ".github/workflows/build.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Toolchain check
+        run: |
+          xcodebuild -version
+          echo "iphoneos SDK: $(xcrun --sdk iphoneos --show-sdk-path)"
+          xcrun --sdk iphoneos clang --version
+
+      - name: Read and validate VERSION
+        id: version
+        run: |
+          VERSION="$(tr -d '[:space:]' < VERSION)"
+          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+(\.[0-9]+)*$'; then
+            echo "::error::VERSION 格式不对：'$VERSION'（应为如 0.1 的数字版本号）"
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Building LC-iOSNative v$VERSION"
+
+      - name: Build dylib
+        run: bash scripts/build.sh
+
+      - name: Report build errors
+        if: failure()
+        run: |
+          {
+            echo "## Build failed"
+            echo ""
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ -f logs/build.log ]; then
+            grep -E 'error:' logs/build.log | head -n 20 | while IFS= read -r line; do
+              echo "::error::$line"
+              echo "$line" >> "$GITHUB_STEP_SUMMARY"
+            done
+          else
+            echo "::error::logs/build.log 不存在，构建在写日志前就失败了"
+            echo "logs/build.log 不存在" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Verify Mach-O
+        run: python3 scripts/verify_macho.py "dist/LC-iOSNative_v${{ steps.version.outputs.version }}.dylib"
+
+      - name: SHA256
+        run: |
+          cd dist
+          shasum -a 256 "LC-iOSNative_v${{ steps.version.outputs.version }}.dylib" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LC-iOSNative_v${{ steps.version.outputs.version }}_run${{ github.run_number }}
+          path: |
+            dist/*.dylib
+            dist/SHA256SUMS.txt
+            logs/build.log
+          if-no-files-found: error
