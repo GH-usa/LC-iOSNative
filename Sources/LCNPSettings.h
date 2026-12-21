@@ -8,17 +8,14 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-/// 桌面布局：三合一九套。0 为极简图标（原原生桌面，旧存值不迁移），
-/// 1 为 iOS 桌面网格，其余按三合一规格补齐。
+/// 桌面布局：四套。0 为极简图标（原原生桌面），1 为 iOS 桌面网格。
+/// 未保存过选择时默认极简图标模式；已保存的选择不覆盖。
+/// 已删布局的旧存值 3/4/5/6/7 读取时迁移到 iOS 桌面网格；其余数值保持不变，
+/// 避免已保存的布局因枚举重排而串位。
 typedef NS_ENUM(NSInteger, LCNPDesktopLayoutMode) {
     LCNPDesktopLayoutModeNative = 0,          // 极简图标模式
     LCNPDesktopLayoutModeSanHeYiGrid = 1,    // iOS 桌面网格
     LCNPDesktopLayoutModeAnimeCard = 2,      // 二次元游戏卡片
-    LCNPDesktopLayoutModeHorizontalCover = 3,// 横向游戏封面
-    LCNPDesktopLayoutModeLargePoster = 4,    // 大型海报展示
-    LCNPDesktopLayoutModeBannerTiles = 5,    // 横幅磁贴
-    LCNPDesktopLayoutModeCollectionFolders = 6, // 聚合文件夹
-    LCNPDesktopLayoutModeFeaturedGrid = 7,   // 精选混合桌面
     LCNPDesktopLayoutModeNativeList = 8,     // 原版列表
 };
 
@@ -110,7 +107,9 @@ typedef NS_ENUM(NSInteger, LCNPDesktopLayoutMode) {
 - (void)lcnp_refreshPage;
 @end
 
-/// 应用设置（LC 原生设置页复刻）：隐藏/锁定/JIT/多任务/容器，写 LCAppInfo.plist。
+/// 应用设置（对照 LC 原生 LCAppSettingsView 全项）：数据/容器/辅助进程/JIT/
+/// 锁定隐藏/多任务/语言/修复/旋转/隐藏LC与TweakLoader/兼容/SDK/强签/统计，
+/// 写 LCAppInfo.plist 与容器文件；共享私有转换如实回原生界面操作。
 /// 长按图标 LC 原生菜单「设置」打开。
 @interface LCNPAppSettingsViewController : UITableViewController
 @property (nonatomic, strong) LCNPAppModel *app;
