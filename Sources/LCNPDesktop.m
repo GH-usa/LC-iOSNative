@@ -24,6 +24,15 @@ static CGFloat LCNPNativeEdgeMarginForScreenWidth(CGFloat width) {
     return LCNPClamp(width * 0.046, 14.0, 22.0);
 }
 
+/// 默认桌面渐变（未选主题、未设相册图时）。
+static NSArray *LCNPDefaultWallpaperGradientColors(void) {
+    return @[
+        (id)[UIColor colorWithRed:0.08 green:0.10 blue:0.34 alpha:1.0].CGColor,
+        (id)[UIColor colorWithRed:0.24 green:0.16 blue:0.52 alpha:1.0].CGColor,
+        (id)[UIColor colorWithRed:0.04 green:0.42 blue:0.54 alpha:1.0].CGColor,
+    ];
+}
+
 #pragma mark - 最近打开记录
 
 static NSArray<NSString *> *LCNPRecentFolderNames(void) {
@@ -1145,11 +1154,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     [self.view addSubview:self.wallpaperView];
 
     self.wallpaperGradient = [CAGradientLayer layer];
-    self.wallpaperGradient.colors = @[
-        (id)[UIColor colorWithRed:0.08 green:0.10 blue:0.34 alpha:1.0].CGColor,
-        (id)[UIColor colorWithRed:0.24 green:0.16 blue:0.52 alpha:1.0].CGColor,
-        (id)[UIColor colorWithRed:0.04 green:0.42 blue:0.54 alpha:1.0].CGColor,
-    ];
+    self.wallpaperGradient.colors = LCNPDefaultWallpaperGradientColors();
     self.wallpaperGradient.locations = @[@0.0, @0.55, @1.0];
     self.wallpaperGradient.startPoint = CGPointMake(0.0, 0.0);
     self.wallpaperGradient.endPoint = CGPointMake(1.0, 1.0);
@@ -1179,6 +1184,29 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     [self reloadCustomWallpaper];
 }
 
+/// 无相册图时铺已选渐变主题；未选主题回默认渐变+光斑。
+/// 选了主题（含纯黑/纯白）藏光斑，主题色原样呈现。
+- (void)applyWallpaperThemeOrDefault {
+    NSArray<UIColor *> *themeColors =
+        [LCNPSettings selectedWallpaperThemeColors];
+    if (themeColors.count > 0) {
+        NSMutableArray *cgColors = [NSMutableArray array];
+        for (UIColor *color in themeColors) {
+            [cgColors addObject:(id)color.CGColor];
+        }
+        self.wallpaperGradient.colors = cgColors;
+        for (CAGradientLayer *blob in self.blobLayers) {
+            blob.hidden = YES;
+        }
+    } else {
+        self.wallpaperGradient.colors =
+            LCNPDefaultWallpaperGradientColors();
+        for (CAGradientLayer *blob in self.blobLayers) {
+            blob.hidden = NO;
+        }
+    }
+}
+
 - (void)reloadCustomWallpaper {
     @try {
         NSData *data = [LCNPSettings customWallpaperData];
@@ -1188,6 +1216,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
             self.cachedWallpaperDataHash = 0;
             self.wallpaperImageView.image = nil;
             self.wallpaperImageView.hidden = YES;
+            [self applyWallpaperThemeOrDefault];
             return;
         }
         NSUInteger hash = data.hash;
@@ -1203,6 +1232,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
         if (image == nil || image.size.width <= 0 || image.size.height <= 0) {
             self.wallpaperImageView.image = nil;
             self.wallpaperImageView.hidden = YES;
+            [self applyWallpaperThemeOrDefault];
             return;
         }
         CGSize screenSize = [UIScreen mainScreen].bounds.size;
@@ -2447,7 +2477,18 @@ oppositeMultitask:(BOOL)currentlyMultitask;
         return;
     }
     if (names.count == 0 && !initialized) {
-        // 首次初始化（含旧版误存的空数组）：最近打开优先，补满 4 个。
+        // 首次初始化（含旧版误存的空数组）：Dock 默认四个伪应用，
+        // 顺序 软件源 / 模块 / 设置 / 商店。已初始化用户的存值
+        // 走上面的 stored 读取，不覆盖、不回填。
+        for (NSString *name in @[@"__LCNPSources__.app",
+                                  @"__LCNPModules__.app",
+                                  @"__LCNPSettings__.app",
+                                  @"__LCNPAppStore__.app"]) {
+            if (byFolder[name] != nil && ![names containsObject:name]) {
+                [names addObject:name];
+            }
+        }
+        // 伪应用缺席时兜底补满（正常不会缺）：最近打开优先。
         for (NSString *name in LCNPRecentFolderNames()) {
             if (names.count >= 4) break;
             if (byFolder[name] != nil && ![names containsObject:name]) {

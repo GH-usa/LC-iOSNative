@@ -291,6 +291,113 @@ static NSInteger LCNPDesktopLayoutDensityCache = -1;
         default: return @"极简图标模式";
     }
 }
+
+#pragma mark 内置渐变主题
+
+static UIColor *LCNPThemeColor(CGFloat r, CGFloat g, CGFloat b) {
+    return [UIColor colorWithRed:r / 255.0 green:g / 255.0
+                            blue:b / 255.0 alpha:1.0];
+}
+
++ (NSArray<NSDictionary *> *)wallpaperThemes {
+    static NSArray<NSDictionary *> *themes = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        themes = @[
+            @{@"id": @"deepBlue", @"name": @"深蓝", @"colors": @[
+                LCNPThemeColor(8, 32, 92), LCNPThemeColor(18, 72, 160),
+                LCNPThemeColor(10, 140, 180)]},
+            @{@"id": @"purpleSunset", @"name": @"紫霞", @"colors": @[
+                LCNPThemeColor(62, 24, 110), LCNPThemeColor(150, 52, 150),
+                LCNPThemeColor(240, 120, 110)]},
+            @{@"id": @"tealGreen", @"name": @"青绿", @"colors": @[
+                LCNPThemeColor(6, 70, 66), LCNPThemeColor(10, 140, 120),
+                LCNPThemeColor(90, 205, 150)]},
+            @{@"id": @"warmOrange", @"name": @"暖橙", @"colors": @[
+                LCNPThemeColor(120, 36, 10), LCNPThemeColor(225, 96, 28),
+                LCNPThemeColor(250, 185, 70)]},
+            @{@"id": @"pinkPurple", @"name": @"粉紫", @"colors": @[
+                LCNPThemeColor(105, 38, 140), LCNPThemeColor(195, 80, 180),
+                LCNPThemeColor(250, 160, 195)]},
+            @{@"id": @"aurora", @"name": @"极光", @"colors": @[
+                LCNPThemeColor(6, 24, 58), LCNPThemeColor(16, 110, 110),
+                LCNPThemeColor(70, 230, 170)]},
+            @{@"id": @"pureBlack", @"name": @"纯黑", @"colors": @[
+                LCNPThemeColor(28, 28, 32), LCNPThemeColor(10, 10, 12),
+                LCNPThemeColor(0, 0, 0)]},
+            @{@"id": @"pureWhite", @"name": @"纯白", @"colors": @[
+                LCNPThemeColor(255, 255, 255), LCNPThemeColor(242, 245, 250),
+                LCNPThemeColor(222, 230, 242)]},
+        ];
+    });
+    return themes;
+}
+
+static NSString *LCNPWallpaperThemeCache = nil;
+static BOOL LCNPWallpaperThemeCacheLoaded = NO;
+
++ (NSDictionary *)wallpaperThemeForID:(NSString *)themeID {
+    if (themeID.length == 0) return nil;
+    for (NSDictionary *theme in [self wallpaperThemes]) {
+        if ([theme[@"id"] isEqualToString:themeID]) return theme;
+    }
+    return nil;
+}
+
++ (NSString *)selectedWallpaperThemeID {
+    if (LCNPWallpaperThemeCacheLoaded) {
+        return LCNPWallpaperThemeCache;
+    }
+    NSString *found = nil;
+    @try {
+        NSString *key = [LCNPDefaultsPrefix
+            stringByAppendingString:@"wallpaper.themeID"];
+        for (NSUserDefaults *defaults in
+             @[[LCNPEnv pluginDefaults],
+               [NSUserDefaults standardUserDefaults]]) {
+            id value = [defaults objectForKey:key];
+            if ([value isKindOfClass:[NSString class]] &&
+                [self wallpaperThemeForID:(NSString *)value] != nil) {
+                found = (NSString *)value;
+                break;
+            }
+        }
+    } @catch (NSException *exception) {}
+    LCNPWallpaperThemeCache = [found copy];
+    LCNPWallpaperThemeCacheLoaded = YES;
+    return found;
+}
+
++ (void)setSelectedWallpaperThemeID:(NSString *)themeID {
+    NSString *valid = [self wallpaperThemeForID:themeID] != nil
+        ? themeID : nil;
+    LCNPWallpaperThemeCache = [valid copy];
+    LCNPWallpaperThemeCacheLoaded = YES;
+    @try {
+        NSString *key = [LCNPDefaultsPrefix
+            stringByAppendingString:@"wallpaper.themeID"];
+        // 双写：appGroup 与 standard 都存，任一读路径都拿到新值。
+        for (NSUserDefaults *defaults in
+             @[[LCNPEnv pluginDefaults],
+               [NSUserDefaults standardUserDefaults]]) {
+            if (valid.length > 0) {
+                [defaults setObject:valid forKey:key];
+            } else {
+                [defaults removeObjectForKey:key];
+            }
+            [defaults synchronize];
+        }
+    } @catch (NSException *exception) {}
+}
+
++ (NSString *)selectedWallpaperThemeName {
+    return [self wallpaperThemeForID:[self selectedWallpaperThemeID]][@"name"];
+}
+
++ (NSArray<UIColor *> *)selectedWallpaperThemeColors {
+    return [self wallpaperThemeForID:[self selectedWallpaperThemeID]][@"colors"];
+}
+
 + (NSURL *)customWallpaperFileURL {
     @try {
         // 优先应用组容器：宿主与经典客体看到同一份；取不到退回 Documents。
@@ -555,15 +662,17 @@ didCompleteWithError:(NSError *)error {
 @interface LCNPNativeSettingsViewController : UITableViewController
 @end
 
+/// 自定义背景页：渐变主题网格 + 相册选图 + 恢复默认。
+@interface LCNPWallpaperThemeViewController : UITableViewController
+@end
+
 @interface LCNPSettingsViewController ()
-    <UIImagePickerControllerDelegate, UINavigationControllerDelegate>
 @property (nonatomic, assign) BOOL checkingUpdate;
 @property (nonatomic, assign) BOOL installingUpdate;
 @property (nonatomic, strong) NSDictionary *latestUpdateInfo;
 @property (nonatomic, strong) NSDictionary *previousUpdateInfo;
 @property (nonatomic, strong) NSURLSession *updateDownloadSession;
 @property (nonatomic, assign) BOOL previousUpdateFetchAttempted;
-- (void)savePickedWallpaperFromInfo:(NSDictionary *)info;
 - (NSArray<NSString *> *)updateRows;
 - (void)checkPluginUpdateManual:(BOOL)manual;
 @end
@@ -748,17 +857,22 @@ titleForFooterInSection:(NSInteger)section {
                     [LCNPSettings desktopLayoutDensity]]);
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         } else if (indexPath.row == 2) {
+            NSString *themeName = [LCNPSettings selectedWallpaperThemeName];
             LCNPConfigureNativeCell(cell,
                 LCNPSymbolSquareImage(@"photo.fill", [UIColor systemPinkColor]),
                 @"自定义背景",
                 [LCNPSettings customWallpaperData].length > 0
-                    ? @"已设置，点按更换" : @"从相册选择图片作为桌面背景");
+                    ? @"已设置图片，点按更换主题或图片"
+                    : (themeName.length > 0
+                        ? [NSString stringWithFormat:@"主题 · %@", themeName]
+                        : @"选渐变主题，或从相册选择图片"));
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         } else if (indexPath.row == 3) {
             LCNPConfigureNativeCell(cell,
                 LCNPSymbolSquareImage(@"arrow.counterclockwise", [UIColor systemGrayColor]),
-                @"恢复默认背景", @"清除自定义背景图片");
-            if ([LCNPSettings customWallpaperData].length == 0) {
+                @"恢复默认背景", @"清除自定义图片与主题");
+            if ([LCNPSettings customWallpaperData].length == 0 &&
+                [LCNPSettings selectedWallpaperThemeID].length == 0) {
                 cell.selectionStyle = UITableViewCellSelectionStyleNone;
             }
         } else {
@@ -961,20 +1075,17 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
             return;
         }
         if (indexPath.section == 1 && indexPath.row == 2) {
-            if (![UIImagePickerController isSourceTypeAvailable:
-                    UIImagePickerControllerSourceTypePhotoLibrary]) {
-                LCNPShowAlert(self, @"打不开相册", @"这台设备暂时打不开相册。");
-                return;
-            }
-            UIImagePickerController *picker = [[UIImagePickerController alloc] init];
-            picker.sourceType = UIImagePickerControllerSourceTypePhotoLibrary;
-            picker.delegate = self;
-            [self presentViewController:picker animated:YES completion:nil];
+            LCNPWallpaperThemeViewController *themes =
+                [[LCNPWallpaperThemeViewController alloc] init];
+            [self.navigationController pushViewController:themes
+                                                 animated:YES];
             return;
         }
         if (indexPath.section == 1 && indexPath.row == 3) {
-            if ([LCNPSettings customWallpaperData].length == 0) return;
+            if ([LCNPSettings customWallpaperData].length == 0 &&
+                [LCNPSettings selectedWallpaperThemeID].length == 0) return;
             if ([LCNPSettings setCustomWallpaperData:nil]) {
+                [LCNPSettings setSelectedWallpaperThemeID:nil];
                 [[LCNPDesktopManager sharedManager] applyModuleSettings];
                 [self.tableView reloadData];
             } else {
@@ -1706,7 +1817,7 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
             constraintEqualToAnchor:wait.view.centerXAnchor],
         [spinner.bottomAnchor
             constraintEqualToAnchor:wait.view.bottomAnchor constant:-18.0],
-    ]]];
+    ]];
     __weak typeof(self) weakSelf = self;
     __weak UIAlertController *weakWait = wait;
     [self presentViewController:wait animated:YES completion:^{
@@ -1952,6 +2063,234 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     }
 }
 
+@end
+
+#pragma mark - 自定义背景页（渐变主题网格 + 相册 + 恢复默认）
+
+@interface LCNPWallpaperThemeViewController ()
+    <UIImagePickerControllerDelegate, UINavigationControllerDelegate>
+- (void)savePickedWallpaperFromInfo:(NSDictionary *)info;
+@end
+
+@implementation LCNPWallpaperThemeViewController
+
+- (instancetype)init {
+    return [super initWithStyle:UITableViewStyleInsetGrouped];
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    LCNPApplyNativeTableStyle(self, @"自定义背景", nil);
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self.tableView reloadData];
+}
+
+- (void)viewWillTransitionToSize:(CGSize)size
+       withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator {
+    [super viewWillTransitionToSize:size withTransitionCoordinator:coordinator];
+    __weak typeof(self) weakSelf = self;
+    [coordinator animateAlongsideTransition:nil
+                                 completion:^(id<UIViewControllerTransitionCoordinatorContext> context) {
+        [weakSelf.tableView reloadData];
+    }];
+}
+
+/// 网格几何：4 列，预览为竖版小壁纸比例，下方主题名。
+- (CGFloat)themeCellWidth {
+    CGFloat available = CGRectGetWidth(self.tableView.bounds) - 32.0 - 32.0;
+    return MAX(56.0, (available - 12.0 * 3.0) / 4.0);
+}
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
+    return 2;
+}
+
+- (NSString *)tableView:(UITableView *)tableView
+titleForHeaderInSection:(NSInteger)section {
+    return section == 0 ? @"主题" : @"自定义图片";
+}
+
+- (NSString *)tableView:(UITableView *)tableView
+titleForFooterInSection:(NSInteger)section {
+    if (section == 0) {
+        return @"点主题立即换桌面背景并记住选择，同时清除相册图片；"
+               @"从相册选图则取消主题。恢复默认回到原渐变。";
+    }
+    return nil;
+}
+
+- (NSInteger)tableView:(UITableView *)tableView
+ numberOfRowsInSection:(NSInteger)section {
+    return section == 0 ? 1 : 2;
+}
+
+- (CGFloat)tableView:(UITableView *)tableView
+heightForRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (indexPath.section == 0) {
+        CGFloat cellWidth = [self themeCellWidth];
+        NSInteger rows = ([LCNPSettings wallpaperThemes].count + 3) / 4;
+        return 16.0 + rows * (cellWidth * 1.3 + 22.0)
+            + (rows - 1) * 12.0 + 8.0;
+    }
+    return UITableViewAutomaticDimension;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView
+         cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (indexPath.section == 0) {
+        UITableViewCell *cell = LCNPCell(tableView, @"LCNPThemeGridCell",
+                                         UITableViewCellStyleDefault);
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        cell.accessoryView = nil;
+        cell.accessoryType = UITableViewCellAccessoryNone;
+        cell.textLabel.text = nil;
+        cell.detailTextLabel.text = nil;
+        for (UIView *subview in [cell.contentView.subviews copy]) {
+            [subview removeFromSuperview];
+        }
+        NSArray<NSDictionary *> *themes = [LCNPSettings wallpaperThemes];
+        NSString *selectedID = [LCNPSettings selectedWallpaperThemeID];
+        BOOL hasPhoto = [LCNPSettings customWallpaperData].length > 0;
+        CGFloat cellWidth = [self themeCellWidth];
+        CGFloat previewHeight = cellWidth * 1.3;
+        for (NSUInteger index = 0; index < themes.count; index++) {
+            NSDictionary *theme = themes[index];
+            NSInteger column = index % 4;
+            NSInteger row = index / 4;
+            CGFloat x = 16.0 + column * (cellWidth + 12.0);
+            CGFloat y = 16.0 + row * (previewHeight + 22.0 + 12.0);
+            BOOL selected = !hasPhoto &&
+                [theme[@"id"] isEqualToString:selectedID ?: @""];
+            UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom];
+            button.frame = CGRectMake(x, y, cellWidth, previewHeight + 22.0);
+            button.tag = (NSInteger)index;
+            button.accessibilityLabel = theme[@"name"];
+            [button addTarget:self action:@selector(handleThemeTap:)
+                forControlEvents:UIControlEventTouchUpInside];
+            UIView *preview = [[UIView alloc]
+                initWithFrame:CGRectMake(0, 0, cellWidth, previewHeight)];
+            preview.userInteractionEnabled = NO;
+            preview.layer.cornerRadius = 14.0;
+            preview.layer.cornerCurve = kCACornerCurveContinuous;
+            preview.clipsToBounds = YES;
+            preview.layer.borderWidth = selected ? 2.5 : 0.5;
+            preview.layer.borderColor = selected
+                ? [UIColor systemBlueColor].CGColor
+                : [UIColor separatorColor].CGColor;
+            CAGradientLayer *gradient = [CAGradientLayer layer];
+            gradient.frame = preview.bounds;
+            NSMutableArray *cgColors = [NSMutableArray array];
+            for (UIColor *color in theme[@"colors"]) {
+                [cgColors addObject:(id)color.CGColor];
+            }
+            gradient.colors = cgColors;
+            gradient.locations = @[@0.0, @0.55, @1.0];
+            gradient.startPoint = CGPointMake(0.0, 0.0);
+            gradient.endPoint = CGPointMake(1.0, 1.0);
+            [preview.layer addSublayer:gradient];
+            [button addSubview:preview];
+            if (selected) {
+                UIImageView *check = [[UIImageView alloc] initWithImage:
+                    [UIImage systemImageNamed:@"checkmark.circle.fill"]];
+                check.tintColor = [UIColor systemBlueColor];
+                check.backgroundColor = [UIColor whiteColor];
+                check.layer.cornerRadius = 11.0;
+                check.clipsToBounds = YES;
+                check.frame = CGRectMake(cellWidth - 24.0, 4.0, 22.0, 22.0);
+                check.userInteractionEnabled = NO;
+                [button addSubview:check];
+            }
+            UILabel *name = [[UILabel alloc]
+                initWithFrame:CGRectMake(0, previewHeight + 2.0,
+                                         cellWidth, 18.0)];
+            name.text = theme[@"name"];
+            name.font = selected
+                ? [UIFont systemFontOfSize:13.0 weight:UIFontWeightSemibold]
+                : [UIFont systemFontOfSize:13.0];
+            name.textColor = selected
+                ? [UIColor systemBlueColor] : [UIColor labelColor];
+            name.textAlignment = NSTextAlignmentCenter;
+            name.userInteractionEnabled = NO;
+            [button addSubview:name];
+            [cell.contentView addSubview:button];
+        }
+        return cell;
+    }
+    UITableViewCell *cell = LCNPCell(tableView, @"LCNPThemeActionCell",
+                                     UITableViewCellStyleSubtitle);
+    cell.accessoryView = nil;
+    cell.accessoryType = UITableViewCellAccessoryNone;
+    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+    if (indexPath.row == 0) {
+        LCNPConfigureNativeCell(cell,
+            LCNPSymbolSquareImage(@"photo.on.rectangle.angled",
+                [UIColor systemPinkColor]),
+            @"从相册选择图片",
+            [LCNPSettings customWallpaperData].length > 0
+                ? @"已设置图片，点按更换" : @"用自己的图片作桌面背景");
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    } else {
+        LCNPConfigureNativeCell(cell,
+            LCNPSymbolSquareImage(@"arrow.counterclockwise",
+                [UIColor systemGrayColor]),
+            @"恢复默认背景", @"清除自定义图片与主题");
+        if ([LCNPSettings customWallpaperData].length == 0 &&
+            [LCNPSettings selectedWallpaperThemeID].length == 0) {
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        }
+    }
+    return cell;
+}
+
+- (void)handleThemeTap:(UIButton *)sender {
+    @try {
+        NSArray<NSDictionary *> *themes = [LCNPSettings wallpaperThemes];
+        if (sender.tag < 0 || sender.tag >= (NSInteger)themes.count) return;
+        // 主题与相册图二选一：选主题先清图片，清不掉不假装已换。
+        if ([LCNPSettings customWallpaperData].length > 0 &&
+            ![LCNPSettings setCustomWallpaperData:nil]) {
+            LCNPShowAlert(self, @"设置失败", @"清除相册图片失败，请重试。");
+            return;
+        }
+        [LCNPSettings setSelectedWallpaperThemeID:
+            themes[sender.tag][@"id"]];
+        [[LCNPDesktopManager sharedManager] applyModuleSettings];
+        [self.tableView reloadData];
+    } @catch (NSException *exception) {
+        LCNPShowAlert(self, @"设置失败", @"设置主题时出错，请重试。");
+    }
+}
+
+- (void)tableView:(UITableView *)tableView
+didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if (indexPath.section != 1) return;
+    if (indexPath.row == 0) {
+        if (![UIImagePickerController isSourceTypeAvailable:
+                UIImagePickerControllerSourceTypePhotoLibrary]) {
+            LCNPShowAlert(self, @"打不开相册", @"这台设备暂时打不开相册。");
+            return;
+        }
+        UIImagePickerController *picker = [[UIImagePickerController alloc] init];
+        picker.sourceType = UIImagePickerControllerSourceTypePhotoLibrary;
+        picker.delegate = self;
+        [self presentViewController:picker animated:YES completion:nil];
+        return;
+    }
+    if ([LCNPSettings customWallpaperData].length == 0 &&
+        [LCNPSettings selectedWallpaperThemeID].length == 0) return;
+    if ([LCNPSettings setCustomWallpaperData:nil]) {
+        [LCNPSettings setSelectedWallpaperThemeID:nil];
+        [[LCNPDesktopManager sharedManager] applyModuleSettings];
+        [self.tableView reloadData];
+    } else {
+        LCNPShowAlert(self, @"恢复失败", @"清除自定义背景失败，请重试。");
+    }
+}
+
 - (void)imagePickerController:(UIImagePickerController *)picker
 didFinishPickingMediaWithInfo:(NSDictionary *)info {
     __weak typeof(self) weakSelf = self;
@@ -1993,6 +2332,8 @@ didFinishPickingMediaWithInfo:(NSDictionary *)info {
             LCNPShowAlert(self, @"设置失败", @"背景保存失败，请重试。");
             return;
         }
+        // 相册图与主题二选一：选了图片取消主题，桌面只认图片。
+        [LCNPSettings setSelectedWallpaperThemeID:nil];
         [[LCNPDesktopManager sharedManager] applyModuleSettings];
         [self.tableView reloadData];
     } @catch (NSException *exception) {
@@ -2037,7 +2378,7 @@ didFinishPickingMediaWithInfo:(NSDictionary *)info {
     return nil;
 }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    return @[@6, @2, @3, @2, @1][section].integerValue;
+    return [@[@6, @2, @3, @2, @1][section] integerValue];
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView

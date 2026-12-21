@@ -62,6 +62,15 @@ typedef NS_ENUM(NSInteger, LCNPDesktopLayoutMode) {
 + (void)setDesktopLayoutMode:(LCNPDesktopLayoutMode)mode;
 + (void)setDesktopLayoutDensity:(NSInteger)density;
 
+/// 内置渐变主题（自定义背景页网格）：每项含 id / name / colors(UIColor 数组)。
++ (NSArray<NSDictionary *> *)wallpaperThemes;
+/// 已选主题 id（没选过或已恢复默认返回 nil）；选择双写 defaults 记住。
++ (nullable NSString *)selectedWallpaperThemeID;
++ (nullable NSString *)selectedWallpaperThemeName;
+/// 当前主题渐变色（未选主题返回 nil，桌面用默认渐变）。
++ (nullable NSArray<UIColor *> *)selectedWallpaperThemeColors;
++ (void)setSelectedWallpaperThemeID:(nullable NSString *)themeID;
+
 + (nullable NSData *)customWallpaperData;
 /// 保存/清除自定义背景。图片写文件（不塞 NSUserDefaults，避免大图同步失败），
 /// 成功返回 YES，调用方失败时给中文提示。

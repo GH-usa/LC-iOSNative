@@ -1135,14 +1135,25 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
         gradientView.userInteractionEnabled = NO;
         CAGradientLayer *gradient = [CAGradientLayer layer];
         gradient.frame = bounds;
-        gradient.colors = @[
-            (id)[UIColor colorWithRed:0.08 green:0.10 blue:0.34
-                                alpha:1.0].CGColor,
-            (id)[UIColor colorWithRed:0.24 green:0.16 blue:0.52
-                                alpha:1.0].CGColor,
-            (id)[UIColor colorWithRed:0.04 green:0.42 blue:0.54
-                                alpha:1.0].CGColor,
-        ];
+        // 无相册图时跟桌面同款：已选主题用主题色，未选默认渐变。
+        NSArray<UIColor *> *themeColors =
+            [LCNPSettings selectedWallpaperThemeColors];
+        if (themeColors.count > 0) {
+            NSMutableArray *cgColors = [NSMutableArray array];
+            for (UIColor *color in themeColors) {
+                [cgColors addObject:(id)color.CGColor];
+            }
+            gradient.colors = cgColors;
+        } else {
+            gradient.colors = @[
+                (id)[UIColor colorWithRed:0.08 green:0.10 blue:0.34
+                                    alpha:1.0].CGColor,
+                (id)[UIColor colorWithRed:0.24 green:0.16 blue:0.52
+                                    alpha:1.0].CGColor,
+                (id)[UIColor colorWithRed:0.04 green:0.42 blue:0.54
+                                    alpha:1.0].CGColor,
+            ];
+        }
         gradient.locations = @[@0.0, @0.55, @1.0];
         gradient.startPoint = CGPointMake(0.0, 0.0);
         gradient.endPoint = CGPointMake(1.0, 1.0);
