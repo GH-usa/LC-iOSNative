@@ -9,6 +9,7 @@
 #import "LCNPDesktop.h"
 #import "LCNPGuest.h"
 
+#if LCNP_VARIANT != 1
 static BOOL LCNPEntryInstalled = NO;
 static NSInteger LCNPEntryAttempts = 0;
 
@@ -49,10 +50,13 @@ static void LCNPEntryAttempt(void) {
         if (LCNPEntryIsHostProcess()) {
             LCNPEntryInstalled = YES;
             // 桌面与轮询分开装：桌面失败轮询照装，轮询失败桌面照用。
+            // B 只轮询变体跳过桌面窗口，只装下方宿主轮询。
+#if LCNP_VARIANT != 2
             @try {
                 [[LCNPDesktopManager sharedManager] installDesktop];
             } @catch (NSException *exception) {
             }
+#endif
             @try {
                 [[LCNPGuestManager sharedManager] startHostMonitoring];
             } @catch (NSException *exception) {
@@ -83,9 +87,15 @@ static void LCNPEntryAttempt(void) {
         // 入口异常绝不带崩宿主/客体。
     }
 }
+#endif // LCNP_VARIANT != 1
 
 __attribute__((constructor))
 static void LCNPEntryPoint(void) {
+#if LCNP_VARIANT == 1
+    // A 对照变体：constructor 完全不做事，不派发、不装桌面/轮询/home 条。
+    // 只保留 dylib 本身的装载与类注册，用于隔离「装载即崩」还是「启动逻辑崩」。
+    return;
+#else
     @try {
         dispatch_async(dispatch_get_main_queue(), ^{
             @try {
@@ -103,4 +113,5 @@ static void LCNPEntryPoint(void) {
     } @catch (NSException *exception) {
         // 静默放弃。
     }
+#endif
 }

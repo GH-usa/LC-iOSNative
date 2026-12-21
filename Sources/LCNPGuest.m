@@ -1244,6 +1244,13 @@ static BOOL LCNPWrapViewControllerClass(Class cls) {
 }
 
 - (void)installGestureDeferralIfNeeded {
+#if LCNP_VARIANT == 3
+    // C 完整关延后变体：彻底不包裹任何根 VC 类、不遍历窗口、
+    // 不 setNeedsUpdate；门控缓存恒 NO，桌面/经典 home 条 VC
+    // 自己的延后声明也随之返回 None/NO。其余完整功能照常。
+    LCNPSetDeferralGateCache(NO);
+    return;
+#else
     @try {
         if ([LCNPEnv isLiveProcess] ||
             (![LCNPEnv isHostProcess] && ![LCNPEnv isClassicGuestProcess])) {
@@ -1330,6 +1337,7 @@ static BOOL LCNPWrapViewControllerClass(Class cls) {
     } @catch (NSException *exception) {
         // 包裹失败等下一轮轮询重试，绝不崩宿主/客体。
     }
+#endif
 }
 
 #pragma mark 上滑手势

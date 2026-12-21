@@ -4344,6 +4344,10 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
 }
 
 - (void)installDesktop {
+#if LCNP_VARIANT == 2
+    // B 只轮询变体：绝不建桌面窗口/桌面 VC，也不登记前台重试。
+    return;
+#else
     dispatch_async(dispatch_get_main_queue(), ^{
         @try {
             self.installRequested = YES;
@@ -4380,6 +4384,7 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
             // 桌面装不上也不能影响宿主。
         }
     });
+#endif
 }
 
 - (void)startObservingActiveIfNeeded {
@@ -4409,6 +4414,10 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
 }
 
 - (void)refreshApps {
+#if LCNP_VARIANT == 2
+    // B 只轮询变体：不扫应用、不碰桌面列表。
+    return;
+#else
     dispatch_async(dispatch_get_main_queue(), ^{
       @try {
         if (self.scanning) {
@@ -4444,6 +4453,7 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
         self.scanning = NO;
       }
     });
+#endif
 }
 
 - (void)applyCustomWallpaper {
@@ -4528,6 +4538,10 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
 #pragma mark 显隐与逃生口
 
 - (void)guestVisibilityChanged:(BOOL)guestVisible {
+#if LCNP_VARIANT == 2
+    // B 只轮询变体：轮询不驱动桌面显隐/扫描。
+    return;
+#else
     dispatch_async(dispatch_get_main_queue(), ^{
         self.lastGuestVisible = guestVisible;
         if (self.mode == LCNPDesktopModeHiddenToNative) {
@@ -4549,6 +4563,7 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
             }
         }
     });
+#endif
 }
 
 - (void)showDesktopUnderGuestWindow:(UIWindow *)guestWindow {
@@ -4565,6 +4580,10 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
 }
 
 - (void)showDesktopAfterGuestDismissed {
+#if LCNP_VARIANT == 2
+    // B 只轮询变体：上滑回桌面路径不建窗、不扫应用。
+    return;
+#endif
     if (self.mode == LCNPDesktopModeHiddenToNative ||
         ![LCNPSettings desktopEnabled]) {
         self.escapeWindow.hidden = NO;
@@ -4651,6 +4670,10 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
 }
 
 - (void)showEscapeWindow {
+#if LCNP_VARIANT == 2
+    // B 只轮询变体：不建逃生按钮窗口。
+    return;
+#endif
     @try {
         if (self.escapeWindow != nil) {
             self.escapeWindow.hidden = NO;
