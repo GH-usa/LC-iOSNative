@@ -1126,12 +1126,22 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     UILongPressGestureRecognizer *blankLongPress =
         [[UILongPressGestureRecognizer alloc] initWithTarget:self
                                                       action:@selector(handleBlankLongPress:)];
-    blankLongPress.minimumPressDuration = 0.55;
-    blankLongPress.allowableMovement = 8.0;
+    blankLongPress.minimumPressDuration = 0.45;
+    blankLongPress.allowableMovement = 16.0;
     blankLongPress.cancelsTouchesInView = YES;
     blankLongPress.delegate = self;
     self.blankLongPressGesture = blankLongPress;
     [self.view addGestureRecognizer:blankLongPress];
+    // 空白触摸实际落在分页滚动区上：同一处理再挂一份到滚动区，
+    // 图标/控件触摸仍由 delegate 挡掉，不抢图标长按与翻页。
+    UILongPressGestureRecognizer *scrollBlankLongPress =
+        [[UILongPressGestureRecognizer alloc] initWithTarget:self
+            action:@selector(handleBlankLongPress:)];
+    scrollBlankLongPress.minimumPressDuration = 0.45;
+    scrollBlankLongPress.allowableMovement = 16.0;
+    scrollBlankLongPress.cancelsTouchesInView = YES;
+    scrollBlankLongPress.delegate = self;
+    [self.scrollView addGestureRecognizer:scrollBlankLongPress];
 
     // 编辑模式点空白退出（delegate 只在编辑中且点到空白时才接收）。
     UITapGestureRecognizer *editBlankTap =
@@ -1187,6 +1197,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
             @"• 单击：展开竖列\n"
             @"• 双击：应用切换卡\n"
             @"• 长按：关闭全部应用\n"
+            @"• 竖列红叉/长按图标：关闭该应用\n"
             @"• 拖动：四边吸附";
         NSString *message = [updateText stringByAppendingString:floatingText];
         NSString *title = [NSString stringWithFormat:
@@ -1615,6 +1626,33 @@ oppositeMultitask:(BOOL)currentlyMultitask;
                         ^(BOOL success, NSString *errorMessage) {
                     if (completion != nil) completion(success, errorMessage);
                 }];
+            };
+            // 商店「更新」就是软件源「更新」页同一条目：转交源内
+            // 同一下载安装流程，不另拼 LC 安装链接。
+            updates.onPerformSourceUpdate =
+                ^(NSString *bundleID, NSString *version,
+                  void (^completion)(NSDictionary *, NSString *)) {
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                if (strongSelf == nil) {
+                    if (completion != nil) completion(nil, @"桌面未就绪");
+                    return;
+                }
+                LCNPSourcesViewController *sources =
+                    [strongSelf ensureSourcesViewController];
+                (void)sources.view;
+                [sources performUpdateActionForBundleID:bundleID
+                                                version:version
+                                             completion:completion];
+            };
+            updates.onQuerySourceUpdateState =
+                ^NSDictionary *(NSString *bundleID, NSString *version) {
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                if (strongSelf == nil) return nil;
+                LCNPSourcesViewController *sources =
+                    [strongSelf ensureSourcesViewController];
+                (void)sources.view;
+                return [sources updateDownloadStateForBundleID:bundleID
+                                                       version:version];
             };
         }
         self.appUpdatesViewController.installedApps = self.allApps ?: @[];
@@ -3669,7 +3707,11 @@ oppositeMultitask:(BOOL)currentlyMultitask;
             return NO;
         }
     }
-    if (gestureRecognizer == self.blankLongPressGesture &&
+    if ([gestureRecognizer isKindOfClass:
+            [UILongPressGestureRecognizer class]] &&
+        gestureRecognizer.view != nil &&
+        (gestureRecognizer.view == self.view ||
+         gestureRecognizer.view == self.scrollView) &&
         self.editingDesktop) {
         return NO;
     }
@@ -3691,7 +3733,16 @@ oppositeMultitask:(BOOL)currentlyMultitask;
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
     shouldRecognizeSimultaneouslyWithGestureRecognizer:
         (UIGestureRecognizer *)otherGestureRecognizer {
-    // 分页滚动与图标/空白手势不并行：左右滑优先翻页。
+    // 空白长按与分页 pan 并行：手指微动时 pan 先识别会把长按打失败，
+    // 表现为长按空白不抖动；长按成立进编辑，左右滑仍走翻页。
+    if ([gestureRecognizer isKindOfClass:
+            [UILongPressGestureRecognizer class]] &&
+        (gestureRecognizer.view == self.view ||
+         gestureRecognizer.view == self.scrollView) &&
+        otherGestureRecognizer == self.scrollView.panGestureRecognizer) {
+        return YES;
+    }
+    // 其余分页滚动与图标手势不并行：左右滑优先翻页。
     return NO;
 }
 
@@ -3940,7 +3991,17 @@ oppositeMultitask:(BOOL)currentlyMultitask;
             !self.editingDesktop && self.longPressMenuOverlayView == nil) {
             // 菜单构建异常时给最小可用菜单，长按绝不无反应。
             __weak typeof(self) weakSelf = self;
-            [self showGlassMenuForIconView:iconView actions:@[
+            NSMutableArray<NSDictionary *> *fallbackActions =
+                [NSMutableArray array];
+            if (!iconView.app.isPluginPseudoApp &&
+                iconView.app.folderMemberNames.count <= 1) {
+                [fallbackActions addObject:[self
+                    glassMenuActionWithTitle:@"删除应用"
+                    symbol:@"trash" destructive:YES handler:^{
+                    [weakSelf confirmDeleteApp:iconView.app];
+                }]];
+            }
+            [fallbackActions addObjectsFromArray:@[
                 [self glassMenuActionWithTitle:@"编辑主屏幕"
                     symbol:@"apps.iphone" destructive:NO handler:^{
                     [weakSelf enterEditMode];
@@ -3948,6 +4009,8 @@ oppositeMultitask:(BOOL)currentlyMultitask;
                 [self glassMenuActionWithTitle:@"取消"
                     symbol:@"xmark" destructive:NO handler:^{}],
             ]];
+            [self showGlassMenuForIconView:iconView
+                                   actions:fallbackActions];
         }
     }
 }
@@ -4031,6 +4094,11 @@ oppositeMultitask:(BOOL)currentlyMultitask;
                 [weakSelf closeRunningApp:app];
             }]];
         }
+        // 删除项放菜单前部一眼可见，走原删除确认（confirmDeleteApp）。
+        [actions addObject:[self glassMenuActionWithTitle:@"删除应用"
+            symbol:@"trash" destructive:YES handler:^{
+            [weakSelf confirmDeleteApp:app];
+        }]];
         // LC 原生菜单原有选项一并保留（容器/数据/多任务/主屏幕/设置）。
         NSString *selectedContainer =
             [LCNPEnv selectedContainerFolderNameForApp:app];
@@ -4097,10 +4165,6 @@ oppositeMultitask:(BOOL)currentlyMultitask;
         [actions addObject:[self glassMenuActionWithTitle:@"应用设置"
             symbol:@"gear" destructive:NO handler:^{
             [weakSelf presentAppSettingsForApp:app];
-        }]];
-        [actions addObject:[self glassMenuActionWithTitle:@"删除应用"
-            symbol:@"trash" destructive:YES handler:^{
-            [weakSelf confirmDeleteApp:app];
         }]];
     }
     [actions addObject:[self glassMenuActionWithTitle:@"编辑主屏幕"
@@ -4574,6 +4638,11 @@ oppositeMultitask:(BOOL)currentlyMultitask {
 
         // 先按当前 Dock 顺序重建一遍再设编辑态：Dock 格子若因 bounds
         // 为零/刷新被清掉，长按空白进编辑时商店/设置也要一起抖。
+        if (self.needsRebuild) {
+            self.needsRebuild = NO;
+            @try { [self rebuildGridAndDock]; }
+            @catch (NSException *exception) {}
+        }
         @try { [self rebuildDock]; } @catch (NSException *exception) {}
         for (LCNPAppIconView *iconView in self.pageIconViews) {
             iconView.editing = YES;
@@ -4581,6 +4650,19 @@ oppositeMultitask:(BOOL)currentlyMultitask {
         for (LCNPAppIconView *iconView in self.dockIconViews) {
             iconView.editing = YES;
         }
+        // 下一帧再全量重启一遍抖动：重建/离屏时系统可能摘掉动画，
+        // 保证桌面全部页 + Dock 一起抖，不只当前可见几个。
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (strongSelf == nil || !strongSelf.editingDesktop) return;
+            for (LCNPAppIconView *iconView in strongSelf.pageIconViews) {
+                iconView.editing = YES;
+            }
+            for (LCNPAppIconView *iconView in strongSelf.dockIconViews) {
+                iconView.editing = YES;
+            }
+        });
         // 顶部左右玻璃胶囊照原生：左「自定义」、右对勾完成；
         // 全部桌面+Dock 一起抖、减号一起出现，背景正常不模糊。
         if (self.editDoneButton == nil) {

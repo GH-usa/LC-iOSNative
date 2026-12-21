@@ -1768,6 +1768,16 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
 - (BOOL)isIgnoredEntry:(NSDictionary *)entry;
 - (nullable NSString *)skippedVersionForEntry:(NSDictionary *)entry;
 - (nullable NSDictionary *)enqueueEntry:(NSDictionary *)entry version:(nullable NSDictionary *)version;
+/// 商店 App 更新入口：按已安装真实包名找「更新」页同一可见更新条目，
+/// 动作与源内更新胶囊完全一致（入队/暂停/续传/优先/重发安装），
+/// 走同一下载引擎与派发安装，不另拼 LC 安装链接。
+- (void)performVisibleUpdateActionForBundleID:(NSString *)bundleID
+                                      version:(nullable NSString *)version
+                                   completion:(nullable void (^)(
+                                       NSDictionary *_Nullable state,
+                                       NSString *_Nullable errorMessage))completion;
+- (nullable NSDictionary *)visibleUpdateDownloadStateForBundleID:(NSString *)bundleID
+                                                         version:(nullable NSString *)version;
 - (NSInteger)enqueueBatchEntries:(NSArray<NSDictionary *> *)entries;
 - (void)enqueueLinkURL:(NSURL *)url name:(NSString *)name
                version:(nullable NSString *)version isAPK:(BOOL)isAPK;
@@ -4115,6 +4125,133 @@ didCompleteWithError:(NSError *)error {
     }];
 }
 
+
+- (NSDictionary *)visibleUpdateEntryForBundleID:(NSString *)bundleID
+                                        version:(NSString *)version {
+    if (bundleID.length == 0) return nil;
+    NSDictionary *fallback = nil;
+    for (NSDictionary *entry in [self visibleUpdates]) {
+        NSDictionary *candidate = [self updateCandidateForEntry:entry];
+        LCNPAppModel *installed = candidate[@"installed"];
+        if (![installed.bundleId isEqualToString:bundleID]) continue;
+        if (version.length == 0 ||
+            LCNPCompareVersions(candidate[@"latest"][@"version"], version) ==
+                NSOrderedSame) {
+            return entry;
+        }
+        if (fallback == nil) fallback = entry;
+    }
+    // 源刚刷新出更新版本时商店行版本可能落后一版：仍是同一应用同一
+    // 更新条目，按当前候选走，不拿旧链接另开一条路。
+    return fallback;
+}
+
+- (NSDictionary *)sanitizedUpdateStateForEntry:(NSDictionary *)entry {
+    NSDictionary *state = [self installStateForEntry:entry];
+    NSString *kind = state[@"kind"] ?: @"";
+    // 没任务时商店按钮显示「更新」，不给进度圈状态。
+    if ([kind isEqualToString:@"updateAvailable"] ||
+        [kind isEqualToString:@"notInstalled"] ||
+        [kind isEqualToString:@"installed"]) {
+        return nil;
+    }
+    NSMutableDictionary *result = [@{@"kind": kind} mutableCopy];
+    if (state[@"progress"] != nil) result[@"progress"] = state[@"progress"];
+    if (state[@"speed"] != nil) result[@"speed"] = state[@"speed"];
+    if (state[@"message"] != nil) result[@"message"] = state[@"message"];
+    return result;
+}
+
+- (NSDictionary *)visibleUpdateDownloadStateForBundleID:(NSString *)bundleID
+                                                version:(NSString *)version {
+    NSDictionary *entry = [self visibleUpdateEntryForBundleID:bundleID
+                                                       version:version];
+    if (entry == nil) return nil;
+    return [self sanitizedUpdateStateForEntry:entry];
+}
+
+/// 对可见更新条目执行与源内更新胶囊相同的点按动作。
+/// 返回 NO 表示条目还没就绪（目录未加载），调用方等加载完再试。
+- (BOOL)performActionForVisibleUpdateEntry:(NSDictionary *)entry
+                                completion:(void (^)(NSDictionary *,
+                                                     NSString *))completion {
+    NSDictionary *state = [self installStateForEntry:entry];
+    NSString *kind = state[@"kind"] ?: @"";
+    NSDictionary *job = state[@"job"];
+    LCNPSBDownloadEngine *engine = [LCNPSBDownloadEngine sharedEngine];
+    NSString *errorMessage = nil;
+    if ([kind isEqualToString:@"updateAvailable"] ||
+        [kind isEqualToString:@"notInstalled"]) {
+        if ([self enqueueEntry:entry version:nil] == nil) {
+            errorMessage = @"这个应用没有可下载的安装包";
+        }
+    } else if ([kind isEqualToString:@"queued"]) {
+        [engine prioritizeJob:job];
+    } else if ([kind isEqualToString:@"downloading"] ||
+               [kind isEqualToString:@"preparing"]) {
+        [engine pauseJob:job];
+    } else if ([kind isEqualToString:@"paused"] ||
+               [kind isEqualToString:@"downloadFailed"]) {
+        [engine resumeJob:job];
+    } else if ([kind isEqualToString:@"installFailed"]) {
+        [self queueDispatchForJob:job];
+    } else if ([kind isEqualToString:@"installing"]) {
+        // 正在交 LC 安装，不重复触发。
+    } else if ([kind isEqualToString:@"locked"]) {
+        errorMessage = @"这个应用需要解锁后才能下载";
+    } else if ([kind isEqualToString:@"installed"]) {
+        errorMessage = @"已是最新";
+    } else {
+        return NO;
+    }
+    LCNPSBPostChanged();
+    if (completion != nil) {
+        completion(errorMessage.length > 0 ? nil
+                     : ([self sanitizedUpdateStateForEntry:entry] ?:
+                        @{@"kind": @"preparing", @"progress": @0}),
+                   errorMessage);
+    }
+    return YES;
+}
+
+- (void)performVisibleUpdateActionForBundleID:(NSString *)bundleID
+                                      version:(NSString *)version
+                                   completion:(void (^)(NSDictionary *,
+                                                        NSString *))completion {
+    // 目录已就绪时直接同源内胶囊动作，暂停/续传不拖延迟。
+    NSDictionary *entry = [self visibleUpdateEntryForBundleID:bundleID
+                                                       version:version];
+    if (entry != nil &&
+        [self performActionForVisibleUpdateEntry:entry completion:completion]) {
+        return;
+    }
+    // 商店先于软件源打开时目录还没建：等缓存加载、已安装扫描、
+    // 目录重建都完再找同一条目入队，不拿商店行里的链接另拼安装。
+    __weak typeof(self) weakSelf = self;
+    [self loadIfNeededWithCompletion:^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf == nil) {
+            if (completion != nil) completion(nil, @"源管理未就绪");
+            return;
+        }
+        [strongSelf refreshInstalledWithCompletion:^{
+            [strongSelf rebuildCatalogWithCompletion:^{
+                NSDictionary *ready =
+                    [strongSelf visibleUpdateEntryForBundleID:bundleID
+                                                     version:version];
+                if (ready == nil ||
+                    ![strongSelf performActionForVisibleUpdateEntry:ready
+                                                         completion:completion]) {
+                    if (completion != nil) {
+                        completion(nil,
+                            @"软件源里没找到这个更新，请下拉刷新后重试");
+                    }
+                }
+            }];
+        }];
+    }];
+}
+
 - (NSInteger)enqueueBatchEntries:(NSArray<NSDictionary *> *)entries {
     NSString *batchID = [NSUUID UUID].UUIDString;
     NSInteger queued = 0;
@@ -5042,6 +5179,23 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
                  withResult:^(BOOL success, NSString *errorMessage) {
         if (completion != nil) completion(success, errorMessage);
     }];
+}
+
+- (void)performUpdateActionForBundleID:(NSString *)bundleID
+                               version:(NSString *)version
+                            completion:(void (^)(NSDictionary *,
+                                                 NSString *))completion {
+    if (_store == nil) _store = [LCNPSBStore sharedStore];
+    [_store performVisibleUpdateActionForBundleID:bundleID
+                                          version:version
+                                       completion:completion];
+}
+
+- (NSDictionary *)updateDownloadStateForBundleID:(NSString *)bundleID
+                                         version:(NSString *)version {
+    if (_store == nil) _store = [LCNPSBStore sharedStore];
+    return [_store visibleUpdateDownloadStateForBundleID:bundleID
+                                                 version:version];
 }
 
 #pragma mark 页面骨架

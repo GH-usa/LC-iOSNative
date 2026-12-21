@@ -82,7 +82,7 @@ typedef NS_ENUM(NSInteger, LCNPDesktopLayoutMode) {
 
 @end
 
-/// 设置页（iOS 原生分组列表风）：功能开关（悬浮球入口与开关）、检查更新、
+/// 设置页（iOS 原生分组列表风）：功能开关（悬浮球入口、开关与原生设置入口）、检查更新、
 /// 当前版本与仓库地址、LC 原生界面。桌面「设置」图标点开，
 /// 软件源/模块桌面伪应用进入、返回回桌面；设置里的软件源/模块入口先不删，
 /// 代码保留但隐藏不显示（见 LCNPSettingsShowSourceModuleEntries）；左上角回桌面。
@@ -109,10 +109,25 @@ typedef NS_ENUM(NSInteger, LCNPDesktopLayoutMode) {
 /// 成功时源应用信息已全量存好并广播 LCNPSourceVersionsUpdated。
 - (void)refreshAllSourcesWithCompletion:
     (nullable void (^)(BOOL success, NSString *_Nullable errorMessage))completion;
+/// 商店 App 更新与软件源「更新」页同一条目、同一下载安装流程：
+/// 按已安装真实包名找统一更新候选，走源内下载引擎入队（分段下载、
+/// 断点续传、下载后交 LC 安装），不另拼 LC 安装链接。点按动作与源内
+/// 更新胶囊一致：未下载入队、下载中暂停、已暂停/失败续传、排队优先、
+/// 安装失败重新发送。state 含 kind/progress（preparing/queued/
+/// downloading/paused/installing/downloadFailed/installFailed）。
+- (void)performUpdateActionForBundleID:(NSString *)bundleID
+                               version:(nullable NSString *)version
+                            completion:(nullable void (^)(
+                                NSDictionary *_Nullable state,
+                                NSString *_Nullable errorMessage))completion;
+/// 该更新当前下载状态（无任务返回 nil，商店按钮显示「更新」）。
+- (nullable NSDictionary *)updateDownloadStateForBundleID:(NSString *)bundleID
+                                                  version:(nullable NSString *)version;
 @end
 
-/// App 更新页（原生 App Store 风）：可用更新（源版本>已装，按钮「更新」
-/// 走 LC 源下载安装）+ 最近更新（版本变化记录，按钮「打开」清蓝点）；
+/// App 更新页（原生 App Store 风）：可用更新就是软件源「更新」页同一批
+/// 更新，按钮「更新」走源内同一下载安装流程，点后原地变进度圈显示
+/// 下载进度（不弹确认框）；最近更新按钮「打开」清蓝点。
 /// 下拉刷新重新拉全部源，无新版显示已是最新。
 @interface LCNPAppUpdatesViewController : UIViewController
 @property (nonatomic, strong) NSArray<LCNPAppModel *> *installedApps;
@@ -120,6 +135,15 @@ typedef NS_ENUM(NSInteger, LCNPDesktopLayoutMode) {
 @property (nonatomic, copy, nullable) void (^onOpenApp)(LCNPAppModel *app);
 @property (nonatomic, copy, nullable) void (^onRefreshSources)
     (void (^completion)(BOOL success, NSString *_Nullable errorMessage));
+/// 点「更新」/进度圈：转交软件源同一更新动作（入队/暂停/续传/重试）。
+@property (nonatomic, copy, nullable) void (^onPerformSourceUpdate)
+    (NSString *bundleID, NSString *_Nullable version,
+     void (^completion)(NSDictionary *_Nullable state,
+                        NSString *_Nullable errorMessage));
+/// 查该更新下载状态给进度圈（无任务返回 nil）。
+@property (nonatomic, copy, nullable) NSDictionary *_Nullable
+    (^onQuerySourceUpdateState)(NSString *bundleID,
+                                NSString *_Nullable version);
 - (void)lcnp_refreshPage;
 @end
 

@@ -5,6 +5,8 @@
 // 闲置淡化/红点闪烁设置恢复，旧键名尊重旧存值）+ 新功能：
 // - 单击展开/收起竖列（圆图标与球同大、同轴居中，排在球下方/上方），
 //   点当前软件留在该软件、点其他切换、首页回桌面，点后收起；
+//   竖列应用图标右上角红叉、长按竖列应用图标都真关闭该应用
+//   （长按只限竖列列表里的应用图标，别处长按不变）；
 // - 双击开应用切换卡且竖列同屏；长按 0.5 秒关闭全部应用回桌面（中等震动）；
 // - 拖动松手按速度投影吸附左/右/上/下四边；
 // - 闲置先贴边露半、再淡化、最后完全隐藏，摸屏幕任意处恢复。
@@ -1089,7 +1091,8 @@ static const NSTimeInterval LCNPBallDoubleTapWindow = 0.32;
 // 竖列：圆图标大小跟随悬浮球设置（球多大图标多大），中心与悬浮球中心
 // 同轴，排在球下方（放不下排上方），不与球重叠、不盖桌面主要区域；
 // 球展开时保持原大小不放大。点当前软件留在该软件、点其他切换、
-// 首页回插件桌面，点后立即收起。
+// 首页回插件桌面，点后立即收起。应用图标右上角红叉、长按应用图标
+// 真关闭该应用（长按只挂竖列应用图标，别处长按不变），关完竖列刷新。
 static const CGFloat LCNPdockItemSpacing = 10.0;
 
 - (CGFloat)dockItemDiameter {
@@ -1178,8 +1181,10 @@ static const CGFloat LCNPdockItemSpacing = 10.0;
     self.dockSignature = [self signatureForDockApps:apps];
     NSUInteger itemCount = apps.count + 1;
     CGFloat itemDiameter = [self dockItemDiameter];
+    // 四周留 6pt 给右上角红叉跨角显示、不被竖列边界裁掉。
+    CGFloat dockPadding = 6.0;
     CGFloat totalHeight = itemCount * itemDiameter +
-        (itemCount - 1) * LCNPdockItemSpacing;
+        (itemCount - 1) * LCNPdockItemSpacing + dockPadding * 2.0;
     CGRect bounds = self.window.bounds;
     UIEdgeInsets safe = self.window.safeAreaInsets;
     CGFloat top = MAX(safe.top + 8.0, 24.0);
@@ -1190,7 +1195,7 @@ static const CGFloat LCNPdockItemSpacing = 10.0;
     // 图标与球同大（36–72），球大小或吸附边变化时中心都对齐。
     CGFloat ballCenterX = self.ball != nil ? self.ball.center.x
                                            : CGRectGetMidX(ballFrame);
-    CGFloat x = ballCenterX - itemDiameter / 2.0;
+    CGFloat x = ballCenterX - itemDiameter / 2.0 - dockPadding;
     // 优先排球下方，放不下排球上方；都不够才贴边 clamp（应用数已按
     // 较长一段截断，正常不会走到 clamp 与球重叠）。
     CGFloat yBelow = CGRectGetMaxY(ballFrame) + 10.0;
@@ -1204,9 +1209,9 @@ static const CGFloat LCNPdockItemSpacing = 10.0;
         y = LCNPClamp(yBelow, top, MAX(top, bottom - totalHeight));
     }
     UIView *dock = [[UIView alloc] initWithFrame:CGRectMake(
-        x, y, itemDiameter, totalHeight)];
+        x, y, itemDiameter + dockPadding * 2.0, totalHeight)];
     dock.backgroundColor = [UIColor clearColor];
-    CGFloat itemY = 0.0;
+    CGFloat itemY = dockPadding;
     for (NSUInteger index = 0; index < itemCount; index++) {
         UIButton *button = nil;
         if (index < apps.count) {
@@ -1240,17 +1245,56 @@ static const CGFloat LCNPdockItemSpacing = 10.0;
             [button addSubview:iconView];
             [button addTarget:self action:@selector(handleDockAppTap:)
              forControlEvents:UIControlEventTouchUpInside];
+            // 长按关闭只挂竖列列表里的应用图标，别处长按不变。
+            UILongPressGestureRecognizer *longPress =
+                [[UILongPressGestureRecognizer alloc]
+                    initWithTarget:self
+                            action:@selector(handleDockAppLongPress:)];
+            longPress.minimumPressDuration = 0.5;
+            [button addGestureRecognizer:longPress];
         } else {
             button = [self dockCircleButtonWithSymbol:@"house.fill"
                                                 label:@"回桌面"
                                                action:@selector(handleDockHomeTap)];
         }
-        button.frame = CGRectMake(0, itemY, itemDiameter,
+        button.frame = CGRectMake(dockPadding, itemY, itemDiameter,
                                   itemDiameter);
         [dock addSubview:button];
+        if (index < apps.count) {
+            // 右上角红色 x：跨在图标角上，点它真关闭该应用。
+            UIButton *closeButton =
+                [UIButton buttonWithType:UIButtonTypeCustom];
+            closeButton.tag = 1000 + (NSInteger)index;
+            closeButton.accessibilityLabel = [NSString stringWithFormat:
+                @"关闭%@", apps[index].displayName ?: @"应用"];
+            closeButton.backgroundColor = [UIColor systemRedColor];
+            closeButton.layer.cornerRadius = 9.0;
+            closeButton.layer.cornerCurve = kCACornerCurveContinuous;
+            closeButton.layer.borderWidth = 1.5;
+            closeButton.layer.borderColor = [UIColor whiteColor].CGColor;
+            closeButton.layer.shadowColor = [UIColor blackColor].CGColor;
+            closeButton.layer.shadowOpacity = 0.25;
+            closeButton.layer.shadowRadius = 3.0;
+            closeButton.layer.shadowOffset = CGSizeMake(0, 1);
+            UIImageSymbolConfiguration *closeConfig =
+                [UIImageSymbolConfiguration
+                    configurationWithPointSize:8.0
+                                        weight:UIImageSymbolWeightBold];
+            [closeButton setImage:
+                [UIImage systemImageNamed:@"xmark"
+                        withConfiguration:closeConfig]
+                         forState:UIControlStateNormal];
+            closeButton.tintColor = [UIColor whiteColor];
+            closeButton.frame = CGRectMake(
+                dockPadding + itemDiameter - 13.0, itemY - 5.0, 18.0, 18.0);
+            [closeButton addTarget:self
+                            action:@selector(handleDockCloseTap:)
+                  forControlEvents:UIControlEventTouchUpInside];
+            [dock addSubview:closeButton];
+        }
         if (index + 1 < itemCount) {
             UIView *dot = [[UIView alloc] initWithFrame:CGRectMake(
-                itemDiameter / 2.0 - 2.0,
+                dockPadding + itemDiameter / 2.0 - 2.0,
                 itemY + itemDiameter +
                     LCNPdockItemSpacing / 2.0 - 2.0, 4.0, 4.0)];
             dot.backgroundColor =
@@ -1292,7 +1336,8 @@ static const CGFloat LCNPdockItemSpacing = 10.0;
     CGFloat shift = [self dockOnLeft] ? -10.0 : 10.0;
     NSUInteger order = 0;
     for (UIView *subview in self.dockView.subviews) {
-        if (![subview isKindOfClass:[UIButton class]]) continue;
+        if (![subview isKindOfClass:[UIButton class]] ||
+            subview.tag >= 1000) continue;
         subview.alpha = 0.0;
         subview.transform = CGAffineTransformConcat(
             CGAffineTransformMakeScale(0.7, 0.7),
@@ -1344,6 +1389,37 @@ static const CGFloat LCNPdockItemSpacing = 10.0;
     [self collapseDockAnimated:NO];
     [[LCNPGuestManager sharedManager] activateFloatingDockApp:app];
     [self scheduleIdleHide];
+}
+
+/// 红叉/长按竖列应用图标：真关闭该应用（closeWindow），
+/// 关完竖列原地刷新去掉它；其他应用与首页不受影响。
+- (void)closeDockAppAtIndex:(NSInteger)index {
+    if (index < 0 || index >= (NSInteger)self.dockApps.count) return;
+    LCNPAppModel *app = self.dockApps[index];
+    [self ballActionFeedback];
+    __weak typeof(self) weakSelf = self;
+    BOOL closed = [[LCNPGuestManager sharedManager]
+        closeGuestForApp:app
+               iconFrame:CGRectZero
+              completion:^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf != nil && strongSelf.dockExpanded) {
+            [strongSelf rebuildDock];
+        }
+    }];
+    if (!closed && self.dockExpanded) {
+        // 没找到客体（列表已过期）：刷新竖列，不假装已关闭。
+        [self rebuildDock];
+    }
+}
+
+- (void)handleDockCloseTap:(UIButton *)sender {
+    [self closeDockAppAtIndex:sender.tag - 1000];
+}
+
+- (void)handleDockAppLongPress:(UILongPressGestureRecognizer *)gesture {
+    if (gesture.state != UIGestureRecognizerStateBegan) return;
+    [self closeDockAppAtIndex:gesture.view.tag];
 }
 
 - (void)handleDockHomeTap {

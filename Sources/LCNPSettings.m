@@ -1164,11 +1164,11 @@ titleForFooterInSection:(NSInteger)section {
 - (NSInteger)tableView:(UITableView *)tableView
  numberOfRowsInSection:(NSInteger)section {
     if (section == 0) {
-        // 悬浮球入口 + 功能开关。
+        // 悬浮球入口 + 功能开关 + 隐藏应用说明 + 原生设置入口。
         return [self sourceModuleEntryCount] + 1
-            + (NSInteger)[self switchRows].count;
+            + (NSInteger)[self switchRows].count + 2;
     }
-    if (section == 1) return 5;
+    if (section == 1) return 4;
     if (section == 2) return (NSInteger)[self updateRows].count;
     return 3;
 }
@@ -1196,6 +1196,25 @@ titleForFooterInSection:(NSInteger)section {
             LCNPConfigureNativeCell(cell,
                 LCNPSymbolSquareImage(@"circle.circle.fill", [UIColor systemOrangeColor]),
                 @"悬浮球", @"单击竖列、双击切换卡、长按关闭全部");
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            return cell;
+        }
+        if (indexPath.row == entryCount + 1
+                + (NSInteger)[self switchRows].count) {
+            LCNPConfigureNativeCell(cell,
+                LCNPSymbolSquareImage(@"eye.slash.fill",
+                    [UIColor systemGrayColor]),
+                @"隐藏应用", @"长按隐藏、双击数量行解锁的说明");
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            return cell;
+        }
+        if (indexPath.row == entryCount + 2
+                + (NSInteger)[self switchRows].count) {
+            LCNPConfigureNativeCell(cell,
+                LCNPSymbolSquareImage(@"gearshape.2.fill",
+                    [UIColor systemBlueColor]),
+                @"原生设置",
+                @"免JIT、多任务、JIT、外观、杂项与开发者设置");
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
             return cell;
         }
@@ -1246,13 +1265,6 @@ titleForFooterInSection:(NSInteger)section {
                 [LCNPSettings selectedWallpaperThemeID].length == 0) {
                 cell.selectionStyle = UITableViewCellSelectionStyleNone;
             }
-        } else {
-            LCNPConfigureNativeCell(cell,
-                LCNPSymbolSquareImage(@"gearshape.2.fill",
-                    [UIColor systemBlueColor]),
-                @"原生设置",
-                @"免JIT、多任务、JIT、外观、杂项与开发者设置");
-            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         }
         return cell;
     }
@@ -1384,6 +1396,22 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
             } else if (indexPath.row == entryCount
                        && self.onOpenFloatingBall != nil) {
                 self.onOpenFloatingBall();
+            } else if (indexPath.row == entryCount + 1
+                       + (NSInteger)[self switchRows].count) {
+                LCNPShowAlert(self, @"隐藏应用",
+                    @"长按桌面应用，点「隐藏应用」即可隐藏并锁定，"
+                    @"桌面、Dock、搜索和文件夹里都不再显示。\n\n"
+                    @"要找回来：双击搜索框下方的小房子和应用数量行，"
+                    @"验证后隐藏的应用会临时显示；长按其中一个，"
+                    @"点「解锁隐藏应用」只恢复这一个，其他隐藏应用仍保持隐藏。\n\n"
+                    @"想完全不露入口，可到「功能开关 → 原生设置 → 杂项」"
+                    @"打开「严格隐藏模式」。");
+            } else if (indexPath.row == entryCount + 2
+                       + (NSInteger)[self switchRows].count) {
+                LCNPNativeSettingsViewController *native =
+                    [[LCNPNativeSettingsViewController alloc] init];
+                [self.navigationController pushViewController:native
+                                                     animated:YES];
             }
             return;
         }
@@ -1462,13 +1490,6 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
             } else {
                 LCNPShowAlert(self, @"恢复失败", @"清除自定义背景失败，请重试。");
             }
-            return;
-        }
-        if (indexPath.section == 1 && indexPath.row == 4) {
-            LCNPNativeSettingsViewController *native =
-                [[LCNPNativeSettingsViewController alloc] init];
-            [self.navigationController pushViewController:native
-                                                 animated:YES];
             return;
         }
         if (indexPath.section == 2) {
@@ -2765,7 +2786,7 @@ didFinishPickingMediaWithInfo:(NSDictionary *)info {
             @[@"双击", @"打开应用切换卡，竖列留在右侧"],
             @[@"长按", @"按住 0.5 秒关闭全部应用并回桌面"],
             @[@"拖动", @"松手按速度吸附左/右/上/下四边"],
-            @[@"竖列", @"点当前软件留在该软件、点其他切换、首页回桌面，点后收起"],
+            @[@"竖列", @"点当前软件留在该软件、点其他切换、首页回桌面，点后收起；图标右上角红叉或长按图标关闭该应用"],
         ];
         title = rows[indexPath.row][0];
         detail = rows[indexPath.row][1];
@@ -3550,6 +3571,13 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
 @property (nonatomic, strong) UILabel *nameLabel;
 @property (nonatomic, strong) UILabel *dateLabel;
 @property (nonatomic, strong) UIButton *actionButton;
+/// 原生商店式进度圈：点「更新」后原地显示下载进度，不弹框。
+@property (nonatomic, strong) UIView *progressView;
+@property (nonatomic, strong) CAShapeLayer *progressTrackLayer;
+@property (nonatomic, strong) CAShapeLayer *progressLayer;
+@property (nonatomic, strong) UIImageView *progressSymbolView;
+@property (nonatomic, copy) NSString *actionTitle;
+@property (nonatomic, strong) NSDictionary *downloadState;
 @property (nonatomic, strong) UILabel *descriptionLabel;
 @property (nonatomic, strong) UIButton *moreButton;
 @property (nonatomic, strong) UIView *separatorView;
@@ -3564,9 +3592,11 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
                      date:(NSString *)date
               description:(NSString *)description
               actionTitle:(NSString *)actionTitle
+            downloadState:(NSDictionary *)downloadState
                  expanded:(BOOL)expanded
            showsSeparator:(BOOL)showsSeparator
              cardPosition:(NSInteger)cardPosition;
+- (void)setDownloadState:(NSDictionary *)downloadState;
 + (CGFloat)heightForName:(NSString *)name
              description:(NSString *)description
                 expanded:(BOOL)expanded
@@ -3620,6 +3650,27 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
             forControlEvents:UIControlEventTouchUpInside];
     [_cardView addSubview:_actionButton];
 
+    _progressView = [[UIView alloc] init];
+    _progressView.userInteractionEnabled = NO;
+    _progressView.hidden = YES;
+    _progressTrackLayer = [CAShapeLayer layer];
+    _progressTrackLayer.fillColor = [UIColor clearColor].CGColor;
+    _progressTrackLayer.strokeColor =
+        [UIColor tertiarySystemFillColor].CGColor;
+    _progressTrackLayer.lineWidth = 2.5;
+    [_progressView.layer addSublayer:_progressTrackLayer];
+    _progressLayer = [CAShapeLayer layer];
+    _progressLayer.fillColor = [UIColor clearColor].CGColor;
+    _progressLayer.strokeColor = [UIColor systemBlueColor].CGColor;
+    _progressLayer.lineWidth = 2.5;
+    _progressLayer.lineCap = kCALineCapRound;
+    [_progressView.layer addSublayer:_progressLayer];
+    _progressSymbolView = [[UIImageView alloc] init];
+    _progressSymbolView.contentMode = UIViewContentModeScaleAspectFit;
+    _progressSymbolView.tintColor = [UIColor secondaryLabelColor];
+    [_progressView addSubview:_progressSymbolView];
+    [_cardView addSubview:_progressView];
+
     _descriptionLabel = [[UILabel alloc] init];
     _descriptionLabel.font = [UIFont systemFontOfSize:15.0];
     _descriptionLabel.textColor = [UIColor secondaryLabelColor];
@@ -3650,6 +3701,8 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
     self.dateLabel.text = nil;
     self.descriptionLabel.text = nil;
     [self.actionButton setTitle:nil forState:UIControlStateNormal];
+    self.actionTitle = nil;
+    [self setDownloadState:nil];
     self.onAction = nil;
     self.onMore = nil;
 }
@@ -3667,6 +3720,7 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
                      date:(NSString *)date
               description:(NSString *)description
               actionTitle:(NSString *)actionTitle
+            downloadState:(NSDictionary *)downloadState
                  expanded:(BOOL)expanded
            showsSeparator:(BOOL)showsSeparator
              cardPosition:(NSInteger)cardPosition {
@@ -3674,8 +3728,8 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
     self.nameLabel.text = name;
     self.dateLabel.text = date;
     self.descriptionLabel.text = description;
-    [self.actionButton setTitle:actionTitle
-                       forState:UIControlStateNormal];
+    self.actionTitle = actionTitle;
+    [self setDownloadState:downloadState];
     self.expanded = expanded;
     self.separatorView.hidden = !showsSeparator;
     self.cardPosition = cardPosition;
@@ -3691,6 +3745,67 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
     self.moreButton.hidden = !self.needsMore;
     [self.moreButton setTitle:expanded ? @"收起" : @"更多"
                      forState:UIControlStateNormal];
+    [self setNeedsLayout];
+}
+
+/// 原生商店式：下载中按钮原地变进度圈（准备/排队/安装中转圈，
+/// 下载中按进度走圈、中间暂停图标，暂停显示播放图标），
+/// 失败原地变「重试」，全程不弹框。点圈仍走 onAction
+/// （下载中暂停、暂停续传，与源内更新胶囊同一动作）。
+- (void)setDownloadState:(NSDictionary *)downloadState {
+    self.downloadState = downloadState;
+    NSString *kind = downloadState[@"kind"] ?: @"";
+    BOOL active = [kind isEqualToString:@"preparing"] ||
+        [kind isEqualToString:@"queued"] ||
+        [kind isEqualToString:@"downloading"] ||
+        [kind isEqualToString:@"paused"] ||
+        [kind isEqualToString:@"installing"];
+    BOOL failed = [kind isEqualToString:@"downloadFailed"] ||
+        [kind isEqualToString:@"installFailed"];
+    self.progressView.hidden = !active;
+    self.actionButton.backgroundColor = active
+        ? [UIColor clearColor] : [UIColor tertiarySystemFillColor];
+    [self.actionButton setTitle:active ? nil
+                                    : (failed ? @"重试" : self.actionTitle)
+                       forState:UIControlStateNormal];
+    self.actionButton.accessibilityLabel = active
+        ? ([kind isEqualToString:@"paused"] ? @"继续下载"
+           : ([kind isEqualToString:@"installing"] ? @"安装中" : @"暂停下载"))
+        : (failed ? @"重试" : self.actionTitle);
+    [self.progressLayer removeAnimationForKey:@"lcnpSpin"];
+    if (!active) return;
+    double progress = [downloadState[@"progress"] doubleValue];
+    BOOL indeterminate = [kind isEqualToString:@"preparing"] ||
+        [kind isEqualToString:@"queued"] ||
+        [kind isEqualToString:@"installing"] ||
+        ([kind isEqualToString:@"downloading"] && progress <= 0.0);
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    self.progressLayer.strokeEnd = indeterminate
+        ? 0.25 : (CGFloat)MIN(1.0, MAX(0.0, progress));
+    [CATransaction commit];
+    if (indeterminate) {
+        CABasicAnimation *spin =
+            [CABasicAnimation animationWithKeyPath:@"transform.rotation.z"];
+        spin.fromValue = @0;
+        spin.toValue = @(M_PI * 2.0);
+        spin.duration = 0.9;
+        spin.repeatCount = HUGE_VALF;
+        [self.progressLayer addAnimation:spin forKey:@"lcnpSpin"];
+    }
+    NSString *symbol = nil;
+    if ([kind isEqualToString:@"downloading"] ||
+        [kind isEqualToString:@"preparing"]) {
+        symbol = @"pause.fill";
+    } else if ([kind isEqualToString:@"paused"]) {
+        symbol = @"play.fill";
+    }
+    UIImageSymbolConfiguration *configuration =
+        [UIImageSymbolConfiguration configurationWithPointSize:10.0
+                                                        weight:UIImageSymbolWeightBold];
+    self.progressSymbolView.image = symbol.length > 0
+        ? [UIImage systemImageNamed:symbol withConfiguration:configuration]
+        : nil;
     [self setNeedsLayout];
 }
 
@@ -3741,6 +3856,17 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
     self.iconView.frame = CGRectMake(16.0, 16.0, 60.0, 60.0);
     self.actionButton.frame =
         CGRectMake(cardWidth - 16.0 - 72.0, 29.0, 72.0, 34.0);
+    self.progressView.frame = CGRectMake(
+        CGRectGetMidX(self.actionButton.frame) - 15.0,
+        CGRectGetMidY(self.actionButton.frame) - 15.0, 30.0, 30.0);
+    self.progressTrackLayer.frame = self.progressView.bounds;
+    self.progressLayer.frame = self.progressView.bounds;
+    UIBezierPath *ring = [UIBezierPath
+        bezierPathWithArcCenter:CGPointMake(15.0, 15.0) radius:13.5
+                     startAngle:-M_PI_2 endAngle:M_PI * 1.5 clockwise:YES];
+    self.progressTrackLayer.path = ring.CGPath;
+    self.progressLayer.path = ring.CGPath;
+    self.progressSymbolView.frame = CGRectMake(10.0, 10.0, 10.0, 10.0);
     CGFloat nameX = 88.0;
     CGFloat nameWidth = MAX(80.0, cardWidth - nameX - 72.0 - 24.0);
     CGSize nameSize = [self.nameLabel sizeThatFits:
@@ -3778,6 +3904,10 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
 @property (nonatomic, assign) BOOL refreshing;
 @property (nonatomic, assign) BOOL didRefreshOnce;
 @property (nonatomic, copy) NSString *refreshStatusText;
+/// 点更新后源内入队完成前先原地转圈（按真实包名记）。
+@property (nonatomic, strong) NSMutableSet<NSString *> *pendingUpdateBundleIDs;
+/// 入队失败原地变「重试」，不弹框。
+@property (nonatomic, strong) NSMutableSet<NSString *> *failedUpdateBundleIDs;
 @end
 
 @implementation LCNPAppUpdatesViewController
@@ -3788,6 +3918,8 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
                                        action:@selector(handleBack)];
     self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
     self.expandedKeys = [NSMutableSet set];
+    self.pendingUpdateBundleIDs = [NSMutableSet set];
+    self.failedUpdateBundleIDs = [NSMutableSet set];
     self.availableRows = @[];
     self.recentRows = @[];
 
@@ -3834,6 +3966,10 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
     [[NSNotificationCenter defaultCenter]
         addObserver:self selector:@selector(lcnp_refreshPage)
                name:@"LCNPSourceVersionsUpdated" object:nil];
+    // 源内下载进度变化（节流通知）：只刷新可见行进度圈，不整表重载。
+    [[NSNotificationCenter defaultCenter]
+        addObserver:self selector:@selector(sourceBoxChanged)
+               name:@"LCNPSourceBoxChanged" object:nil];
     [self lcnp_refreshPage];
 }
 
@@ -4018,6 +4154,8 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
                     : (sourceName.length > 0 ? sourceName : headline),
                 @"description": description,
                 @"action": @"更新",
+                @"bundleID": bundleId ?: @"",
+                @"version": sourceVersion ?: @"",
                 @"info": info ?: @{},
                 @"key": [NSString stringWithFormat:@"available-%@",
                     LCNPUpdateKeyForApp(app)],
@@ -4169,6 +4307,8 @@ heightForRowAtIndexPath:(NSIndexPath *)indexPath {
                        date:row[@"date"]
                 description:row[@"description"]
                 actionTitle:row[@"action"]
+              downloadState:[self downloadStateForRow:row
+                                              section:indexPath.section]
                    expanded:expanded
              showsSeparator:indexPath.row < (NSInteger)rows.count - 1
              cardPosition:rows.count == 1 ? 0
@@ -4191,7 +4331,7 @@ heightForRowAtIndexPath:(NSIndexPath *)indexPath {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (strongSelf == nil) return;
         if (indexPath.section == 0) {
-            [strongSelf confirmUpdateRow:row];
+            [strongSelf startUpdateRow:row];
         } else if (strongSelf.onOpenApp != nil) {
             strongSelf.onOpenApp(app);
         }
@@ -4199,47 +4339,75 @@ heightForRowAtIndexPath:(NSIndexPath *)indexPath {
     return cell;
 }
 
-- (void)confirmUpdateRow:(NSDictionary *)row {
-    NSDictionary *info = row[@"info"];
-    NSString *downloadURL = LCNPStringFromObject(info[@"downloadURL"]);
-    if (downloadURL.length == 0) {
-        LCNPShowAlert(self, @"没有下载地址",
-                      @"这个应用没给下载地址，请回 LC 原生源页安装。");
+/// 该行当前下载状态：入队中先转圈，失败变重试，其余查源内同一任务。
+- (NSDictionary *)downloadStateForRow:(NSDictionary *)row
+                              section:(NSInteger)section {
+    if (section != 0) return nil;
+    NSString *bundleID = LCNPStringFromObject(row[@"bundleID"]);
+    if (bundleID.length == 0) return nil;
+    if ([self.pendingUpdateBundleIDs containsObject:bundleID]) {
+        return @{@"kind": @"preparing", @"progress": @0};
+    }
+    if ([self.failedUpdateBundleIDs containsObject:bundleID]) {
+        return @{@"kind": @"downloadFailed"};
+    }
+    if (self.onQuerySourceUpdateState == nil) return nil;
+    return self.onQuerySourceUpdateState(
+        bundleID, LCNPStringFromObject(row[@"version"]));
+}
+
+- (void)refreshVisibleProgressCells {
+    if (!self.isViewLoaded) return;
+    for (UITableViewCell *cell in self.tableView.visibleCells) {
+        if (![cell isKindOfClass:[LCNPAppUpdateCell class]]) continue;
+        NSIndexPath *indexPath = [self.tableView indexPathForCell:cell];
+        if (indexPath == nil) continue;
+        NSArray<NSDictionary *> *rows = [self rowsForSection:indexPath.section];
+        if (indexPath.row >= (NSInteger)rows.count) continue;
+        [(LCNPAppUpdateCell *)cell
+            setDownloadState:[self downloadStateForRow:rows[indexPath.row]
+                                              section:indexPath.section]];
+    }
+}
+
+- (void)sourceBoxChanged {
+    [self refreshVisibleProgressCells];
+}
+
+/// 点「更新」就是软件源「更新」页同一条目：转交源内同一下载安装
+/// 流程（分段下载、断点续传、下载后交 LC 安装），不另拼 LC 链接、
+/// 不弹确认框；按钮原地变进度圈，点圈暂停、暂停后点圈续传，
+/// 失败原地变「重试」。
+- (void)startUpdateRow:(NSDictionary *)row {
+    NSString *bundleID = LCNPStringFromObject(row[@"bundleID"]);
+    if (bundleID.length == 0) return;
+    if ([self.pendingUpdateBundleIDs containsObject:bundleID]) return;
+    if (self.onPerformSourceUpdate == nil) {
+        [self.failedUpdateBundleIDs addObject:bundleID];
+        [self refreshVisibleProgressCells];
         return;
     }
-    if (self.presentedViewController != nil) return;
-    UIAlertController *alert = [UIAlertController
-        alertControllerWithTitle:row[@"name"]
-                         message:@"通过 LC 下载安装新版本？"
-                  preferredStyle:UIAlertControllerStyleAlert];
+    [self.failedUpdateBundleIDs removeObject:bundleID];
+    [self.pendingUpdateBundleIDs addObject:bundleID];
+    [self refreshVisibleProgressCells];
     __weak typeof(self) weakSelf = self;
-    [alert addAction:[UIAlertAction actionWithTitle:@"更新"
-        style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-        @try {
-            NSURLComponents *components = [[NSURLComponents alloc] init];
-            components.scheme = [LCNPEnv currentAppURLScheme];
-            components.host = @"install";
-            components.queryItems = @[[NSURLQueryItem
-                queryItemWithName:@"url" value:downloadURL]];
-            NSURL *installURL = components.URL;
-            [[LCNPDesktopManager sharedManager] resignKeyToNativeWindow];
-            [[LCNPDesktopManager sharedManager] hideDesktopToNativeInterface];
-            if (installURL != nil) {
-                [[UIApplication sharedApplication] openURL:installURL
-                                                   options:@{}
-                                         completionHandler:nil];
-            } else {
-                LCNPShowAlert(weakSelf, @"安装失败",
-                              @"拼不出安装链接，请回 LC 原生源页安装。");
+    self.onPerformSourceUpdate(bundleID,
+        LCNPStringFromObject(row[@"version"]),
+        ^(NSDictionary *state, NSString *errorMessage) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (strongSelf == nil) return;
+            [strongSelf.pendingUpdateBundleIDs removeObject:bundleID];
+            if (errorMessage.length > 0) {
+                if ([errorMessage isEqualToString:@"已是最新"]) {
+                    [strongSelf lcnp_refreshPage];
+                    return;
+                }
+                [strongSelf.failedUpdateBundleIDs addObject:bundleID];
             }
-        } @catch (NSException *exception) {
-            LCNPShowAlert(weakSelf, @"安装失败",
-                          @"安装时出错，请回 LC 原生源页安装。");
-        }
-    }]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"取消"
-        style:UIAlertActionStyleCancel handler:nil]];
-    [self presentViewController:alert animated:YES completion:nil];
+            [strongSelf refreshVisibleProgressCells];
+        });
+    });
 }
 
 @end
