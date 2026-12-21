@@ -352,6 +352,16 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 
 @implementation LCNPAppIconView
 
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self != nil) {
+        // 子视图在 init 建好：绝不在 layoutSubviews 里 addSubview，
+        // 布局回调中增删子视图会反复失效布局，批量建格时成环卡死/硬崩。
+        [self setupIfNeeded];
+    }
+    return self;
+}
+
 - (void)setupIfNeeded {
     if (self.didSetup) {
         return;
@@ -369,6 +379,10 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     self.iconImageView.layer.borderColor =
         [UIColor colorWithWhite:1.0 alpha:0.18].CGColor;
     self.iconImageView.userInteractionEnabled = NO;
+    // 占位阶段露蓝色圆角底（占位图已改为零绘制空图，见 LCNPCommon）；
+    // 真图标 aspect-fill 盖满后底色不可见。
+    self.iconImageView.backgroundColor =
+        [UIColor colorWithRed:0.30 green:0.36 blue:0.72 alpha:1.0];
     [self addSubview:self.iconImageView];
 
     self.nameLabel = [[UILabel alloc] initWithFrame:CGRectZero];
@@ -395,13 +409,8 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     self.iconLongPress = longPress;
     [self addGestureRecognizer:longPress];
 
-    // 编辑模式拖动换位；非编辑时禁用，不挡桌面翻页滚动。
-    self.dragPan = [[UIPanGestureRecognizer alloc] initWithTarget:self
-                                                           action:@selector(handleDragPan:)];
-    self.dragPan.enabled = NO;
-    self.dragPan.cancelsTouchesInView = NO;
-    self.dragPan.delegate = self;
-    [self addGestureRecognizer:self.dragPan];
+    // 拖动 pan 懒建：首启填充时每格只挂长按一个手势，
+    // 进编辑模式才补 pan，减半手势识别器数量。
 }
 
 - (void)ensureFolderBackground {
@@ -514,8 +523,20 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 
 - (void)setEditing:(BOOL)editing {
     [self setupIfNeeded];
+    if (_editing == editing && self.dragPan != nil) {
+        return;
+    }
     _editing = editing;
-    if (editing) { [self ensureMinusButton]; }
+    if (editing) {
+        [self ensureMinusButton];
+        if (self.dragPan == nil) {
+            self.dragPan = [[UIPanGestureRecognizer alloc]
+                initWithTarget:self action:@selector(handleDragPan:)];
+            self.dragPan.cancelsTouchesInView = NO;
+            self.dragPan.delegate = self;
+            [self addGestureRecognizer:self.dragPan];
+        }
+    }
     self.minusButton.hidden = !(editing && !self.isDockIcon && self.folder == nil);
     self.dragPan.enabled = editing;
     self.iconLongPress.enabled = YES;
@@ -656,7 +677,8 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 
 - (void)layoutSubviews {
     [super layoutSubviews];
-    [self setupIfNeeded];
+    // 不在此 setup/addSubview（init 已建好），布局只摆 frame。
+    if (self.iconImageView == nil) { return; }
     self.iconImageView.frame = [self iconImageFrameInBounds];
     self.folderBackgroundView.frame = [self iconImageFrameInBounds];
     {
@@ -1575,8 +1597,9 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     BOOL sizeChanged = fabs(self.lastLayoutSize.width - width) > 1.0 ||
                        fabs(self.lastLayoutSize.height - height) > 1.0;
     self.lastLayoutSize = bounds.size;
-    if (self.initialContentReady && (sizeChanged || self.needsRebuild)) {
-        // 只登记，下一轮 runloop 再重建：不在布局回调里增删图标/改 contentSize。
+    if (self.initialContentReady && sizeChanged) {
+        // 只因尺寸变化重建：needsRebuild 由 applyApps 自己排程，
+        // 布局回调再排一次会与填充互相触发、成环重建。
         self.needsRebuild = YES;
         [self scheduleRebuildGridAndDock];
     }
@@ -1851,7 +1874,26 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 #endif
     // 只登记扫描结果：文件夹对账延后到下一轮 runloop 的重建开头，
     // 角标延后到网格分批填充完之后，扫描回调里不同步做重活。
-    self.apps = [apps isKindOfClass:[NSArray class]] ? apps : @[];
+    NSArray<LCNPAppModel *> *newApps =
+        [apps isKindOfClass:[NSArray class]] ? apps : @[];
+    if (self.initialContentReady && self.dragCloneView == nil &&
+        newApps.count == self.apps.count && newApps.count > 0) {
+        BOOL same = YES;
+        for (NSUInteger i = 0; i < newApps.count; i++) {
+            if (![newApps[i].folderName isEqualToString:
+                    self.apps[i].folderName ?: @""]) {
+                same = NO;
+                break;
+            }
+        }
+        if (same) {
+            // 扫描结果没变（轮询/前台重复刷新）：不重建网格，
+            // 避免填充-布局-再扫描成环、主线程被重建占满。
+            self.apps = newApps;
+            return;
+        }
+    }
+    self.apps = newApps;
 #if LCNP_VARIANT == 6
     // F 只扫描不填充变体：扫描与模型登记照常，但不建桌面项、
     // 不重建网格/Dock、不加载图标，initialContentReady 保持 NO。
@@ -2004,8 +2046,13 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     NSInteger pageCount = self.desktopItems.count == 0
         ? 1 : (NSInteger)ceil((double)self.desktopItems.count / (double)perPage);
 
-    self.scrollView.contentSize = CGSizeMake(pageWidth * pageCount, pageHeight);
-    self.pageControl.numberOfPages = pageCount;
+    CGSize contentSize = CGSizeMake(pageWidth * pageCount, pageHeight);
+    if (!CGSizeEqualToSize(self.scrollView.contentSize, contentSize)) {
+        self.scrollView.contentSize = contentSize;
+    }
+    if (self.pageControl.numberOfPages != pageCount) {
+        self.pageControl.numberOfPages = pageCount;
+    }
     self.emptyLabel.hidden = self.desktopItems.count > 0;
 
     if (!self.didRestorePage) {
@@ -2022,8 +2069,10 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     }
     self.pageControl.currentPage = self.currentPage;
     [self refreshPageIndicatorAnimated:NO];
-    [self.scrollView setContentOffset:CGPointMake(self.currentPage * pageWidth, 0.0)
-                             animated:NO];
+    CGPoint targetOffset = CGPointMake(self.currentPage * pageWidth, 0.0);
+    if (!CGPointEqualToPoint(self.scrollView.contentOffset, targetOffset)) {
+        [self.scrollView setContentOffset:targetOffset animated:NO];
+    }
 
     // Dock 最多 4 个，先建好露出来；网格再分批填。
     [self rebuildDock];
@@ -2054,7 +2103,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         return;
     }
     NSInteger total = (NSInteger)self.desktopItems.count;
-    NSInteger batchLimit = self.gridFillInProgress ? 8 : total;
+    NSInteger batchLimit = self.gridFillInProgress ? 4 : total;
     NSInteger built = 0;
     CGFloat pageWidth = self.gridFillPageWidth;
     CGFloat pageHeight = self.gridFillPageHeight;
@@ -2099,7 +2148,9 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
             iconView.onMinusTap = ^(LCNPAppIconView *pressed) {
                 [weakSelf handleMinusTapForIconView:pressed];
             };
-            iconView.editing = self.editingDesktop;
+            if (self.editingDesktop) {
+                iconView.editing = YES;
+            }
             [self.scrollView addSubview:iconView];
             [self.pageIconViews addObject:iconView];
         } @catch (NSException *exception) {
@@ -2109,7 +2160,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     }
     if (self.gridFillNextIndex < total) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                     (int64_t)(0.016 * NSEC_PER_SEC)),
+                                     (int64_t)(0.032 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             [weakSelf fillNextGridBatchWithToken:token];
         });
@@ -2301,7 +2352,9 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
                                    UIGestureRecognizer *recognizer) {
             [weakSelf handleIconDrag:dragged recognizer:recognizer];
         };
-        iconView.editing = self.editingDesktop;
+        if (self.editingDesktop) {
+            iconView.editing = YES;
+        }
         [self.dockView.contentView addSubview:iconView];
         [self.dockIconViews addObject:iconView];
     }

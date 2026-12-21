@@ -174,7 +174,6 @@ static NSString *LCNPCappedString(id object, NSUInteger maxLength) {
 - (NSString *)iconCacheKey;
 - (nullable UIImage *)loadIconImage;
 - (nullable UIImage *)iconImageFromBundleFiles;
-- (nullable UIImage *)generatePlaceholderIconImage;
 @end
 
 #pragma mark - LCNPAppModel
@@ -340,68 +339,16 @@ static NSString *LCNPCappedString(id object, NSUInteger maxLength) {
 }
 
 - (UIImage *)placeholderIconImage {
-    // 占位图所有应用共用一份，主线程生成一次后缓存，避免桌面批量建格时逐个绘制。
+    // 零绘制占位：返回共享空图，图标格以蓝色圆角底显示占位。
+    // 隔离证明填充段闪退且 G 占位填充也闪：原占位图走
+    // UIGraphicsImageRenderer + SF Symbol tint 绘制，是填充时
+    // 唯一独有的图形绘制路径，彻底去掉，不再绘制任何占位图。
     static UIImage *sharedPlaceholder = nil;
-    @synchronized ([LCNPAppModel class]) {
-        if (sharedPlaceholder != nil) {
-            return sharedPlaceholder;
-        }
-        if (![NSThread isMainThread]) {
-            return [[UIImage alloc] init];
-        }
-    }
-    UIImage *generated = [self generatePlaceholderIconImage];
-    if (generated != nil) {
-        @synchronized ([LCNPAppModel class]) {
-            if (sharedPlaceholder == nil) {
-                sharedPlaceholder = generated;
-            }
-            return sharedPlaceholder;
-        }
-    }
-    return [[UIImage alloc] init];
-}
-
-- (UIImage *)generatePlaceholderIconImage {
-    @try {
-        CGSize size = CGSizeMake(180.0, 180.0);
-        UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:size];
-        UIImage *symbol = nil;
-        if (@available(iOS 13.0, *)) {
-            UIImageSymbolConfiguration *configuration =
-                [UIImageSymbolConfiguration configurationWithPointSize:84.0
-                                                                weight:UIImageSymbolWeightRegular];
-            symbol = [UIImage systemImageNamed:@"app.fill" withConfiguration:configuration];
-            symbol = [symbol imageWithTintColor:[UIColor whiteColor]
-                                  renderingMode:UIImageRenderingModeAlwaysOriginal];
-        }
-        UIImage *result = [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
-            CGRect rect = CGRectMake(0.0, 0.0, size.width, size.height);
-            [[UIColor colorWithRed:0.30 green:0.36 blue:0.72 alpha:1.0] setFill];
-            UIRectFill(rect);
-            if (symbol != nil) {
-                CGSize symbolSize = symbol.size;
-                CGRect symbolRect = CGRectMake((size.width - symbolSize.width) / 2.0,
-                                               (size.height - symbolSize.height) / 2.0,
-                                               symbolSize.width, symbolSize.height);
-                [symbol drawInRect:symbolRect];
-            } else {
-                // 占位图是共享的，兜底字母不取某个应用的名字。
-                NSString *letter = @"?";
-                NSDictionary *attributes = @{
-                    NSFontAttributeName: [UIFont boldSystemFontOfSize:84.0],
-                    NSForegroundColorAttributeName: [UIColor whiteColor],
-                };
-                CGSize letterSize = [letter sizeWithAttributes:attributes];
-                [letter drawAtPoint:CGPointMake((size.width - letterSize.width) / 2.0,
-                                                (size.height - letterSize.height) / 2.0)
-                     withAttributes:attributes];
-            }
-        }];
-        return result;
-    } @catch (NSException *exception) {
-        return nil;
-    }
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        sharedPlaceholder = [[UIImage alloc] init];
+    });
+    return sharedPlaceholder;
 }
 
 @end
