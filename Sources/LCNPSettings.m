@@ -3753,8 +3753,12 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
 /// 失败原地变「重试」，全程不弹框。点圈仍走 onAction
 /// （下载中暂停、暂停续传，与源内更新胶囊同一动作）。
 - (void)setDownloadState:(NSDictionary *)downloadState {
-    self.downloadState = downloadState;
-    NSString *kind = downloadState[@"kind"] ?: @"";
+    // 必须写 ivar：self.downloadState 会再次调用本 setter 无限递归，
+    // 商店一有行配置 cell 就栈溢出闪退。
+    _downloadState = downloadState;
+    id kindValue = downloadState[@"kind"];
+    NSString *kind = [kindValue isKindOfClass:[NSString class]]
+        ? kindValue : @"";
     BOOL active = [kind isEqualToString:@"preparing"] ||
         [kind isEqualToString:@"queued"] ||
         [kind isEqualToString:@"downloading"] ||
@@ -3774,7 +3778,9 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
         : (failed ? @"重试" : self.actionTitle);
     [self.progressLayer removeAnimationForKey:@"lcnpSpin"];
     if (!active) return;
-    double progress = [downloadState[@"progress"] doubleValue];
+    id progressValue = downloadState[@"progress"];
+    double progress = [progressValue isKindOfClass:[NSNumber class]]
+        ? [progressValue doubleValue] : 0.0;
     BOOL indeterminate = [kind isEqualToString:@"preparing"] ||
         [kind isEqualToString:@"queued"] ||
         [kind isEqualToString:@"installing"] ||

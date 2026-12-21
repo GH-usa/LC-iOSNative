@@ -1206,7 +1206,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
             alertControllerWithTitle:title
                              message:message
                       preferredStyle:UIAlertControllerStyleAlert];
-        // 标题蓝色、更新内容黑色、悬浮按钮说明（标题+正文）红色。
+        // 标题蓝色、更新内容小标题红色+正文黑色、悬浮按钮说明（标题+正文）红色。
         // UIAlertController 无公开富文本接口，走 KVC 并兜底，
         // 失败时保留上面的纯文本标题/正文照常弹出。
         @try {
@@ -1235,9 +1235,12 @@ oppositeMultitask:(BOOL)currentlyMultitask;
                         NSForegroundColorAttributeName:
                             [UIColor systemRedColor],
                     }]];
-            // 两段小标题加粗，颜色沿用各段颜色。
+            // 两段小标题加粗红色；更新内容正文黑色，悬浮说明正文红色。
             [attributedMessage addAttribute:NSFontAttributeName
                 value:[UIFont boldSystemFontOfSize:13.0]
+                range:NSMakeRange(0, @"更新内容".length)];
+            [attributedMessage addAttribute:NSForegroundColorAttributeName
+                value:[UIColor systemRedColor]
                 range:NSMakeRange(0, @"更新内容".length)];
             [attributedMessage addAttribute:NSFontAttributeName
                 value:[UIFont boldSystemFontOfSize:13.0]
