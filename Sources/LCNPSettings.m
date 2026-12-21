@@ -5389,7 +5389,7 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
 }
 
 // 左滑删除照 LC 原版 List.onDelete：红色「删除」，点下直接删
-// （无二次确认；长按菜单删除同样直接删），文件夹整目录删。
+// （无确认框，删自己也一样；双目录副本一起删），文件夹整目录删。
 // TweakLoader.dylib 原版 onDelete 其实也能删，但它是 LC 加载器、
 // 删了全部插件失效，这里按要求不可删（不给左滑）。
 - (UISwipeActionsConfiguration *)tableView:(UITableView *)tableView
@@ -5407,26 +5407,7 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
                                     void (^completion)(BOOL)) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (strongSelf == nil) { completion(NO); return; }
-        // 删自己先说清，其余照原版直接删。
-        if ([module[@"name"] hasPrefix:@"LC-iOSNative"]) {
-            UIAlertController *alert = [UIAlertController
-                alertControllerWithTitle:@"删除 LC-iOSNative？"
-                                 message:@"删掉后下次打开 LC 桌面、源、模块、设置都不会加载。"
-                          preferredStyle:UIAlertControllerStyleAlert];
-            [alert addAction:[UIAlertAction
-                actionWithTitle:@"删除"
-                          style:UIAlertActionStyleDestructive
-                        handler:^(UIAlertAction *a) {
-                completion([strongSelf deleteModule:module]);
-            }]];
-            [alert addAction:[UIAlertAction
-                actionWithTitle:@"取消"
-                          style:UIAlertActionStyleCancel
-                        handler:^(UIAlertAction *a) { completion(NO); }]];
-            [strongSelf presentViewController:alert
-                                     animated:YES completion:nil];
-            return;
-        }
+        // 不弹确认框，删自己也直接删；deleteModule 双目录一起删。
         completion([strongSelf deleteModule:module]);
     }];
     delete.image = [UIImage systemImageNamed:@"trash"];
