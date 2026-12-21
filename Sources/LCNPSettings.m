@@ -2295,6 +2295,134 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
 + (CGFloat)heightForName:(NSString *)name
              description:(NSString *)description
                 expanded:(BOOL)expanded
+                   width:(CGFloat)width;
+@end
+
+@implementation LCNPAppUpdateCell
+
+- (instancetype)initWithStyle:(UITableViewCellStyle)style
+              reuseIdentifier:(NSString *)reuseIdentifier {
+    self = [super initWithStyle:style reuseIdentifier:reuseIdentifier];
+    if (self == nil) return nil;
+    self.backgroundColor = [UIColor clearColor];
+    self.contentView.backgroundColor = [UIColor clearColor];
+    self.selectionStyle = UITableViewCellSelectionStyleNone;
+
+    _cardView = [[UIView alloc] init];
+    _cardView.backgroundColor =
+        [UIColor secondarySystemGroupedBackgroundColor];
+    _cardView.layer.cornerCurve = kCACornerCurveContinuous;
+    [self.contentView addSubview:_cardView];
+
+    _iconView = [[UIImageView alloc] init];
+    _iconView.contentMode = UIViewContentModeScaleAspectFill;
+    _iconView.clipsToBounds = YES;
+    _iconView.layer.cornerRadius = 14.0;
+    _iconView.layer.cornerCurve = kCACornerCurveContinuous;
+    [_cardView addSubview:_iconView];
+
+    _nameLabel = [[UILabel alloc] init];
+    _nameLabel.font = [UIFont systemFontOfSize:18.0
+                                        weight:UIFontWeightSemibold];
+    _nameLabel.numberOfLines = 2;
+    [_cardView addSubview:_nameLabel];
+
+    _dateLabel = [[UILabel alloc] init];
+    _dateLabel.font = [UIFont systemFontOfSize:15.0];
+    _dateLabel.textColor = [UIColor secondaryLabelColor];
+    [_cardView addSubview:_dateLabel];
+
+    _actionButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    _actionButton.titleLabel.font =
+        [UIFont systemFontOfSize:15.0 weight:UIFontWeightBold];
+    [_actionButton setTitleColor:[UIColor systemBlueColor]
+                        forState:UIControlStateNormal];
+    _actionButton.backgroundColor = [UIColor tertiarySystemFillColor];
+    _actionButton.layer.cornerRadius = 17.0;
+    _actionButton.layer.cornerCurve = kCACornerCurveContinuous;
+    [_actionButton addTarget:self
+                      action:@selector(actionTapped)
+            forControlEvents:UIControlEventTouchUpInside];
+    [_cardView addSubview:_actionButton];
+
+    _descriptionLabel = [[UILabel alloc] init];
+    _descriptionLabel.font = [UIFont systemFontOfSize:15.0];
+    _descriptionLabel.textColor = [UIColor secondaryLabelColor];
+    _descriptionLabel.numberOfLines = 0;
+    [_cardView addSubview:_descriptionLabel];
+
+    _moreButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    _moreButton.titleLabel.font = [UIFont systemFontOfSize:15.0];
+    [_moreButton setTitleColor:[UIColor systemBlueColor]
+                      forState:UIControlStateNormal];
+    _moreButton.contentHorizontalAlignment =
+        UIControlContentHorizontalAlignmentRight;
+    [_moreButton addTarget:self
+                    action:@selector(moreTapped)
+          forControlEvents:UIControlEventTouchUpInside];
+    [_cardView addSubview:_moreButton];
+
+    _separatorView = [[UIView alloc] init];
+    _separatorView.backgroundColor = [UIColor separatorColor];
+    [_cardView addSubview:_separatorView];
+    return self;
+}
+
+- (void)prepareForReuse {
+    [super prepareForReuse];
+    self.iconView.image = nil;
+    self.nameLabel.text = nil;
+    self.dateLabel.text = nil;
+    self.descriptionLabel.text = nil;
+    [self.actionButton setTitle:nil forState:UIControlStateNormal];
+    self.onAction = nil;
+    self.onMore = nil;
+}
+
+- (void)actionTapped {
+    if (self.onAction != nil) self.onAction();
+}
+
+- (void)moreTapped {
+    if (self.onMore != nil) self.onMore();
+}
+
+- (void)configureWithIcon:(UIImage *)icon
+                     name:(NSString *)name
+                     date:(NSString *)date
+              description:(NSString *)description
+              actionTitle:(NSString *)actionTitle
+                 expanded:(BOOL)expanded
+           showsSeparator:(BOOL)showsSeparator
+             cardPosition:(NSInteger)cardPosition {
+    self.iconView.image = icon;
+    self.nameLabel.text = name;
+    self.dateLabel.text = date;
+    self.descriptionLabel.text = description;
+    [self.actionButton setTitle:actionTitle
+                       forState:UIControlStateNormal];
+    self.expanded = expanded;
+    self.showsSeparator = showsSeparator;
+    self.separatorView.hidden = !showsSeparator;
+    self.cardPosition = cardPosition;
+    CGFloat descriptionWidth = MAX(120.0,
+        CGRectGetWidth(self.bounds) - 64.0);
+    CGRect rect = [description ?: @""
+        boundingRectWithSize:CGSizeMake(descriptionWidth, 10000.0)
+                     options:NSStringDrawingUsesLineFragmentOrigin
+                  attributes:@{NSFontAttributeName:
+                      [UIFont systemFontOfSize:15.0]}
+                     context:nil];
+    self.needsMore = ceil(CGRectGetHeight(rect)) > 42.0;
+    self.moreButton.hidden = !self.needsMore;
+    [self.moreButton setTitle:expanded ? @"收起" : @"更多"
+                     forState:UIControlStateNormal];
+    [self setNeedsLayout];
+}
+
++ (CGFloat)heightForName:(NSString *)name
+             description:(NSString *)description
+                expanded:(BOOL)expanded
                    width:(CGFloat)width {
     CGFloat cardWidth = MAX(200.0, width - 32.0);
     CGFloat textWidth = cardWidth - 16.0 - 60.0 - 12.0 - 72.0 - 8.0;
