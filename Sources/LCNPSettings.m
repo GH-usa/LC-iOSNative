@@ -7,7 +7,10 @@
 #import "LCNPDesktop.h"
 // PHPicker 是系统相册选择器（进程外），不需要相册用途说明键、不用授权，
 // LC 的 Info.plist 缺 NSPhotoLibraryUsageDescription 也不影响。
-#import <PhotosUI/PhotosUI.h>
+// PhotosUI 只弱链接（build.sh -weak_framework），这里不 import、不直接
+// 引用 PHPicker* 类，全部 NSClassFromString 动态取类：框架缺失/类取不到
+// 时只弹中文提示，绝不因强依赖在启动加载 dylib 时就闪退。
+#import <objc/message.h>
 
 NSString *const LCNPBadgeCountsChangedNotification =
     @"LCNPBadgeCountsChangedNotification";
@@ -415,7 +418,7 @@ static BOOL LCNPVersionIsNewer(NSString *candidate, NSString *current) {
 
 #pragma mark - 设置页
 
-@interface LCNPSettingsViewController () <PHPickerViewControllerDelegate>
+@interface LCNPSettingsViewController ()
 @property (nonatomic, assign) BOOL checkingUpdate;
 @end
 
@@ -653,34 +656,71 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
             return;
         }
         // PHPicker 进程外选图：免相册权限、不需要用途说明键。
-        PHPickerConfiguration *configuration =
-            [[PHPickerConfiguration alloc] init];
-        configuration.filter = [PHPickerFilter imagesFilter];
-        configuration.selectionLimit = 1;
-        PHPickerViewController *picker =
-            [[PHPickerViewController alloc] initWithConfiguration:configuration];
-        picker.delegate = self;
-        [self presentViewController:picker animated:YES completion:nil];
+        // 动态取类（弱链接）：取不到给中文提示，不崩、不改背景。
+        Class pickerClass = NSClassFromString(@"PHPickerViewController");
+        Class configurationClass =
+            NSClassFromString(@"PHPickerConfiguration");
+        Class filterClass = NSClassFromString(@"PHPickerFilter");
+        if (pickerClass == Nil || configurationClass == Nil ||
+            filterClass == Nil) {
+            LCNPShowAlert(self, @"打不开相册",
+                          @"这台设备打不开相册选择器，桌面背景未更改。");
+            return;
+        }
+        id configuration = [[configurationClass alloc] init];
+        id filter = ((id (*)(id, SEL))objc_msgSend)(
+            filterClass, @selector(imagesFilter));
+        if (configuration == nil || filter == nil) {
+            LCNPShowAlert(self, @"打不开相册",
+                          @"相册选择器准备失败，桌面背景未更改，请重试。");
+            return;
+        }
+        [configuration setValue:filter forKey:@"filter"];
+        [configuration setValue:@1 forKey:@"selectionLimit"];
+        id picker = ((id (*)(id, SEL, id))objc_msgSend)(
+            [pickerClass alloc], @selector(initWithConfiguration:),
+            configuration);
+        if (![picker isKindOfClass:[UIViewController class]]) {
+            LCNPShowAlert(self, @"打不开相册",
+                          @"相册选择器打开失败，桌面背景未更改，请重试。");
+            return;
+        }
+        [picker setValue:self forKey:@"delegate"];
+        [self presentViewController:(UIViewController *)picker
+                           animated:YES
+                         completion:nil];
     } @catch (NSException *exception) {
         LCNPShowAlert(self, @"打不开相册", @"相册选择器打开失败，请重试。");
     }
 }
 
-- (void)picker:(PHPickerViewController *)picker
-didFinishPicking:(NSArray<PHPickerResult *> *)results {
+// PHPickerViewControllerDelegate 回调（不声明协议、不引用 PHPicker 类型，
+// 选择器靠动态类在运行时对上）。
+- (void)picker:(id)picker
+didFinishPicking:(NSArray *)results {
     __weak typeof(self) weakSelf = self;
-    [picker dismissViewControllerAnimated:YES completion:^{
+    UIViewController *pickerViewController =
+        [picker isKindOfClass:[UIViewController class]]
+            ? (UIViewController *)picker : nil;
+    if (pickerViewController == nil) {
+        LCNPShowAlert(self, @"选图失败", @"选图出错，桌面背景未更改。");
+        return;
+    }
+    [pickerViewController dismissViewControllerAnimated:YES completion:^{
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (strongSelf == nil) {
             return;
         }
         @try {
-            PHPickerResult *result = results.firstObject;
+            id result = results.firstObject;
             if (result == nil) {
                 LCNPShowAlert(strongSelf, @"已取消", @"没有选图，桌面背景未更改。");
                 return;
             }
-            NSItemProvider *provider = result.itemProvider;
+            id providerValue = LCNPValueForKeySafe(result, @"itemProvider");
+            NSItemProvider *provider =
+                [providerValue isKindOfClass:[NSItemProvider class]]
+                    ? (NSItemProvider *)providerValue : nil;
             if (![provider canLoadObjectOfClass:[UIImage class]]) {
                 LCNPShowAlert(strongSelf, @"选图失败",
                               @"这张图读不出来，换一张试试。");

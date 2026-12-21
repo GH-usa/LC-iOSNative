@@ -47,7 +47,7 @@ build() {
     -framework Foundation \
     -framework CoreGraphics \
     -framework QuartzCore \
-    -framework PhotosUI \
+    -weak_framework PhotosUI \
     -Wl,-needed_framework,Security \
     -I Sources \
     "${sources[@]}" \

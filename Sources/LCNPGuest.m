@@ -7,6 +7,7 @@
 #import "LCNPDesktop.h"
 #import "LCNPSettings.h"
 #import <objc/runtime.h>
+#include <stdatomic.h>
 #import <QuartzCore/QuartzCore.h>
 
 static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
@@ -17,6 +18,62 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
 // 第二次上滑仍是系统手势回 iOS 桌面，这是延后机制本身的语义。
 static const CGFloat LCNPHomeGestureBandMinDistance = 0.0;
 static const CGFloat LCNPHomeGestureBandMaxDistance = 72.0;
+
+#pragma mark - 延后门控缓存与包裹重入守卫（启动闪退修复）
+
+// 门控只在轮询（pollTick / classicPollTick -> installGestureDeferralIfNeeded）
+// 里算好写进缓存：算门控要读 defaults、遍历客体、查视图可见性，这些绝不能
+// 发生在系统查询 preferredScreenEdges... 的当口——系统可能在启动早期、
+// 视图还没 load 完时就查，查询里再遍历客体/loadView/读 defaults 容易
+// 触发重入或踩到未就绪状态导致启动闪退。wrapper 与经典 home 条 VC
+// 只读这个缓存（原子读），不做任何遍历与 defaults 读取。
+// 缓存初值 NO：首轮轮询算好之前系统查到的是不延后，安全降级。
+static _Atomic BOOL LCNPDeferralGateCache = NO;
+
+static BOOL LCNPDeferralGateCached(void) {
+    return atomic_load_explicit(&LCNPDeferralGateCache,
+                                memory_order_relaxed);
+}
+
+static void LCNPSetDeferralGateCache(BOOL gate) {
+    atomic_store_explicit(&LCNPDeferralGateCache, gate,
+                          memory_order_relaxed);
+}
+
+// 同对象同 selector 线程局部重入守卫：原 IMP 内部若再调回同一
+// selector（例如调 super 时 super 已被包裹、或 SwiftUI 框架内部
+// 转发成环），第二次进入直接返回默认值断环，不再往下递归，
+// 防栈溢出硬崩（@try 救不了栈溢出）。只比指针不持有对象；
+// 不同对象/不同 selector 的正常嵌套查询不受影响。栈满同样回默认值。
+#define LCNPWrapperGuardMaxDepth 32
+static _Thread_local struct {
+    const void *object;
+    SEL selector;
+} LCNPWrapperGuardStack[LCNPWrapperGuardMaxDepth];
+static _Thread_local NSUInteger LCNPWrapperGuardDepth = 0;
+
+static BOOL LCNPWrapperGuardEnter(id object, SEL selector) {
+    for (NSUInteger i = 0; i < LCNPWrapperGuardDepth; i++) {
+        if (LCNPWrapperGuardStack[i].object == (__bridge const void *)object &&
+            LCNPWrapperGuardStack[i].selector == selector) {
+            return NO; // 重入：调用方直接返回默认值断环。
+        }
+    }
+    if (LCNPWrapperGuardDepth >= LCNPWrapperGuardMaxDepth) {
+        return NO;
+    }
+    LCNPWrapperGuardStack[LCNPWrapperGuardDepth].object =
+        (__bridge const void *)object;
+    LCNPWrapperGuardStack[LCNPWrapperGuardDepth].selector = selector;
+    LCNPWrapperGuardDepth++;
+    return YES;
+}
+
+static void LCNPWrapperGuardExit(void) {
+    if (LCNPWrapperGuardDepth > 0) {
+        LCNPWrapperGuardDepth--;
+    }
+}
 
 // home 条双色样式：白填充在深色底可见，粗深色描边+阴影在浅色底
 // （多数应用白色底栏）也可见。旧版白条+0.5pt 浅描边在浅底几乎看不见。
@@ -102,23 +159,22 @@ static void LCNPStyleHomeIndicator(UIView *indicator) {
 // 延后 iOS 系统底部手势：第一次上滑先给插件回桌面，第二次才回 iOS 桌面。
 // 注意本窗口不是 key window（不抢客体键盘），系统查的是客体 key window
 // 根 VC 链——那条链由 LCNPGuestManager 全链包裹，这里只是本窗口自己的声明。
+// 系统查询只读轮询算好的门控缓存，不读 defaults（见上方缓存说明）。
 - (UIRectEdge)preferredScreenEdgesDeferringSystemGestures {
-    return [LCNPSettings closeGestureEnabled] ? UIRectEdgeBottom : UIRectEdgeNone;
+    return LCNPDeferralGateCached() ? UIRectEdgeBottom : UIRectEdgeNone;
 }
 
 - (UIViewController *)childForScreenEdgesDeferringSystemGestures {
-    // 门控开时不转给子 VC，避免延后被子 VC 的默认 None 稀释。
-    return [LCNPSettings closeGestureEnabled]
-        ? nil : nil;
+    // 不转给子 VC，避免延后被子 VC 的默认 None 稀释。
+    return nil;
 }
 
 - (BOOL)prefersHomeIndicatorAutoHidden {
-    return [LCNPSettings closeGestureEnabled];
+    return LCNPDeferralGateCached();
 }
 
 - (UIViewController *)childForHomeIndicatorAutoHidden {
-    return [LCNPSettings closeGestureEnabled]
-        ? nil : nil;
+    return nil;
 }
 
 - (void)viewDidAppear:(BOOL)animated {
@@ -477,7 +533,8 @@ static void LCNPSaveFloatingBallPosition(NSInteger side, CGFloat yRatio) {
 - (void)syncDesktopAfterGuestRemoval;
 - (void)classicReturnHome;
 - (void)handleClassicDidBecomeActive;
-- (BOOL)deferralGateActive;
+// 只在轮询里调用：算门控并写缓存，wrapper 不许直接调。
+- (BOOL)computeDeferralGateActive;
 - (void)installGestureDeferralIfNeeded;
 - (void)classicPollTick;
 - (void)syncFloatingBallVisibility;
@@ -540,60 +597,92 @@ static IMP LCNPOriginalIMPFor(id object, SEL selector, IMP wrapper) {
     return NULL;
 }
 
-static BOOL LCNPDeferralGate(void) {
-    @try {
-        return [[LCNPGuestManager sharedManager] deferralGateActive];
-    } @catch (NSException *exception) {
-        return NO;
-    }
-}
-
+// 四个 wrapper 统一纪律：先过重入守卫（重入/栈满直接回默认值断环），
+// 再只读门控缓存；门控关才调保存的原 IMP，原 IMP 抛异常也回默认值，
+// 守卫在 @finally 里退出。系统查询当口不遍历客体、不 loadView、
+// 不读 defaults——那些只发生在轮询算门控时。
 static UIRectEdge LCNPWrappedPreferredScreenEdges(id self, SEL _cmd) {
-    if (LCNPDeferralGate()) {
-        return UIRectEdgeBottom;
+    if (!LCNPWrapperGuardEnter(self, _cmd)) {
+        return UIRectEdgeNone;
     }
-    IMP original = LCNPOriginalIMPFor(
-        self, _cmd, (IMP)LCNPWrappedPreferredScreenEdges);
-    if (original != NULL) {
-        return ((UIRectEdge (*)(id, SEL))original)(self, _cmd);
+    @try {
+        if (LCNPDeferralGateCached()) {
+            return UIRectEdgeBottom;
+        }
+        IMP original = LCNPOriginalIMPFor(
+            self, _cmd, (IMP)LCNPWrappedPreferredScreenEdges);
+        if (original != NULL) {
+            return ((UIRectEdge (*)(id, SEL))original)(self, _cmd);
+        }
+        return UIRectEdgeNone;
+    } @catch (NSException *exception) {
+        return UIRectEdgeNone;
+    } @finally {
+        LCNPWrapperGuardExit();
     }
-    return UIRectEdgeNone;
 }
 
 static UIViewController *LCNPWrappedChildForScreenEdges(id self, SEL _cmd) {
-    if (LCNPDeferralGate()) {
-        return nil; // 不转给子 VC，系统直接采纳本 VC 的 Bottom。
+    if (!LCNPWrapperGuardEnter(self, _cmd)) {
+        return nil;
     }
-    IMP original = LCNPOriginalIMPFor(
-        self, _cmd, (IMP)LCNPWrappedChildForScreenEdges);
-    if (original != NULL) {
-        return ((UIViewController * (*)(id, SEL))original)(self, _cmd);
+    @try {
+        if (LCNPDeferralGateCached()) {
+            return nil; // 不转给子 VC，系统直接采纳本 VC 的 Bottom。
+        }
+        IMP original = LCNPOriginalIMPFor(
+            self, _cmd, (IMP)LCNPWrappedChildForScreenEdges);
+        if (original != NULL) {
+            return ((UIViewController * (*)(id, SEL))original)(self, _cmd);
+        }
+        return nil;
+    } @catch (NSException *exception) {
+        return nil;
+    } @finally {
+        LCNPWrapperGuardExit();
     }
-    return nil;
 }
 
 static BOOL LCNPWrappedPrefersHomeIndicatorAutoHidden(id self, SEL _cmd) {
-    if (LCNPDeferralGate()) {
-        return YES; // 隐藏系统 home 条，只留插件自己的双色 home 条。
+    if (!LCNPWrapperGuardEnter(self, _cmd)) {
+        return NO;
     }
-    IMP original = LCNPOriginalIMPFor(
-        self, _cmd, (IMP)LCNPWrappedPrefersHomeIndicatorAutoHidden);
-    if (original != NULL) {
-        return ((BOOL (*)(id, SEL))original)(self, _cmd);
+    @try {
+        if (LCNPDeferralGateCached()) {
+            return YES; // 隐藏系统 home 条，只留插件自己的双色 home 条。
+        }
+        IMP original = LCNPOriginalIMPFor(
+            self, _cmd, (IMP)LCNPWrappedPrefersHomeIndicatorAutoHidden);
+        if (original != NULL) {
+            return ((BOOL (*)(id, SEL))original)(self, _cmd);
+        }
+        return NO;
+    } @catch (NSException *exception) {
+        return NO;
+    } @finally {
+        LCNPWrapperGuardExit();
     }
-    return NO;
 }
 
 static UIViewController *LCNPWrappedChildForHomeIndicator(id self, SEL _cmd) {
-    if (LCNPDeferralGate()) {
-        return nil; // 同理不转发，避免 home 条隐藏被子 VC 稀释。
+    if (!LCNPWrapperGuardEnter(self, _cmd)) {
+        return nil;
     }
-    IMP original = LCNPOriginalIMPFor(
-        self, _cmd, (IMP)LCNPWrappedChildForHomeIndicator);
-    if (original != NULL) {
-        return ((UIViewController * (*)(id, SEL))original)(self, _cmd);
+    @try {
+        if (LCNPDeferralGateCached()) {
+            return nil; // 同理不转发，避免 home 条隐藏被子 VC 稀释。
+        }
+        IMP original = LCNPOriginalIMPFor(
+            self, _cmd, (IMP)LCNPWrappedChildForHomeIndicator);
+        if (original != NULL) {
+            return ((UIViewController * (*)(id, SEL))original)(self, _cmd);
+        }
+        return nil;
+    } @catch (NSException *exception) {
+        return nil;
+    } @finally {
+        LCNPWrapperGuardExit();
     }
-    return nil;
 }
 
 // 包裹单类单方法，返回是否新包裹。已重写的类也包（保存其原 IMP，
@@ -790,16 +879,21 @@ static BOOL LCNPWrapViewControllerClass(Class cls) {
         }
         // 上滑进行中客体仍算前台（门控不能中途关）；其余认客体视图
         // 或客体 VC 视图任一可见，避免单点判定偶发失败误关门控。
+        // 只查已 load 的视图，未 load 不为查门控去 loadView。
+        UIView *guestVCView = state.guestViewController.isViewLoaded
+            ? state.guestViewController.view : nil;
         if (state.panning ||
             [self isGuestViewVisible:state.guestView] ||
-            [self isGuestViewVisible:state.guestViewController.view]) {
+            [self isGuestViewVisible:guestVCView]) {
             return YES;
         }
     }
     // 状态还没建好时直接发现一遍。
     if (self.states.count == 0) {
         for (UIViewController *viewController in [self discoverGuestViewControllers]) {
-            if ([self isGuestViewVisible:viewController.view]) {
+            UIView *loadedView = viewController.isViewLoaded
+                ? viewController.view : nil;
+            if ([self isGuestViewVisible:loadedView]) {
                 return YES;
             }
         }
@@ -1060,7 +1154,9 @@ static BOOL LCNPWrapViewControllerClass(Class cls) {
 
 #pragma mark 系统手势延后（宿主多任务 + 经典客体全链包裹）
 
-- (BOOL)deferralGateActive {
+// 只在轮询（installGestureDeferralIfNeeded）里调用：这里读 defaults、
+// 遍历客体查可见性，算完写进 LCNPDeferralGateCache 供 wrapper 只读。
+- (BOOL)computeDeferralGateActive {
     @try {
         if (![LCNPSettings closeGestureEnabled]) {
             return NO;
@@ -1125,12 +1221,15 @@ static BOOL LCNPWrapViewControllerClass(Class cls) {
 /// 让系统 home 条反复闪现。
 - (void)installGestureDeferralIfNeeded {
     @try {
-        if ([LCNPEnv isLiveProcess]) {
+        if ([LCNPEnv isLiveProcess] ||
+            (![LCNPEnv isHostProcess] && ![LCNPEnv isClassicGuestProcess])) {
+            LCNPSetDeferralGateCache(NO);
             return;
         }
-        if (![LCNPEnv isHostProcess] && ![LCNPEnv isClassicGuestProcess]) {
-            return;
-        }
+        // 轮询当口先算门控写缓存：之后的收集/包裹/setNeedsUpdate
+        // 触发系统查询时，wrapper 读到的已是本轮新值。
+        BOOL gate = [self computeDeferralGateActive];
+        LCNPSetDeferralGateCache(gate);
         if (self.notifiedViewControllers == nil) {
             self.notifiedViewControllers =
                 [NSHashTable weakObjectsHashTable];
@@ -1156,7 +1255,6 @@ static BOOL LCNPWrapViewControllerClass(Class cls) {
                 newlyWrapped = YES;
             }
         }
-        BOOL gate = [self deferralGateActive];
         BOOL gateChanged = !self.hasLastDeferralGate ||
                            gate != self.lastDeferralGate;
         self.hasLastDeferralGate = YES;
