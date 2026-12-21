@@ -9,7 +9,6 @@
 #import "LCNPGuest.h"
 #import <objc/message.h>
 #import <dlfcn.h>
-#import <mach-o/dyld.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <CommonCrypto/CommonDigest.h>
 #import <sys/stat.h>
@@ -4288,34 +4287,6 @@ static BOOL LCNPModuleSigned(NSString *path, BOOL isFolder) {
     }
 }
 
-/// 模块是否已加载进当前进程（dyld 镜像名单里有同名 dylib/framework）。
-/// 已加载运行的哪怕文件已被改名停用，本次运行里它就是开着的，开关须显示开。
-static BOOL LCNPModuleIsLoaded(NSString *baseName) {
-    @try {
-        if (baseName.length == 0) return NO;
-        NSString *frameworkNeedle =
-            [NSString stringWithFormat:@"/%@/", baseName];
-        uint32_t count = _dyld_image_count();
-        for (uint32_t i = 0; i < count; i++) {
-            const char *imageName = _dyld_get_image_name(i);
-            if (imageName == NULL) continue;
-            NSString *path = [NSString stringWithUTF8String:imageName];
-            NSString *fileName = path.lastPathComponent;
-            if ([fileName hasSuffix:@".disabled"]) {
-                fileName = [fileName substringToIndex:
-                    fileName.length - @".disabled".length];
-            }
-            if ([fileName isEqualToString:baseName] ||
-                [path containsString:frameworkNeedle]) {
-                return YES;
-            }
-        }
-    } @catch (NSException *exception) {
-        return NO;
-    }
-    return NO;
-}
-
 /// 左上 SideStore 图标照 LC 原版：用内置 SideStore 的真图标
 /// （BuiltInSideStoreAppInfo.iconIsDarkIcon：Frameworks/SideStoreApp.framework
 /// 的应用图标，缓存 Documents/SideStore/Library/Caches/
@@ -5183,9 +5154,11 @@ static UIImage *LCNPSideStoreIconImage(void) {
     @try {
         NSFileManager *fileManager = [NSFileManager defaultManager];
         // 同名模块可能在应用组与私有 Tweaks 各有一份、一开一关。
-        // 不能先到先得去重（先扫到的停用副本会盖住另一份启用/已加载的，
-        // 明明在运行开关却显示关）；按名聚合：任一副本启用、或已加载
-        // 进当前进程，就显示开。路径/签名优先取启用那份。
+        // 不能先到先得去重（先扫到的停用副本会盖住另一份启用的）；
+        // 按名聚合文件状态：任一副本启用就显示开，双目录都停用才显示关。
+        // 开关只认文件启停（下次打开 LC 是否加载），不认当前进程是否
+        // 已加载——已加载的关掉后本次运行还在，但开关必须显示关，
+        // 否则点了关又弹回开、像没关掉。路径/签名优先取启用那份。
         NSMutableDictionary<NSString *, NSMutableDictionary *> *byName =
             [NSMutableDictionary dictionary];
         for (NSURL *directory in [self tweakDirectoryURLs]) {
@@ -5238,13 +5211,6 @@ static UIImage *LCNPSideStoreIconImage(void) {
                             @(LCNPModuleSigned(entry.path ?: @"", isFolder));
                     }
                 }
-            }
-        }
-        // 已加载运行的显示开（文件可能已被改名停用，下次打开才真停）。
-        for (NSMutableDictionary *module in modules) {
-            if (![module[@"enabled"] boolValue] &&
-                LCNPModuleIsLoaded(module[@"name"])) {
-                module[@"enabled"] = @YES;
             }
         }
         [modules sortUsingComparator:^NSComparisonResult(NSDictionary *left,
@@ -5423,7 +5389,7 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
                                     void (^completion)(BOOL)) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (strongSelf == nil) { completion(NO); return; }
-        // 删自己先说清（同停用自己口径），其余照原版直接删。
+        // 删自己先说清，其余照原版直接删。
         if ([module[@"name"] hasPrefix:@"LC-iOSNative"]) {
             UIAlertController *alert = [UIAlertController
                 alertControllerWithTitle:@"删除 LC-iOSNative？"
@@ -5503,54 +5469,40 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
 }
 
 - (void)handleModuleSwitch:(UISwitch *)sender {
+    // 开关直接启停，不弹确认框（包括停用自己）。
+    BOOL wantEnabled = sender.isOn;
     @try {
         if (sender.tag < 0 || sender.tag >= (NSInteger)self.modules.count) {
+            [self reloadModules];
             return;
         }
         NSDictionary *module = self.modules[sender.tag];
         NSString *path = module[@"path"];
-        BOOL wantEnabled = sender.isOn;
+        if (path.length == 0) {
+            sender.on = !wantEnabled;
+            [self reloadModules];
+            return;
+        }
         NSString *newPath = wantEnabled
             ? [path stringByDeletingPathExtension] // 去掉 .disabled
             : [path stringByAppendingString:@".disabled"];
-        if (!wantEnabled && [module[@"name"] hasPrefix:@"LC-iOSNative"]) {
-            // 停用自己：下次打开 LC 桌面就没了，先说清再改名。
-            sender.on = YES;
-            if (self.presentedViewController != nil) {
-                return;
-            }
-            UIAlertController *alert = [UIAlertController
-                alertControllerWithTitle:@"停用 LC-iOSNative？"
-                                 message:@"下次打开 LC 时桌面、源、模块、设置都不会加载。要恢复需在 LC 原生 Tweaks 页重新启用。"
-                          preferredStyle:UIAlertControllerStyleAlert];
-            __weak typeof(self) weakSelf = self;
-            [alert addAction:[UIAlertAction actionWithTitle:@"停用"
-                                                      style:UIAlertActionStyleDestructive
-                                                    handler:^(UIAlertAction *action) {
-                [weakSelf renameModuleAtPath:path toPath:newPath switch:sender];
-            }]];
-            [alert addAction:[UIAlertAction actionWithTitle:@"取消"
-                                                      style:UIAlertActionStyleCancel
-                                                    handler:nil]];
-            [self presentViewController:alert animated:YES completion:nil];
-            return;
-        }
         [self renameModuleAtPath:path toPath:newPath switch:sender];
     } @catch (NSException *exception) {
-        sender.on = !sender.isOn;
+        sender.on = !wantEnabled;
         LCNPShowAlert(self, @"改不了", @"启用/停用时出错，请重试。");
+        [self reloadModules];
     }
 }
 
 - (void)renameModuleAtPath:(NSString *)path
                     toPath:(NSString *)newPath
                     switch:(UISwitch *)sender {
+    BOOL wantEnabled = ![newPath hasSuffix:@".disabled"];
     @try {
         // 同名模块可能在应用组与私有 Tweaks 各有一份（列表去重只露一行），
         // 只改一份另一份还开着，刷新又变回启用=关闭没生效。
         // 这里把两个目录里的同名副本（启用/停用两种后缀）一起改到目标状态，
         // 目标已存在先删目标再改名，最后核实真改成了才刷新。
-        BOOL wantEnabled = ![newPath hasSuffix:@".disabled"];
         NSString *fileName = path.lastPathComponent;
         NSString *baseName = [fileName hasSuffix:@".disabled"]
             ? [fileName substringToIndex:fileName.length - @".disabled".length]
@@ -5597,7 +5549,7 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
             if ([fileManager fileExistsAtPath:wrongPath]) verified = NO;
         }
         if (!verified) {
-            sender.on = !sender.isOn;
+            sender.on = !wantEnabled;
             LCNPShowAlert(self, @"改不了",
                           lastError.localizedDescription.length > 0
                               ? lastError.localizedDescription
@@ -5605,9 +5557,13 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
             [self reloadModules];
             return;
         }
+        // 双目录都落到目标状态：只有一份的补齐另一份（文件夹不镜像，
+        // syncModuleMirrors 只管顶层 dylib/framework），再刷新开关。
+        [self syncModuleMirrors];
+        sender.on = wantEnabled;
         [self reloadModules];
     } @catch (NSException *exception) {
-        sender.on = !sender.isOn;
+        sender.on = !wantEnabled;
         LCNPShowAlert(self, @"改不了", @"启用/停用时出错，请重试。");
         [self reloadModules];
     }

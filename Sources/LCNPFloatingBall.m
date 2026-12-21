@@ -3,7 +3,7 @@
 // 悬浮球：原液态玻璃白环红点外观（照三合一原球：内圈白环+中心红点，
 // 默认 44pt 与竖列图标同大，大小/不透明度/闲置淡化/
 // 贴边露半/红点闪烁设置恢复，旧键名尊重旧存值）+ 新功能：
-// - 单击展开/收起竖列（44pt 圆图标贴边排在球下方/上方，不盖球不遮桌面），
+// - 单击展开/收起竖列（44pt 圆图标与球同轴居中，排在球下方/上方），
 //   点图标切换应用、加号开切换卡、首页回插件桌面保活；
 // - 双击开应用切换卡且竖列同屏；长按 0.5 秒关闭全部应用回桌面（中等震动）；
 // - 拖动松手按速度投影吸附左/右/上/下四边；
@@ -1000,12 +1000,11 @@ static const NSTimeInterval LCNPBallDoubleTapWindow = 0.32;
 
 #pragma mark 竖列
 
-// 竖列：44pt 圆图标贴边排在球下方（放不下排上方），不与球重叠、
-// 不盖桌面主要区域；球展开时保持原大小不放大。点图标进应用，
+// 竖列：44pt 圆图标中心与悬浮球中心同轴，排在球下方（放不下排上方），
+// 不与球重叠、不盖桌面主要区域；球展开时保持原大小不放大。点图标进应用，
 // 加号开切换卡，首页回插件桌面。
 static const CGFloat LCNPdockItemDiameter = 44.0;
 static const CGFloat LCNPdockItemSpacing = 10.0;
-static const CGFloat LCNPdockEdgeMargin = 6.0;
 
 - (BOOL)dockOnLeft {
     return self.ball != nil &&
@@ -1092,12 +1091,15 @@ static const CGFloat LCNPdockEdgeMargin = 6.0;
         (itemCount - 1) * LCNPdockItemSpacing;
     CGRect bounds = self.window.bounds;
     UIEdgeInsets safe = self.window.safeAreaInsets;
-    CGFloat x = [self dockOnLeft] ? LCNPdockEdgeMargin
-        : CGRectGetWidth(bounds) - LCNPdockItemDiameter - LCNPdockEdgeMargin;
     CGFloat top = MAX(safe.top + 8.0, 24.0);
     CGFloat bottom = CGRectGetHeight(bounds) - MAX(safe.bottom + 8.0, 24.0);
     CGRect ballFrame = self.ball != nil ? self.ball.frame
                                         : [self ballRestFrame];
+    // 竖列图标与悬浮球同轴：按球心定位，不再固定贴边，
+    // 球大小（36–72）或吸附边变化时中心都对齐。
+    CGFloat ballCenterX = self.ball != nil ? self.ball.center.x
+                                           : CGRectGetMidX(ballFrame);
+    CGFloat x = ballCenterX - LCNPdockItemDiameter / 2.0;
     // 优先排球下方，放不下排球上方；都不够才贴边 clamp（应用数已按
     // 较长一段截断，正常不会走到 clamp 与球重叠）。
     CGFloat yBelow = CGRectGetMaxY(ballFrame) + 10.0;
