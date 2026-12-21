@@ -440,8 +440,12 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     jiggle.keyTimes = @[@0.0, @0.5, @1.0];
     jiggle.duration = 0.32;
     jiggle.repeatCount = HUGE_VALF;
-    jiggle.beginTime = CACurrentMediaTime() +
-        (CGFloat)arc4random_uniform(1000) / 1000.0 * 0.32;
+    jiggle.removedOnCompletion = NO;
+    // 相位错开用负偏移：动画挂上时已在周期中段，减号出来的同一帧
+    // 就在抖。不能用未来 beginTime 推迟开始，那样减号先出、图标
+    // 还要静止等一截才抖（表现为过几秒才抖动）。
+    jiggle.beginTime = CACurrentMediaTime() -
+        (CGFloat)arc4random_uniform(1000) / 1000.0 * jiggle.duration;
     jiggle.timingFunction =
         [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
     [self.layer addAnimation:jiggle forKey:@"LCNPJiggle"];
@@ -1127,7 +1131,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
         [[UILongPressGestureRecognizer alloc] initWithTarget:self
                                                       action:@selector(handleBlankLongPress:)];
     blankLongPress.minimumPressDuration = 0.45;
-    blankLongPress.allowableMovement = 16.0;
+    blankLongPress.allowableMovement = 24.0;
     blankLongPress.cancelsTouchesInView = YES;
     blankLongPress.delegate = self;
     self.blankLongPressGesture = blankLongPress;
@@ -1138,7 +1142,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
         [[UILongPressGestureRecognizer alloc] initWithTarget:self
             action:@selector(handleBlankLongPress:)];
     scrollBlankLongPress.minimumPressDuration = 0.45;
-    scrollBlankLongPress.allowableMovement = 16.0;
+    scrollBlankLongPress.allowableMovement = 24.0;
     scrollBlankLongPress.cancelsTouchesInView = YES;
     scrollBlankLongPress.delegate = self;
     [self.scrollView addGestureRecognizer:scrollBlankLongPress];
@@ -1850,6 +1854,21 @@ oppositeMultitask:(BOOL)currentlyMultitask;
         [self.view layoutIfNeeded];
         [self rebuildGridAndDock];
         [self.view layoutIfNeeded];
+        // 上面摘掉了全部图标动画：若仍在编辑态，下一帧全量补挂抖动，
+        // 否则编辑标志残留、长按空白又被挡，表现为所有软件不跳动。
+        if (self.editingDesktop) {
+            __weak typeof(self) weakSelf = self;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                if (strongSelf == nil || !strongSelf.editingDesktop) return;
+                for (LCNPAppIconView *iconView in strongSelf.pageIconViews) {
+                    iconView.editing = YES;
+                }
+                for (LCNPAppIconView *iconView in strongSelf.dockIconViews) {
+                    iconView.editing = YES;
+                }
+            });
+        }
     } @catch (NSException *exception) {
         self.needsRebuild = YES;
         [self.view setNeedsLayout];
@@ -3270,8 +3289,10 @@ oppositeMultitask:(BOOL)currentlyMultitask;
         iconView.onMinusTap = ^(LCNPAppIconView *pressed) {
             [weakSelf handleMinusTapForIconView:pressed];
         };
-        iconView.editing = self.editingDesktop;
         [self.scrollView addSubview:iconView];
+        // 入层后再设编辑态（同 Dock）：编辑中重建时抖动动画挂在
+        // 已上屏的层上，不被入层/离屏摘掉。
+        iconView.editing = self.editingDesktop;
         [self.pageIconViews addObject:iconView];
     }
 
@@ -3707,6 +3728,14 @@ oppositeMultitask:(BOOL)currentlyMultitask;
 
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
        shouldReceiveTouch:(UITouch *)touch {
+    // 搜索层淡出被打断时 hidden 可能残留 NO（alpha 已 0、触摸已断）：
+    // 自愈成真隐藏，否则空白长按被永久挡掉、长按桌面不抖动。
+    if (!self.searchOverlayView.hidden &&
+        self.searchOverlayView.alpha < 0.01 &&
+        !self.searchOverlayView.userInteractionEnabled) {
+        self.searchOverlayView.hidden = YES;
+        [self updateDesktopScrollEnabled];
+    }
     if (!self.searchOverlayView.hidden || self.selectedTab != 0) {
         return NO;
     }
@@ -3716,14 +3745,9 @@ oppositeMultitask:(BOOL)currentlyMultitask;
             return NO;
         }
     }
-    if ([gestureRecognizer isKindOfClass:
-            [UILongPressGestureRecognizer class]] &&
-        gestureRecognizer.view != nil &&
-        (gestureRecognizer.view == self.view ||
-         gestureRecognizer.view == self.scrollView) &&
-        self.editingDesktop) {
-        return NO;
-    }
+    // 编辑中空白长按也接收：编辑标志残留但抖动动画已被前台恢复/
+    // 重建摘掉时，长按空白负责把全部抖动重启（见 handleBlankLongPress），
+    // 不能在这里挡掉，否则表现为长按桌面所有软件不跳动。
     UIView *view = touch.view;
     while (view != nil && view != self.view) {
         if ([view isKindOfClass:[LCNPAppIconView class]] ||
@@ -4635,6 +4659,16 @@ oppositeMultitask:(BOOL)currentlyMultitask {
         self.editingDesktop = YES;
         // 编辑中也能左右滑翻页（空白处滑动；按图标拖动走图标拖动/边缘翻页）。
         [self updateDesktopScrollEnabled];
+        // 先给现有图标挂编辑态并立刻提交：长按成立减号与抖动同一帧
+        // 出来（原生就是默认立刻抖）。保存排序/重建都排在后面，
+        // 不能堵在抖动前面让人等几秒。
+        for (LCNPAppIconView *iconView in self.pageIconViews) {
+            iconView.editing = YES;
+        }
+        for (LCNPAppIconView *iconView in self.dockIconViews) {
+            iconView.editing = YES;
+        }
+        [CATransaction flush];
         // 首次进编辑就把当前顺序冻成自定义排序，之后新应用追加末尾。
         if (LCNPCustomOrderFolderNames().count == 0) {
             LCNPSaveCustomOrder(self.apps);
@@ -4645,35 +4679,48 @@ oppositeMultitask:(BOOL)currentlyMultitask {
                 initWithStyle:UIImpactFeedbackStyleLight];
         [feedback impactOccurred];
 
-        // 先按当前 Dock 顺序重建一遍再设编辑态：Dock 格子若因 bounds
-        // 为零/刷新被清掉，长按空白进编辑时商店/设置也要一起抖。
+        // Dock 格子若因 bounds 为零/刷新被清掉才重建：无条件重建会
+        // 把刚挂上的抖动动画整批换掉重来。重建出的新格子在重建
+        // 内部已按 editingDesktop 设编辑态，下面再全量补一遍兜底。
+        BOOL rebuilt = NO;
         if (self.needsRebuild) {
             self.needsRebuild = NO;
+            rebuilt = YES;
             @try { [self rebuildGridAndDock]; }
             @catch (NSException *exception) {}
+        } else if (self.dockIconViews.count == 0) {
+            rebuilt = YES;
+            @try { [self rebuildDock]; } @catch (NSException *exception) {}
         }
-        @try { [self rebuildDock]; } @catch (NSException *exception) {}
-        for (LCNPAppIconView *iconView in self.pageIconViews) {
-            iconView.editing = YES;
+        if (rebuilt) {
+            for (LCNPAppIconView *iconView in self.pageIconViews) {
+                iconView.editing = YES;
+            }
+            for (LCNPAppIconView *iconView in self.dockIconViews) {
+                iconView.editing = YES;
+            }
         }
-        for (LCNPAppIconView *iconView in self.dockIconViews) {
-            iconView.editing = YES;
-        }
-        // 下一帧再全量重启一遍抖动：重建/离屏时系统可能摘掉动画，
-        // 保证桌面全部页 + Dock 一起抖，不只当前可见几个。
+        // 下一帧只补挂被系统摘掉动画的格子：重建/离屏可能摘动画，
+        // 保证全部页 + Dock 一起抖；已在抖的不重启，免得相位跳变。
         __weak typeof(self) weakSelf = self;
         dispatch_async(dispatch_get_main_queue(), ^{
             __strong typeof(weakSelf) strongSelf = weakSelf;
             if (strongSelf == nil || !strongSelf.editingDesktop) return;
             for (LCNPAppIconView *iconView in strongSelf.pageIconViews) {
-                iconView.editing = YES;
+                if ([iconView.layer animationForKey:@"LCNPJiggle"] == nil) {
+                    iconView.editing = YES;
+                }
             }
             for (LCNPAppIconView *iconView in strongSelf.dockIconViews) {
-                iconView.editing = YES;
+                if ([iconView.layer animationForKey:@"LCNPJiggle"] == nil) {
+                    iconView.editing = YES;
+                }
             }
         });
         // 顶部左右玻璃胶囊照原生：左「自定义」、右对勾完成；
         // 全部桌面+Dock 一起抖、减号一起出现，背景正常不模糊。
+        // 胶囊单独隔离：它抛错绝不能连带退编辑、把刚挂上的抖动全杀掉。
+        @try {
         if (self.editDoneButton == nil) {
             self.editDoneButton =
                 [self makeEditGlassCapsuleWithSymbol:@"checkmark"
@@ -4716,9 +4763,21 @@ oppositeMultitask:(BOOL)currentlyMultitask {
             self.editDoneButton.alpha = 1.0;
             self.editCustomButton.alpha = 1.0;
         }];
+        } @catch (NSException *exception) {
+        }
     } @catch (NSException *exception) {
-        // 进编辑异常不崩，退回普通桌面。
-        [self exitEditMode];
+        // 进编辑异常不崩；已进编辑态就保住抖动只补挂一遍，
+        // 不整段退编辑（表现为长按桌面所有软件不跳动）。
+        if (self.editingDesktop) {
+            for (LCNPAppIconView *iconView in self.pageIconViews) {
+                iconView.editing = YES;
+            }
+            for (LCNPAppIconView *iconView in self.dockIconViews) {
+                iconView.editing = YES;
+            }
+        } else {
+            [self exitEditMode];
+        }
     }
 }
 
@@ -5510,8 +5569,27 @@ oppositeMultitask:(BOOL)currentlyMultitask {
 /// 原长按空白菜单的「插件设置 / 回 LC 原生」挪到编辑模式顶部胶囊 + 设置页。
 - (void)handleBlankLongPress:(UILongPressGestureRecognizer *)recognizer {
     if (recognizer.state != UIGestureRecognizerStateBegan || self.launching ||
-        self.selectedTab != 0 || !self.searchOverlayView.hidden ||
-        self.editingDesktop) {
+        self.selectedTab != 0) {
+        return;
+    }
+    if (!self.searchOverlayView.hidden &&
+        self.searchOverlayView.alpha < 0.01 &&
+        !self.searchOverlayView.userInteractionEnabled) {
+        self.searchOverlayView.hidden = YES;
+        [self updateDesktopScrollEnabled];
+    }
+    if (!self.searchOverlayView.hidden) {
+        return;
+    }
+    if (self.editingDesktop) {
+        // 已在编辑态却不抖：抖动动画被前台恢复/重建摘掉而标志残留。
+        // 全量重挂编辑态重启抖动（页面全部页 + Dock），不退编辑。
+        for (LCNPAppIconView *iconView in self.pageIconViews) {
+            iconView.editing = YES;
+        }
+        for (LCNPAppIconView *iconView in self.dockIconViews) {
+            iconView.editing = YES;
+        }
         return;
     }
     [self enterEditMode];

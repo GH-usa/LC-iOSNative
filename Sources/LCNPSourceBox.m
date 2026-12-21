@@ -538,6 +538,356 @@ static NSDictionary *LCNPSBInspectIPAFile(NSURL *fileURL) {
     }
 }
 
+#pragma mark - IPA 包名改写（更新覆盖原包名）
+
+// 宿主安装只认 IPA 自己的 CFBundleIdentifier：源包带后缀
+// （如 com.douban.frodo.dddd）与已装原包名对不上时，autoReplace
+// 也救不了，宿主当新应用装出第二个。更新派发前把主应用及扩展
+// Info.plist 的包名前缀改回原包名，宿主才同包静默覆盖。
+// 重打包流式拷贝各条目原始压缩数据，只替换 Info.plist 条目
+// （改存不压缩），大包不整读内存。成功返回可派发文件（包名
+// 本就一致时返回原文件），失败返回 nil，绝不拿原包凑数装出第二个。
+static void LCNPSBAppendU16(NSMutableData *data, uint16_t value) {
+    unsigned char bytes[2] = {(unsigned char)value,
+                              (unsigned char)(value >> 8)};
+    [data appendBytes:bytes length:2];
+}
+static void LCNPSBAppendU32(NSMutableData *data, uint32_t value) {
+    unsigned char bytes[4] = {(unsigned char)value,
+                              (unsigned char)(value >> 8),
+                              (unsigned char)(value >> 16),
+                              (unsigned char)(value >> 24)};
+    [data appendBytes:bytes length:4];
+}
+
+static NSURL *LCNPSBRewriteIPABundleID(NSURL *fileURL,
+                                       NSString *targetBundleID) {
+    if (fileURL == nil || targetBundleID.length == 0) return nil;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSNumber *sizeNumber = nil;
+    [fileURL getResourceValue:&sizeNumber forKey:NSURLFileSizeKey
+                        error:NULL];
+    unsigned long long fileSize = sizeNumber.unsignedLongLongValue;
+    if (fileSize < 22 || fileSize > 0xFFFFFFFFULL) return nil;
+    NSFileHandle *input = [NSFileHandle fileHandleForReadingFromURL:fileURL
+                                                               error:NULL];
+    if (input == nil) return nil;
+    NSURL *outputURL = nil;
+    NSURL *tempURL = nil;
+    BOOL finished = NO;
+    NSFileHandle *output = nil;
+    @try {
+        unsigned long long tailLength = MIN(fileSize, 66000ULL);
+        [input seekToFileOffset:fileSize - tailLength];
+        NSData *tail = [input readDataOfLength:(NSUInteger)tailLength];
+        const unsigned char *tailBytes = tail.bytes;
+        NSInteger eocd = -1;
+        for (NSInteger i = (NSInteger)tail.length - 22; i >= 0; i--) {
+            if (LCNPSBReadU32(tailBytes + i) == 0x06054b50 &&
+                i + 22 + LCNPSBReadU16(tailBytes + i + 20) ==
+                    (NSInteger)tail.length) {
+                eocd = i;
+                break;
+            }
+        }
+        if (eocd < 0) return nil;
+        uint16_t disk = LCNPSBReadU16(tailBytes + eocd + 4);
+        uint16_t cdDisk = LCNPSBReadU16(tailBytes + eocd + 6);
+        uint16_t count = LCNPSBReadU16(tailBytes + eocd + 10);
+        uint32_t centralSize = LCNPSBReadU32(tailBytes + eocd + 12);
+        uint32_t centralOffset = LCNPSBReadU32(tailBytes + eocd + 16);
+        if (disk != 0 || cdDisk != 0 || count == 0 || count == 0xFFFF ||
+            centralSize == 0xFFFFFFFF || centralOffset == 0xFFFFFFFF ||
+            centralSize > 64 * 1024 * 1024 ||
+            (unsigned long long)centralOffset + centralSize > fileSize) {
+            return nil;
+        }
+        [input seekToFileOffset:centralOffset];
+        NSData *central = [input readDataOfLength:centralSize];
+        if (central.length != centralSize) return nil;
+        const unsigned char *bytes = central.bytes;
+        NSMutableArray<NSMutableDictionary *> *entries =
+            [NSMutableArray array];
+        NSUInteger cursor = 0;
+        while (cursor + 46 <= central.length &&
+               LCNPSBReadU32(bytes + cursor) == 0x02014b50) {
+            uint16_t nameLength = LCNPSBReadU16(bytes + cursor + 28);
+            uint16_t extraLength = LCNPSBReadU16(bytes + cursor + 30);
+            uint16_t commentLength = LCNPSBReadU16(bytes + cursor + 32);
+            if (cursor + 46 + nameLength + extraLength + commentLength >
+                central.length) {
+                return nil;
+            }
+            NSData *nameData = [central subdataWithRange:
+                NSMakeRange(cursor + 46, nameLength)];
+            NSString *name = [[NSString alloc] initWithData:nameData
+                encoding:NSUTF8StringEncoding] ?: @"";
+            NSMutableDictionary *entry = [@{
+                @"name": name, @"nameData": nameData,
+                @"versionMadeBy": @(LCNPSBReadU16(bytes + cursor + 4)),
+                @"versionNeeded": @(LCNPSBReadU16(bytes + cursor + 6)),
+                @"flags": @(LCNPSBReadU16(bytes + cursor + 8)),
+                @"method": @(LCNPSBReadU16(bytes + cursor + 10)),
+                @"modTime": @(LCNPSBReadU16(bytes + cursor + 12)),
+                @"modDate": @(LCNPSBReadU16(bytes + cursor + 14)),
+                @"crc": @(LCNPSBReadU32(bytes + cursor + 16)),
+                @"compressed": @(LCNPSBReadU32(bytes + cursor + 20)),
+                @"uncompressed": @(LCNPSBReadU32(bytes + cursor + 24)),
+                @"internalAttrs": @(LCNPSBReadU16(bytes + cursor + 36)),
+                @"externalAttrs": @(LCNPSBReadU32(bytes + cursor + 38)),
+                @"localOffset": @(LCNPSBReadU32(bytes + cursor + 42)),
+            } mutableCopy];
+            if (([entry[@"flags"] unsignedShortValue] & 0x0001) != 0 ||
+                [entry[@"compressed"] unsignedIntValue] == 0xFFFFFFFF ||
+                [entry[@"uncompressed"] unsignedIntValue] == 0xFFFFFFFF ||
+                [entry[@"localOffset"] unsignedIntValue] == 0xFFFFFFFF ||
+                LCNPSBReadU16(bytes + cursor + 34) != 0) {
+                return nil;
+            }
+            [entries addObject:entry];
+            cursor += 46 + nameLength + extraLength + commentLength;
+        }
+        if (entries.count != count) return nil;
+        // 定位每条目数据起点（本地头名字/扩展长度与中央目录可不同）。
+        for (NSMutableDictionary *entry in entries) {
+            unsigned long long local =
+                [entry[@"localOffset"] unsignedLongLongValue];
+            if (local + 30 > fileSize) return nil;
+            [input seekToFileOffset:local];
+            NSData *header = [input readDataOfLength:30];
+            if (header.length != 30 ||
+                LCNPSBReadU32(header.bytes) != 0x04034b50) {
+                return nil;
+            }
+            uint16_t nameLength = LCNPSBReadU16(header.bytes + 26);
+            uint16_t extraLength = LCNPSBReadU16(header.bytes + 28);
+            unsigned long long start = local + 30 + nameLength + extraLength;
+            if (start + [entry[@"compressed"] unsignedLongLongValue] >
+                fileSize) {
+                return nil;
+            }
+            entry[@"dataOffset"] = @(start);
+        }
+        // 主应用 Info.plist 定真实包名；一致就原文件派发，不重打包。
+        NSMutableDictionary *mainInfo = nil;
+        for (NSMutableDictionary *entry in entries) {
+            NSArray<NSString *> *parts =
+                [entry[@"name"] componentsSeparatedByString:@"/"];
+            if (parts.count == 3 &&
+                [parts[0] isEqualToString:@"Payload"] &&
+                [parts[1] hasSuffix:@".app"] &&
+                [parts[2] isEqualToString:@"Info.plist"]) {
+                mainInfo = entry;
+                break;
+            }
+        }
+        if (mainInfo == nil) return nil;
+        NSData *(^readEntry)(NSDictionary *) = ^NSData *(NSDictionary *entry) {
+            NSUInteger uncompressed =
+                [entry[@"uncompressed"] unsignedIntegerValue];
+            if (uncompressed == 0 || uncompressed > 16 * 1024 * 1024) {
+                return nil;
+            }
+            [input seekToFileOffset:
+                [entry[@"dataOffset"] unsignedLongLongValue]];
+            NSData *raw = [input readDataOfLength:
+                [entry[@"compressed"] unsignedIntegerValue]];
+            if (raw.length !=
+                [entry[@"compressed"] unsignedIntegerValue]) {
+                return nil;
+            }
+            uint16_t method = [entry[@"method"] unsignedShortValue];
+            if (method == 0) return raw;
+            if (method == 8) return LCNPSBInflateRaw(raw, uncompressed);
+            return nil;
+        };
+        NSData *mainData = readEntry(mainInfo);
+        id mainPlist = mainData.length > 0
+            ? [NSPropertyListSerialization propertyListWithData:mainData
+                options:NSPropertyListMutableContainersAndLeaves
+                 format:NULL error:NULL] : nil;
+        if (![mainPlist isKindOfClass:[NSDictionary class]]) return nil;
+        NSString *realBundleID = LCNPSBString(mainPlist[@"CFBundleIdentifier"]);
+        if (realBundleID.length == 0) return nil;
+        if ([realBundleID isEqualToString:targetBundleID]) return fileURL;
+        // 收集要改的 Info.plist：主应用、扩展、Watch，包名前缀
+        // 与真实包名一致的换成原包名前缀，Watch 伴随包名同步。
+        NSString *realPrefix = [realBundleID stringByAppendingString:@"."];
+        BOOL mainReplaced = NO;
+        for (NSMutableDictionary *entry in entries) {
+            NSString *name = entry[@"name"];
+            if (![name hasPrefix:@"Payload/"] ||
+                ![name hasSuffix:@"/Info.plist"] ||
+                [name rangeOfString:@".app/"].location == NSNotFound) {
+                continue;
+            }
+            NSData *data = readEntry(entry);
+            id plist = data.length > 0
+                ? [NSPropertyListSerialization propertyListWithData:data
+                    options:NSPropertyListMutableContainersAndLeaves
+                     format:NULL error:NULL] : nil;
+            if (![plist isKindOfClass:[NSMutableDictionary class]]) {
+                if (entry == mainInfo) return nil;
+                continue;
+            }
+            BOOL changed = NO;
+            NSString *bundleID = LCNPSBString(plist[@"CFBundleIdentifier"]);
+            if ([bundleID isEqualToString:realBundleID]) {
+                plist[@"CFBundleIdentifier"] = targetBundleID;
+                changed = YES;
+            } else if ([bundleID hasPrefix:realPrefix]) {
+                plist[@"CFBundleIdentifier"] = [targetBundleID
+                    stringByAppendingString:
+                        [bundleID substringFromIndex:realBundleID.length]];
+                changed = YES;
+            }
+            if ([LCNPSBString(plist[@"WKCompanionAppBundleIdentifier"])
+                    isEqualToString:realBundleID]) {
+                plist[@"WKCompanionAppBundleIdentifier"] = targetBundleID;
+                changed = YES;
+            }
+            if (!changed) {
+                if (entry == mainInfo) return nil;
+                continue;
+            }
+            NSData *newData = [NSPropertyListSerialization
+                dataWithPropertyList:plist
+                              format:NSPropertyListBinaryFormat_v1_0
+                             options:0 error:NULL];
+            if (newData.length == 0) return nil;
+            entry[@"replacement"] = newData;
+            if (entry == mainInfo) mainReplaced = YES;
+        }
+        if (!mainReplaced) return nil;
+        NSString *outputName = [NSString stringWithFormat:
+            @"install-%@.ipa", targetBundleID];
+        outputURL = [[fileURL URLByDeletingLastPathComponent]
+            URLByAppendingPathComponent:outputName];
+        tempURL = [outputURL URLByAppendingPathExtension:@"tmp"];
+        [fm removeItemAtURL:tempURL error:NULL];
+        if (![fm createFileAtPath:tempURL.path contents:nil
+                       attributes:nil]) {
+            return nil;
+        }
+        output = [NSFileHandle fileHandleForWritingToURL:tempURL error:NULL];
+        if (output == nil) return nil;
+        unsigned long long offset = 0;
+        NSMutableData *centralOut = [NSMutableData data];
+        for (NSMutableDictionary *entry in entries) {
+            if (offset > 0xFFFFFF00ULL) return nil;
+            NSData *replacement = entry[@"replacement"];
+            uint16_t method = replacement != nil ? 0
+                : [entry[@"method"] unsignedShortValue];
+            uint16_t flags = [entry[@"flags"] unsignedShortValue] & ~0x0008;
+            uint32_t crc = replacement != nil
+                ? (uint32_t)crc32(crc32(0L, Z_NULL, 0),
+                                  replacement.bytes,
+                                  (uInt)replacement.length)
+                : [entry[@"crc"] unsignedIntValue];
+            uint32_t compressed = replacement != nil
+                ? (uint32_t)replacement.length
+                : [entry[@"compressed"] unsignedIntValue];
+            uint32_t uncompressed = replacement != nil
+                ? (uint32_t)replacement.length
+                : [entry[@"uncompressed"] unsignedIntValue];
+            NSData *nameData = entry[@"nameData"];
+            NSMutableData *local = [NSMutableData data];
+            LCNPSBAppendU32(local, 0x04034b50);
+            LCNPSBAppendU16(local,
+                [entry[@"versionNeeded"] unsignedShortValue]);
+            LCNPSBAppendU16(local, flags);
+            LCNPSBAppendU16(local, method);
+            LCNPSBAppendU16(local, [entry[@"modTime"] unsignedShortValue]);
+            LCNPSBAppendU16(local, [entry[@"modDate"] unsignedShortValue]);
+            LCNPSBAppendU32(local, crc);
+            LCNPSBAppendU32(local, compressed);
+            LCNPSBAppendU32(local, uncompressed);
+            LCNPSBAppendU16(local, (uint16_t)nameData.length);
+            LCNPSBAppendU16(local, 0);
+            [local appendData:nameData];
+            [output writeData:local];
+            unsigned long long entryOffset = offset;
+            offset += local.length;
+            if (replacement != nil) {
+                [output writeData:replacement];
+                offset += replacement.length;
+            } else {
+                [input seekToFileOffset:
+                    [entry[@"dataOffset"] unsignedLongLongValue]];
+                unsigned long long remaining = compressed;
+                while (remaining > 0) {
+                    NSData *chunk = [input readDataOfLength:
+                        (NSUInteger)MIN(remaining, 1024ULL * 1024)];
+                    if (chunk.length == 0) return nil;
+                    [output writeData:chunk];
+                    remaining -= chunk.length;
+                    offset += chunk.length;
+                }
+            }
+            LCNPSBAppendU32(centralOut, 0x02014b50);
+            LCNPSBAppendU16(centralOut,
+                [entry[@"versionMadeBy"] unsignedShortValue]);
+            LCNPSBAppendU16(centralOut,
+                [entry[@"versionNeeded"] unsignedShortValue]);
+            LCNPSBAppendU16(centralOut, flags);
+            LCNPSBAppendU16(centralOut, method);
+            LCNPSBAppendU16(centralOut,
+                [entry[@"modTime"] unsignedShortValue]);
+            LCNPSBAppendU16(centralOut,
+                [entry[@"modDate"] unsignedShortValue]);
+            LCNPSBAppendU32(centralOut, crc);
+            LCNPSBAppendU32(centralOut, compressed);
+            LCNPSBAppendU32(centralOut, uncompressed);
+            LCNPSBAppendU16(centralOut, (uint16_t)nameData.length);
+            LCNPSBAppendU16(centralOut, 0);
+            LCNPSBAppendU16(centralOut, 0);
+            LCNPSBAppendU16(centralOut, 0);
+            LCNPSBAppendU16(centralOut,
+                [entry[@"internalAttrs"] unsignedShortValue]);
+            LCNPSBAppendU32(centralOut,
+                [entry[@"externalAttrs"] unsignedIntValue]);
+            LCNPSBAppendU32(centralOut, (uint32_t)entryOffset);
+            [centralOut appendData:nameData];
+        }
+        unsigned long long centralStart = offset;
+        [output writeData:centralOut];
+        offset += centralOut.length;
+        NSMutableData *eocdOut = [NSMutableData data];
+        LCNPSBAppendU32(eocdOut, 0x06054b50);
+        LCNPSBAppendU16(eocdOut, 0);
+        LCNPSBAppendU16(eocdOut, 0);
+        LCNPSBAppendU16(eocdOut, (uint16_t)entries.count);
+        LCNPSBAppendU16(eocdOut, (uint16_t)entries.count);
+        LCNPSBAppendU32(eocdOut, (uint32_t)centralOut.length);
+        LCNPSBAppendU32(eocdOut, (uint32_t)centralStart);
+        LCNPSBAppendU16(eocdOut, 0);
+        [output writeData:eocdOut];
+        [output closeFile];
+        output = nil;
+        [fm removeItemAtURL:outputURL error:NULL];
+        if (![fm moveItemAtURL:tempURL toURL:outputURL error:NULL]) {
+            return nil;
+        }
+        // 回读校验主包名已是原包名才许派发。
+        NSDictionary *verify = LCNPSBInspectIPAFile(outputURL);
+        if (verify != nil &&
+            ![verify[@"bundleIdentifier"] isEqualToString:targetBundleID]) {
+            [fm removeItemAtURL:outputURL error:NULL];
+            return nil;
+        }
+        finished = YES;
+        return outputURL;
+    } @catch (NSException *exception) {
+        return nil;
+    } @finally {
+        [input closeFile];
+        [output closeFile];
+        if (!finished && tempURL != nil) {
+            [fm removeItemAtURL:tempURL error:NULL];
+        }
+    }
+}
+
 #pragma mark - 下载引擎（分段、断点续传、暂停/继续、批量队列）
 
 @class LCNPSBStore;
@@ -1793,6 +2143,10 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
                version:(nullable NSString *)version isAPK:(BOOL)isAPK;
 - (NSInteger)enqueueLocalFiles:(NSArray<NSURL *> *)fileURLs;
 - (void)dispatchJob:(NSDictionary *)job;
+- (void)postDispatchForJob:(NSDictionary *)job
+               installURL:(NSURL *)installURL
+          payloadBundleID:(nullable NSString *)payloadBundleID
+         effectiveBundleID:(nullable NSString *)effectiveBundleID;
 - (void)checkPendingDispatches;
 - (NSString *)activationKeyForURLString:(NSString *)urlString;
 - (BOOL)applySavedActivationToRecord:(NSMutableDictionary *)record;
@@ -2941,8 +3295,22 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         if (installedMajor < 0) continue;
         if (entryMajor != installedMajor &&
             entryMajor != installedMajor + 1) continue;
-        if (best == nil || LCNPVersionIsNewer(copy.versionString,
-                                              best.versionString)) {
+        // 同名多份（曾装出带后缀包名的第二个）认原应用为更新
+        // 目标：包名互为前缀时短的是原包名，否则认最早装的，
+        // 覆盖它而不是继续更新第二个副本。
+        if (best == nil) { best = copy; continue; }
+        BOOL copyIsPrefix = copy.bundleId.length > 0 &&
+            [best.bundleId hasPrefix:copy.bundleId] &&
+            copy.bundleId.length < best.bundleId.length;
+        BOOL bestIsPrefix = best.bundleId.length > 0 &&
+            [copy.bundleId hasPrefix:best.bundleId] &&
+            best.bundleId.length < copy.bundleId.length;
+        NSDate *copyDate = copy.installationDate;
+        NSDate *bestDate = best.installationDate;
+        if (copyIsPrefix) {
+            best = copy;
+        } else if (!bestIsPrefix && copyDate != nil && bestDate != nil &&
+                   [copyDate compare:bestDate] == NSOrderedAscending) {
             best = copy;
         }
     }
@@ -4609,14 +4977,20 @@ static BOOL LCNPSBHostSupportsAutoReplaceInstall(void) {
     static BOOL supported = NO;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        for (NSString *name in @[@"LCDownloadStore",
-                                 @"LiveContainer.LCDownloadStore",
-                                 @"LiveContainerSwiftUI.LCDownloadStore"]) {
-            if (NSClassFromString(name) != Nil) {
+        // Swift 类运行时名带模块前缀且模块名随构建变：全类表按
+        // 后缀找，不写死模块名，认错会误判官方露原生页跳走。
+        unsigned int classCount = 0;
+        Class *classes = objc_copyClassList(&classCount);
+        for (unsigned int i = 0; i < classCount && !supported; i++) {
+            const char *name = class_getName(classes[i]);
+            if (name == NULL) continue;
+            NSString *className = [NSString stringWithUTF8String:name];
+            if ([className isEqualToString:@"LCDownloadStore"] ||
+                [className hasSuffix:@".LCDownloadStore"]) {
                 supported = YES;
-                break;
             }
         }
+        if (classes != NULL) free(classes);
     });
     return supported;
 }
@@ -4681,6 +5055,17 @@ static BOOL LCNPSBHostSupportsAutoReplaceInstall(void) {
         }
     }
     BOOL alreadyInstalled = existing != nil;
+    // 覆盖目标：更新入队带的目标原包名；下载页重发旧 job 没带时，
+    // 上次已判更新且已装应用还在，也按它的包名覆盖。
+    NSString *overwriteBundleID = targetBundleID;
+    if (overwriteBundleID.length == 0 &&
+        LCNPSBBool(job[@"dispatchWasUpdate"], NO) &&
+        existing.bundleId.length > 0) {
+        overwriteBundleID = existing.bundleId;
+    }
+    BOOL overwriteExisting = overwriteBundleID.length > 0 &&
+        existing != nil &&
+        [existing.bundleId isEqualToString:overwriteBundleID];
     [engine updateJob:job values:@{
         @"dispatchState": @"waitingResult",
         @"dispatchStartedAt": @([NSDate date].timeIntervalSince1970),
@@ -4688,23 +5073,79 @@ static BOOL LCNPSBHostSupportsAutoReplaceInstall(void) {
         @"dispatchWasUpdate": @(alreadyInstalled || targetBundleID.length > 0),
         @"dispatchFromVersion": existing.versionString ?: @"",
         @"dispatchRevealed": @NO,
+        @"dispatchHostActive": @NO,
+        @"dispatchTargetAppPath": existing.appURL.path ?: @"",
+    }];
+    if (overwriteExisting) {
+        // 包名对不上宿主就装成第二个：后台把 IPA 包名改回原包名
+        // 再派发，改失败宁可报错重试，绝不拿原包装出第二个。
+        // 改包是文件活不占主线程，商店页保持显示静默装。
+        NSString *jobID = job[@"id"];
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSURL *installURL = LCNPSBRewriteIPABundleID(fileURL,
+                                                         overwriteBundleID);
+            dispatch_async(dispatch_get_main_queue(), ^{
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                if (strongSelf == nil) return;
+                NSDictionary *current =
+                    [[LCNPSBDownloadEngine sharedEngine] jobWithID:jobID];
+                if (current == nil ||
+                    ![current[@"dispatchState"]
+                        isEqualToString:@"waitingResult"]) {
+                    return;
+                }
+                if (installURL == nil) {
+                    [[LCNPSBDownloadEngine sharedEngine] updateJob:current
+                        values:@{
+                            @"dispatchState": @"failed",
+                            @"dispatchMessage":
+                                @"安装包包名与已装应用不一致且改包失败，点重试可重新发送安装",
+                        }];
+                    strongSelf->_dispatching = NO;
+                    [strongSelf pumpDispatchQueue];
+                    return;
+                }
+                [strongSelf postDispatchForJob:current
+                                   installURL:installURL
+                              payloadBundleID:overwriteBundleID
+                             effectiveBundleID:effectiveBundleID];
+            });
+        });
+        return;
+    }
+    [self postDispatchForJob:job
+                 installURL:fileURL
+            payloadBundleID:existing.bundleId.length > 0
+                ? existing.bundleId : targetBundleID
+           effectiveBundleID:effectiveBundleID];
+}
+
+- (void)postDispatchForJob:(NSDictionary *)job
+               installURL:(NSURL *)installURL
+          payloadBundleID:(NSString *)payloadBundleID
+         effectiveBundleID:(NSString *)effectiveBundleID {
+    LCNPSBDownloadEngine *engine = [LCNPSBDownloadEngine sharedEngine];
+    // 派发时刻从真正发通知算起，改包耗时不算进看门狗。
+    [engine updateJob:job values:@{
+        @"dispatchStartedAt": @([NSDate date].timeIntervalSince1970),
+        @"dispatchFilePath": installURL.path ?: @"",
     }];
     // 默认直接覆盖：autoReplace 一律 YES，宿主按原包名原地替换，
     // 不弹新装/覆盖选择；真没装过时宿主照常新装。旧 job 没带
     // 目标包名、已装名单又没认出时也靠这一条兜底。
     NSMutableDictionary *payload = [@{
-        @"url": fileURL,
+        @"url": installURL,
         @"autoReplace": @YES,
     } mutableCopy];
     if (LCNPSBString(job[@"appName"]).length > 0) {
         payload[@"name"] = job[@"appName"];
     }
-    NSString *payloadBundleID = existing.bundleId.length > 0
-        ? existing.bundleId
-        : (targetBundleID.length > 0 ? targetBundleID : effectiveBundleID);
-    if (payloadBundleID.length > 0 &&
-        ![payloadBundleID hasPrefix:@"sb."]) {
-        payload[@"bundleID"] = payloadBundleID;
+    NSString *bundleIDForPayload = payloadBundleID.length > 0
+        ? payloadBundleID : effectiveBundleID;
+    if (bundleIDForPayload.length > 0 &&
+        ![bundleIDForPayload hasPrefix:@"sb."]) {
+        payload[@"bundleID"] = bundleIDForPayload;
     }
     if (LCNPSBString(job[@"version"]).length > 0) {
         payload[@"version"] = job[@"version"];
@@ -4712,15 +5153,13 @@ static BOOL LCNPSBHostSupportsAutoReplaceInstall(void) {
     NSURL *iconURL = [NSURL URLWithString:
         LCNPSBString(job[@"iconURL"]) ?: @""];
     if (iconURL.host.length > 0) payload[@"iconURL"] = iconURL;
-    // payload 留一份给看门狗：原地派发若没被宿主接住（桌面盖着时
-    // 原生应用页的通知接收/替换框不在可见层级，真机已证转完圈
-    // 没装、变回「更新」），超时露原生界面重发同一份，不让安装
-    // 无声丢掉。
+    // payload 留一份给看门狗：原地派发若完全没被宿主接住（无任何
+    // 宿主活动），超时露原生界面重发同一份，不让安装无声丢掉。
     if (job[@"id"] != nil) _dispatchPayloads[job[@"id"]] = [payload copy];
     if (LCNPSBHostSupportsAutoReplaceInstall()) {
-        // 先原地派发：桌面/商店保持显示与 key，转完圈原地装完，
-        // 不跳回 LC 原生安装页。12 秒还没装完证据，看门狗才露
-        // 原生界面重发（见 checkPendingDispatches），装完自动回商店。
+        // 二合一静默安装：autoReplace 同包替换不弹框，桌面/商店
+        // 保持显示与 key，转完圈在当前页装完，不跳 LC 原生页。
+        // 解压签名再久也不露原生，看门狗只认宿主活动（见下）。
         [[NSNotificationCenter defaultCenter]
             postNotificationName:@"InstallAppNotification"
                           object:payload];
@@ -4740,6 +5179,58 @@ static BOOL LCNPSBHostSupportsAutoReplaceInstall(void) {
                                                       target:self
                                                     selector:@selector(checkPendingDispatches)
                                                     userInfo:nil repeats:YES];
+}
+
+/// 宿主是否已接住派发：接住后几秒内必有活动——导入拷贝进
+/// Documents/Downloads、解压到临时 Payload、替换目标应用目录。
+/// 有活动就锁存，解压签名再久也不露原生页（旧看门狗 12 秒没
+/// 装完就露，大包必然跳 LC 原版）。无活动才说明通知没被接住。
+- (BOOL)dispatchHostActiveForJob:(NSDictionary *)job
+                         started:(NSTimeInterval)started {
+    if (LCNPSBBool(job[@"dispatchHostActive"], NO)) return YES;
+    if (started <= 0) return NO;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSMutableArray<NSString *> *paths = [NSMutableArray array];
+    NSString *targetPath = LCNPSBString(job[@"dispatchTargetAppPath"]);
+    if (targetPath.length > 0) {
+        [paths addObject:targetPath];
+        [paths addObject:targetPath.stringByDeletingLastPathComponent];
+        [paths addObject:[targetPath
+            stringByAppendingPathComponent:@"LCAppInfo.plist"]];
+    }
+    [paths addObject:[NSTemporaryDirectory()
+        stringByAppendingPathComponent:@"Payload"]];
+    NSString *documents = NSSearchPathForDirectoriesInDomains(
+        NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    if (documents.length > 0) {
+        NSString *downloads =
+            [documents stringByAppendingPathComponent:@"Downloads"];
+        [paths addObject:downloads];
+        [paths addObject:[downloads
+            stringByAppendingPathComponent:@"index.json"]];
+    }
+    for (NSString *path in paths) {
+        NSDictionary *attrs = [fm attributesOfItemAtPath:path error:NULL];
+        NSDate *modified = attrs[NSFileModificationDate];
+        if (modified != nil &&
+            modified.timeIntervalSince1970 > started - 2.0) {
+            [[LCNPSBDownloadEngine sharedEngine] updateJob:job
+                values:@{@"dispatchHostActive": @YES}];
+            return YES;
+        }
+    }
+    return NO;
+}
+
+/// 改包文件用完即删（原下载包保留，下载页还能重发）。
+- (void)removeDispatchFileForJob:(NSDictionary *)job {
+    NSString *path = LCNPSBString(job[@"dispatchFilePath"]);
+    if (path.length == 0) return;
+    NSURL *original = [[LCNPSBDownloadEngine sharedEngine]
+        finalFileURLForJob:job];
+    if (![path isEqualToString:original.path]) {
+        [[NSFileManager defaultManager] removeItemAtPath:path error:NULL];
+    }
 }
 
 - (void)checkPendingDispatches {
@@ -4765,7 +5256,14 @@ static BOOL LCNPSBHostSupportsAutoReplaceInstall(void) {
         if (copies.count == 0) {
             copies = _installedByNameKey[LCNPSBNormalizedName(job[@"appName"])];
         }
+        NSString *targetBundleID =
+            LCNPSBString(job[@"targetBundleIdentifier"]);
         for (LCNPAppModel *copy in copies ?: @[]) {
+            // 更新只认原包名那份装完，同名第二个副本装完不算数。
+            if (targetBundleID.length > 0 &&
+                ![copy.bundleId isEqualToString:targetBundleID]) {
+                continue;
+            }
             BOOL versionOK = targetVersion.length == 0 ||
                 LCNPCompareVersions(copy.versionString, targetVersion) !=
                     NSOrderedAscending;
@@ -4803,6 +5301,7 @@ static BOOL LCNPSBHostSupportsAutoReplaceInstall(void) {
                                           job[@"sourceName"]);
             }
             [_dispatchPayloads removeObjectForKey:job[@"id"] ?: @""];
+            [self removeDispatchFileForJob:job];
             [engine updateJob:job values:@{
                 @"dispatchState": @"succeeded",
                 @"dispatchMessage": [NSNull null],
@@ -4814,18 +5313,23 @@ static BOOL LCNPSBHostSupportsAutoReplaceInstall(void) {
             [self pumpDispatchQueue];
             continue;
         }
-        // 看门狗：原地派发 12 秒还没装完证据，多半通知没被宿主
-        // 接住或替换框挂在被桌面盖住的原生页上。露原生界面重发
-        // 同一份 payload 让安装真发生，装完自动回商店页并记最近
-        // 更新；宁可这时短暂露原生，也不能转完圈无声没装。
+        // 看门狗：静默派发后宿主有活动（导入/解压/替换）就一直
+        // 当前页等装完，绝不露原生；20 秒毫无活动才判定通知没
+        // 被接住，露原生界面重发同一份，装完自动回商店页。
         if (started > 0 &&
-            [[NSDate date] timeIntervalSince1970] - started > 12.0 &&
-            !LCNPSBBool(job[@"dispatchRevealed"], NO)) {
+            [[NSDate date] timeIntervalSince1970] - started > 20.0 &&
+            !LCNPSBBool(job[@"dispatchRevealed"], NO) &&
+            ![self dispatchHostActiveForJob:job started:started]) {
             [engine updateJob:job values:@{@"dispatchRevealed": @YES}];
             NSDictionary *payload = _dispatchPayloads[job[@"id"] ?: @""];
             if (payload == nil) {
-                // 重启后内存 payload 没了：按 job 重拼同一份重发。
-                NSURL *fileURL = [engine finalFileURLForJob:job];
+                // 重启后内存 payload 没了：按 job 重拼同一份重发，
+                // 文件用改包后的派发文件，不拿原包重发装出第二个。
+                NSString *dispatchPath =
+                    LCNPSBString(job[@"dispatchFilePath"]);
+                NSURL *fileURL = dispatchPath.length > 0
+                    ? [NSURL fileURLWithPath:dispatchPath]
+                    : [engine finalFileURLForJob:job];
                 if ([[NSFileManager defaultManager]
                         fileExistsAtPath:fileURL.path]) {
                     NSMutableDictionary *rebuilt = [@{
@@ -4861,6 +5365,7 @@ static BOOL LCNPSBHostSupportsAutoReplaceInstall(void) {
         }
         if (started > 0 && [[NSDate date] timeIntervalSince1970] - started > 15 * 60) {
             [_dispatchPayloads removeObjectForKey:job[@"id"] ?: @""];
+            [self removeDispatchFileForJob:job];
             [engine updateJob:job values:@{
                 @"dispatchState": @"failed",
                 @"dispatchMessage": @"等待 LC 安装确认超时，点重试可重新发送安装",
