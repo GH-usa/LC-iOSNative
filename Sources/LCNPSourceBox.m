@@ -4171,8 +4171,14 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
 @property (nonatomic, assign) BOOL editingSources;
 @property (nonatomic, strong) NSIndexPath *sourceDragIndexPath;
 @property (nonatomic, assign) CGPoint sourceDragStartPoint;
+@property (nonatomic, assign) CGPoint sourceDragLastPoint;
 @property (nonatomic, assign) BOOL sourceDragActive;
-@property (nonatomic, assign) BOOL sourceDragWasEditing;
+@property (nonatomic, strong) UIView *sourceDragSnapshot;
+@property (nonatomic, strong) NSArray *sourceDragOriginalRows;
+@property (nonatomic, assign) CGFloat sourceDragTouchOffsetY;
+@property (nonatomic, assign) CGFloat sourceDragMinCenterY;
+@property (nonatomic, assign) CGFloat sourceDragMaxCenterY;
+@property (nonatomic, strong) CADisplayLink *sourceDragScrollLink;
 @property (nonatomic, assign) BOOL selecting;
 @property (nonatomic, strong) NSMutableSet<NSString *> *selectedKeys;
 @property (nonatomic, copy) NSString *searchText;
@@ -4196,6 +4202,9 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
 - (void)handlePillTapForEntry:(NSDictionary *)entry;
 - (void)showToast:(NSString *)text;
 - (void)finishSourceDragInTable:(UITableView *)table cancelled:(BOOL)cancelled;
+- (void)updateSourceDragInTable:(UITableView *)table point:(CGPoint)point;
+- (BOOL)beginSourceDragInTable:(UITableView *)table point:(CGPoint)point;
+- (void)sourceDragScrollTick;
 @end
 
 @implementation LCNPSourcesViewController
@@ -4732,6 +4741,7 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
 }
 
 - (void)reloadAll {
+    if (_sourceDragActive) return; // 拖动结束时统一刷新，避免打断换位
     if (_tables.count < 4) return;
     // 软件源页
     NSMutableArray *sourceRows = [NSMutableArray array];
@@ -5130,6 +5140,19 @@ targetIndexPathForMoveFromRowAtIndexPath:(NSIndexPath *)sourceIndexPath
 - (void)tableView:(UITableView *)tableView
 moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
       toIndexPath:(NSIndexPath *)destinationIndexPath {
+    if (_sourceDragActive) {
+        // 长按拖动中只同步行数据，松手时再把新顺序写入存储。
+        NSMutableArray *rows = [_rowsByPage[0] mutableCopy];
+        if (sourceIndexPath.row < 0 ||
+            sourceIndexPath.row >= (NSInteger)rows.count ||
+            destinationIndexPath.row < 0 ||
+            destinationIndexPath.row >= (NSInteger)rows.count) return;
+        NSDictionary *movedRow = rows[sourceIndexPath.row];
+        [rows removeObjectAtIndex:sourceIndexPath.row];
+        [rows insertObject:movedRow atIndex:destinationIndexPath.row];
+        _rowsByPage[0] = rows;
+        return;
+    }
     NSMutableArray<NSString *> *ids = [NSMutableArray array];
     for (NSDictionary *record in _store.records) [ids addObject:record[@"id"]];
     NSInteger from = [self sourceRecordIndexForRow:sourceIndexPath.row];
@@ -5143,6 +5166,8 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
 }
 
 /// 长按源卡拖动换位：按住停住仍出原长按菜单，移动超过阈值才开始拖。
+/// UITableView 没有 UICollectionView 的 interactive movement，
+/// 这里自实现：快照跟手 + moveRowAtIndexPath 逐行换位，松手保存顺序。
 - (void)handleSourceDrag:(UILongPressGestureRecognizer *)recognizer {
     UITableView *table = _tables.count > 0 ? _tables[0] : nil;
     if (table == nil) return;
@@ -5159,42 +5184,30 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
             }
             _sourceDragIndexPath = indexPath;
             _sourceDragStartPoint = point;
+            _sourceDragLastPoint = point;
             _sourceDragActive = NO;
             table.panGestureRecognizer.enabled = NO;
             break;
         }
         case UIGestureRecognizerStateChanged: {
             if (_sourceDragIndexPath == nil) return;
+            _sourceDragLastPoint = point;
             if (!_sourceDragActive) {
                 if (hypot(point.x - _sourceDragStartPoint.x,
                           point.y - _sourceDragStartPoint.y) < 14.0) return;
-                _sourceDragWasEditing = _editingSources;
-                if (!_editingSources) {
-                    _editingSources = YES;
-                    [table setEditing:YES animated:NO];
-                    [self refreshHeaderState];
-                }
-                if (![table beginInteractiveMovementForItemAtIndexPath:
-                        _sourceDragIndexPath]) {
+                if (![self beginSourceDragInTable:table point:point]) {
                     [self finishSourceDragInTable:table cancelled:YES];
                     return;
                 }
-                _sourceDragActive = YES;
-                UIImpactFeedbackGenerator *feedback =
-                    [[UIImpactFeedbackGenerator alloc]
-                        initWithStyle:UIImpactFeedbackStyleMedium];
-                [feedback impactOccurred];
             }
-            [table updateInteractiveMovementTargetPosition:point];
+            [self updateSourceDragInTable:table point:point];
             break;
         }
         case UIGestureRecognizerStateEnded:
-            if (_sourceDragActive) [table endInteractiveMovement];
             [self finishSourceDragInTable:table cancelled:NO];
             break;
         case UIGestureRecognizerStateCancelled:
         case UIGestureRecognizerStateFailed:
-            if (_sourceDragActive) [table cancelInteractiveMovement];
             [self finishSourceDragInTable:table cancelled:YES];
             break;
         default:
@@ -5202,21 +5215,135 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
     }
 }
 
+- (BOOL)beginSourceDragInTable:(UITableView *)table point:(CGPoint)point {
+    UITableViewCell *cell =
+        [table cellForRowAtIndexPath:_sourceDragIndexPath];
+    if (cell == nil) return NO;
+    NSInteger first = -1, last = -1;
+    for (NSInteger i = 0; i < (NSInteger)_rowsByPage[0].count; i++) {
+        if ([_rowsByPage[0][i][@"kind"] isEqualToString:@"source"]) {
+            if (first < 0) first = i;
+            last = i;
+        }
+    }
+    if (first < 0) return NO;
+    CGRect firstRect = [table rectForRowAtIndexPath:
+        [NSIndexPath indexPathForRow:first inSection:0]];
+    CGRect lastRect = [table rectForRowAtIndexPath:
+        [NSIndexPath indexPathForRow:last inSection:0]];
+    _sourceDragMinCenterY = CGRectGetMidY(firstRect);
+    _sourceDragMaxCenterY = CGRectGetMidY(lastRect);
+    _sourceDragOriginalRows = [_rowsByPage[0] copy];
+    _rowsByPage[0] = [_rowsByPage[0] mutableCopy];
+    UIView *snapshot = [cell snapshotViewAfterScreenUpdates:NO];
+    if (snapshot == nil) return NO;
+    snapshot.frame = cell.frame;
+    snapshot.layer.shadowColor = [UIColor blackColor].CGColor;
+    snapshot.layer.shadowOpacity = 0.18;
+    snapshot.layer.shadowRadius = 12.0;
+    snapshot.layer.shadowOffset = CGSizeMake(0, 6.0);
+    snapshot.alpha = 0.97;
+    _sourceDragSnapshot = snapshot;
+    _sourceDragTouchOffsetY = point.y - CGRectGetMidY(cell.frame);
+    [table addSubview:snapshot];
+    cell.hidden = YES;
+    _sourceDragActive = YES;
+    [UIView animateWithDuration:0.18 animations:^{
+        snapshot.transform = CGAffineTransformMakeScale(1.02, 1.02);
+    }];
+    UIImpactFeedbackGenerator *feedback =
+        [[UIImpactFeedbackGenerator alloc]
+            initWithStyle:UIImpactFeedbackStyleMedium];
+    [feedback impactOccurred];
+    _sourceDragScrollLink =
+        [CADisplayLink displayLinkWithTarget:self
+                                    selector:@selector(sourceDragScrollTick)];
+    [_sourceDragScrollLink addToRunLoop:[NSRunLoop mainRunLoop]
+                                forMode:NSRunLoopCommonModes];
+    return YES;
+}
+
+- (void)updateSourceDragInTable:(UITableView *)table point:(CGPoint)point {
+    if (!_sourceDragActive || _sourceDragSnapshot == nil) return;
+    CGFloat centerY = point.y - _sourceDragTouchOffsetY;
+    centerY = MAX(_sourceDragMinCenterY, MIN(_sourceDragMaxCenterY, centerY));
+    CGPoint center = _sourceDragSnapshot.center;
+    center.y = centerY;
+    _sourceDragSnapshot.center = center;
+    NSIndexPath *target = [table indexPathForRowAtPoint:
+        CGPointMake(CGRectGetMidX(table.bounds), centerY)];
+    if (target == nil || target.row == _sourceDragIndexPath.row ||
+        target.row >= (NSInteger)_rowsByPage[0].count ||
+        ![_rowsByPage[0][target.row][@"kind"] isEqualToString:@"source"]) {
+        return;
+    }
+    NSIndexPath *from = _sourceDragIndexPath;
+    _sourceDragIndexPath = target;
+    [table moveRowAtIndexPath:from toIndexPath:target];
+    // moveRow 后隐藏的原 cell 已移到目标槽位，继续隐藏；
+    // 快照保持在最上层跟手。
+    [table cellForRowAtIndexPath:target].hidden = YES;
+    [table bringSubviewToFront:_sourceDragSnapshot];
+}
+
+/// 手指停在列表上下边缘时自动滚动，长列表也能拖到底。
+- (void)sourceDragScrollTick {
+    if (!_sourceDragActive || _tables.count == 0) return;
+    UITableView *table = _tables[0];
+    UIEdgeInsets insets = table.adjustedContentInset;
+    CGFloat visibleMinY = table.contentOffset.y + insets.top;
+    CGFloat visibleMaxY = table.contentOffset.y + table.bounds.size.height -
+        insets.bottom;
+    CGFloat edge = 70.0;
+    CGFloat delta = 0;
+    if (_sourceDragLastPoint.y < visibleMinY + edge) {
+        delta = -MAX(2.0, (visibleMinY + edge - _sourceDragLastPoint.y) / 6.0);
+    } else if (_sourceDragLastPoint.y > visibleMaxY - edge) {
+        delta = MAX(2.0, (_sourceDragLastPoint.y - (visibleMaxY - edge)) / 6.0);
+    }
+    if (delta == 0) return;
+    CGFloat minOffsetY = -insets.top;
+    CGFloat maxOffsetY = MAX(minOffsetY, table.contentSize.height -
+        table.bounds.size.height + insets.bottom);
+    CGFloat newOffsetY = MAX(minOffsetY,
+        MIN(maxOffsetY, table.contentOffset.y + delta));
+    CGFloat applied = newOffsetY - table.contentOffset.y;
+    if (applied == 0) return;
+    table.contentOffset = CGPointMake(table.contentOffset.x, newOffsetY);
+    _sourceDragLastPoint.y += applied;
+    [self updateSourceDragInTable:table point:_sourceDragLastPoint];
+}
+
 - (void)finishSourceDragInTable:(UITableView *)table cancelled:(BOOL)cancelled {
     BOOL wasActive = _sourceDragActive;
+    [_sourceDragScrollLink invalidate];
+    _sourceDragScrollLink = nil;
+    [_sourceDragSnapshot removeFromSuperview];
+    _sourceDragSnapshot = nil;
+    if (wasActive && _sourceDragIndexPath != nil) {
+        [table cellForRowAtIndexPath:_sourceDragIndexPath].hidden = NO;
+    }
     _sourceDragActive = NO;
     _sourceDragIndexPath = nil;
     table.panGestureRecognizer.enabled = YES;
-    if (!wasActive) return;
-    if (!_sourceDragWasEditing && _editingSources) {
-        _editingSources = NO;
-        [table setEditing:NO animated:YES];
+    if (!wasActive) {
+        _sourceDragOriginalRows = nil;
+        return;
     }
-    if (!cancelled) {
+    if (cancelled) {
+        if (_sourceDragOriginalRows != nil) {
+            _rowsByPage[0] = _sourceDragOriginalRows;
+        }
+    } else {
         NSMutableArray<NSString *> *ids = [NSMutableArray array];
-        for (NSDictionary *record in _store.records) [ids addObject:record[@"id"]];
+        for (NSDictionary *row in _rowsByPage[0]) {
+            if ([row[@"kind"] isEqualToString:@"source"]) {
+                [ids addObject:row[@"record"][@"id"]];
+            }
+        }
         [_store applyRecordOrder:ids];
     }
+    _sourceDragOriginalRows = nil;
     [self reloadAll];
 }
 
