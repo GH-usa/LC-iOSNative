@@ -52,10 +52,12 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)applyModuleSettings;
 /// 悬浮球：显示插件桌面（客体已收起或无客体时）。
 - (void)showDesktopFromFloatingBall;
-/// 悬浮球长按：回插件桌面并打开设置页。
+/// 回插件桌面并打开设置页（桌面齿轮图标走桌面内入口，此为内部兜底）。
 - (void)showSettingsFromFloatingBall;
 /// 悬浮坞应用列表：最近打开优先，其余按桌面顺序，最多 12 个。
 - (NSArray<LCNPAppModel *> *)floatingDockApps;
+/// 多任务布局匹配运行客体用：全部普通应用（不含文件夹代表/设置伪应用）。
+- (NSArray<LCNPAppModel *> *)allAppsForFloatingLayout;
 /// 悬浮坞点应用：切换/启动该应用。
 - (void)launchAppFromFloatingDock:(LCNPAppModel *)app;
 

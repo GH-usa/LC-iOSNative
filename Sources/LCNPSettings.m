@@ -272,28 +272,6 @@ static void LCNPConfigureNativeCell(UITableViewCell *cell, UIImage *image,
 }
 
 /// 大标题页眉（页面是子 VC、没有导航栏，用 tableHeaderView 还原 iOS 大标题排版）。
-static UIView *LCNPPageHeaderView(NSString *title, NSString *subtitle) {
-    CGFloat width = [UIScreen mainScreen].bounds.size.width;
-    UIView *header = [[UIView alloc] initWithFrame:CGRectMake(0.0, 0.0, width,
-                                                              subtitle.length > 0 ? 86.0 : 62.0)];
-    header.backgroundColor = [UIColor clearColor];
-    UILabel *titleLabel = [[UILabel alloc] initWithFrame:CGRectMake(
-        20.0, 14.0, width - 40.0, 40.0)];
-    titleLabel.text = title;
-    titleLabel.font = [UIFont systemFontOfSize:34.0 weight:UIFontWeightBold];
-    titleLabel.textColor = [UIColor labelColor];
-    [header addSubview:titleLabel];
-    if (subtitle.length > 0) {
-        UILabel *subtitleLabel = [[UILabel alloc] initWithFrame:CGRectMake(
-            20.0, 56.0, width - 40.0, 20.0)];
-        subtitleLabel.text = subtitle;
-        subtitleLabel.font = [UIFont systemFontOfSize:15.0];
-        subtitleLabel.textColor = [UIColor secondaryLabelColor];
-        [header addSubview:subtitleLabel];
-    }
-    return header;
-}
-
 /// 三页统一的原生列表外观：系统分组背景、内嵌分组、分隔线对齐文字。
 static void LCNPApplyNativeTableStyle(UITableViewController *controller,
                                       NSString *title, NSString *subtitle) {
@@ -303,9 +281,14 @@ static void LCNPApplyNativeTableStyle(UITableViewController *controller,
     controller.tableView.separatorInset = UIEdgeInsetsMake(0.0, 57.0, 0.0, 0.0);
     controller.tableView.rowHeight = UITableViewAutomaticDimension;
     controller.tableView.estimatedRowHeight = 52.0;
-    controller.tableView.tableHeaderView =
-        LCNPPageHeaderView(title, subtitle);
+    // 导航栈原生标题：设置根页大标题，源/模块子页小标题+系统返回。
+    controller.tableView.tableHeaderView = nil;
+    controller.navigationItem.largeTitleDisplayMode =
+        [title isEqualToString:@"设置"]
+            ? UINavigationItemLargeTitleDisplayModeAlways
+            : UINavigationItemLargeTitleDisplayModeNever;
     controller.tableView.sectionHeaderTopPadding = 18.0;
+    (void)subtitle;
 }
 
 
@@ -351,6 +334,17 @@ static BOOL LCNPVersionIsNewer(NSString *candidate, NSString *current) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     LCNPApplyNativeTableStyle(self, @"设置", @"LC原生插件");
+    UIBarButtonItem *back = [[UIBarButtonItem alloc]
+        initWithTitle:@"桌面" style:UIBarButtonItemStylePlain
+               target:self action:@selector(handleBackToDesktop)];
+    if (@available(iOS 13.0, *)) {
+        back.image = [UIImage systemImageNamed:@"chevron.backward"];
+    }
+    self.navigationItem.leftBarButtonItem = back;
+}
+
+- (void)handleBackToDesktop {
+    if (self.onBackToDesktop != nil) self.onBackToDesktop();
 }
 
 - (void)lcnp_refreshPage {
@@ -367,7 +361,7 @@ static BOOL LCNPVersionIsNewer(NSString *candidate, NSString *current) {
         @{@"title": @"进应用动画", @"detail": @"点图标放大进入应用；关掉直接打开",
           @"key": @"launchAnimation", @"symbol": @"arrow.up.left.and.arrow.down.right",
           @"color": [UIColor systemPurpleColor]},
-        @{@"title": @"悬浮球", @"detail": @"桌面与应用内都显示；单击开坞、双击回桌面、三击切上一个应用、长按进设置",
+        @{@"title": @"悬浮球", @"detail": @"单击回首页、双击新布局、三击 iPad 布局、长按 iPhone 布局",
           @"key": @"floatingBall", @"symbol": @"circle.circle.fill",
           @"color": [UIColor systemOrangeColor]},
         @{@"title": @"Dock", @"detail": @"桌面底部玻璃 Dock", @"key": @"dock",
@@ -412,20 +406,21 @@ static BOOL LCNPVersionIsNewer(NSString *candidate, NSString *current) {
 #pragma mark 表格
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
-    return 4;
+    return 5;
 }
 
 - (NSString *)tableView:(UITableView *)tableView
 titleForHeaderInSection:(NSInteger)section {
-    if (section == 0) return @"模块开关";
-    if (section == 1) return @"外观";
-    if (section == 2) return @"更新";
+    if (section == 0) return @"源与模块";
+    if (section == 1) return @"模块开关";
+    if (section == 2) return @"外观";
+    if (section == 3) return @"更新";
     return @"关于";
 }
 
 - (NSString *)tableView:(UITableView *)tableView
 titleForFooterInSection:(NSInteger)section {
-    if (section == 0) {
+    if (section == 1) {
         return @"开关即时生效；经典模式里已打开应用的悬浮球下次进应用按新开关显示。";
     }
     return nil;
@@ -433,9 +428,10 @@ titleForFooterInSection:(NSInteger)section {
 
 - (NSInteger)tableView:(UITableView *)tableView
  numberOfRowsInSection:(NSInteger)section {
-    if (section == 0) return (NSInteger)[self switchRows].count;
-    if (section == 1) return 3;
+    if (section == 0) return 2;
+    if (section == 1) return (NSInteger)[self switchRows].count;
     if (section == 2) return 3;
+    if (section == 3) return 3;
     return 2;
 }
 
@@ -446,6 +442,22 @@ titleForFooterInSection:(NSInteger)section {
     cell.accessoryView = nil;
     cell.accessoryType = UITableViewCellAccessoryNone;
     if (indexPath.section == 0) {
+        if (indexPath.row == 0) {
+            LCNPConfigureNativeCell(cell,
+                LCNPSymbolSquareImage(@"tray.full.fill",
+                                      [UIColor systemBlueColor]),
+                @"源", @"LC 已添加的软件源");
+        } else {
+            LCNPConfigureNativeCell(cell,
+                LCNPSymbolSquareImage(@"puzzlepiece.extension.fill",
+                                      [UIColor systemPurpleColor]),
+                @"模块", @"Tweaks 插件启用/停用");
+        }
+        cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        return cell;
+    }
+    if (indexPath.section == 1) {
         NSDictionary *row = [self switchRows][indexPath.row];
         LCNPConfigureNativeCell(cell,
             LCNPSymbolSquareImage(row[@"symbol"], row[@"color"]),
@@ -460,7 +472,7 @@ titleForFooterInSection:(NSInteger)section {
         cell.accessoryView = toggle;
         return cell;
     }
-    if (indexPath.section == 1) {
+    if (indexPath.section == 2) {
         BOOL hasWallpaper = [LCNPSettings customWallpaperData].length > 0;
         if (indexPath.row == 0) {
             LCNPDesktopLayoutMode mode = [LCNPSettings desktopLayoutMode];
@@ -488,7 +500,7 @@ titleForFooterInSection:(NSInteger)section {
         }
         return cell;
     }
-    if (indexPath.section == 2) {
+    if (indexPath.section == 3) {
         if (indexPath.row == 0) {
             LCNPConfigureNativeCell(cell,
                 LCNPSymbolSquareImage(@"info.circle.fill",
@@ -542,23 +554,27 @@ titleForFooterInSection:(NSInteger)section {
 didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     @try {
-        if (indexPath.section == 1 && indexPath.row == 0) {
+        if (indexPath.section == 0 && indexPath.row == 0) {
+            if (self.onOpenSources != nil) self.onOpenSources();
+        } else if (indexPath.section == 0 && indexPath.row == 1) {
+            if (self.onOpenModules != nil) self.onOpenModules();
+        } else if (indexPath.section == 2 && indexPath.row == 0) {
             [self pickDesktopLayout];
-        } else if (indexPath.section == 1 && indexPath.row == 1) {
+        } else if (indexPath.section == 2 && indexPath.row == 1) {
             [self pickWallpaper];
-        } else if (indexPath.section == 1 && indexPath.row == 2) {
+        } else if (indexPath.section == 2 && indexPath.row == 2) {
             if (![LCNPSettings setCustomWallpaperData:nil]) {
                 LCNPShowAlert(self, @"恢复失败", @"去掉自定义背景失败，请重试。");
                 return;
             }
             [[LCNPDesktopManager sharedManager] applyModuleSettings];
             [self.tableView reloadData];
-        } else if (indexPath.section == 2 && indexPath.row == 1) {
+        } else if (indexPath.section == 3 && indexPath.row == 1) {
             [self checkForUpdate];
-        } else if (indexPath.section == 2 && indexPath.row == 2) {
+        } else if (indexPath.section == 3 && indexPath.row == 2) {
             [UIPasteboard generalPasteboard].string = LCNPRepoURLString;
             LCNPShowAlert(self, @"已复制", @"仓库地址已复制到剪贴板。");
-        } else if (indexPath.section == 3 && indexPath.row == 0) {
+        } else if (indexPath.section == 4 && indexPath.row == 0) {
             [[LCNPDesktopManager sharedManager] hideDesktopToNativeInterface];
         }
     } @catch (NSException *exception) {
@@ -593,7 +609,7 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     sheet.popoverPresentationController.sourceView = self.tableView;
     sheet.popoverPresentationController.sourceRect =
         [self.tableView rectForRowAtIndexPath:
-            [NSIndexPath indexPathForRow:0 inSection:1]];
+            [NSIndexPath indexPathForRow:0 inSection:2]];
     [self presentViewController:sheet animated:YES completion:nil];
 }
 

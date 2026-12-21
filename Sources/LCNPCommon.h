@@ -44,6 +44,11 @@ extern NSString *const LCNPDefaultsPrefix;
 /// B包文件夹：成员 folderName 列表（空=普通应用）；角标数（源有新版=1）。
 @property (nonatomic, copy) NSArray<NSString *> *folderMemberNames;
 @property (nonatomic, assign) NSInteger badgeCount;
+/// 插件自带「设置」伪应用：桌面格/Dock/文件夹/搜索同普通应用，
+/// 点开进插件设置，不可删除、长按无删除。
+@property (nonatomic, assign) BOOL isPluginSettings;
+/// 自绘图标（设置齿轮），有值时 iconImage 直接用它。
+@property (nonatomic, strong, nullable) UIImage *customIconImage;
 
 /// 图标（带缓存，永不返回 nil；私有生成失败时逐级兜底）。
 /// 涉及 UIKit 与私有图标生成，只在主线程真正加载；后台调用只返回缓存或占位。

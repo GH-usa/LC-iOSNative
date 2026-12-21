@@ -38,11 +38,13 @@ typedef NS_ENUM(NSInteger, LCNPDesktopLayoutMode) {
 
 @end
 
-/// 设置页（iOS 原生分组列表风）：模块开关、检查更新、当前版本与仓库地址、回 LC 原生界面。
-/// 放在桌面底部标签栏第四页；编辑模式顶部「插件设置」也切到这一页。
-/// 不在桌面加设置图标，避免占网格位与应用图标打架。
+/// 设置页（iOS 原生分组列表风）：源/模块入口、模块开关、检查更新、
+/// 当前版本与仓库地址、回 LC 原生界面。桌面「设置」图标点开，
+/// 源/模块在设置导航栈里推入、返回回设置；左上角回桌面。
 @interface LCNPSettingsViewController : UITableViewController
-/// 切到该标签时刷新（子 VC 切页只改 hidden，viewWillAppear 不会再来）。
+@property (nonatomic, copy, nullable) void (^onBackToDesktop)(void);
+@property (nonatomic, copy, nullable) void (^onOpenSources)(void);
+@property (nonatomic, copy, nullable) void (^onOpenModules)(void);
 - (void)lcnp_refreshPage;
 @end
 

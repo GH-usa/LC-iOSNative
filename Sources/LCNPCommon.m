@@ -163,6 +163,7 @@ static NSInteger LCNPPreferredIconStyle(void) {
 }
 
 - (UIImage *)cachedIconImage {
+    if (self.customIconImage != nil) return self.customIconImage;
     return [LCNPIconCache() objectForKey:[self iconCacheKey]];
 }
 

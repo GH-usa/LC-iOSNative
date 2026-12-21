@@ -4,12 +4,13 @@
 // FloatingMenu/LCFloatingMenu.m 与三合一现行手势口径）：
 // - 球径 72、玻璃球 + 白环 + 红色小圆点（球径 15%、0.5 秒闪烁）、常态透明度 0.72；
 // - 闲置 3 秒淡化到 35%，闲置 5 秒贴边吸附露半颗；
-// - 桌面与应用内都显示（设置开关控制）；单击开悬浮坞（宽 80、图标 56、房子回桌面），
-//   双击回插件桌面，三击切上一个应用，长按进插件设置（本插件无三合一的
-//   新/iPhone/iPad 布局，双击/三击/长按按桌面/切换/设置映射）；
+// - 桌面与应用内都显示（设置开关控制）；单击回首页（桌面）、双击新布局、
+//   三击 iPad 布局、长按 iPhone 布局（WU 2026-12-21 最新口径）；
+//   设置靠桌面齿轮图标进入；桌面单击同样回首页并收起布局总览；
+//   布局已打开时双击/三击/长按原地切布局；
 //   直接拖动移动（淡化/吸附态也一样），松手贴边。手势用单一触摸状态机判定，
 //   不再让单击/双击/三击/长按/拖动五个识别器互相 require-to-fail 吞手势。
-// 只搬悬浮球/坞核心，不带三合一布局、主题、源、更新等无关功能。
+// 只搬悬浮球/坞/多任务布局核心，不带主题、源、更新等无关功能。
 
 #import "LCNPFloatingBall.h"
 #import "LCNPCommon.h"
@@ -224,8 +225,12 @@ static CGFloat LCNPClamp(CGFloat value, CGFloat low, CGFloat high) {
         return;
     }
     self.window.hidden = NO;
+    // 客体轮询每 0.8 秒调到这里：触摸/连点确认期间不重排球位、
+    // 不重置淡化吸附定时，否则连点间球跳位、淡化永远等不到。
+    if (self.activeTouch != nil || self.pendingTapCount > 0) return;
     [self layoutBallAnimated:NO];
-    if (!self.panelOpen) {
+    if (!self.panelOpen && !self.fadeTimer.isValid &&
+        !self.snapTimer.isValid) {
         [self scheduleFadeAndSnap];
     }
 }
@@ -278,7 +283,7 @@ static CGFloat LCNPClamp(CGFloat value, CGFloat low, CGFloat high) {
     ball.isAccessibilityElement = YES;
     ball.accessibilityTraits = UIAccessibilityTraitButton;
     ball.accessibilityLabel = @"悬浮球";
-    ball.accessibilityHint = @"单击开悬浮坞，双击回桌面，三击切上一个应用，长按进设置";
+    ball.accessibilityHint = @"单击回首页，双击新布局，三击 iPad 布局，长按 iPhone 布局";
     ball.layer.shadowColor = [UIColor blackColor].CGColor;
     ball.layer.shadowOpacity = 0.22;
     ball.layer.shadowRadius = 10.0;
@@ -452,13 +457,13 @@ static CGFloat LCNPClamp(CGFloat value, CGFloat low, CGFloat high) {
 #pragma mark 手势状态机（单击/双击/三击/长按/拖动）
 
 // 旧实现五识别器互相 require-to-fail，且淡化/吸附后（闲置 3/5 秒即进入）
-// 长按被改成“武装拖动”不进设置，真机只剩单击可达。现统一判定：
-// - 位移 >10pt 立即拖动（任何状态，含淡化/吸附）；
-// - 静止满 0.6 秒长按进设置（任何状态，不再被淡化/吸附吞掉）；
-// - 松手计数，0.38 秒内连点累计，单/双延迟确认、三击立即触发。
-static const CGFloat LCNPBallDragThreshold = 10.0;
-static const NSTimeInterval LCNPBallTapWindow = 0.38;
-static const NSTimeInterval LCNPBallLongPressDuration = 0.6;
+// 长按曾被改成“武装拖动”，真机只剩单击可达。现统一判定：
+// - 位移超过阈值立即拖动（任何状态，含淡化/吸附）；
+// - 静止满长按时长触发 iPhone 布局（任何状态，不再被淡化/吸附吞掉）；
+// - 松手计数，连点窗口内累计，单/双延迟确认、三击立即触发。
+static const CGFloat LCNPBallDragThreshold = 16.0;
+static const NSTimeInterval LCNPBallTapWindow = 0.42;
+static const NSTimeInterval LCNPBallLongPressDuration = 0.5;
 
 - (void)ballTouchesBegan:(NSSet<UITouch *> *)touches {
     if (self.activeTouch != nil || touches.count == 0) return;
@@ -467,7 +472,7 @@ static const NSTimeInterval LCNPBallLongPressDuration = 0.6;
     self.touchStartPoint = [touch locationInView:self.rootViewController.view];
     self.touchMovedBeyondThreshold = NO;
     self.longPressFired = NO;
-    // 新一击到来先取消待确认的单/双击，避免先开坞再执行双击。
+    // 新一击到来先取消待确认的单/双击，避免先回首页再执行双击。
     self.tapGeneration += 1;
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
     if (now - self.lastTapEndedAt > LCNPBallTapWindow + 0.15) {
@@ -475,17 +480,20 @@ static const NSTimeInterval LCNPBallLongPressDuration = 0.6;
     }
     [self.fadeTimer invalidate];
     [self.snapTimer invalidate];
+    // 按下先亮起（淡化/吸附态也一样），但不解除吸附移位，
+    // 免得连点第二下时球已跳离手指落点。
+    self.faded = NO;
+    self.ball.alpha = LCNPBallNormalAlpha;
     self.longPressGeneration += 1;
     NSUInteger generation = self.longPressGeneration;
     __weak typeof(self) weakSelf = self;
-    __weak UITouch *weakTouch = touch;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                                  (int64_t)(LCNPBallLongPressDuration * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (strongSelf == nil ||
             strongSelf.longPressGeneration != generation ||
-            strongSelf.activeTouch != weakTouch ||
+            strongSelf.activeTouch == nil ||
             strongSelf.panning ||
             strongSelf.touchMovedBeyondThreshold) {
             return;
@@ -539,7 +547,9 @@ static const NSTimeInterval LCNPBallLongPressDuration = 0.6;
         [self scheduleFadeAndSnap];
         return;
     }
-    self.pendingTapCount += 1;
+    // 系统 tapCount 兜底：与自计数取大，连点不因窗口边缘漏计。
+    self.pendingTapCount = MAX(self.pendingTapCount + 1,
+                               MIN(touch.tapCount, 3));
     self.lastTapEndedAt = [NSDate timeIntervalSinceReferenceDate];
     if (self.pendingTapCount >= 3) {
         self.pendingTapCount = 0;
@@ -584,33 +594,52 @@ static const NSTimeInterval LCNPBallLongPressDuration = 0.6;
     }
 }
 
-- (void)performSingleTap {
-    [self wakeBall];
-    if (self.panelOpen) {
-        [self closePanelAnimated:YES];
-    } else {
-        [self openPanel];
+- (void)ballActionFeedback {
+    if (@available(iOS 10.0, *)) {
+        [[[UIImpactFeedbackGenerator alloc]
+            initWithStyle:UIImpactFeedbackStyleLight] impactOccurred];
+    }
+    if (!UIAccessibilityIsReduceMotionEnabled()) {
+        [UIView animateWithDuration:0.12 animations:^{
+            self.ball.transform = CGAffineTransformMakeScale(1.12, 1.12);
+        } completion:^(BOOL finished) {
+            [UIView animateWithDuration:0.16 animations:^{
+                self.ball.transform = CGAffineTransformIdentity;
+            }];
+        }];
     }
 }
 
-- (void)performDoubleTap {
+- (BOOL)presentLayoutFromBall:(LCNPLayoutPresentation)presentation {
+    if (self.classicMode) return NO;
+    [self closePanelAnimated:NO];
+    return [[LCNPGuestManager sharedManager] presentLayout:presentation];
+}
+
+- (void)performSingleTap {
+    [self ballActionFeedback];
     [self wakeBall];
+    [self closePanelAnimated:NO];
+    // 单击回首页：应用内收客体回桌面；桌面上收起布局总览并露桌面。
+    [self returnToDesktop];
+}
+
+- (void)performDoubleTap {
+    [self ballActionFeedback];
+    [self wakeBall];
+    // 双击新布局；桌面无客体/经典模式兜底回首页。
+    if ([self presentLayoutFromBall:LCNPLayoutPresentationNew]) return;
     [self closePanelAnimated:NO];
     [self returnToDesktop];
 }
 
 - (void)performTripleTap {
+    [self ballActionFeedback];
     [self wakeBall];
+    // 三击 iPad 布局；桌面无客体/经典模式兜底回首页。
+    if ([self presentLayoutFromBall:LCNPLayoutPresentationIPad]) return;
     [self closePanelAnimated:NO];
-    if (self.classicMode) {
-        // 经典模式只有一个客体，三击同样回桌面。
-        [self returnToDesktop];
-        return;
-    }
-    if (![[LCNPGuestManager sharedManager] switchToPreviousGuest]) {
-        // 桌面上/没有上一个客体就开坞选应用，不做无反应手势。
-        [self openPanel];
-    }
+    [self returnToDesktop];
 }
 
 - (void)performLongPress {
@@ -618,10 +647,12 @@ static const NSTimeInterval LCNPBallLongPressDuration = 0.6;
         [[[UIImpactFeedbackGenerator alloc]
             initWithStyle:UIImpactFeedbackStyleMedium] impactOccurred];
     }
-    // 淡化/吸附态长按也进设置；拖动改由位移触发，不再占用长按。
+    // 长按 iPhone 布局（淡化/吸附态也一样）；拖动改由位移触发。
+    // 设置靠桌面齿轮图标进入，长按不再进设置。
     [self wakeBall];
+    if ([self presentLayoutFromBall:LCNPLayoutPresentationIPhone]) return;
     [self closePanelAnimated:NO];
-    [self openSettings];
+    [self returnToDesktop];
 }
 
 - (void)beginPanAtPoint:(CGPoint)point {
@@ -700,16 +731,28 @@ static const NSTimeInterval LCNPBallLongPressDuration = 0.6;
 #pragma mark 核心动作
 
 - (void)returnToDesktop {
+    [[LCNPGuestManager sharedManager] dismissLayout];
     if (self.classicMode) {
         [[LCNPGuestManager sharedManager] classicReturnHomeFromFloatingBall];
         return;
     }
-    if (![[LCNPGuestManager sharedManager] returnVisibleGuestToDesktop]) {
+    BOOL returned =
+        [[LCNPGuestManager sharedManager] returnVisibleGuestToDesktop];
+    if (!returned) {
         [[LCNPDesktopManager sharedManager] showDesktopFromFloatingBall];
+    } else {
+        // 客体收起不等于桌面一定露出（minimize 后视图可能仍被判可见、
+        // 轮询不放行），动画后强制露桌面，单击回首页才有确定结果。
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                     (int64_t)(0.55 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            [[LCNPDesktopManager sharedManager] showDesktopFromFloatingBall];
+        });
     }
 }
 
 - (void)openSettings {
+    [[LCNPGuestManager sharedManager] dismissLayout];
     if (self.classicMode) {
         // 先记待打开页再回宿主，桌面出现时切到设置页。
         NSUserDefaults *defaults = [LCNPEnv pluginDefaults];
@@ -719,7 +762,9 @@ static const NSTimeInterval LCNPBallLongPressDuration = 0.6;
         [[LCNPGuestManager sharedManager] classicReturnHomeFromFloatingBall];
         return;
     }
-    if (![[LCNPGuestManager sharedManager] returnVisibleGuestToDesktop]) {
+    BOOL returned =
+        [[LCNPGuestManager sharedManager] returnVisibleGuestToDesktop];
+    if (!returned) {
         [[LCNPDesktopManager sharedManager] showSettingsFromFloatingBall];
     } else {
         // 客体收起动画后桌面恢复，延迟切设置页。
