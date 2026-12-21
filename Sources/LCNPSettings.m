@@ -92,7 +92,7 @@ static const BOOL LCNPSettingsShowSourceModuleEntries = NO;
 }
 // 旧悬浮球设置键原样恢复，用户以前调过的大小/透明度等继续生效。
 + (CGFloat)floatingBallDiameter {
-    // 默认 44，与单击展开的竖列图标同大；范围 36–72。
+    // 默认 44，单击展开的竖列图标跟随此大小与球同大；范围 36–72。
     // 旧默认 72 的存值一次性迁到 44（之后手动调回 72 不再迁）。
     @try {
         NSUserDefaults *defaults = [LCNPEnv pluginDefaults];
@@ -2753,7 +2753,7 @@ didFinishPickingMediaWithInfo:(NSDictionary *)info {
 }
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section == 2) {
-        return @"闲置先淡化，再贴边露半，最后完全隐藏；摸屏幕任意处恢复。竖列展开时不闲置。";
+        return @"闲置先淡化，再贴边露半，最后完全隐藏；摸屏幕任意处恢复。竖列展开时不闲置。关掉闲置淡化后不淡化、不贴边、不隐藏。";
     }
     return nil;
 }
@@ -2805,7 +2805,7 @@ didFinishPickingMediaWithInfo:(NSDictionary *)info {
         }
     } else if (indexPath.section == 2) {
         if (indexPath.row == 0) {
-            title = @"闲置淡化"; detail = @"停一会儿自动变淡";
+            title = @"闲置淡化"; detail = @"停一会儿变淡、贴边、隐藏；关掉全停";
             toggle = [[UISwitch alloc] init]; toggle.tag = 300;
             toggle.on = [LCNPSettings floatingBallIdleFadeEnabled];
         } else {

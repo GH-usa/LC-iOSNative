@@ -15,6 +15,9 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// 宿主进程：开始轮询多任务客体窗口，同步桌面与悬浮球显隐。
 - (void)startHostMonitoring;
+/// 隐藏 LC 原生多任务灰坞与窗口标题栏（悬浮竖列替代）。宿主轮询
+/// 与启动应用前调用；预置官方 isCollapsed 让标题栏从首帧就不露。
+- (void)suppressNativeMultitaskChrome;
 /// 当前是否有可见的多任务客体窗口。
 - (BOOL)hasVisibleGuestWindow;
 /// 某应用是否多任务运行中（按 bundleId / dataUUID / 标题匹配）。

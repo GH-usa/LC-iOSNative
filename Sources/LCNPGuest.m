@@ -12,6 +12,11 @@
 #import <QuartzCore/QuartzCore.h>
 
 static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
+/// 插件自己调 minimizeWindow/closeWindow 的嵌套深度。原生标题栏/灰坞
+/// 触发的收起要先同步露插件桌面，插件切换应用时的收起不能误锁桌面。
+static NSInteger LCNPPluginGuestDismissalDepth = 0;
+static BOOL LCNPNativeChromeHooksInstalled[3] = {NO, NO, NO};
+static BOOL LCNPNativeDockHookInstalled = NO;
 
 #pragma mark - 客体状态
 
@@ -78,7 +83,58 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
 - (void)updateIdentifiersForState:(LCNPGuestState *)state;
 - (void)pollTick;
 - (void)captureSnapshotForState:(LCNPGuestState *)state;
+- (void)installNativeChromeHooksIfNeeded;
+- (void)suppressNativeMultitaskChrome;
+- (void)noteNativeGuestDismissalForViewController:(UIViewController *)viewController
+                                         minimize:(BOOL)minimize;
+- (BOOL)callPluginGuestDismissalSelector:(NSString *)selectorName
+                      onViewController:(UIViewController *)viewController;
 - (void)activateStateDirectly:(LCNPGuestState *)state;
+@end
+
+
+#pragma mark 原生多任务装饰抑制（灰坞/标题栏由悬浮竖列替代）
+
+// 官方 DecoratedAppSceneViewController.updateVerticalConstraints:
+// hideWindowBar = MultitaskDockManager.isCollapsed && isMaximized，
+// 成立时标题栏高度归 0 并重算客体安全区。插件预置 isCollapsed=YES，
+// 让官方自己收标题栏，不直接拆视图、不影响 closeWindow/minimizeWindow
+// 保活。灰坞是 MultitaskDockManager 的独立 SwiftUI hosting view，
+// showDock 钩子直接不展示（apps 列表照常维护，切换/保活不受影响），
+// 轮询再兜底藏已挂上的 hosting view，防旧版类名/钩子没装上时露出。
+@interface UIViewController (LCNPGuestChromeHooks)
+- (void)lcnp_minimizeWindow;
+- (void)lcnp_closeWindow;
+- (void)lcnp_appSceneVCAppDidExit:(id)viewController;
+@end
+
+@implementation UIViewController (LCNPGuestChromeHooks)
+- (void)lcnp_minimizeWindow {
+    [[LCNPGuestManager sharedManager]
+        noteNativeGuestDismissalForViewController:self minimize:YES];
+    [self lcnp_minimizeWindow];
+}
+- (void)lcnp_closeWindow {
+    [[LCNPGuestManager sharedManager]
+        noteNativeGuestDismissalForViewController:self minimize:NO];
+    [self lcnp_closeWindow];
+}
+- (void)lcnp_appSceneVCAppDidExit:(id)viewController {
+    [[LCNPGuestManager sharedManager]
+        noteNativeGuestDismissalForViewController:self minimize:NO];
+    [self lcnp_appSceneVCAppDidExit:viewController];
+}
+@end
+
+@interface NSObject (LCNPNativeDockHooks)
+- (void)lcnp_showDock;
+@end
+
+@implementation NSObject (LCNPNativeDockHooks)
+- (void)lcnp_showDock {
+    // 不调用原 showDock：灰坞不出现、不抢边缘手势；只重申抑制状态。
+    [[LCNPGuestManager sharedManager] suppressNativeMultitaskChrome];
+}
 @end
 
 @implementation LCNPGuestManager
@@ -98,6 +154,210 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
 
 - (Class)decoratedViewControllerClass {
     return NSClassFromString(@"DecoratedAppSceneViewController");
+}
+
+
+- (void)installNativeChromeHooksIfNeeded {
+    @try {
+        if (!LCNPNativeChromeHooksInstalled[0] ||
+            !LCNPNativeChromeHooksInstalled[1] ||
+            !LCNPNativeChromeHooksInstalled[2]) {
+            Class decoratedClass = [self decoratedViewControllerClass];
+            if (decoratedClass != Nil) {
+                struct { SEL original; SEL hooked; } pairs[] = {
+                    { NSSelectorFromString(@"minimizeWindow"),
+                      @selector(lcnp_minimizeWindow) },
+                    { NSSelectorFromString(@"closeWindow"),
+                      @selector(lcnp_closeWindow) },
+                    { NSSelectorFromString(@"appSceneVCAppDidExit:"),
+                      @selector(lcnp_appSceneVCAppDidExit:) },
+                };
+                for (NSUInteger i = 0; i < 3; i++) {
+                    // 逐个记已装：某个选择器缺失时下一轮只补它，
+                    // 绝不重复交换已装的（重复交换等于卸载钩子）。
+                    if (LCNPNativeChromeHooksInstalled[i]) continue;
+                    Method original = class_getInstanceMethod(
+                        decoratedClass, pairs[i].original);
+                    Method hooked = class_getInstanceMethod(
+                        [UIViewController class], pairs[i].hooked);
+                    if (original != NULL && hooked != NULL) {
+                        method_exchangeImplementations(original, hooked);
+                        LCNPNativeChromeHooksInstalled[i] = YES;
+                    }
+                }
+            }
+        }
+        if (!LCNPNativeDockHookInstalled) {
+            Class dockClass = NSClassFromString(@"MultitaskDockManager");
+            if (dockClass == Nil) {
+                dockClass = NSClassFromString(
+                    @"LiveContainerSwiftUI.MultitaskDockManager");
+            }
+            if (dockClass != Nil) {
+                Method original = class_getInstanceMethod(
+                    dockClass, NSSelectorFromString(@"showDock"));
+                Method hooked = class_getInstanceMethod(
+                    [NSObject class], @selector(lcnp_showDock));
+                if (original != NULL && hooked != NULL) {
+                    method_exchangeImplementations(original, hooked);
+                    LCNPNativeDockHookInstalled = YES;
+                }
+            }
+        }
+    } @catch (NSException *exception) {
+    }
+}
+
+- (BOOL)callPluginGuestDismissalSelector:(NSString *)selectorName
+                      onViewController:(UIViewController *)viewController {
+    LCNPPluginGuestDismissalDepth += 1;
+    BOOL called = LCNPCallVoidInstanceMethod(viewController, selectorName);
+    LCNPPluginGuestDismissalDepth -= 1;
+    return called;
+}
+
+- (void)noteNativeGuestDismissalForViewController:(UIViewController *)viewController
+                                         minimize:(BOOL)minimize {
+    // 原生最小化/关闭/客体退出：动作前同步露并锁定插件桌面，
+    // 不等 0.8 秒轮询，客体一缩/一关只露插件桌面不闪 LC 原生列表。
+    // 插件自己切换/关闭时深度 >0 跳过；逃生回原生界面时桌面模块
+    // 自己拒绝抢回（prepareDesktopForNativeGuestDismissal 返回 NO）。
+    @try {
+        if (LCNPPluginGuestDismissalDepth > 0 || viewController == nil) {
+            return;
+        }
+        UIView *guestView = viewController.isViewLoaded
+            ? viewController.view : nil;
+        if (![self isGuestViewVisible:guestView]) return;
+        if (![[LCNPDesktopManager sharedManager]
+                prepareDesktopForNativeGuestDismissal]) {
+            return;
+        }
+        for (LCNPGuestState *state in self.states) {
+            if (state.guestViewController == viewController) {
+                if (minimize) {
+                    state.minimizedByPlugin = YES;
+                    state.hiddenFallback = NO;
+                }
+                break;
+            }
+        }
+    } @catch (NSException *exception) {
+    }
+}
+
+- (void)suppressNativeMultitaskChrome {
+    @try {
+        [self installNativeChromeHooksIfNeeded];
+        // LC 主窗口就绪才碰 MultitaskDockManager.shared：它的 init
+        // 直接取 keyWindow.rootViewController.view.subviews.first，
+        // 太早创建会崩；就绪后创建只是多挂一个可穿透的窗口宿主层，
+        // 与官方首次多任务启动时创建一致。预置 isCollapsed 必须赶在
+        // 客体创建前，标题栏从一开始就不露。
+        BOOL hostWindowReady = NO;
+        for (UIWindow *window in [LCNPEnv allWindows]) {
+            if (window.windowLevel == UIWindowLevelNormal &&
+                window.rootViewController.view.subviews.count > 0) {
+                hostWindowReady = YES;
+                break;
+            }
+        }
+        id dockManager = nil;
+        BOOL dockCollapsed = NO;
+        if (hostWindowReady) {
+            dockManager = LCNPCallObjectClassMethod(
+                @"MultitaskDockManager", @"shared");
+            if (dockManager == nil) {
+                dockManager = LCNPCallObjectClassMethod(
+                    @"LiveContainerSwiftUI.MultitaskDockManager", @"shared");
+            }
+        }
+        if (dockManager != nil) {
+            @try {
+                [dockManager setValue:@YES forKey:@"isCollapsed"];
+            } @catch (NSException *exception) {
+            }
+            @try {
+                [dockManager setValue:@YES forKey:@"isDockHidden"];
+            } @catch (NSException *exception) {
+            }
+            id collapsed = LCNPValueForKeySafe(dockManager, @"isCollapsed");
+            dockCollapsed = [collapsed isKindOfClass:[NSNumber class]] &&
+                            [collapsed boolValue];
+        }
+        // 灰坞 hosting view 兜底隐藏：它直接挂在 LC 主窗口上
+        // （showDock 里 keyWindow.addSubview），贴左右边、窄宽；
+        // 桌面/悬浮球/过渡层都在各自窗口，不会误伤。
+        for (UIWindow *window in [LCNPEnv allWindows]) {
+            if (window.windowLevel != UIWindowLevelNormal) continue;
+            for (UIView *subview in [window.subviews copy]) {
+                if (subview == window.rootViewController.view) continue;
+                NSString *className = NSStringFromClass([subview class]);
+                if ([className rangeOfString:@"Hosting"].location ==
+                        NSNotFound) {
+                    continue;
+                }
+                CGRect frame = subview.frame;
+                BOOL nearEdge = CGRectGetMinX(frame) < 24.0 ||
+                    CGRectGetMaxX(frame) >
+                        CGRectGetWidth(window.bounds) - 24.0;
+                if (nearEdge && CGRectGetWidth(frame) <= 160.0 &&
+                    CGRectGetHeight(frame) >= 40.0) {
+                    subview.hidden = YES;
+                    subview.alpha = 0.0;
+                    subview.userInteractionEnabled = NO;
+                }
+            }
+        }
+        // 每个客体：最大化 + 收标题栏。已收好就跳过，不反复触发
+        // 官方 0.3 秒约束动画/安全区重算。
+        for (LCNPGuestState *state in self.states) {
+            UIViewController *viewController = state.guestViewController;
+            if (viewController == nil || !viewController.isViewLoaded) {
+                continue;
+            }
+            id maximizedValue =
+                LCNPValueForKeySafe(viewController, @"isMaximized");
+            BOOL isMaximized =
+                [maximizedValue isKindOfClass:[NSNumber class]] &&
+                [maximizedValue boolValue];
+            if (!isMaximized) {
+                // 未最大化小窗四周露原生列表、标题栏也收不掉；
+                // 插件口径默认最大化，前台客体直接补最大化。
+                if ([self isStateForegroundVisible:state] &&
+                    !state.transitioning) {
+                    LCNPCallVoidInstanceMethod(viewController,
+                                               @"maximizeWindow");
+                }
+                continue;
+            }
+            id navigationBarObject =
+                LCNPValueForKeySafe(viewController, @"navigationBar");
+            UIView *navigationBar =
+                [navigationBarObject isKindOfClass:[UIView class]]
+                    ? (UIView *)navigationBarObject : nil;
+            if (navigationBar != nil &&
+                (!navigationBar.hidden || navigationBar.alpha > 0.01)) {
+                if (dockCollapsed) {
+                    // 官方路径：高度归 0 + 安全区重算，客体铺满。
+                    LCNPCallVoidInstanceMethod(viewController,
+                                               @"updateVerticalConstraints");
+                } else {
+                    // 坞类取不到的旧版兜底：至少标题栏本身不露。
+                    navigationBar.hidden = YES;
+                    navigationBar.alpha = 0.0;
+                }
+            }
+            id resizeHandleObject =
+                LCNPValueForKeySafe(viewController, @"resizeHandle");
+            if ([resizeHandleObject isKindOfClass:[UIView class]]) {
+                UIView *resizeHandle = (UIView *)resizeHandleObject;
+                resizeHandle.hidden = YES;
+                resizeHandle.alpha = 0.0;
+            }
+        }
+    } @catch (NSException *exception) {
+    }
 }
 
 - (void)collectFromView:(UIView *)view
@@ -330,6 +590,7 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
             }
         }
         [self cleanupDeadStates];
+        [self suppressNativeMultitaskChrome];
     } @catch (NSException *exception) {
     }
     @try {
@@ -591,8 +852,9 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
                        generation:(NSUInteger)generation
                        completion:(void (^)(void))completion {
     UIView *guestView = state.guestView;
-    BOOL minimizeAvailable = LCNPCallVoidInstanceMethod(
-        state.guestViewController, @"minimizeWindow");
+    BOOL minimizeAvailable = [self
+        callPluginGuestDismissalSelector:@"minimizeWindow"
+                      onViewController:state.guestViewController];
     if (!minimizeAvailable) {
         guestView.hidden = YES;
         state.hiddenFallback = YES;
@@ -940,8 +1202,9 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
         for (LCNPGuestState *state in states) {
             state.transitioning = NO;
             state.dismissGeneration += 1;
-            BOOL closed = LCNPCallVoidInstanceMethod(
-                state.guestViewController, @"closeWindow");
+            BOOL closed = [self
+                callPluginGuestDismissalSelector:@"closeWindow"
+                              onViewController:state.guestViewController];
             if (!closed) {
                 // closeWindow 不可用时藏掉兜底，不假装已真关闭进程。
                 state.guestView.hidden = YES;
@@ -1383,8 +1646,9 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
         [self closeGuestForApp:app iconFrame:CGRectZero completion:refresh]) {
         return;
     }
-    BOOL closed = LCNPCallVoidInstanceMethod(state.guestViewController,
-                                             @"closeWindow");
+    BOOL closed = [self
+        callPluginGuestDismissalSelector:@"closeWindow"
+                      onViewController:state.guestViewController];
     if (!closed) {
         state.guestView.hidden = YES;
         state.hiddenFallback = YES;
@@ -1612,8 +1876,9 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
     state.originalAlpha = guestView.alpha;
 
     void (^finishClose)(void) = ^{
-        BOOL closed = LCNPCallVoidInstanceMethod(state.guestViewController,
-                                                 @"closeWindow");
+        BOOL closed = [self
+            callPluginGuestDismissalSelector:@"closeWindow"
+                          onViewController:state.guestViewController];
         if (!closed) {
             guestView.hidden = YES;
             state.hiddenFallback = YES;

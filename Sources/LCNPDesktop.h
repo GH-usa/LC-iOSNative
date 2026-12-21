@@ -29,6 +29,9 @@ NS_ASSUME_NONNULL_BEGIN
 /// LC 主窗口，桌面绝不能压到该窗口之下，否则客体缩小会先露原生列表；
 /// 调用方随后在桌面之上播放客体快照收回图标动画。
 - (void)prepareDesktopForGuestReturn;
+/// 原生标题栏/灰坞最小化、关闭或客体退出前调用：同步露并锁定插件
+/// 桌面防闪 LC 原生列表。逃生回原生界面期间返回 NO 不抢回。
+- (BOOL)prepareDesktopForNativeGuestDismissal;
 /// 恢复保活客体动画的桌面底：同步显示桌面（不锁定回首页），
 /// 客体/快照在桌面之上放大，动画完成再由客体模块藏桌面。
 - (void)showDesktopUnderGuestWindow:(nullable UIWindow *)guestWindow;

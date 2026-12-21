@@ -1378,6 +1378,11 @@ void LCNPMarkAppOpenedForUpdates(LCNPAppModel *app) {
                     [defaults integerForKey:@"LCMultitaskMode"] != 0) {
                     [defaults setInteger:0 forKey:@"LCMultitaskMode"];
                 }
+                // 原生灰坞由悬浮竖列替代：折叠坞也藏掉（官方
+                // LCHideCollapsedDock，应用组域读；多域写兼容旧版）。
+                if (![defaults boolForKey:@"LCHideCollapsedDock"]) {
+                    [defaults setBool:YES forKey:@"LCHideCollapsedDock"];
+                }
                 [defaults synchronize];
             } @catch (NSException *exception) {
             }
@@ -1613,20 +1618,18 @@ void LCNPMarkAppOpenedForUpdates(LCNPAppModel *app) {
                               seen:seenFolderNames];
 
     NSMutableArray<LCNPAppModel *> *apps = [NSMutableArray arrayWithArray:bucket.allValues];
+    // 桌面顺序固定：绝不按 lastLaunched 最近打开重排（点开一个就
+    // 置顶乱跳）。没存过自定义顺序时用稳定的名称序（同名按文件夹名
+    // 定序，字典遍历顺序不影响结果）；存过自定义顺序的由桌面按
+    // 存档重排，新应用追加末尾。lastLaunched 只留作模型信息。
     [apps sortUsingComparator:^NSComparisonResult(LCNPAppModel *left, LCNPAppModel *right) {
-        NSDate *leftDate = left.lastLaunched;
-        NSDate *rightDate = right.lastLaunched;
-        if (leftDate != nil && rightDate != nil) {
-            NSComparisonResult byDate = [rightDate compare:leftDate];
-            if (byDate != NSOrderedSame) {
-                return byDate;
-            }
-        } else if (leftDate != nil) {
-            return NSOrderedAscending;
-        } else if (rightDate != nil) {
-            return NSOrderedDescending;
+        NSComparisonResult byName =
+            [(left.displayName ?: @"") localizedStandardCompare:
+                right.displayName ?: @""];
+        if (byName != NSOrderedSame) {
+            return byName;
         }
-        return [left.displayName localizedStandardCompare:right.displayName ?: @""];
+        return [(left.folderName ?: @"") compare:right.folderName ?: @""];
     }];
 
     // 不在后台预热图标：图标生成涉及 UIKit 与私有方法，回主线程分片加载（见桌面刷新）。

@@ -1,9 +1,9 @@
 // LCNPFloatingBall.m
 // LC原生插件（LC-iOSNative）v1
 // 悬浮球：原液态玻璃白环红点外观（照三合一原球：内圈白环+中心红点，
-// 默认 44pt 与竖列图标同大，大小/不透明度/闲置淡化/
+// 默认 44pt，竖列图标跟随设置大小与球同大，大小/不透明度/闲置淡化/
 // 贴边露半/红点闪烁设置恢复，旧键名尊重旧存值）+ 新功能：
-// - 单击展开/收起竖列（44pt 圆图标与球同轴居中，排在球下方/上方），
+// - 单击展开/收起竖列（圆图标与球同大、同轴居中，排在球下方/上方），
 //   点图标切换应用、加号开切换卡、首页回插件桌面保活；
 // - 双击开应用切换卡且竖列同屏；长按 0.5 秒关闭全部应用回桌面（中等震动）；
 // - 拖动松手按速度投影吸附左/右/上/下四边；
@@ -278,8 +278,13 @@ typedef NS_ENUM(NSInteger, LCNPFloatingButtonEdge) {
 - (void)applyEnabledSetting {
     dispatch_async(dispatch_get_main_queue(), ^{
         @try {
+            // 改任何悬浮设置先停旧闲置计时：不然旧计时器带着旧开关/旧等待
+            // 时间继续跑，关了闲置/贴边、改了等待秒数都像没反应。
+            // refreshVisibility 会按新设置重新排（闲置关则不排）。
+            [self cancelIdleTimers];
             if ([LCNPSettings floatingBallEnabled]) {
-                // 刚打开开关/改设置就露出来，不停留在闲置隐藏/淡化/露半态。
+                // 刚打开开关/改设置就露出来，不停留在闲置隐藏/淡化/露半态：
+                // 立即恢复不透明度与正常贴边位置。
                 self.idleHidden = NO;
                 self.idleStage = LCNPFloatingBallIdleStageNormal;
             }
@@ -301,7 +306,9 @@ typedef NS_ENUM(NSInteger, LCNPFloatingButtonEdge) {
         [self.pendingSingleTapTimer invalidate];
         self.pendingSingleTapTimer = nil;
         [self collapseDockAnimated:NO];
+        [self cancelIdleTimers]; // 收竖列可能刚排了闲置计时，关球后一并停
         self.idleHidden = NO;
+        self.idleStage = LCNPFloatingBallIdleStageNormal;
         self.window.hidden = YES;
         return;
     }
@@ -309,6 +316,16 @@ typedef NS_ENUM(NSInteger, LCNPFloatingButtonEdge) {
         return;
     }
     [self installScreenTouchHook];
+    if (![LCNPSettings floatingBallIdleFadeEnabled]) {
+        // 闲置总开关关：任何路径（改设置/客体轮询/经典客体进程读到新值）
+        // 都立即退出淡化/贴边露半/完全隐藏，计时停，不再排。
+        [self cancelIdleTimers];
+        self.idleHidden = NO;
+        self.idleStage = LCNPFloatingBallIdleStageNormal;
+    }
+    // 先应用大小/不透明度/红点再判隐藏：闲置隐藏期间改这些设置也要生效，
+    // 不能被下面的隐藏早退挡掉（alpha 仍按 idleHidden 为 0）。
+    [self applyBallAppearance];
     if (self.idleHidden) {
         // 客体轮询不能把闲置隐藏的按钮顶回来，只有摸屏才唤回。
         self.window.hidden = YES;
@@ -316,7 +333,6 @@ typedef NS_ENUM(NSInteger, LCNPFloatingButtonEdge) {
     }
     self.window.hidden = NO;
     self.ball.hidden = NO;
-    [self applyBallAppearance];
     if (self.activeTouch != nil) return;
     if (self.dockExpanded) {
         [self cancelIdleTimers];
@@ -396,15 +412,20 @@ typedef NS_ENUM(NSInteger, LCNPFloatingButtonEdge) {
 
 - (void)scheduleIdleHide {
     [self cancelIdleTimers];
+    // 闲置淡化是闲置总开关：关掉后淡化/贴边露半/完全隐藏整条时间线
+    // 都不排、计时停（以前只停淡化一步，贴边和隐藏照样触发，像没反应）。
     if (!self.enabledCached || self.window == nil || self.idleHidden ||
-        self.dockExpanded) return;
-    // 闲置时间线：淡化（设置秒）→ 贴边露半（设置秒）→ 完全隐藏。
-    // 完全隐藏取 5 秒与各阶段后 1 秒的最晚者，默认淡化 3 秒、
-    // 露半 5 秒、隐藏 6 秒，各设置都真生效不互相 preempt。
-    NSTimeInterval fadeDelay = [LCNPSettings floatingBallIdleFadeEnabled]
-        ? [LCNPSettings floatingBallIdleFadeDelay] : 0;
+        self.dockExpanded ||
+        ![LCNPSettings floatingBallIdleFadeEnabled]) return;
+    // 闲置时间线：淡化（设置秒）→ 贴边露半（贴边开关开时，设置秒）
+    // → 完全隐藏。完全隐藏取 5 秒与各阶段后 1 秒的最晚者，默认淡化
+    // 3 秒、露半 5 秒、隐藏 6 秒，各设置都真生效不互相 preempt。
+    NSTimeInterval fadeDelay = [LCNPSettings floatingBallIdleFadeDelay];
+    // 顺序固定先淡后贴：贴边等待比淡化短时，贴边至少排在淡化后 1 秒，
+    // 不出现先贴边露半、淡化阶段被跳过/顺序乱。
     NSTimeInterval edgeDelay = [LCNPSettings floatingBallEdgeSnapEnabled]
-        ? [LCNPSettings floatingBallEdgeSnapDelay] : 0;
+        ? MAX([LCNPSettings floatingBallEdgeSnapDelay], fadeDelay + 1.0)
+        : 0;
     NSTimeInterval hideDelay = LCNPFloatingButtonIdleHideDelay;
     if (fadeDelay > 0) hideDelay = MAX(hideDelay, fadeDelay + 1.0);
     if (edgeDelay > 0) hideDelay = MAX(hideDelay, edgeDelay + 1.0);
@@ -418,6 +439,12 @@ typedef NS_ENUM(NSInteger, LCNPFloatingButtonEdge) {
             __strong typeof(weakSelf) strongSelf = weakSelf;
             if (strongSelf == nil || !strongSelf.enabledCached ||
                 strongSelf.window.hidden || strongSelf.dockExpanded) return;
+            // 触发时再核开关：排队期间关了闲置/贴边，旧计时器不许再推进。
+            if (![LCNPSettings floatingBallIdleFadeEnabled] ||
+                (stage == LCNPFloatingBallIdleStageEdgePeek &&
+                 ![LCNPSettings floatingBallEdgeSnapEnabled])) {
+                return;
+            }
             if (strongSelf.activeTouch != nil || strongSelf.panning) {
                 [strongSelf scheduleIdleHide];
                 return;
@@ -445,6 +472,7 @@ typedef NS_ENUM(NSInteger, LCNPFloatingButtonEdge) {
 }
 
 - (void)hideForIdle {
+    if (![LCNPSettings floatingBallIdleFadeEnabled]) return;
     self.idleHidden = YES;
     self.idleStage = LCNPFloatingBallIdleStageHidden;
     [self cancelIdleTimers];
@@ -592,6 +620,8 @@ typedef NS_ENUM(NSInteger, LCNPFloatingButtonEdge) {
         if (self.window != nil && self.activeTouch == nil && !self.panning) {
             [self layoutBallAnimated:NO];
         }
+        // 竖列图标与球同大：展开中改大小即按新直径重建（签名含直径）。
+        [self rebuildDockIfNeeded];
     }
     [self applyBallAlphaAnimated:NO];
     [self startRedDotBlinkIfNeeded];
@@ -672,6 +702,8 @@ typedef NS_ENUM(NSInteger, LCNPFloatingButtonEdge) {
     CGPoint center = [self restCenterForEdge:self.edge ratio:self.edgeRatio];
     CGFloat diameter = [self ballDiameter];
     if (self.idleStage == LCNPFloatingBallIdleStageEdgePeek &&
+        [LCNPSettings floatingBallIdleFadeEnabled] &&
+        [LCNPSettings floatingBallEdgeSnapEnabled] &&
         !self.dockExpanded && self.activeTouch == nil && !self.panning) {
         // 贴边露半：球心移到所在边上，只露半颗；摸屏/点球恢复。
         CGRect bounds = self.window.bounds;
@@ -1000,11 +1032,14 @@ static const NSTimeInterval LCNPBallDoubleTapWindow = 0.32;
 
 #pragma mark 竖列
 
-// 竖列：44pt 圆图标中心与悬浮球中心同轴，排在球下方（放不下排上方），
-// 不与球重叠、不盖桌面主要区域；球展开时保持原大小不放大。点图标进应用，
-// 加号开切换卡，首页回插件桌面。
-static const CGFloat LCNPdockItemDiameter = 44.0;
+// 竖列：圆图标大小跟随悬浮球设置（球多大图标多大），中心与悬浮球中心
+// 同轴，排在球下方（放不下排上方），不与球重叠、不盖桌面主要区域；
+// 球展开时保持原大小不放大。点图标进应用，加号开切换卡，首页回插件桌面。
 static const CGFloat LCNPdockItemSpacing = 10.0;
+
+- (CGFloat)dockItemDiameter {
+    return [self ballDiameter];
+}
 
 - (BOOL)dockOnLeft {
     return self.ball != nil &&
@@ -1025,9 +1060,10 @@ static const CGFloat LCNPdockItemSpacing = 10.0;
     CGFloat below = bottom - (CGRectGetMaxY(ballFrame) + 10.0);
     CGFloat above = (CGRectGetMinY(ballFrame) - 10.0) - top;
     CGFloat available = MAX(0.0, MAX(below, above));
+    CGFloat itemDiameter = [self dockItemDiameter];
     NSInteger maxItems = (NSInteger)floor(
         (available + LCNPdockItemSpacing) /
-        (LCNPdockItemDiameter + LCNPdockItemSpacing));
+        (itemDiameter + LCNPdockItemSpacing));
     NSInteger maxApps = MAX(0, maxItems - 2); // 加号 + 首页
     if ((NSInteger)apps.count > maxApps) {
         apps = [apps subarrayWithRange:NSMakeRange(0, (NSUInteger)maxApps)];
@@ -1040,6 +1076,9 @@ static const CGFloat LCNPdockItemSpacing = 10.0;
     for (LCNPAppModel *app in apps) {
         [keys addObject:app.folderName ?: app.bundleId ?: @""];
     }
+    // 直径入签名：球大小改了，展开中的竖列也要按新大小重建。
+    [keys addObject:[NSString stringWithFormat:@"d%.0f",
+                     [self dockItemDiameter]]];
     return [keys componentsJoinedByString:@"|"];
 }
 
@@ -1052,10 +1091,10 @@ static const CGFloat LCNPdockItemSpacing = 10.0;
     button.layer.shadowOpacity = 0.28;
     button.layer.shadowRadius = 10.0;
     button.layer.shadowOffset = CGSizeMake(0, 4);
+    CGFloat itemDiameter = [self dockItemDiameter];
     UIVisualEffectView *glass =
-        LCNPCreateLiquidGlassView(LCNPdockItemDiameter / 2.0);
-    glass.frame = CGRectMake(0, 0, LCNPdockItemDiameter,
-                             LCNPdockItemDiameter);
+        LCNPCreateLiquidGlassView(itemDiameter / 2.0);
+    glass.frame = CGRectMake(0, 0, itemDiameter, itemDiameter);
     glass.userInteractionEnabled = NO;
     // 视频里加号/首页是深灰玻璃圆、白符号。
     UIView *tint = [[UIView alloc] initWithFrame:glass.bounds];
@@ -1065,7 +1104,8 @@ static const CGFloat LCNPdockItemSpacing = 10.0;
     [glass.contentView addSubview:tint];
     [button addSubview:glass];
     UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration
-        configurationWithPointSize:18.0 weight:UIImageSymbolWeightSemibold];
+        configurationWithPointSize:itemDiameter * 18.0 / 44.0
+                           weight:UIImageSymbolWeightSemibold];
     UIImageView *symbolView = [[UIImageView alloc] initWithImage:
         [UIImage systemImageNamed:symbol withConfiguration:config]];
     symbolView.tintColor = [UIColor whiteColor];
@@ -1087,7 +1127,8 @@ static const CGFloat LCNPdockItemSpacing = 10.0;
     self.dockApps = apps;
     self.dockSignature = [self signatureForDockApps:apps];
     NSUInteger itemCount = apps.count + 2;
-    CGFloat totalHeight = itemCount * LCNPdockItemDiameter +
+    CGFloat itemDiameter = [self dockItemDiameter];
+    CGFloat totalHeight = itemCount * itemDiameter +
         (itemCount - 1) * LCNPdockItemSpacing;
     CGRect bounds = self.window.bounds;
     UIEdgeInsets safe = self.window.safeAreaInsets;
@@ -1096,10 +1137,10 @@ static const CGFloat LCNPdockItemSpacing = 10.0;
     CGRect ballFrame = self.ball != nil ? self.ball.frame
                                         : [self ballRestFrame];
     // 竖列图标与悬浮球同轴：按球心定位，不再固定贴边，
-    // 球大小（36–72）或吸附边变化时中心都对齐。
+    // 图标与球同大（36–72），球大小或吸附边变化时中心都对齐。
     CGFloat ballCenterX = self.ball != nil ? self.ball.center.x
                                            : CGRectGetMidX(ballFrame);
-    CGFloat x = ballCenterX - LCNPdockItemDiameter / 2.0;
+    CGFloat x = ballCenterX - itemDiameter / 2.0;
     // 优先排球下方，放不下排球上方；都不够才贴边 clamp（应用数已按
     // 较长一段截断，正常不会走到 clamp 与球重叠）。
     CGFloat yBelow = CGRectGetMaxY(ballFrame) + 10.0;
@@ -1113,7 +1154,7 @@ static const CGFloat LCNPdockItemSpacing = 10.0;
         y = LCNPClamp(yBelow, top, MAX(top, bottom - totalHeight));
     }
     UIView *dock = [[UIView alloc] initWithFrame:CGRectMake(
-        x, y, LCNPdockItemDiameter, totalHeight)];
+        x, y, itemDiameter, totalHeight)];
     dock.backgroundColor = [UIColor clearColor];
     CGFloat itemY = 0.0;
     for (NSUInteger index = 0; index < itemCount; index++) {
@@ -1131,10 +1172,10 @@ static const CGFloat LCNPdockItemSpacing = 10.0;
                 ?: [app placeholderIconImage];
             UIImageView *iconView =
                 [[UIImageView alloc] initWithImage:icon];
-            iconView.frame = CGRectMake(0, 0, LCNPdockItemDiameter,
-                                        LCNPdockItemDiameter);
+            iconView.frame = CGRectMake(0, 0, itemDiameter,
+                                        itemDiameter);
             iconView.contentMode = UIViewContentModeScaleAspectFill;
-            iconView.layer.cornerRadius = LCNPdockItemDiameter / 2.0;
+            iconView.layer.cornerRadius = itemDiameter / 2.0;
             iconView.layer.cornerCurve = kCACornerCurveContinuous;
             iconView.layer.borderWidth = 1.0;
             iconView.layer.borderColor =
@@ -1153,13 +1194,13 @@ static const CGFloat LCNPdockItemSpacing = 10.0;
                                                 label:@"回桌面"
                                                action:@selector(handleDockHomeTap)];
         }
-        button.frame = CGRectMake(0, itemY, LCNPdockItemDiameter,
-                                  LCNPdockItemDiameter);
+        button.frame = CGRectMake(0, itemY, itemDiameter,
+                                  itemDiameter);
         [dock addSubview:button];
         if (index + 1 < itemCount) {
             UIView *dot = [[UIView alloc] initWithFrame:CGRectMake(
-                LCNPdockItemDiameter / 2.0 - 2.0,
-                itemY + LCNPdockItemDiameter +
+                itemDiameter / 2.0 - 2.0,
+                itemY + itemDiameter +
                     LCNPdockItemSpacing / 2.0 - 2.0, 4.0, 4.0)];
             dot.backgroundColor =
                 [UIColor colorWithWhite:1.0 alpha:0.75];
@@ -1167,7 +1208,7 @@ static const CGFloat LCNPdockItemSpacing = 10.0;
             dot.userInteractionEnabled = NO;
             [dock addSubview:dot];
         }
-        itemY += LCNPdockItemDiameter + LCNPdockItemSpacing;
+        itemY += itemDiameter + LCNPdockItemSpacing;
     }
     [self.rootViewController.view addSubview:dock];
     self.dockView = dock;

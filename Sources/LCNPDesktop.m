@@ -1754,9 +1754,12 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     CGFloat pillWidth = 76.0;
     CGFloat pillHeight = 30.0;
     // 数量行在胶囊下方、Dock 上方：小房子+数量居中成组，整行可三击。
+    // 上下各留 8pt 间距，避免三击时误触搜索胶囊或 Dock（原上 2 下 4 太贴）。
     CGFloat countHeight = 18.0;
-    CGFloat countY = dockY - 4.0 - countHeight;
-    CGFloat pillY = countY - 2.0 - pillHeight;
+    CGFloat countTopGap = 8.0;
+    CGFloat countBottomGap = 8.0;
+    CGFloat countY = dockY - countBottomGap - countHeight;
+    CGFloat pillY = countY - countTopGap - pillHeight;
     self.searchPillView.frame = CGRectMake((width - pillWidth) / 2.0, pillY,
                                            pillWidth, pillHeight);
     [self layoutSearchPillSubviews];
@@ -2412,6 +2415,23 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     }
     [self ensureDockOrder];
     self.apps = [self displayAppsFromAllApps:ordered];
+    // 已有自定义顺序时，把尾部新应用的落位一并冻进存档：之后新装
+    // 应用只追加末尾，不按最近打开/名称插队顶乱已有桌面顺序。
+    // 没存过自定义顺序时不种子化，扫描的稳定名称序本身固定。
+    NSArray<NSString *> *savedOrder = LCNPCustomOrderFolderNames();
+    if (savedOrder.count > 0) {
+        NSMutableArray<NSString *> *merged =
+            [NSMutableArray arrayWithArray:savedOrder];
+        for (LCNPAppModel *app in self.apps) {
+            if (app.folderName.length > 0 &&
+                ![merged containsObject:app.folderName]) {
+                [merged addObject:app.folderName];
+            }
+        }
+        if (merged.count != savedOrder.count) {
+            LCNPSaveCustomOrderNames(merged);
+        }
+    }
     [self computeBlueDots];
     [self startSourcesPrefetchIfNeeded];
     if (self.dragCloneView != nil) {
@@ -4002,6 +4022,8 @@ oppositeMultitask:(BOOL)currentlyMultitask;
         // 最大化开、虚拟窗口（原生窗口客体不归插件桌面/切换卡管，
         // 未最大化小窗四周会露出 LC 原版列表看着像回原版）。
         [LCNPEnv ensureMultitaskLaunchDefaultsWithVirtualWindow:YES];
+        // 客体创建前预置原生坞折叠：标题栏首帧不露、灰坞不出现。
+        [[LCNPGuestManager sharedManager] suppressNativeMultitaskChrome];
     } @catch (NSException *exception) {
         // 写不下也不挡启动；shouldLaunch 口径仍按默认多任务显示。
     }
@@ -6325,6 +6347,14 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
         [self.desktopViewController.view layoutIfNeeded];
     } @catch (NSException *exception) {
     }
+}
+
+- (BOOL)prepareDesktopForNativeGuestDismissal {
+    if (self.mode == LCNPDesktopModeHiddenToNative) {
+        return NO;
+    }
+    [self prepareDesktopForGuestReturn];
+    return YES;
 }
 
 - (void)showDesktopFromFloatingBall {
