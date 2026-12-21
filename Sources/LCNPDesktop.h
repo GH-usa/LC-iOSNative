@@ -25,11 +25,11 @@ NS_ASSUME_NONNULL_BEGIN
 /// 客体可见性变化（客体模块轮询回调）：可见时自动藏桌面，全关后恢复。
 /// 逃生到原生界面期间只同步浮动按钮显隐，不抢回桌面。
 - (void)guestVisibilityChanged:(BOOL)guestVisible;
-/// 上滑回桌面过程中把桌面显示到客体窗口之下（露出桌面）。
+/// 回桌面动画过程中把桌面显示到客体窗口之下（露出桌面）。
 - (void)showDesktopUnderGuestWindow:(nullable UIWindow *)guestWindow;
 /// 回桌面完成/关闭客体后，桌面恢复正常层级并显示。
 - (void)showDesktopAfterGuestDismissed;
-/// 客体重新回到前台（上滑取消/降级恢复完成）：桌面藏到客体之后。
+/// 客体重新回到前台（降级恢复完成等）：桌面藏到客体之后。
 - (void)guestReturnedToForeground;
 
 /// 某应用图标在桌面 window 中的 frame；不在当前页或找不到返回 CGRectZero。
@@ -48,8 +48,16 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)resignKeyToNativeWindow;
 /// 启动失败回桌面时把 key window 拿回来（桌面弹窗/搜索键盘需要）。
 - (void)reclaimKeyWindow;
-/// 设置里改了模块开关后即时生效（桌面显隐、Dock、搜索）。
+/// 设置里改了模块开关后即时生效（桌面显隐、Dock、搜索、悬浮球）。
 - (void)applyModuleSettings;
+/// 悬浮球：显示插件桌面（客体已收起或无客体时）。
+- (void)showDesktopFromFloatingBall;
+/// 悬浮球长按：回插件桌面并打开设置页。
+- (void)showSettingsFromFloatingBall;
+/// 悬浮坞应用列表：最近打开优先，其余按桌面顺序，最多 12 个。
+- (NSArray<LCNPAppModel *> *)floatingDockApps;
+/// 悬浮坞点应用：切换/启动该应用。
+- (void)launchAppFromFloatingDock:(LCNPAppModel *)app;
 
 @end
 

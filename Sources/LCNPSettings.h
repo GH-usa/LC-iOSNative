@@ -13,17 +13,19 @@ NS_ASSUME_NONNULL_BEGIN
 
 + (BOOL)desktopEnabled;
 + (BOOL)launchAnimationEnabled;
-+ (BOOL)closeGestureEnabled;
++ (BOOL)floatingBallEnabled;
 + (BOOL)dockEnabled;
 + (BOOL)searchEnabled;
 
 + (void)setDesktopEnabled:(BOOL)enabled;
 + (void)setLaunchAnimationEnabled:(BOOL)enabled;
-+ (void)setCloseGestureEnabled:(BOOL)enabled;
++ (void)setFloatingBallEnabled:(BOOL)enabled;
 + (void)setDockEnabled:(BOOL)enabled;
 + (void)setSearchEnabled:(BOOL)enabled;
 + (nullable NSData *)customWallpaperData;
-+ (void)setCustomWallpaperData:(nullable NSData *)data;
+/// 保存/清除自定义背景。图片写文件（不塞 NSUserDefaults，避免大图同步失败），
+/// 成功返回 YES，调用方失败时给中文提示。
++ (BOOL)setCustomWallpaperData:(nullable NSData *)data;
 
 @end
 

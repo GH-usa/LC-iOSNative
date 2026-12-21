@@ -76,7 +76,7 @@ extern NSString *const LCNPDefaultsPrefix;
 + (void)launchAppWithFolderName:(NSString *)folderName
                      completion:(nullable void (^)(BOOL success))completion;
 
-/// 经典客体回首页 API 是否可用（决定要不要显示 home 条）。
+/// 经典客体回首页 API 是否可用（悬浮球回桌面用）。
 + (BOOL)canReturnToHostHome;
 /// 经典客体回 LC 首页。成功返回 YES。
 + (BOOL)returnToHostHome;

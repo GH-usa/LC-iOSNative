@@ -1,6 +1,7 @@
 // LCNPGuest.h
 // LC原生插件（LC-iOSNative）v1
-// 关闭/回桌面：多任务客体底部上滑手势 + home 指示条、经典客体 home 条。
+// 多任务客体发现/关闭/恢复与经典客体回首页核心；回桌面由悬浮球触发，
+// 不再安装上滑手势、home 条或系统手势延后。
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
@@ -12,7 +13,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 + (instancetype)sharedManager;
 
-/// 宿主进程：开始轮询多任务客体窗口（装手势、同步桌面显隐）。
+/// 宿主进程：开始轮询多任务客体窗口，同步桌面与悬浮球显隐。
 - (void)startHostMonitoring;
 /// 当前是否有可见的多任务客体窗口。
 - (BOOL)hasVisibleGuestWindow;
@@ -26,8 +27,13 @@ NS_ASSUME_NONNULL_BEGIN
 /// 命中并开始恢复返回 YES；没有这类客体返回 NO（走正常 launch）。
 - (BOOL)restoreHiddenGuestForApp:(LCNPAppModel *)app iconFrame:(CGRect)iconFrame;
 
-/// 经典客体进程：装底部 home 条（回首页 API 不可用时不装）。
-- (void)installClassicHomeBar;
+/// 悬浮球双击：把当前可见多任务客体缩小回插件桌面（保活，不真关闭）。
+/// 没有可见客体时返回 NO，调用方直接显示桌面。
+- (BOOL)returnVisibleGuestToDesktop;
+/// 悬浮球三击：切到上一个多任务客体；没有可切换客体返回 NO。
+- (BOOL)switchToPreviousGuest;
+/// 经典客体进程：悬浮球触发的回 LC 首页（带缩小动画）。成功开始返回 YES。
+- (BOOL)classicReturnHomeFromFloatingBall;
 
 @end
 

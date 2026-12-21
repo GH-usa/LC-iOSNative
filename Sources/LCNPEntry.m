@@ -7,6 +7,7 @@
 #import "LCNPCommon.h"
 #import "LCNPDesktop.h"
 #import "LCNPGuest.h"
+#import "LCNPFloatingBall.h"
 
 static BOOL LCNPEntryInstalled = NO;
 static NSInteger LCNPEntryAttempts = 0;
@@ -29,7 +30,7 @@ static void LCNPEntryAttempt(void) {
         }
         if ([LCNPEnv isClassicGuestProcess]) {
             LCNPEntryInstalled = YES;
-            [[LCNPGuestManager sharedManager] installClassicHomeBar];
+            [[LCNPFloatingBallManager sharedManager] installClassicFloatingBall];
             return;
         }
         // 宿主状态可能还没就绪，短暂重试几次后放弃。

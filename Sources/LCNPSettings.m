@@ -5,12 +5,17 @@
 
 #import "LCNPSettings.h"
 #import "LCNPDesktop.h"
+#import "LCNPFloatingBall.h"
 
 static NSString *const LCNPRepoURLString = @"https://github.com/boshao1996/LC-iOSNative";
 static NSString *const LCNPReleasesAPIURLString =
     @"https://api.github.com/repos/boshao1996/LC-iOSNative/releases/latest";
 
 #pragma mark - 模块开关
+
+@interface LCNPSettings ()
++ (NSURL *)customWallpaperFileURL;
+@end
 
 @implementation LCNPSettings
 
@@ -40,30 +45,91 @@ static NSString *const LCNPReleasesAPIURLString =
 
 + (BOOL)desktopEnabled { return [self boolForKey:@"module.desktop"]; }
 + (BOOL)launchAnimationEnabled { return [self boolForKey:@"module.launchAnimation"]; }
-+ (BOOL)closeGestureEnabled { return [self boolForKey:@"module.closeGesture"]; }
++ (BOOL)floatingBallEnabled { return [self boolForKey:@"module.floatingBall"]; }
 + (BOOL)dockEnabled { return [self boolForKey:@"module.dock"]; }
 + (BOOL)searchEnabled { return [self boolForKey:@"module.search"]; }
 
 + (void)setDesktopEnabled:(BOOL)enabled { [self setBool:enabled forKey:@"module.desktop"]; }
 + (void)setLaunchAnimationEnabled:(BOOL)enabled { [self setBool:enabled forKey:@"module.launchAnimation"]; }
-+ (void)setCloseGestureEnabled:(BOOL)enabled { [self setBool:enabled forKey:@"module.closeGesture"]; }
++ (void)setFloatingBallEnabled:(BOOL)enabled { [self setBool:enabled forKey:@"module.floatingBall"]; }
 + (void)setDockEnabled:(BOOL)enabled { [self setBool:enabled forKey:@"module.dock"]; }
 + (void)setSearchEnabled:(BOOL)enabled { [self setBool:enabled forKey:@"module.search"]; }
++ (NSURL *)customWallpaperFileURL {
+    @try {
+        // 优先应用组容器：宿主与经典客体看到同一份；取不到退回 Documents。
+        NSString *groupID = LCNPStringFromObject(
+            LCNPCallObjectClassMethod(@"LCSharedUtils", @"appGroupID"));
+        NSURL *base = nil;
+        if (groupID.length > 0) {
+            base = [[NSFileManager defaultManager]
+                containerURLForSecurityApplicationGroupIdentifier:groupID];
+        }
+        if (base == nil) {
+            base = [[[NSFileManager defaultManager]
+                URLsForDirectory:NSDocumentDirectory
+                       inDomains:NSUserDomainMask] firstObject];
+        }
+        if (base == nil) return nil;
+        NSURL *directory = [base URLByAppendingPathComponent:@"LC-iOSNative"
+                                                 isDirectory:YES];
+        [[NSFileManager defaultManager] createDirectoryAtURL:directory
+                                 withIntermediateDirectories:YES
+                                                  attributes:nil
+                                                       error:NULL];
+        return [directory URLByAppendingPathComponent:@"wallpaper.jpg"];
+    } @catch (NSException *exception) {
+        return nil;
+    }
+}
 + (NSData *)customWallpaperData {
     @try {
-        id v = [[LCNPEnv pluginDefaults] objectForKey:
-            [LCNPDefaultsPrefix stringByAppendingString:@"wallpaper.imageData"]];
-        return [v isKindOfClass:[NSData class]] ? v : nil;
+        NSURL *fileURL = [self customWallpaperFileURL];
+        NSData *data = fileURL != nil
+            ? [NSData dataWithContentsOfURL:fileURL] : nil;
+        if ([data isKindOfClass:[NSData class]] && data.length > 0) {
+            return data;
+        }
+        // 旧版把图片塞在 defaults：读到就迁到文件并清掉旧键。
+        // 大图塞 defaults 时 synchronize 可能静默失败，是背景选了不生效的根因之一。
+        NSUserDefaults *defaults = [LCNPEnv pluginDefaults];
+        NSString *key = [LCNPDefaultsPrefix
+            stringByAppendingString:@"wallpaper.imageData"];
+        id legacy = [defaults objectForKey:key];
+        if ([legacy isKindOfClass:[NSData class]] &&
+            [(NSData *)legacy length] > 0) {
+            if ([self setCustomWallpaperData:(NSData *)legacy]) {
+                [defaults removeObjectForKey:key];
+                [defaults synchronize];
+            }
+            return (NSData *)legacy;
+        }
+        return nil;
     } @catch (NSException *exception) { return nil; }
 }
-+ (void)setCustomWallpaperData:(NSData *)data {
++ (BOOL)setCustomWallpaperData:(NSData *)data {
     @try {
-        NSUserDefaults *d = [LCNPEnv pluginDefaults];
-        NSString *key = [LCNPDefaultsPrefix stringByAppendingString:@"wallpaper.imageData"];
-        if (data.length > 0) [d setObject:data forKey:key];
-        else [d removeObjectForKey:key];
-        [d synchronize];
-    } @catch (NSException *exception) {}
+        NSURL *fileURL = [self customWallpaperFileURL];
+        if (fileURL == nil) return NO;
+        NSFileManager *fileManager = [NSFileManager defaultManager];
+        if (data.length == 0) {
+            if ([fileManager fileExistsAtPath:fileURL.path]) {
+                NSError *error = nil;
+                if (![fileManager removeItemAtURL:fileURL error:&error]) {
+                    return NO;
+                }
+            }
+            return ![fileManager fileExistsAtPath:fileURL.path];
+        }
+        NSError *error = nil;
+        if (![data writeToURL:fileURL
+                      options:NSDataWritingAtomic
+                        error:&error]) {
+            return NO;
+        }
+        // 回读校验长度，写坏了当场报失败，不假装已设置。
+        NSData *verify = [NSData dataWithContentsOfURL:fileURL];
+        return verify.length == data.length;
+    } @catch (NSException *exception) { return NO; }
 }
 
 @end
@@ -276,8 +342,8 @@ static BOOL LCNPVersionIsNewer(NSString *candidate, NSString *current) {
         @{@"title": @"进应用动画", @"detail": @"点图标放大进入应用；关掉直接打开",
           @"key": @"launchAnimation", @"symbol": @"arrow.up.left.and.arrow.down.right",
           @"color": [UIColor systemPurpleColor]},
-        @{@"title": @"关闭手势", @"detail": @"多任务/经典模式底部上滑回桌面",
-          @"key": @"closeGesture", @"symbol": @"hand.draw.fill",
+        @{@"title": @"悬浮球", @"detail": @"应用内显示；单击开坞、双击回桌面、三击切上一个应用、长按进设置",
+          @"key": @"floatingBall", @"symbol": @"circle.circle.fill",
           @"color": [UIColor systemOrangeColor]},
         @{@"title": @"Dock", @"detail": @"桌面底部玻璃 Dock", @"key": @"dock",
           @"symbol": @"dock.rectangle", @"color": [UIColor systemTealColor]},
@@ -289,7 +355,7 @@ static BOOL LCNPVersionIsNewer(NSString *candidate, NSString *current) {
 - (BOOL)valueForSwitchKey:(NSString *)key {
     if ([key isEqualToString:@"desktop"]) return [LCNPSettings desktopEnabled];
     if ([key isEqualToString:@"launchAnimation"]) return [LCNPSettings launchAnimationEnabled];
-    if ([key isEqualToString:@"closeGesture"]) return [LCNPSettings closeGestureEnabled];
+    if ([key isEqualToString:@"floatingBall"]) return [LCNPSettings floatingBallEnabled];
     if ([key isEqualToString:@"dock"]) return [LCNPSettings dockEnabled];
     return [LCNPSettings searchEnabled];
 }
@@ -302,15 +368,16 @@ static BOOL LCNPVersionIsNewer(NSString *candidate, NSString *current) {
             [LCNPSettings setDesktopEnabled:enabled];
         } else if ([key isEqualToString:@"launchAnimation"]) {
             [LCNPSettings setLaunchAnimationEnabled:enabled];
-        } else if ([key isEqualToString:@"closeGesture"]) {
-            [LCNPSettings setCloseGestureEnabled:enabled];
+        } else if ([key isEqualToString:@"floatingBall"]) {
+            [LCNPSettings setFloatingBallEnabled:enabled];
+            [[LCNPFloatingBallManager sharedManager] applyEnabledSetting];
         } else if ([key isEqualToString:@"dock"]) {
             [LCNPSettings setDockEnabled:enabled];
         } else if ([key isEqualToString:@"search"]) {
             [LCNPSettings setSearchEnabled:enabled];
         }
-        // 即时生效：桌面/Dock/搜索马上刷新；关闭手势由客体轮询下一轮拾取，
-        // 经典客体里已显示的 home 条要下次进应用才消失。
+        // 即时生效：桌面/Dock/搜索马上刷新；悬浮球宿主侧马上显隐，
+        // 经典客体里已打开应用下次进应用按新开关显示。
         [[LCNPDesktopManager sharedManager] applyModuleSettings];
     } @catch (NSException *exception) {
         // 开关异常不崩，界面下次进来按存的值显示。
@@ -334,7 +401,7 @@ titleForHeaderInSection:(NSInteger)section {
 - (NSString *)tableView:(UITableView *)tableView
 titleForFooterInSection:(NSInteger)section {
     if (section == 0) {
-        return @"开关即时生效；经典模式里已打开应用的关闭手势下次进应用生效。";
+        return @"开关即时生效；经典模式里已打开应用的悬浮球下次进应用按新开关显示。";
     }
     return nil;
 }
@@ -443,7 +510,10 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
         if (indexPath.section == 1 && indexPath.row == 0) {
             [self pickWallpaper];
         } else if (indexPath.section == 1 && indexPath.row == 1) {
-            [LCNPSettings setCustomWallpaperData:nil];
+            if (![LCNPSettings setCustomWallpaperData:nil]) {
+                LCNPShowAlert(self, @"恢复失败", @"去掉自定义背景失败，请重试。");
+                return;
+            }
             [[LCNPDesktopManager sharedManager] applyModuleSettings];
             [self.tableView reloadData];
         } else if (indexPath.section == 2 && indexPath.row == 1) {
@@ -486,32 +556,44 @@ didFinishPickingMediaWithInfo:(NSDictionary *)info {
 - (void)savePickedWallpaperFromInfo:(NSDictionary *)info {
     @try {
         UIImage *image = info[UIImagePickerControllerOriginalImage];
-        if (![image isKindOfClass:[UIImage class]]) return;
-        CGFloat maxSide = 2048.0;
-        CGFloat scale = MIN(1.0, maxSide / MAX(image.size.width, image.size.height));
-        UIImage *scaled = image;
-        if (scale < 1.0) {
-            CGSize size = CGSizeMake(image.size.width * scale,
-                                     image.size.height * scale);
-            // 必须 scale=1：默认跟随屏幕 scale(3)，2048pt 会渲成 6144px，
-            // 存下后桌面解码上限判没、JPEG 也臃肿，选图等于没生效。
-            UIGraphicsImageRendererFormat *format =
-                [UIGraphicsImageRendererFormat defaultFormat];
-            format.scale = 1.0;
-            UIGraphicsImageRenderer *renderer =
-                [[UIGraphicsImageRenderer alloc] initWithSize:size
-                                                       format:format];
-            scaled = [renderer imageWithActions:
-                ^(UIGraphicsImageRendererContext *ctx) {
-                [image drawInRect:CGRectMake(0, 0, size.width, size.height)];
-            }];
+        if (![image isKindOfClass:[UIImage class]]) {
+            LCNPShowAlert(self, @"设置失败", @"没读到选中的图片，换一张试试。");
+            return;
         }
+        // 始终重绘：统一方向（EXIF 旋转）、scale=1、长边上限 2048px。
+        // 旧逻辑小图不重绘直接存 JPEG，方向信息丢失后背景会横/裁错；
+        // 大图默认 scale=3 会渲成 6144px，又大又可能被解码上限判没。
+        CGFloat maxSide = 2048.0;
+        CGFloat longest = MAX(image.size.width, image.size.height);
+        CGFloat scale = longest > 0 ? MIN(1.0, maxSide / longest) : 1.0;
+        CGSize size = CGSizeMake(MAX(1.0, floor(image.size.width * scale)),
+                                 MAX(1.0, floor(image.size.height * scale)));
+        UIGraphicsImageRendererFormat *format =
+            [UIGraphicsImageRendererFormat defaultFormat];
+        format.scale = 1.0;
+        format.opaque = YES;
+        UIGraphicsImageRenderer *renderer =
+            [[UIGraphicsImageRenderer alloc] initWithSize:size format:format];
+        UIImage *scaled = [renderer imageWithActions:
+            ^(UIGraphicsImageRendererContext *ctx) {
+            [image drawInRect:CGRectMake(0, 0, size.width, size.height)];
+        }];
         NSData *data = UIImageJPEGRepresentation(scaled, 0.85);
-        if (data.length == 0 || data.length > 16 * 1024 * 1024) {
+        // 仍过大就降质量/尺寸重试，避免文件与解码负担过重。
+        CGFloat quality = 0.85;
+        while ((data.length == 0 || data.length > 4 * 1024 * 1024) &&
+               quality > 0.45) {
+            quality -= 0.15;
+            data = UIImageJPEGRepresentation(scaled, quality);
+        }
+        if (data.length == 0 || data.length > 8 * 1024 * 1024) {
             LCNPShowAlert(self, @"设置失败", @"图片太大了，换一张试试。");
             return;
         }
-        [LCNPSettings setCustomWallpaperData:data];
+        if (![LCNPSettings setCustomWallpaperData:data]) {
+            LCNPShowAlert(self, @"设置失败", @"保存背景失败，请重试。");
+            return;
+        }
         [[LCNPDesktopManager sharedManager] applyModuleSettings];
         [self.tableView reloadData];
     } @catch (NSException *exception) {
@@ -771,10 +853,8 @@ static NSArray<NSString *> *LCNPStoredSourceURLStrings(void) {
     } @catch (NSException *exception) {
         // 读不到按没源处理，页面给具体提示。
     }
+    // 只读 LC 已添加的源，不内置任何源。
     NSMutableArray<NSString *> *normalized = [NSMutableArray array];
-#if LCNP_IS_FULL
-    [normalized addObject:@"https://raw.githubusercontent.com/Jonny-Zhou/Source/release/apps.json"];
-#endif
     for (NSString *raw in collected) {
         NSString *url = LCNPNormalizedSourceURLString(raw);
         if (url.length > 0 && ![normalized containsObject:url]) {
@@ -1020,11 +1100,7 @@ static void LCNPStoreSourceVersions(NSArray<NSDictionary *> *apps) {
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    #if LCNP_IS_FULL
-    LCNPApplyNativeTableStyle(self, @"源", @"内置源与 LC 已添加的软件源");
-#else
     LCNPApplyNativeTableStyle(self, @"源", @"LC 已添加的软件源");
-#endif
     self.sourceMeta = [NSMutableDictionary dictionary];
     self.iconCache = [NSMutableDictionary dictionary];
     self.iconLoading = [NSMutableSet set];
@@ -1047,8 +1123,7 @@ static void LCNPStoreSourceVersions(NSArray<NSDictionary *> *apps) {
 /// 不刷就会一直显示旧列表/空白——这是源加载不出的主因之一）。
 /// 已打开某个源时不打断，只重画；出错/空列表时自动重试一次。
 - (void)lcnp_refreshPage {
-    // 切到源页先重读源列表（含 B包内置 Jonny 源置顶合并），
-    // 避免预取时建的旧列表一直显示、内置源不见。
+    // 切到源页先重读 LC 源列表，避免预取时建的旧列表一直显示。
     self.sourceURLs = LCNPStoredSourceURLStrings();
     if (self.openedSourceURL != nil) {
         if (!self.loadingApps &&
@@ -1282,16 +1357,7 @@ titleForFooterInSection:(NSInteger)section {
         NSString *url = self.sourceURLs[indexPath.row];
         NSDictionary *meta = self.sourceMeta[url];
         NSString *host = [NSURL URLWithString:url].host ?: url;
-#if LCNP_IS_FULL
-        BOOL isBuiltInJonny = [url isEqualToString:
-            @"https://raw.githubusercontent.com/Jonny-Zhou/Source/release/apps.json"];
-#else
-        BOOL isBuiltInJonny = NO;
-#endif
-        // 内置源没拉到名称前也明说是谁，不能只显示 raw.githubusercontent.com，
-        // 否则看起来像没加 Jonny 源。
-        NSString *title = [meta[@"name"] length] > 0 ? meta[@"name"]
-            : (isBuiltInJonny ? @"Jonny 的应用源（内置）" : host);
+        NSString *title = [meta[@"name"] length] > 0 ? meta[@"name"] : host;
         NSString *detail = nil;
         if ([meta[@"error"] length] > 0) {
             detail = [NSString stringWithFormat:@"加载失败：%@", meta[@"error"]];
@@ -1299,9 +1365,7 @@ titleForFooterInSection:(NSInteger)section {
             detail = [NSString stringWithFormat:@"%@ · %ld 个应用", host,
                       (long)[meta[@"count"] integerValue]];
         } else {
-            detail = isBuiltInJonny
-                ? @"内置源 · 正在检查…"
-                : [NSString stringWithFormat:@"%@ · 正在检查…", host];
+            detail = [NSString stringWithFormat:@"%@ · 正在检查…", host];
         }
         UIImage *fallback = LCNPSymbolSquareImage(@"globe",
                                                   [UIColor systemBlueColor]);

@@ -16,8 +16,6 @@ if [[ -z "$VERSION" ]]; then
   exit 2
 fi
 OUTPUT="dist/LC-iOSNative_v${VERSION}.dylib"
-OUTPUT_A="dist/LC-iOSNative_v${VERSION}_A前四条.dylib"
-OUTPUT_B="dist/LC-iOSNative_v${VERSION}_B全部无悬浮球.dylib"
 
 build() {
   local sdk_path
@@ -35,9 +33,9 @@ build() {
   fi
   echo "Sources: ${sources[*]}"
 
-  rm -f "$OUTPUT" "$OUTPUT_A" "$OUTPUT_B"
+  rm -f "$OUTPUT"
   local variant output
-  for pair in "1:$OUTPUT_A" "2:$OUTPUT_B"; do
+  for pair in "2:$OUTPUT"; do
   variant="${pair%%:*}"; output="${pair#*:}"
   echo "Variant ${variant} -> ${output}"
   set -x
@@ -67,10 +65,9 @@ build() {
   fi
   strip -x "$output" || true
   done
-  cp "$OUTPUT_B" "$OUTPUT"
-
+  
   ls -l dist/
-  echo "BUILD OK -> ${OUTPUT_A} ${OUTPUT_B}"
+  echo "BUILD OK -> ${OUTPUT}"
 }
 
 # 编译输出同时落日志；失败时把 error: 行单独打出来，
