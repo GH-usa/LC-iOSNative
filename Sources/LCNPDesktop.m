@@ -1,5 +1,5 @@
 // LCNPDesktop.m
-// LC原生插件（LC-iOSNative）v0.2
+// LC原生插件（LC-iOSNative）v1
 // 桌面：分页图标、Dock、搜索、进应用放大动画、回原生界面逃生口。
 
 #import "LCNPDesktop.h"
@@ -41,6 +41,85 @@ static void LCNPRecordRecentFolderName(NSString *folderName) {
     [defaults synchronize];
 }
 
+#pragma mark - 自定义排序（编辑桌面拖动换位持久化）
+
+static NSString *LCNPCustomOrderKey(void) {
+    return [LCNPDefaultsPrefix stringByAppendingString:@"customOrder"];
+}
+
+static NSArray<NSString *> *LCNPCustomOrderFolderNames(void) {
+    @try {
+        id stored = [[LCNPEnv pluginDefaults] objectForKey:LCNPCustomOrderKey()];
+        if (![stored isKindOfClass:[NSArray class]]) {
+            return @[];
+        }
+        NSMutableArray<NSString *> *names = [NSMutableArray array];
+        for (id item in (NSArray *)stored) {
+            if ([item isKindOfClass:[NSString class]] &&
+                ![(NSString *)item isEqualToString:@""] &&
+                ![names containsObject:(NSString *)item]) {
+                [names addObject:(NSString *)item];
+            }
+        }
+        return names;
+    } @catch (NSException *exception) {
+        return @[];
+    }
+}
+
+static void LCNPSaveCustomOrder(NSArray<LCNPAppModel *> *apps) {
+    @try {
+        NSMutableArray<NSString *> *names = [NSMutableArray array];
+        for (LCNPAppModel *app in apps) {
+            if (app.folderName.length > 0 &&
+                ![names containsObject:app.folderName]) {
+                [names addObject:app.folderName];
+            }
+        }
+        NSUserDefaults *defaults = [LCNPEnv pluginDefaults];
+        [defaults setObject:names forKey:LCNPCustomOrderKey()];
+        [defaults synchronize];
+    } @catch (NSException *exception) {
+        // 排序保存失败不崩，下次仍按扫描顺序。
+    }
+}
+
+/// 按自定义排序重排：存过的按存的顺序（已隐藏/已卸载的跳过但保留记录），
+/// 没存过的新应用按扫描顺序追加末尾。没存过任何排序时原样返回。
+static NSArray<LCNPAppModel *> *LCNPAppsInCustomOrder(
+    NSArray<LCNPAppModel *> *apps) {
+    NSArray<NSString *> *order = LCNPCustomOrderFolderNames();
+    if (order.count == 0 || apps.count == 0) {
+        return apps ?: @[];
+    }
+    NSMutableDictionary<NSString *, LCNPAppModel *> *byFolder =
+        [NSMutableDictionary dictionary];
+    for (LCNPAppModel *app in apps) {
+        if (app.folderName.length > 0 && byFolder[app.folderName] == nil) {
+            byFolder[app.folderName] = app;
+        }
+    }
+    NSMutableArray<LCNPAppModel *> *result = [NSMutableArray array];
+    NSMutableSet<NSString *> *used = [NSMutableSet set];
+    for (NSString *folderName in order) {
+        LCNPAppModel *app = byFolder[folderName];
+        if (app != nil && ![used containsObject:folderName]) {
+            [result addObject:app];
+            [used addObject:folderName];
+        }
+    }
+    for (LCNPAppModel *app in apps) {
+        if (app.folderName.length == 0 ||
+            ![used containsObject:app.folderName]) {
+            [result addObject:app];
+            if (app.folderName.length > 0) {
+                [used addObject:app.folderName];
+            }
+        }
+    }
+    return result;
+}
+
 /// 打开动画的底色：取图标平均色（无启动快照时的兜底），取不到用深色。
 static UIColor *LCNPLaunchBackgroundColor(UIImage *icon) {
     @try {
@@ -72,21 +151,40 @@ static UIColor *LCNPLaunchBackgroundColor(UIImage *icon) {
 
 @class LCNPAppIconView;
 typedef void (^LCNPAppIconViewHandler)(LCNPAppIconView *iconView);
+typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
+                                          UIGestureRecognizer *recognizer);
 
 @interface LCNPAppIconView : UIView
 @property (nonatomic, strong) LCNPAppModel *app;
 @property (nonatomic, assign) BOOL showsLabel;
+/// 是否 Dock 里的图标（长按菜单同款，但不进抖动拖动、没有减号徽标）。
+@property (nonatomic, assign) BOOL isDockIcon;
+/// 编辑桌面模式（抖动 + 减号徽标 + 可拖动；Dock 图标只抖动）。
+@property (nonatomic, assign, getter=isEditing) BOOL editing;
 @property (nonatomic, copy) LCNPAppIconViewHandler onTap;
-@property (nonatomic, copy) LCNPAppIconViewHandler onLongPress;
+/// 编辑模式长按拖动全程回调（非编辑时长按走 LC 原生上下文菜单）。
+@property (nonatomic, copy) LCNPAppIconGestureHandler onLongPressGesture;
+/// LC 原生长按菜单（UIContextMenuInteraction，系统样式）；返回 nil 不弹。
+@property (nonatomic, copy) UIMenu * (^onContextMenu)(LCNPAppIconView *iconView);
+/// 编辑模式拖动（pan）全程回调。
+@property (nonatomic, copy) LCNPAppIconGestureHandler onDragGesture;
+/// 编辑模式点左上角减号徽标。
+@property (nonatomic, copy) LCNPAppIconViewHandler onMinusTap;
 - (void)configureWithApp:(LCNPAppModel *)app showsLabel:(BOOL)showsLabel;
 /// 缓存里已有真图标就换上（占位图阶段用）。返回是否已是真图标。
 - (BOOL)refreshIconFromCache;
 - (CGRect)iconImageFrameInBounds;
+/// 当前显示的图标图（上下文菜单预览克隆用）。
+- (UIImage *)currentIconImage;
 @end
 
-@interface LCNPAppIconView ()
+@interface LCNPAppIconView () <UIGestureRecognizerDelegate,
+                                UIContextMenuInteractionDelegate>
 @property (nonatomic, strong) UIImageView *iconImageView;
 @property (nonatomic, strong) UILabel *nameLabel;
+@property (nonatomic, strong) UIButton *minusButton;
+@property (nonatomic, strong) UIPanGestureRecognizer *dragPan;
+@property (nonatomic, strong) UILongPressGestureRecognizer *editLongPress;
 @property (nonatomic, assign) BOOL longPressFired;
 @property (nonatomic, assign) BOOL didSetup;
 @end
@@ -123,12 +221,137 @@ typedef void (^LCNPAppIconViewHandler)(LCNPAppIconView *iconView);
     self.nameLabel.userInteractionEnabled = NO;
     [self addSubview:self.nameLabel];
 
+    // 编辑模式左上角减号徽标（iOS 原生：浅色圆底 + 深色减号 + 轻阴影）。
+    self.minusButton = [UIButton buttonWithType:UIButtonTypeCustom];
+    self.minusButton.backgroundColor = [UIColor colorWithWhite:0.96 alpha:1.0];
+    self.minusButton.layer.cornerRadius = 11.0;
+    self.minusButton.layer.shadowColor = [UIColor blackColor].CGColor;
+    self.minusButton.layer.shadowOpacity = 0.25;
+    self.minusButton.layer.shadowRadius = 3.0;
+    self.minusButton.layer.shadowOffset = CGSizeMake(0.0, 1.0);
+    if (@available(iOS 13.0, *)) {
+        UIImageSymbolConfiguration *configuration =
+            [UIImageSymbolConfiguration configurationWithPointSize:11.0
+                                                            weight:UIImageSymbolWeightBold];
+        [self.minusButton setImage:[UIImage systemImageNamed:@"minus"
+                                           withConfiguration:configuration]
+                          forState:UIControlStateNormal];
+    }
+    self.minusButton.tintColor = [UIColor colorWithWhite:0.15 alpha:1.0];
+    self.minusButton.hidden = YES;
+    self.minusButton.isAccessibilityElement = YES;
+    self.minusButton.accessibilityLabel = @"隐藏应用";
+    [self.minusButton addTarget:self
+                         action:@selector(handleMinusTap)
+               forControlEvents:UIControlEventTouchUpInside];
+    [self addSubview:self.minusButton];
+
     UILongPressGestureRecognizer *longPress =
         [[UILongPressGestureRecognizer alloc] initWithTarget:self
                                                       action:@selector(handleLongPress:)];
     longPress.minimumPressDuration = 0.45;
+    // 长按后继续拖动要进编辑拖动，不能因为移动超限被系统判失败。
+    longPress.allowableMovement = 1000.0;
     longPress.cancelsTouchesInView = NO;
+    longPress.delegate = self;
+    // 非编辑时长按交给 LC 原生上下文菜单；编辑中长按拖动换位。
+    longPress.enabled = NO;
+    self.editLongPress = longPress;
     [self addGestureRecognizer:longPress];
+
+    UIContextMenuInteraction *contextMenu =
+        [[UIContextMenuInteraction alloc] initWithDelegate:self];
+    [self addInteraction:contextMenu];
+
+    // 编辑模式拖动换位；非编辑时禁用，不挡桌面翻页滚动。
+    self.dragPan = [[UIPanGestureRecognizer alloc] initWithTarget:self
+                                                           action:@selector(handleDragPan:)];
+    self.dragPan.enabled = NO;
+    self.dragPan.cancelsTouchesInView = NO;
+    self.dragPan.delegate = self;
+    [self addGestureRecognizer:self.dragPan];
+}
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
+    shouldRecognizeSimultaneouslyWithGestureRecognizer:
+        (UIGestureRecognizer *)otherGestureRecognizer {
+    // 与桌面翻页滚动同时识别；拖动开始后由控制器锁住滚动。
+    return YES;
+}
+
+#pragma mark LC 原生长按菜单（系统上下文菜单）
+
+- (UIContextMenuConfiguration *)contextMenuInteraction:
+        (UIContextMenuInteraction *)interaction
+    configurationForMenuAtLocation:(CGPoint)location {
+    if (self.editing || self.onContextMenu == nil) {
+        return nil;
+    }
+    __weak typeof(self) weakSelf = self;
+    return [UIContextMenuConfiguration
+        configurationWithIdentifier:nil
+                    previewProvider:nil
+                     actionProvider:^UIMenu *(NSArray<UIMenuElement *> *suggested) {
+        LCNPAppIconView *strongSelf = weakSelf;
+        if (strongSelf == nil || strongSelf.onContextMenu == nil) {
+            return nil;
+        }
+        return strongSelf.onContextMenu(strongSelf);
+    }];
+}
+
+- (void)handleMinusTap {
+    if (self.onMinusTap != nil) {
+        self.onMinusTap(self);
+    }
+}
+
+- (void)handleDragPan:(UIPanGestureRecognizer *)recognizer {
+    if (self.onDragGesture != nil) {
+        self.onDragGesture(self, recognizer);
+    }
+}
+
+- (UIImage *)currentIconImage {
+    [self setupIfNeeded];
+    return self.iconImageView.image;
+}
+
+- (void)setEditing:(BOOL)editing {
+    [self setupIfNeeded];
+    _editing = editing;
+    self.minusButton.hidden = !(editing && !self.isDockIcon);
+    self.dragPan.enabled = editing && !self.isDockIcon;
+    self.editLongPress.enabled = editing && !self.isDockIcon;
+    if (editing) {
+        [self startJiggle];
+    } else {
+        [self stopJiggle];
+    }
+    [self setNeedsLayout];
+}
+
+/// iOS 原生抖动：约 ±1.4° 旋转、0.16 秒往返，每格相位随机错开。
+- (void)startJiggle {
+    if ([self.layer animationForKey:@"LCNPJiggle"] != nil) {
+        return;
+    }
+    CAKeyframeAnimation *jiggle =
+        [CAKeyframeAnimation animationWithKeyPath:@"transform.rotation.z"];
+    CGFloat angle = 0.025;
+    jiggle.values = @[@(-angle), @(angle), @(-angle)];
+    jiggle.keyTimes = @[@0.0, @0.5, @1.0];
+    jiggle.duration = 0.32;
+    jiggle.repeatCount = HUGE_VALF;
+    jiggle.beginTime = CACurrentMediaTime() +
+        (CGFloat)arc4random_uniform(1000) / 1000.0 * 0.32;
+    jiggle.timingFunction =
+        [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+    [self.layer addAnimation:jiggle forKey:@"LCNPJiggle"];
+}
+
+- (void)stopJiggle {
+    [self.layer removeAnimationForKey:@"LCNPJiggle"];
 }
 
 - (void)configureWithApp:(LCNPAppModel *)app showsLabel:(BOOL)showsLabel {
@@ -172,6 +395,10 @@ typedef void (^LCNPAppIconViewHandler)(LCNPAppIconView *iconView);
     CGFloat labelHeight = MAX(0.0, CGRectGetHeight(self.bounds) - labelY);
     self.nameLabel.frame = CGRectMake(2.0, labelY,
                                       CGRectGetWidth(self.bounds) - 4.0, labelHeight);
+    CGRect iconFrame = self.iconImageView.frame;
+    self.minusButton.frame = CGRectMake(CGRectGetMinX(iconFrame) - 8.0,
+                                        CGRectGetMinY(iconFrame) - 8.0,
+                                        22.0, 22.0);
 }
 
 - (void)setPressedVisual:(BOOL)pressed {
@@ -193,7 +420,9 @@ typedef void (^LCNPAppIconViewHandler)(LCNPAppIconView *iconView);
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     [super touchesBegan:touches withEvent:event];
     self.longPressFired = NO;
-    [self setPressedVisual:YES];
+    if (!self.editing) {
+        [self setPressedVisual:YES];
+    }
 }
 
 - (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
@@ -210,6 +439,10 @@ typedef void (^LCNPAppIconViewHandler)(LCNPAppIconView *iconView);
     self.longPressFired = NO;
     [self setPressedVisual:NO];
     if (wasLongPress) {
+        return;
+    }
+    if (self.editing) {
+        // 编辑模式点图标不打开应用（拖动换位 / 点减号隐藏 / 点空白退出）。
         return;
     }
     UITouch *touch = touches.anyObject;
@@ -230,9 +463,10 @@ typedef void (^LCNPAppIconViewHandler)(LCNPAppIconView *iconView);
     if (recognizer.state == UIGestureRecognizerStateBegan) {
         self.longPressFired = YES;
         [self setPressedVisual:NO];
-        if (self.onLongPress != nil) {
-            self.onLongPress(self);
-        }
+    }
+    // 全程转发：Began 弹菜单，Changed 拖远了进编辑拖动，Ended 收尾。
+    if (self.onLongPressGesture != nil) {
+        self.onLongPressGesture(self, recognizer);
     }
 }
 
@@ -284,8 +518,54 @@ typedef void (^LCNPAppIconViewHandler)(LCNPAppIconView *iconView);
 @property (nonatomic, strong) LCNPSourcesViewController *sourcesViewController;
 @property (nonatomic, strong) LCNPModulesViewController *modulesViewController;
 @property (nonatomic, strong) LCNPSettingsViewController *settingsViewController;
+#pragma mark 长按菜单 / 编辑桌面状态
+@property (nonatomic, assign, getter=isEditingDesktop) BOOL editingDesktop;
+@property (nonatomic, strong) UIButton *editDoneButton;
+/// 编辑模式顶部逃生入口（原长按空白菜单挪到这里，不丢回 LC / 插件设置）。
+@property (nonatomic, strong) UIButton *editSettingsButton;
+@property (nonatomic, strong) UIButton *editNativeButton;
+@property (nonatomic, strong) UIView *dragCloneView;
+@property (nonatomic, weak) LCNPAppIconView *dragSourceIconView;
+@property (nonatomic, strong) LCNPAppModel *draggingApp;
+@property (nonatomic, assign) CGPoint dragTouchOffset;
+@property (nonatomic, assign) NSTimeInterval lastEdgeFlipTime;
+/// 网格几何（rebuild 时记录，拖动换位/落点计算用）。
+@property (nonatomic, assign) NSInteger gridColumns;
+@property (nonatomic, assign) NSInteger gridRows;
+@property (nonatomic, assign) CGFloat gridCellWidth;
+@property (nonatomic, assign) CGFloat gridCellHeight;
+@property (nonatomic, strong) UILongPressGestureRecognizer *blankLongPressGesture;
+@property (nonatomic, strong) UITapGestureRecognizer *editBlankTapGesture;
 - (void)selectTab:(NSInteger)tab;
 - (void)applyModuleSettings;
+/// 长按图标全程处理（菜单 / 拖进编辑）。
+- (void)handleIconLongPress:(LCNPAppIconView *)iconView
+                 recognizer:(UIGestureRecognizer *)recognizer;
+/// 编辑模式拖动全程处理。
+- (void)handleIconDrag:(LCNPAppIconView *)iconView
+            recognizer:(UIGestureRecognizer *)recognizer;
+- (void)handleMinusTapForIconView:(LCNPAppIconView *)iconView;
+- (void)enterEditMode;
+- (void)exitEditMode;
+/// 长按图标的 LC 原生菜单（桌面与 Dock 共用，系统上下文菜单样式）。
+- (UIMenu *)lcNativeMenuForIconView:(LCNPAppIconView *)iconView;
+- (BOOL)shouldLaunchInMultitaskForApp:(LCNPAppModel *)app;
+- (void)closeRunningApp:(LCNPAppModel *)app;
+- (void)openDataFolderForApp:(LCNPAppModel *)app
+                   container:(NSString *)containerFolder;
+- (void)launchApp:(LCNPAppModel *)app
+         iconView:(LCNPAppIconView *)iconView
+oppositeMultitask:(BOOL)currentlyMultitask;
+- (void)copyLaunchURLForApp:(LCNPAppModel *)app
+                  container:(NSString *)containerFolder;
+- (void)saveIconForApp:(LCNPAppModel *)app
+              iconView:(LCNPAppIconView *)iconView;
+- (void)confirmUninstallApp:(LCNPAppModel *)app;
+- (void)presentAppSettingsForApp:(LCNPAppModel *)app;
+- (UIButton *)makeEditPillButtonWithTitle:(NSString *)title
+                                   action:(SEL)action;
+- (void)handleEditSettingsTap;
+- (void)handleEditNativeTap;
 - (void)scheduleIconLoading;
 - (void)loadNextIconBatchWithToken:(NSUInteger)token
                              queue:(NSMutableArray<LCNPAppModel *> *)queue;
@@ -304,6 +584,17 @@ typedef void (^LCNPAppIconViewHandler)(LCNPAppIconView *iconView);
 
 - (BOOL)prefersHomeIndicatorAutoHidden {
     return NO;
+}
+
+// 延后 iOS 系统底部手势：桌面在前台时第一次上滑先给插件，第二次才回 iOS 桌面，
+// 避免在应用/桌面里上滑把 LC 本身滑走。关闭手势模块关掉时不延后。
+- (UIRectEdge)preferredScreenEdgesDeferringSystemGestures {
+    return [LCNPSettings closeGestureEnabled] ? UIRectEdgeBottom : UIRectEdgeNone;
+}
+
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    [self setNeedsUpdateOfScreenEdgesDeferringSystemGestures];
 }
 
 - (void)viewDidLoad {
@@ -328,7 +619,23 @@ typedef void (^LCNPAppIconViewHandler)(LCNPAppIconView *iconView);
                                                       action:@selector(handleBlankLongPress:)];
     blankLongPress.minimumPressDuration = 0.55;
     blankLongPress.delegate = self;
+    self.blankLongPressGesture = blankLongPress;
     [self.view addGestureRecognizer:blankLongPress];
+
+    // 编辑模式点空白退出（delegate 只在编辑中且点到空白时才接收）。
+    UITapGestureRecognizer *editBlankTap =
+        [[UITapGestureRecognizer alloc] initWithTarget:self
+                                                action:@selector(handleEditBlankTap)];
+    editBlankTap.delegate = self;
+    editBlankTap.cancelsTouchesInView = NO;
+    self.editBlankTapGesture = editBlankTap;
+    [self.view addGestureRecognizer:editBlankTap];
+}
+
+- (void)handleEditBlankTap {
+    if (self.editingDesktop) {
+        [self exitEditMode];
+    }
 }
 
 - (void)setupWallpaper {
@@ -534,7 +841,8 @@ typedef void (^LCNPAppIconViewHandler)(LCNPAppIconView *iconView);
     CGFloat slotWidth = tabBarWidth / 4.0;
     for (NSUInteger index = 0; index < self.tabButtons.count; index++) {
         UIButton *button = self.tabButtons[index];
-        button.frame = CGRectMake(index * slotWidth, 0.0, slotWidth, tabBarHeight);
+        button.frame = CGRectMake(index * slotWidth + 4.0, 4.0,
+                                  slotWidth - 8.0, tabBarHeight - 8.0);
         // 图标在上、文字在下（原生标签栏排布）。
         CGFloat imageHeight = 24.0;
         button.imageEdgeInsets = UIEdgeInsetsMake(-14.0, 0.0, 0.0, -button.titleLabel.intrinsicContentSize.width);
@@ -556,6 +864,14 @@ typedef void (^LCNPAppIconViewHandler)(LCNPAppIconView *iconView);
             ? [UIColor whiteColor]
             : [UIColor colorWithWhite:1.0 alpha:0.55];
         [button setTitleColor:button.tintColor forState:UIControlStateNormal];
+        // 液态玻璃选中态：选中标签一块浅色胶囊底（iOS 26 标签栏同款）。
+        button.layer.cornerRadius = 24.0;
+        button.layer.masksToBounds = YES;
+        [UIView animateWithDuration:0.22 animations:^{
+            button.backgroundColor = selected
+                ? [UIColor colorWithWhite:1.0 alpha:0.20]
+                : [UIColor clearColor];
+        }];
     }
 }
 
@@ -590,6 +906,9 @@ typedef void (^LCNPAppIconViewHandler)(LCNPAppIconView *iconView);
         if (tab < 0 || tab > 3 || self.launching) {
             return;
         }
+        if (tab != 0) {
+            [self exitEditMode];
+        }
         self.selectedTab = tab;
         [self updateTabButtonColors];
         BOOL isDesktopPage = tab == 0;
@@ -607,6 +926,11 @@ typedef void (^LCNPAppIconViewHandler)(LCNPAppIconView *iconView);
                 }
                 page.view.hidden = NO;
                 page.view.alpha = 0.0;
+                // 子 VC 切页只改 hidden，viewWillAppear 不会再来：
+                // 每次切到源/模块/设置都主动刷新，免得源列表是旧的/空白。
+                if ([page respondsToSelector:@selector(lcnp_refreshPage)]) {
+                    [(id)page lcnp_refreshPage];
+                }
                 [self.view bringSubviewToFront:page.view];
                 [self.view bringSubviewToFront:self.tabBarView];
                 [self.view setNeedsLayout];
@@ -634,6 +958,8 @@ typedef void (^LCNPAppIconViewHandler)(LCNPAppIconView *iconView);
         }
         [self rebuildDock];
         [self.view setNeedsLayout];
+        // 关闭手势开关变化后让系统重查底部手势延后。
+        [self setNeedsUpdateOfScreenEdgesDeferringSystemGestures];
     } @catch (NSException *exception) {
         // 开关生效异常不崩。
     }
@@ -702,6 +1028,17 @@ typedef void (^LCNPAppIconViewHandler)(LCNPAppIconView *iconView);
     self.emptyLabel.frame = CGRectMake(32.0, scrollTop + scrollHeight / 2.0 - 30.0,
                                        width - 64.0, 60.0);
 
+    if (self.editDoneButton != nil && self.editDoneButton.superview != nil) {
+        self.editDoneButton.frame = CGRectMake(
+            width - 16.0 - 64.0, safe.top + 8.0, 64.0, 32.0);
+    }
+    if (self.editSettingsButton != nil &&
+        self.editSettingsButton.superview != nil) {
+        self.editSettingsButton.frame = CGRectMake(
+            16.0, safe.top + 8.0, 84.0, 32.0);
+        self.editNativeButton.frame = CGRectMake(
+            108.0, safe.top + 8.0, 64.0, 32.0);
+    }
     BOOL sizeChanged = fabs(self.lastLayoutSize.width - width) > 1.0 ||
                        fabs(self.lastLayoutSize.height - height) > 1.0;
     self.lastLayoutSize = bounds.size;
@@ -730,7 +1067,13 @@ typedef void (^LCNPAppIconViewHandler)(LCNPAppIconView *iconView);
 #pragma mark 网格与 Dock
 
 - (void)applyApps:(NSArray<LCNPAppModel *> *)apps {
-    self.apps = apps ?: @[];
+    // 自定义排序优先（编辑桌面拖出来的顺序），新应用追加末尾。
+    self.apps = LCNPAppsInCustomOrder(apps ?: @[]);
+    if (self.dragCloneView != nil) {
+        // 拖动进行中不重建网格打断手势，收尾时再重建。
+        self.needsRebuild = YES;
+        return;
+    }
     BOOL hintHidden = ![LCNPEnv isSanHeYiPresent];
     if (self.hintLabel.hidden != hintHidden) {
         self.hintLabel.hidden = hintHidden;
@@ -777,6 +1120,10 @@ typedef void (^LCNPAppIconViewHandler)(LCNPAppIconView *iconView);
     NSInteger columns = 4;
     NSInteger rows = [self rowCountForScrollHeight:pageHeight];
     NSInteger perPage = columns * rows;
+    self.gridColumns = columns;
+    self.gridRows = rows;
+    self.gridCellWidth = pageWidth / (CGFloat)columns;
+    self.gridCellHeight = pageHeight / (CGFloat)rows;
     NSInteger pageCount = self.apps.count == 0
         ? 1 : (NSInteger)ceil((double)self.apps.count / (double)perPage);
     CGFloat cellWidth = pageWidth / (CGFloat)columns;
@@ -793,12 +1140,25 @@ typedef void (^LCNPAppIconViewHandler)(LCNPAppIconView *iconView);
             CGRectMake(page * pageWidth + column * cellWidth, row * cellHeight,
                        cellWidth, cellHeight)];
         [iconView configureWithApp:app showsLabel:YES];
+        iconView.isDockIcon = NO;
         iconView.onTap = ^(LCNPAppIconView *tapped) {
             [weakSelf handleIconTap:tapped];
         };
-        iconView.onLongPress = ^(LCNPAppIconView *pressed) {
-            [weakSelf showMenuForIconView:pressed];
+        iconView.onLongPressGesture = ^(LCNPAppIconView *pressed,
+                                        UIGestureRecognizer *recognizer) {
+            [weakSelf handleIconLongPress:pressed recognizer:recognizer];
         };
+        iconView.onContextMenu = ^UIMenu *(LCNPAppIconView *pressed) {
+            return [weakSelf lcNativeMenuForIconView:pressed];
+        };
+        iconView.onDragGesture = ^(LCNPAppIconView *dragged,
+                                   UIGestureRecognizer *recognizer) {
+            [weakSelf handleIconDrag:dragged recognizer:recognizer];
+        };
+        iconView.onMinusTap = ^(LCNPAppIconView *pressed) {
+            [weakSelf handleMinusTapForIconView:pressed];
+        };
+        iconView.editing = self.editingDesktop;
         [self.scrollView addSubview:iconView];
         [self.pageIconViews addObject:iconView];
     }
@@ -972,12 +1332,20 @@ typedef void (^LCNPAppIconViewHandler)(LCNPAppIconView *iconView);
         LCNPAppIconView *iconView = [[LCNPAppIconView alloc] initWithFrame:
             CGRectMake(index * slotWidth, 0.0, slotWidth, dockHeight)];
         [iconView configureWithApp:dockApps[index] showsLabel:NO];
+        iconView.isDockIcon = YES;
         iconView.onTap = ^(LCNPAppIconView *tapped) {
             [weakSelf handleIconTap:tapped];
         };
-        iconView.onLongPress = ^(LCNPAppIconView *pressed) {
-            [weakSelf showMenuForIconView:pressed];
+        iconView.onLongPressGesture = ^(LCNPAppIconView *pressed,
+                                        UIGestureRecognizer *recognizer) {
+            [weakSelf handleIconLongPress:pressed recognizer:recognizer];
         };
+        // Dock 图标长按同 LC 原生菜单。
+        iconView.onContextMenu = ^UIMenu *(LCNPAppIconView *pressed) {
+            return [weakSelf lcNativeMenuForIconView:pressed];
+        };
+        // Dock 图标编辑模式只抖动：不拖动、没减号（同 iOS 原生 Dock）。
+        iconView.editing = self.editingDesktop;
         [self.dockView.contentView addSubview:iconView];
         [self.dockIconViews addObject:iconView];
     }
@@ -1078,11 +1446,22 @@ typedef void (^LCNPAppIconViewHandler)(LCNPAppIconView *iconView);
     if (!self.searchOverlayView.hidden || self.selectedTab != 0) {
         return NO;
     }
+    if (gestureRecognizer == self.editBlankTapGesture) {
+        // 点空白退出编辑：只在编辑中、且没在拖动时接收。
+        if (!self.editingDesktop || self.dragCloneView != nil) {
+            return NO;
+        }
+    }
+    if (gestureRecognizer == self.blankLongPressGesture &&
+        self.editingDesktop) {
+        return NO;
+    }
     UIView *view = touch.view;
     while (view != nil && view != self.view) {
         if ([view isKindOfClass:[LCNPAppIconView class]] ||
             [view isKindOfClass:[UIControl class]] ||
-            view == self.searchPillView || view == self.dockView) {
+            view == self.searchPillView || view == self.dockView ||
+            view == self.tabBarView) {
             return NO;
         }
         view = view.superview;
@@ -1107,73 +1486,825 @@ typedef void (^LCNPAppIconViewHandler)(LCNPAppIconView *iconView);
     [self presentViewController:sheet animated:YES completion:nil];
 }
 
-- (void)showMenuForIconView:(LCNPAppIconView *)iconView {
-    LCNPAppModel *app = iconView.app;
-    if (app == nil || self.launching) {
-        return;
+#pragma mark 长按应用：LC 原生菜单 / 编辑拖动
+
+/// 编辑模式长按图标直接拖（同原生抖动模式）；非编辑长按走 LC 原生菜单。
+- (void)handleIconLongPress:(LCNPAppIconView *)iconView
+                 recognizer:(UIGestureRecognizer *)recognizer {
+    @try {
+        if (!self.editingDesktop || iconView == nil || iconView.isDockIcon ||
+            iconView.app == nil || self.launching) {
+            return;
+        }
+        CGPoint point = [recognizer locationInView:self.view];
+        if (recognizer.state == UIGestureRecognizerStateBegan) {
+            [self beginDragForIconView:iconView atPoint:point];
+        } else if (recognizer.state == UIGestureRecognizerStateChanged) {
+            [self updateDragAtPoint:point];
+        } else if (recognizer.state == UIGestureRecognizerStateEnded ||
+                   recognizer.state == UIGestureRecognizerStateCancelled ||
+                   recognizer.state == UIGestureRecognizerStateFailed) {
+            [self endDragAtPoint:point
+                       cancelled:recognizer.state !=
+                                   UIGestureRecognizerStateEnded];
+        }
+    } @catch (NSException *exception) {
+        [self cancelDrag];
     }
-    NSString *message = app.versionString.length > 0
-        ? [NSString stringWithFormat:@"版本 %@", app.versionString] : nil;
-    UIAlertController *sheet =
-        [UIAlertController alertControllerWithTitle:app.displayName
-                                            message:message
-                                     preferredStyle:UIAlertControllerStyleActionSheet];
-    __weak typeof(self) weakSelf = self;
-    [sheet addAction:[UIAlertAction actionWithTitle:@"打开"
-                                              style:UIAlertActionStyleDefault
-                                            handler:^(UIAlertAction *action) {
-        [weakSelf handleIconTap:iconView];
-    }]];
-    if ([[LCNPGuestManager sharedManager] isGuestRunningForApp:app]) {
-        [sheet addAction:[UIAlertAction actionWithTitle:@"关闭应用"
-                                                  style:UIAlertActionStyleDestructive
-                                                handler:^(UIAlertAction *action) {
-            CGRect frame = [weakSelf iconFrameForApp:app];
-            BOOL handled = [[LCNPGuestManager sharedManager]
-                closeGuestForApp:app
-                       iconFrame:frame
-                      completion:^{
-                [[LCNPDesktopManager sharedManager] refreshApps];
-            }];
-            if (!handled) {
-                [weakSelf showMessage:@"没有找到运行中的应用窗口"];
-            }
-        }]];
-    }
-    [sheet addAction:[UIAlertAction actionWithTitle:@"取消"
-                                              style:UIAlertActionStyleCancel
-                                            handler:nil]];
-    CGRect sourceRect = [iconView convertRect:iconView.bounds toView:self.view];
-    [self presentActionSheet:sheet sourceView:self.view sourceRect:sourceRect];
 }
 
-- (void)handleBlankLongPress:(UILongPressGestureRecognizer *)recognizer {
-    if (recognizer.state != UIGestureRecognizerStateBegan || self.launching) {
+/// LC 原生长按菜单复刻（对照 lc-src LCAppBannerViewController.makeContextMenu）：
+/// 容器（多容器时内嵌单选）/ 打开数据文件夹 / 多任务⇄启动 /
+/// 添加到主屏幕（复制启动链接、保存App图标、创建AppClip）/ 设置 / 卸载。
+/// 系统 UIContextMenu 样式与 LC 本体一致；功能走 LC 数据与入口，防御性。
+- (UIMenu *)lcNativeMenuForIconView:(LCNPAppIconView *)iconView {
+    LCNPAppModel *app = iconView.app;
+    if (app == nil || self.launching || self.editingDesktop) {
+        return nil;
+    }
+    @try {
+        __weak typeof(self) weakSelf = self;
+        BOOL isShared = !app.isFromPrivateDirectory;
+        NSString *selectedContainer =
+            [LCNPEnv selectedContainerFolderNameForApp:app];
+        NSMutableArray<UIMenuElement *> *children = [NSMutableArray array];
+
+        // 运行中额外给关闭应用（LC 菜单没有，但桌面需要；放最前面单独一组）。
+        if ([[LCNPGuestManager sharedManager] isGuestRunningForApp:app]) {
+            UIAction *close = [UIAction
+                actionWithTitle:@"关闭应用"
+                          image:[UIImage systemImageNamed:@"xmark.circle"]
+                     identifier:nil
+                        handler:^(UIAction *action) {
+                [weakSelf closeRunningApp:app];
+            }];
+            close.attributes = UIMenuElementAttributesDestructive;
+            [children addObject:[UIMenu menuWithTitle:@""
+                                                image:nil
+                                           identifier:nil
+                                              options:UIMenuOptionsDisplayInline
+                                             children:@[close]]];
+        }
+
+        // 1. 容器单选（多容器时）。
+        NSArray<NSDictionary *> *containers = [LCNPEnv containersForApp:app];
+        if (containers.count > 1) {
+            NSMutableArray<UIMenuElement *> *containerActions =
+                [NSMutableArray array];
+            for (NSDictionary *container in containers) {
+                NSString *folder = container[@"folderName"];
+                UIAction *action = [UIAction
+                    actionWithTitle:container[@"name"]
+                              image:nil
+                         identifier:nil
+                            handler:^(UIAction *uiAction) {
+                    [LCNPEnv setSelectedContainerFolderName:folder forApp:app];
+                }];
+                action.state = [folder isEqualToString:selectedContainer]
+                    ? UIMenuElementStateOn : UIMenuElementStateOff;
+                [containerActions addObject:action];
+            }
+            [children addObject:[UIMenu menuWithTitle:@"Containers"
+                                                image:nil
+                                           identifier:nil
+                                              options:UIMenuOptionsDisplayInline
+                                             children:containerActions]];
+        }
+
+        // 2. 主菜单组（标题为应用文件夹名，同 LC relativeBundlePath）。
+        NSMutableArray<UIMenuElement *> *section = [NSMutableArray array];
+        if (!isShared && selectedContainer.length > 0) {
+            [section addObject:[UIAction
+                actionWithTitle:@"打开数据文件夹"
+                          image:[UIImage systemImageNamed:@"folder"]
+                     identifier:nil
+                        handler:^(UIAction *action) {
+                [weakSelf openDataFolderForApp:app
+                                     container:selectedContainer];
+            }]];
+        }
+        BOOL multitask = [self shouldLaunchInMultitaskForApp:app];
+        [section addObject:[UIAction
+            actionWithTitle:multitask ? @"启动" : @"多任务"
+                      image:[UIImage systemImageNamed:
+                                 multitask ? @"play.fill"
+                                           : @"macwindow.badge.plus"]
+                 identifier:nil
+                    handler:^(UIAction *action) {
+            [weakSelf launchApp:app
+                      iconView:iconView
+             oppositeMultitask:multitask];
+        }]];
+        UIMenu *homeScreenMenu = [UIMenu
+            menuWithTitle:@"添加到主屏幕"
+                    image:[UIImage systemImageNamed:@"plus.app"]
+               identifier:nil
+                  options:0
+                 children:@[
+            [UIAction actionWithTitle:@"复制启动链接"
+                                image:[UIImage systemImageNamed:@"link"]
+                           identifier:nil
+                              handler:^(UIAction *action) {
+                [weakSelf copyLaunchURLForApp:app
+                                    container:selectedContainer];
+            }],
+            [UIAction actionWithTitle:@"保存App图标"
+                                image:[UIImage systemImageNamed:
+                                           @"square.and.arrow.down"]
+                           identifier:nil
+                              handler:^(UIAction *action) {
+                [weakSelf saveIconForApp:app iconView:iconView];
+            }],
+            [UIAction actionWithTitle:@"创建AppClip"
+                                image:[UIImage systemImageNamed:@"appclip"]
+                           identifier:nil
+                              handler:^(UIAction *action) {
+                [weakSelf showMessage:
+                    @"创建AppClip 请回 LC 原生界面长按应用操作"];
+            }],
+        ]];
+        [section addObject:homeScreenMenu];
+        [section addObject:[UIAction
+            actionWithTitle:@"设置"
+                      image:[UIImage systemImageNamed:@"gear"]
+                 identifier:nil
+                    handler:^(UIAction *action) {
+            [weakSelf presentAppSettingsForApp:app];
+        }]];
+        if (!isShared) {
+            UIAction *uninstall = [UIAction
+                actionWithTitle:@"卸载"
+                          image:[UIImage systemImageNamed:@"trash"]
+                     identifier:nil
+                        handler:^(UIAction *action) {
+                [weakSelf confirmUninstallApp:app];
+            }];
+            uninstall.attributes = UIMenuElementAttributesDestructive;
+            [section addObject:uninstall];
+        }
+        [children addObject:[UIMenu menuWithTitle:app.folderName ?: @""
+                                            image:nil
+                                       identifier:nil
+                                          options:UIMenuOptionsDisplayInline
+                                         children:section]];
+        return [UIMenu menuWithTitle:@"" children:children];
+    } @catch (NSException *exception) {
+        return nil;
+    }
+}
+
+- (BOOL)shouldLaunchInMultitaskForApp:(LCNPAppModel *)app {
+    @try {
+        NSInteger specified = [[LCNPEnv appInfoDictionaryForApp:app]
+            [@"MultitaskSpecified"] integerValue];
+        if (specified == 2) {
+            return YES; // MultitaskSpecifiedYes
+        }
+        if (specified == 1) {
+            return NO; // MultitaskSpecifiedNo
+        }
+        return [[NSUserDefaults standardUserDefaults]
+            boolForKey:@"LCLaunchInMultitaskMode"];
+    } @catch (NSException *exception) {
+        return NO;
+    }
+}
+
+- (void)closeRunningApp:(LCNPAppModel *)app {
+    CGRect frame = [self iconFrameForApp:app];
+    BOOL handled = [[LCNPGuestManager sharedManager]
+        closeGuestForApp:app
+               iconFrame:frame
+              completion:^{
+        [[LCNPDesktopManager sharedManager] refreshApps];
+    }];
+    if (!handled) {
+        [self showMessage:@"没有找到运行中的应用窗口"];
+    }
+}
+
+- (void)openDataFolderForApp:(LCNPAppModel *)app
+                   container:(NSString *)containerFolder {
+    @try {
+        NSString *documents = [NSSearchPathForDirectoriesInDomains(
+            NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
+        NSString *path = [documents stringByAppendingPathComponent:
+            [NSString stringWithFormat:@"Data/Application/%@", containerFolder]];
+        NSURL *url = [NSURL URLWithString:
+            [NSString stringWithFormat:@"shareddocuments://%@", path]];
+        if (url == nil) {
+            [self showMessage:@"数据文件夹未创建"];
+            return;
+        }
+        [[UIApplication sharedApplication] openURL:url
+                                           options:@{}
+                                 completionHandler:^(BOOL success) {
+            if (!success) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [self showMessage:@"数据文件夹未创建"];
+                });
+            }
+        }];
+    } @catch (NSException *exception) {
+        [self showMessage:@"打开数据文件夹失败"];
+    }
+}
+
+/// 多任务⇄启动：临时写 MultitaskSpecified 再走启动链接，几秒后恢复原值。
+- (void)launchApp:(LCNPAppModel *)app
+         iconView:(LCNPAppIconView *)iconView
+oppositeMultitask:(BOOL)currentlyMultitask {
+    @try {
+        NSDictionary *info = [LCNPEnv appInfoDictionaryForApp:app];
+        id original = info[@"MultitaskSpecified"];
+        NSNumber *temporary = currentlyMultitask ? @1 : @2;
+        BOOL wrote = [LCNPEnv setAppInfoValue:temporary
+                                       forKey:@"MultitaskSpecified"
+                                          app:app];
+        [self handleIconTap:iconView];
+        if (wrote) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                         (int64_t)(5.0 * NSEC_PER_SEC)),
+                           dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                [LCNPEnv setAppInfoValue:original
+                                  forKey:@"MultitaskSpecified"
+                                     app:app];
+            });
+        }
+    } @catch (NSException *exception) {
+        [self handleIconTap:iconView];
+    }
+}
+
+- (void)copyLaunchURLForApp:(LCNPAppModel *)app
+                  container:(NSString *)containerFolder {
+    NSString *scheme = [LCNPEnv currentAppURLScheme] ?: @"livecontainer";
+    NSMutableString *url = [NSMutableString stringWithFormat:
+        @"%@://livecontainer-launch?bundle-name=%@", scheme, app.folderName];
+    if (containerFolder.length > 0) {
+        [url appendFormat:@"&container-folder-name=%@", containerFolder];
+    }
+    [UIPasteboard generalPasteboard].string = url;
+    [self showMessage:@"启动链接已复制"];
+}
+
+- (void)saveIconForApp:(LCNPAppModel *)app
+              iconView:(LCNPAppIconView *)iconView {
+    @try {
+        UIImage *icon = [app iconImage] ?: [iconView currentIconImage];
+        if (icon == nil || self.presentedViewController != nil) {
+            [self showMessage:@"图标还没加载好，稍后再试"];
+            return;
+        }
+        UIActivityViewController *share =
+            [[UIActivityViewController alloc]
+                initWithActivityItems:@[icon] applicationActivities:nil];
+        share.popoverPresentationController.sourceView = iconView;
+        share.popoverPresentationController.sourceRect = iconView.bounds;
+        [self presentViewController:share animated:YES completion:nil];
+    } @catch (NSException *exception) {
+        [self showMessage:@"保存图标失败"];
+    }
+}
+
+- (void)confirmUninstallApp:(LCNPAppModel *)app {
+    if (self.presentedViewController != nil) {
         return;
     }
-    NSString *message = [NSString stringWithFormat:@"版本 v%@", LCNPVersion];
-    UIAlertController *sheet =
-        [UIAlertController alertControllerWithTitle:LCNPDisplayName
-                                            message:message
-                                     preferredStyle:UIAlertControllerStyleActionSheet];
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:@"确认卸载"
+                         message:[NSString stringWithFormat:
+                             @"你确定要卸载%@吗？", app.displayName ?: @""]
+                  preferredStyle:UIAlertControllerStyleAlert];
     __weak typeof(self) weakSelf = self;
-    [sheet addAction:[UIAlertAction actionWithTitle:@"插件设置"
-                                              style:UIAlertActionStyleDefault
+    [alert addAction:[UIAlertAction actionWithTitle:@"卸载"
+                                              style:UIAlertActionStyleDestructive
                                             handler:^(UIAlertAction *action) {
-        [weakSelf selectTab:3];
+        [weakSelf confirmDeleteDataForApp:app];
     }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:@"回到 LC 原生界面"
-                                              style:UIAlertActionStyleDefault
-                                            handler:^(UIAlertAction *action) {
-        [[LCNPDesktopManager sharedManager] hideDesktopToNativeInterface];
-    }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:@"取消"
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消"
                                               style:UIAlertActionStyleCancel
                                             handler:nil]];
-    CGPoint point = [recognizer locationInView:self.view];
-    [self presentActionSheet:sheet
-                  sourceView:self.view
-                  sourceRect:CGRectMake(point.x, point.y, 1.0, 1.0)];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)confirmDeleteDataForApp:(LCNPAppModel *)app {
+    NSArray<NSDictionary *> *containers = [LCNPEnv containersForApp:app];
+    if (containers.count == 0) {
+        [self uninstallApp:app deleteData:NO];
+        return;
+    }
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:@"删除数据"
+                         message:[NSString stringWithFormat:
+                             @"你希望删除%@的数据吗？你可以保留以便以后使用",
+                             app.displayName ?: @""]
+                  preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"删除"
+                                              style:UIAlertActionStyleDestructive
+                                            handler:^(UIAlertAction *action) {
+        [weakSelf uninstallApp:app deleteData:YES];
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"否"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *action) {
+        [weakSelf uninstallApp:app deleteData:NO];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)uninstallApp:(LCNPAppModel *)app deleteData:(BOOL)deleteData {
+    @try {
+        NSFileManager *fileManager = [NSFileManager defaultManager];
+        NSError *error = nil;
+        if (app.appURL == nil ||
+            ![fileManager removeItemAtURL:app.appURL error:&error]) {
+            [self showMessage:error.localizedDescription.length > 0
+                ? error.localizedDescription : @"卸载失败"];
+            return;
+        }
+        if (deleteData) {
+            NSString *documents = [NSSearchPathForDirectoriesInDomains(
+                NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
+            for (NSDictionary *container in [LCNPEnv containersForApp:app]) {
+                NSString *path = [documents stringByAppendingPathComponent:
+                    [NSString stringWithFormat:@"Data/Application/%@",
+                        container[@"folderName"]]];
+                [fileManager removeItemAtPath:path error:NULL];
+            }
+            // 钥匙串清理走 LC 私有 removeAppKeychain，这里不硬调，残留无害。
+        }
+        NSMutableArray<LCNPAppModel *> *apps =
+            [NSMutableArray arrayWithArray:self.apps];
+        [apps removeObject:app];
+        self.apps = apps;
+        [self rebuildGridAndDock];
+        [[LCNPDesktopManager sharedManager] refreshApps];
+    } @catch (NSException *exception) {
+        [self showMessage:@"卸载失败"];
+    }
+}
+
+#pragma mark 应用设置（LC 设置页复刻，走 LCAppInfo 数据）
+
+- (void)presentAppSettingsForApp:(LCNPAppModel *)app {
+    if (self.presentedViewController != nil) {
+        return;
+    }
+    LCNPAppSettingsViewController *settings =
+        [[LCNPAppSettingsViewController alloc] initWithApp:app];
+    __weak typeof(self) weakSelf = self;
+    settings.onChanged = ^{
+        [[LCNPDesktopManager sharedManager] refreshApps];
+        [weakSelf rebuildGridAndDock];
+    };
+    UINavigationController *navigation =
+        [[UINavigationController alloc] initWithRootViewController:settings];
+    navigation.modalPresentationStyle = UIModalPresentationPageSheet;
+    [self presentViewController:navigation animated:YES completion:nil];
+}
+
+
+- (UIButton *)makeEditPillButtonWithTitle:(NSString *)title
+                                   action:(SEL)action {
+    UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom];
+    [button setTitle:title forState:UIControlStateNormal];
+    [button setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    button.titleLabel.font =
+        [UIFont systemFontOfSize:15.0 weight:UIFontWeightSemibold];
+    button.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.22];
+    button.layer.cornerRadius = 16.0;
+    button.layer.borderWidth = 0.5;
+    button.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.28].CGColor;
+    [button addTarget:self
+               action:action
+     forControlEvents:UIControlEventTouchUpInside];
+    return button;
+}
+
+- (void)handleEditSettingsTap {
+    [self exitEditMode];
+    [self selectTab:3];
+}
+
+- (void)handleEditNativeTap {
+    [self exitEditMode];
+    [[LCNPDesktopManager sharedManager] hideDesktopToNativeInterface];
+}
+
+- (void)enterEditMode {
+    if (self.editingDesktop || self.launching) {
+        return;
+    }
+    @try {
+        self.editingDesktop = YES;
+        // 首次进编辑就把当前顺序冻成自定义排序，之后新应用追加末尾。
+        if (LCNPCustomOrderFolderNames().count == 0) {
+            LCNPSaveCustomOrder(self.apps);
+        }
+        if (@available(iOS 10.0, *)) {
+            UIImpactFeedbackGenerator *feedback =
+                [[UIImpactFeedbackGenerator alloc]
+                    initWithStyle:UIImpactFeedbackStyleLight];
+            [feedback impactOccurred];
+        }
+        for (LCNPAppIconView *iconView in self.pageIconViews) {
+            iconView.editing = YES;
+        }
+        for (LCNPAppIconView *iconView in self.dockIconViews) {
+            iconView.editing = YES;
+        }
+        // 右上角「完成」玻璃胶囊，同 iOS 原生。
+        if (self.editDoneButton == nil) {
+            UIButton *done = [UIButton buttonWithType:UIButtonTypeCustom];
+            [done setTitle:@"完成" forState:UIControlStateNormal];
+            [done setTitleColor:[UIColor whiteColor]
+                       forState:UIControlStateNormal];
+            done.titleLabel.font =
+                [UIFont systemFontOfSize:15.0 weight:UIFontWeightSemibold];
+            done.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.22];
+            done.layer.cornerRadius = 16.0;
+            done.layer.borderWidth = 0.5;
+            done.layer.borderColor =
+                [UIColor colorWithWhite:1.0 alpha:0.28].CGColor;
+            [done addTarget:self
+                     action:@selector(exitEditMode)
+           forControlEvents:UIControlEventTouchUpInside];
+            self.editDoneButton = done;
+        }
+        // 顶部左侧逃生入口：插件设置 / 回 LC（原长按空白菜单挪到这里）。
+        if (self.editSettingsButton == nil) {
+            self.editSettingsButton =
+                [self makeEditPillButtonWithTitle:@"插件设置"
+                                           action:@selector(handleEditSettingsTap)];
+            self.editNativeButton =
+                [self makeEditPillButtonWithTitle:@"回 LC"
+                                           action:@selector(handleEditNativeTap)];
+        }
+        CGFloat width = CGRectGetWidth(self.view.bounds);
+        CGFloat top = self.view.safeAreaInsets.top + 8.0;
+        self.editDoneButton.frame = CGRectMake(
+            width - 16.0 - 64.0, top, 64.0, 32.0);
+        self.editSettingsButton.frame = CGRectMake(16.0, top, 84.0, 32.0);
+        self.editNativeButton.frame = CGRectMake(108.0, top, 64.0, 32.0);
+        for (UIButton *button in @[self.editDoneButton,
+                                   self.editSettingsButton,
+                                   self.editNativeButton]) {
+            button.alpha = 0.0;
+            [self.view addSubview:button];
+        }
+        [UIView animateWithDuration:0.22 animations:^{
+            self.editDoneButton.alpha = 1.0;
+            self.editSettingsButton.alpha = 1.0;
+            self.editNativeButton.alpha = 1.0;
+        }];
+    } @catch (NSException *exception) {
+        // 进编辑异常不崩，退回普通桌面。
+        [self exitEditMode];
+    }
+}
+
+- (void)exitEditMode {
+    if (!self.editingDesktop) {
+        return;
+    }
+    [self cancelDrag];
+    self.editingDesktop = NO;
+    for (LCNPAppIconView *iconView in self.pageIconViews) {
+        iconView.editing = NO;
+        iconView.alpha = 1.0;
+    }
+    for (LCNPAppIconView *iconView in self.dockIconViews) {
+        iconView.editing = NO;
+    }
+    NSArray<UIButton *> *buttons = @[self.editDoneButton ?: [NSNull null],
+                                     self.editSettingsButton ?: [NSNull null],
+                                     self.editNativeButton ?: [NSNull null]];
+    [UIView animateWithDuration:0.18 animations:^{
+        for (id button in buttons) {
+            if ([button isKindOfClass:[UIButton class]]) {
+                [(UIButton *)button setAlpha:0.0];
+            }
+        }
+    } completion:^(BOOL finished) {
+        for (id button in buttons) {
+            if ([button isKindOfClass:[UIButton class]]) {
+                [(UIButton *)button removeFromSuperview];
+            }
+        }
+    }];
+    LCNPSaveCustomOrder(self.apps);
+    if (self.needsRebuild) {
+        self.needsRebuild = NO;
+        [self rebuildGridAndDock];
+    }
+}
+
+- (void)handleMinusTapForIconView:(LCNPAppIconView *)iconView {
+    LCNPAppModel *app = iconView.app;
+    if (app == nil || self.presentedViewController != nil) {
+        return;
+    }
+    if (@available(iOS 10.0, *)) {
+        UIImpactFeedbackGenerator *feedback =
+            [[UIImpactFeedbackGenerator alloc]
+                initWithStyle:UIImpactFeedbackStyleLight];
+        [feedback impactOccurred];
+    }
+    NSString *title = [NSString stringWithFormat:@"隐藏「%@」？",
+                       app.displayName ?: @"应用"];
+    UIAlertController *alert =
+        [UIAlertController alertControllerWithTitle:title
+                                            message:@"隐藏后桌面不再显示，可在 LC 里取消隐藏。"
+                                     preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消"
+                                              style:UIAlertActionStyleCancel
+                                            handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"隐藏"
+                                              style:UIAlertActionStyleDestructive
+                                            handler:^(UIAlertAction *action) {
+        [weakSelf hideAppFromDesktop:app];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)hideAppFromDesktop:(LCNPAppModel *)app {
+    @try {
+        if (![LCNPEnv hideApp:app]) {
+            [self showMessage:@"隐藏失败，请回 LC 原生界面操作"];
+            return;
+        }
+        NSMutableArray<LCNPAppModel *> *apps =
+            [NSMutableArray arrayWithArray:self.apps];
+        [apps removeObject:app];
+        self.apps = apps;
+        // 自定义排序记录保留该应用位置，取消隐藏后回到原位。
+        [self rebuildGridAndDock];
+    } @catch (NSException *exception) {
+        [self showMessage:@"隐藏失败，请回 LC 原生界面操作"];
+    }
+}
+
+#pragma mark 编辑拖动换位（含跨页边缘翻页）
+
+- (void)handleIconDrag:(LCNPAppIconView *)iconView
+            recognizer:(UIGestureRecognizer *)recognizer {
+    @try {
+        if (!self.editingDesktop || iconView.isDockIcon) {
+            return;
+        }
+        CGPoint point = [recognizer locationInView:self.view];
+        if (recognizer.state == UIGestureRecognizerStateBegan) {
+            [self beginDragForIconView:iconView atPoint:point];
+        } else if (recognizer.state == UIGestureRecognizerStateChanged) {
+            [self updateDragAtPoint:point];
+        } else if (recognizer.state == UIGestureRecognizerStateEnded ||
+                   recognizer.state == UIGestureRecognizerStateCancelled ||
+                   recognizer.state == UIGestureRecognizerStateFailed) {
+            [self endDragAtPoint:point
+                       cancelled:recognizer.state !=
+                                   UIGestureRecognizerStateEnded];
+        }
+    } @catch (NSException *exception) {
+        [self cancelDrag];
+    }
+}
+
+- (void)beginDragForIconView:(LCNPAppIconView *)iconView atPoint:(CGPoint)point {
+    if (self.dragCloneView != nil || iconView.app == nil) {
+        return;
+    }
+    // 拖动期间锁住翻页滚动，边缘翻页由插件自己控制。
+    self.scrollView.scrollEnabled = NO;
+    UIView *clone = [iconView snapshotViewAfterScreenUpdates:NO];
+    if (clone == nil) {
+        self.scrollView.scrollEnabled = YES;
+        return;
+    }
+    CGRect cellFrame = [iconView convertRect:iconView.bounds toView:self.view];
+    clone.frame = cellFrame;
+    clone.layer.shadowColor = [UIColor blackColor].CGColor;
+    clone.layer.shadowOpacity = 0.35;
+    clone.layer.shadowRadius = 16.0;
+    clone.layer.shadowOffset = CGSizeMake(0.0, 10.0);
+    clone.userInteractionEnabled = NO;
+    [self.view addSubview:clone];
+    self.dragCloneView = clone;
+    self.dragSourceIconView = iconView;
+    self.draggingApp = iconView.app;
+    self.dragTouchOffset = CGPointMake(point.x - CGRectGetMidX(cellFrame),
+                                       point.y - CGRectGetMidY(cellFrame));
+    self.lastEdgeFlipTime = 0;
+    iconView.alpha = 0.0;
+    if (@available(iOS 10.0, *)) {
+        UIImpactFeedbackGenerator *feedback =
+            [[UIImpactFeedbackGenerator alloc]
+                initWithStyle:UIImpactFeedbackStyleMedium];
+        [feedback impactOccurred];
+    }
+    [UIView animateWithDuration:0.22
+                          delay:0.0
+         usingSpringWithDamping:0.8
+          initialSpringVelocity:0.3
+                        options:UIViewAnimationOptionBeginFromCurrentState
+                     animations:^{
+        clone.transform = CGAffineTransformMakeScale(1.12, 1.12);
+        clone.alpha = 0.96;
+    } completion:nil];
+}
+
+- (NSInteger)dragTargetIndexAtPoint:(CGPoint)point {
+    NSInteger columns = MAX(1, self.gridColumns);
+    NSInteger rows = MAX(1, self.gridRows);
+    CGFloat pageWidth = CGRectGetWidth(self.scrollView.bounds);
+    if (pageWidth <= 0 || self.gridCellWidth <= 0 || self.gridCellHeight <= 0) {
+        return -1;
+    }
+    CGFloat contentX = point.x - CGRectGetMinX(self.scrollView.frame) +
+        self.scrollView.contentOffset.x;
+    CGFloat contentY = point.y - CGRectGetMinY(self.scrollView.frame);
+    NSInteger page = (NSInteger)floor(contentX / pageWidth);
+    NSInteger pageCount = MAX(1, self.pageControl.numberOfPages);
+    page = MAX(0, MIN(page, pageCount - 1));
+    CGFloat pageLocalX = contentX - page * pageWidth;
+    NSInteger column = (NSInteger)floor(pageLocalX / self.gridCellWidth);
+    NSInteger row = (NSInteger)floor(contentY / self.gridCellHeight);
+    column = MAX(0, MIN(column, columns - 1));
+    row = MAX(0, MIN(row, rows - 1));
+    NSInteger index = page * columns * rows + row * columns + column;
+    if (self.apps.count == 0) {
+        return -1;
+    }
+    return MAX(0, MIN(index, (NSInteger)self.apps.count - 1));
+}
+
+- (CGRect)cellFrameInScrollForIndex:(NSInteger)index {
+    NSInteger columns = MAX(1, self.gridColumns);
+    NSInteger rows = MAX(1, self.gridRows);
+    NSInteger perPage = columns * rows;
+    CGFloat pageWidth = CGRectGetWidth(self.scrollView.bounds);
+    NSInteger page = perPage > 0 ? index / perPage : 0;
+    NSInteger position = perPage > 0 ? index % perPage : 0;
+    NSInteger row = position / columns;
+    NSInteger column = position % columns;
+    return CGRectMake(page * pageWidth + column * self.gridCellWidth,
+                      row * self.gridCellHeight,
+                      self.gridCellWidth, self.gridCellHeight);
+}
+
+/// 换位后其余图标弹簧滑到新位置（不重建格子，抖动相位不重置）。
+- (void)layoutPageIconViewsAnimated {
+    __weak typeof(self) weakSelf = self;
+    [UIView animateWithDuration:0.32
+                          delay:0.0
+         usingSpringWithDamping:0.85
+          initialSpringVelocity:0.2
+                        options:UIViewAnimationOptionBeginFromCurrentState |
+                                UIViewAnimationOptionAllowUserInteraction
+                     animations:^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf == nil) {
+            return;
+        }
+        for (NSInteger index = 0;
+             index < (NSInteger)strongSelf.pageIconViews.count; index++) {
+            LCNPAppIconView *iconView = strongSelf.pageIconViews[index];
+            if (iconView == strongSelf.dragSourceIconView) {
+                continue;
+            }
+            // pageIconViews 顺序与 apps 对应关系在换位时同步维护（见 updateDrag）。
+            iconView.frame = [strongSelf cellFrameInScrollForIndex:index];
+        }
+    } completion:nil];
+}
+
+- (void)updateDragAtPoint:(CGPoint)point {
+    UIView *clone = self.dragCloneView;
+    if (clone == nil || self.draggingApp == nil) {
+        return;
+    }
+    clone.center = CGPointMake(point.x - self.dragTouchOffset.x,
+                               point.y - self.dragTouchOffset.y);
+
+    // 拖到左右边缘停留翻页（节流，避免连翻）。
+    CGFloat width = CGRectGetWidth(self.view.bounds);
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    NSInteger pageCount = MAX(1, self.pageControl.numberOfPages);
+    if (now - self.lastEdgeFlipTime > 0.65) {
+        NSInteger targetPage = self.currentPage;
+        if (point.x < 36.0 && self.currentPage > 0) {
+            targetPage = self.currentPage - 1;
+        } else if (point.x > width - 36.0 &&
+                   self.currentPage < pageCount - 1) {
+            targetPage = self.currentPage + 1;
+        }
+        if (targetPage != self.currentPage) {
+            self.lastEdgeFlipTime = now;
+            self.currentPage = targetPage;
+            self.pageControl.currentPage = targetPage;
+            [self.scrollView setContentOffset:CGPointMake(
+                targetPage * CGRectGetWidth(self.scrollView.bounds), 0.0)
+                                     animated:YES];
+            [self saveCurrentPage];
+            if (@available(iOS 10.0, *)) {
+                UISelectionFeedbackGenerator *feedback =
+                    [[UISelectionFeedbackGenerator alloc] init];
+                [feedback selectionChanged];
+            }
+        }
+    }
+
+    NSInteger targetIndex = [self dragTargetIndexAtPoint:point];
+    NSInteger currentIndex = (NSInteger)[self.apps indexOfObject:self.draggingApp];
+    if (targetIndex < 0 || currentIndex == NSNotFound ||
+        targetIndex == currentIndex) {
+        return;
+    }
+    NSMutableArray<LCNPAppModel *> *apps =
+        [NSMutableArray arrayWithArray:self.apps];
+    LCNPAppModel *moving = apps[currentIndex];
+    [apps removeObjectAtIndex:(NSUInteger)currentIndex];
+    [apps insertObject:moving atIndex:(NSUInteger)targetIndex];
+    self.apps = apps;
+    // pageIconViews 与 apps 同步换位，动画布局才对得上。
+    if (currentIndex < (NSInteger)self.pageIconViews.count &&
+        targetIndex < (NSInteger)self.pageIconViews.count) {
+        LCNPAppIconView *movingView = self.pageIconViews[currentIndex];
+        [self.pageIconViews removeObjectAtIndex:(NSUInteger)currentIndex];
+        [self.pageIconViews insertObject:movingView
+                                 atIndex:(NSUInteger)targetIndex];
+    }
+    LCNPSaveCustomOrder(self.apps);
+    [self layoutPageIconViewsAnimated];
+    if (@available(iOS 10.0, *)) {
+        UISelectionFeedbackGenerator *feedback =
+            [[UISelectionFeedbackGenerator alloc] init];
+        [feedback selectionChanged];
+    }
+}
+
+- (void)endDragAtPoint:(CGPoint)point cancelled:(BOOL)cancelled {
+    UIView *clone = self.dragCloneView;
+    LCNPAppIconView *source = self.dragSourceIconView;
+    if (clone == nil) {
+        return;
+    }
+    self.dragCloneView = nil;
+    self.dragSourceIconView = nil;
+    self.draggingApp = nil;
+    self.scrollView.scrollEnabled = YES;
+
+    NSInteger index = source != nil
+        ? (NSInteger)[self.pageIconViews indexOfObject:source] : NSNotFound;
+    CGRect targetFrame = clone.frame;
+    if (index != NSNotFound) {
+        CGRect cellFrame = [self cellFrameInScrollForIndex:index];
+        targetFrame = [self.scrollView convertRect:cellFrame toView:self.view];
+    }
+    __weak typeof(self) weakSelf = self;
+    [UIView animateWithDuration:0.30
+                          delay:0.0
+         usingSpringWithDamping:0.85
+          initialSpringVelocity:0.2
+                        options:UIViewAnimationOptionBeginFromCurrentState
+                     animations:^{
+        clone.transform = CGAffineTransformIdentity;
+        clone.frame = targetFrame;
+        clone.alpha = 1.0;
+    } completion:^(BOOL finished) {
+        [clone removeFromSuperview];
+        source.alpha = 1.0;
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf != nil && strongSelf.needsRebuild) {
+            strongSelf.needsRebuild = NO;
+            [strongSelf rebuildGridAndDock];
+        }
+    }];
+    LCNPSaveCustomOrder(self.apps);
+}
+
+- (void)cancelDrag {
+    UIView *clone = self.dragCloneView;
+    LCNPAppIconView *source = self.dragSourceIconView;
+    self.dragCloneView = nil;
+    self.dragSourceIconView = nil;
+    self.draggingApp = nil;
+    self.scrollView.scrollEnabled = YES;
+    [clone removeFromSuperview];
+    source.alpha = 1.0;
+}
+
+/// 长按桌面空白处进抖动编辑模式（同 iOS 原生）。
+/// 原长按空白菜单的「插件设置 / 回 LC 原生」挪到编辑模式顶部胶囊 + 设置页。
+- (void)handleBlankLongPress:(UILongPressGestureRecognizer *)recognizer {
+    if (recognizer.state != UIGestureRecognizerStateBegan || self.launching ||
+        self.selectedTab != 0 || !self.searchOverlayView.hidden ||
+        self.editingDesktop) {
+        return;
+    }
+    [self enterEditMode];
 }
 
 - (void)showMessage:(NSString *)message {
@@ -1207,7 +2338,7 @@ typedef void (^LCNPAppIconViewHandler)(LCNPAppIconView *iconView);
 
 - (void)handleIconTap:(LCNPAppIconView *)iconView {
     @try {
-        if (iconView.app == nil) {
+        if (iconView.app == nil || self.editingDesktop) {
             return;
         }
         CGRect frame = [self frameInWindowForIconView:iconView];
@@ -1226,6 +2357,7 @@ typedef void (^LCNPAppIconViewHandler)(LCNPAppIconView *iconView);
     if (app == nil || self.launching) {
         return;
     }
+    [self exitEditMode];
     if (CGRectIsEmpty(iconFrame)) {
         iconFrame = [self iconFrameForApp:app];
     }

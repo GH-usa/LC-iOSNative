@@ -1,11 +1,11 @@
 // LCNPCommon.m
-// LC原生插件（LC-iOSNative）v0.2
+// LC原生插件（LC-iOSNative）v1
 
 #import "LCNPCommon.h"
 #import <objc/message.h>
 #import <objc/runtime.h>
 
-NSString *const LCNPVersion = @"0.2";
+NSString *const LCNPVersion = @"1";
 NSString *const LCNPDisplayName = @"LC原生插件（LC-iOSNative）";
 NSString *const LCNPDefaultsPrefix = @"LCNP.";
 
@@ -535,8 +535,17 @@ static NSInteger LCNPPreferredIconStyle(void) {
         NSURLComponents *components = [[NSURLComponents alloc] init];
         components.scheme = scheme;
         components.host = @"livecontainer-launch";
-        components.queryItems = @[[NSURLQueryItem queryItemWithName:@"bundle-name"
-                                                               value:folderName]];
+        NSMutableArray<NSURLQueryItem *> *queryItems = [NSMutableArray array];
+        [queryItems addObject:[NSURLQueryItem queryItemWithName:@"bundle-name"
+                                                          value:folderName]];
+        NSString *container = [[self pluginDefaults] stringForKey:
+            [LCNPDefaultsPrefix stringByAppendingFormat:
+                @"selectedContainer.%@", folderName]];
+        if (container.length > 0) {
+            [queryItems addObject:[NSURLQueryItem
+                queryItemWithName:@"container-folder-name" value:container]];
+        }
+        components.queryItems = queryItems;
         return components.URL;
     } @catch (NSException *exception) {
         return nil;
@@ -584,6 +593,135 @@ static NSInteger LCNPPreferredIconStyle(void) {
     } @catch (NSException *exception) {
         return NO;
     }
+}
+
+
++ (NSString *)lcAppInfoPathForApp:(LCNPAppModel *)app {
+    if (app == nil || app.appURL == nil) {
+        return nil;
+    }
+    return [[app.appURL URLByAppendingPathComponent:@"LCAppInfo.plist"] path];
+}
+
++ (NSDictionary *)appInfoDictionaryForApp:(LCNPAppModel *)app {
+    @try {
+        NSString *path = [self lcAppInfoPathForApp:app];
+        NSDictionary *info = path.length > 0
+            ? [NSDictionary dictionaryWithContentsOfFile:path] : nil;
+        return [info isKindOfClass:[NSDictionary class]] ? info : @{};
+    } @catch (NSException *exception) {
+        return @{};
+    }
+}
+
++ (BOOL)setAppInfoValue:(id)value forKey:(NSString *)key app:(LCNPAppModel *)app {
+    @try {
+        NSString *path = [self lcAppInfoPathForApp:app];
+        if (path.length == 0 || key.length == 0) {
+            return NO;
+        }
+        NSMutableDictionary *info =
+            [NSMutableDictionary dictionaryWithContentsOfFile:path];
+        if (![info isKindOfClass:[NSMutableDictionary class]]) {
+            if ([[NSFileManager defaultManager] fileExistsAtPath:path]) {
+                return NO; // 读不出不硬写，免得覆盖容器/签名等键
+            }
+            info = [NSMutableDictionary dictionary];
+        }
+        if (value == nil) {
+            [info removeObjectForKey:key];
+        } else {
+            info[key] = value;
+        }
+        NSError *error = nil;
+        NSData *data = [NSPropertyListSerialization
+            dataWithPropertyList:info
+                          format:NSPropertyListBinaryFormat_v1_0
+                         options:0
+                           error:&error];
+        if (data.length == 0 || error != nil ||
+            ![data writeToFile:path atomically:YES]) {
+            return NO;
+        }
+        NSDictionary *verify = [NSDictionary dictionaryWithContentsOfFile:path];
+        if (value == nil) {
+            return verify[key] == nil;
+        }
+        return [verify[key] isEqual:value];
+    } @catch (NSException *exception) {
+        return NO;
+    }
+}
+
++ (NSArray<NSDictionary *> *)containersForApp:(LCNPAppModel *)app {
+    @try {
+        id raw = [self appInfoDictionaryForApp:app][@"LCContainers"];
+        NSMutableArray<NSDictionary *> *result = [NSMutableArray array];
+        if ([raw isKindOfClass:[NSArray class]]) {
+            for (id item in (NSArray *)raw) {
+                if (![item isKindOfClass:[NSDictionary class]]) {
+                    continue;
+                }
+                NSString *folder = LCNPStringFromObject(item[@"folderName"]);
+                if (folder.length == 0) {
+                    continue;
+                }
+                NSString *name = LCNPStringFromObject(item[@"name"]);
+                [result addObject:@{@"folderName": folder,
+                                    @"name": name.length > 0 ? name : folder}];
+            }
+        }
+        if (result.count == 0 && app.dataUUID.length > 0) {
+            [result addObject:@{@"folderName": app.dataUUID,
+                                @"name": app.dataUUID}];
+        }
+        return result;
+    } @catch (NSException *exception) {
+        return @[];
+    }
+}
+
++ (NSString *)selectedContainerFolderNameForApp:(LCNPAppModel *)app {
+    @try {
+        if (app.folderName.length == 0) {
+            return @"";
+        }
+        NSString *stored = [[self pluginDefaults] stringForKey:
+            [LCNPDefaultsPrefix stringByAppendingFormat:
+                @"selectedContainer.%@", app.folderName]];
+        NSArray<NSDictionary *> *containers = [self containersForApp:app];
+        for (NSDictionary *container in containers) {
+            if ([container[@"folderName"] isEqualToString:stored]) {
+                return stored;
+            }
+        }
+        return app.dataUUID ?: @"";
+    } @catch (NSException *exception) {
+        return app.dataUUID ?: @"";
+    }
+}
+
++ (void)setSelectedContainerFolderName:(NSString *)folderName
+                                forApp:(LCNPAppModel *)app {
+    @try {
+        if (app.folderName.length == 0) {
+            return;
+        }
+        NSUserDefaults *defaults = [self pluginDefaults];
+        NSString *key = [LCNPDefaultsPrefix stringByAppendingFormat:
+            @"selectedContainer.%@", app.folderName];
+        if (folderName.length > 0) {
+            [defaults setObject:folderName forKey:key];
+        } else {
+            [defaults removeObjectForKey:key];
+        }
+        [defaults synchronize];
+    } @catch (NSException *exception) {
+    }
+}
+
++ (BOOL)hideApp:(LCNPAppModel *)app {
+    return [self setAppInfoValue:@YES forKey:@"isHidden" app:app];
 }
 
 + (NSUserDefaults *)pluginDefaults {

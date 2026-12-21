@@ -1,5 +1,5 @@
 // LCNPDesktop.h
-// LC原生插件（LC-iOSNative）v0.2
+// LC原生插件（LC-iOSNative）v1
 // 桌面：分页图标、Dock、搜索、进应用放大动画、回原生界面逃生口。
 
 #import <Foundation/Foundation.h>

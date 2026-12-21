@@ -1,5 +1,5 @@
 // LCNPSettings.m
-// LC原生插件（LC-iOSNative）v0.2
+// LC原生插件（LC-iOSNative）v1
 // 模块开关 + 设置/源/模块三页。风格照 iOS 原生（系统设置式分组列表、系统字体、
 // SF Symbols），不照抄 LC 界面。全部防御性：读不到 LC 数据给中文空状态，绝不闪退。
 
@@ -83,7 +83,127 @@ static void LCNPShowAlert(UIViewController *presenter, NSString *title,
     [presenter presentViewController:alert animated:YES completion:nil];
 }
 
-/// 版本号比较：按数字段逐段比（"0.10" > "0.2"），解析不了按不新处理。
+#pragma mark - iOS 原生风通用件（大标题 / 彩色图标方块 / 列表配置）
+
+/// iOS 设置式彩色图标方块：29pt 圆角方底 + 白色 SF Symbol，带缓存。
+static UIImage *LCNPSymbolSquareImage(NSString *symbol, UIColor *color) {
+    static NSMutableDictionary<NSString *, UIImage *> *cache = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        cache = [NSMutableDictionary dictionary];
+    });
+    NSString *key = [NSString stringWithFormat:@"%@|%@", symbol,
+                     color.description ?: @""];
+    UIImage *cached = cache[key];
+    if (cached != nil) {
+        return cached;
+    }
+    CGSize size = CGSizeMake(29.0, 29.0);
+    UIGraphicsImageRenderer *renderer =
+        [[UIGraphicsImageRenderer alloc] initWithSize:size];
+    UIImage *image = [renderer imageWithActions:
+        ^(UIGraphicsImageRendererContext *context) {
+        UIBezierPath *path = [UIBezierPath bezierPathWithRoundedRect:
+            CGRectMake(0.0, 0.0, size.width, size.height) cornerRadius:6.5];
+        [(color ?: [UIColor systemBlueColor]) setFill];
+        [path fill];
+        if (@available(iOS 13.0, *)) {
+            UIImageSymbolConfiguration *configuration =
+                [UIImageSymbolConfiguration
+                    configurationWithPointSize:16.0
+                                        weight:UIImageSymbolWeightMedium];
+            UIImage *symbolImage = [[UIImage systemImageNamed:symbol
+                                            withConfiguration:configuration]
+                imageWithTintColor:[UIColor whiteColor]
+                     renderingMode:UIImageRenderingModeAlwaysOriginal];
+            if (symbolImage != nil) {
+                CGSize symbolSize = symbolImage.size;
+                [symbolImage drawInRect:CGRectMake(
+                    (size.width - symbolSize.width) / 2.0,
+                    (size.height - symbolSize.height) / 2.0,
+                    symbolSize.width, symbolSize.height)];
+            }
+        }
+    }];
+    if (image != nil) {
+        cache[key] = image;
+    }
+    return image;
+}
+
+/// 用系统列表配置排版一行（图标 29pt、标题 17、副标题 15 次级色），
+/// 间距/字号/分隔线都走系统默认，不自创配色。
+static void LCNPConfigureNativeCell(UITableViewCell *cell, UIImage *image,
+                                    NSString *title, NSString *subtitle) {
+    @try {
+        UIListContentConfiguration *configuration =
+            [cell defaultContentConfiguration];
+        configuration.image = image;
+        configuration.imageProperties.maximumSize = CGSizeMake(29.0, 29.0);
+        configuration.imageProperties.reservedLayoutSize =
+            CGSizeMake(29.0, 29.0);
+        configuration.imageProperties.cornerRadius = 6.5;
+        configuration.imageToTextPadding = 12.0;
+        configuration.text = title;
+        configuration.textProperties.font = [UIFont systemFontOfSize:17.0];
+        configuration.textProperties.color = [UIColor labelColor];
+        configuration.secondaryText = subtitle.length > 0 ? subtitle : nil;
+        configuration.secondaryTextProperties.font =
+            [UIFont systemFontOfSize:15.0];
+        configuration.secondaryTextProperties.color =
+            [UIColor secondaryLabelColor];
+        configuration.secondaryTextProperties.numberOfLines = 2;
+        configuration.directionalLayoutMargins =
+            NSDirectionalEdgeInsetsMake(10.0, 16.0, 10.0, 16.0);
+        cell.contentConfiguration = configuration;
+        cell.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
+    } @catch (NSException *exception) {
+        cell.textLabel.text = title;
+        cell.detailTextLabel.text = subtitle;
+        cell.imageView.image = image;
+    }
+}
+
+/// 大标题页眉（页面是子 VC、没有导航栏，用 tableHeaderView 还原 iOS 大标题排版）。
+static UIView *LCNPPageHeaderView(NSString *title, NSString *subtitle) {
+    CGFloat width = [UIScreen mainScreen].bounds.size.width;
+    UIView *header = [[UIView alloc] initWithFrame:CGRectMake(0.0, 0.0, width,
+                                                              subtitle.length > 0 ? 86.0 : 62.0)];
+    header.backgroundColor = [UIColor clearColor];
+    UILabel *titleLabel = [[UILabel alloc] initWithFrame:CGRectMake(
+        20.0, 14.0, width - 40.0, 40.0)];
+    titleLabel.text = title;
+    titleLabel.font = [UIFont systemFontOfSize:34.0 weight:UIFontWeightBold];
+    titleLabel.textColor = [UIColor labelColor];
+    [header addSubview:titleLabel];
+    if (subtitle.length > 0) {
+        UILabel *subtitleLabel = [[UILabel alloc] initWithFrame:CGRectMake(
+            20.0, 56.0, width - 40.0, 20.0)];
+        subtitleLabel.text = subtitle;
+        subtitleLabel.font = [UIFont systemFontOfSize:15.0];
+        subtitleLabel.textColor = [UIColor secondaryLabelColor];
+        [header addSubview:subtitleLabel];
+    }
+    return header;
+}
+
+/// 三页统一的原生列表外观：系统分组背景、内嵌分组、分隔线对齐文字。
+static void LCNPApplyNativeTableStyle(UITableViewController *controller,
+                                      NSString *title, NSString *subtitle) {
+    controller.title = title;
+    controller.tableView.backgroundColor =
+        [UIColor systemGroupedBackgroundColor];
+    controller.tableView.separatorInset = UIEdgeInsetsMake(0.0, 57.0, 0.0, 0.0);
+    controller.tableView.rowHeight = UITableViewAutomaticDimension;
+    controller.tableView.estimatedRowHeight = 52.0;
+    controller.tableView.tableHeaderView =
+        LCNPPageHeaderView(title, subtitle);
+    controller.tableView.sectionHeaderTopPadding = 18.0;
+}
+
+
+/// 版本号比较：按数字段逐段比，单段也行（当前 v1：tag "v1"/"1" 不算新、"v2" 算新、
+/// "1.0" 与 "1" 相等）。解析不了按不新处理。
 static BOOL LCNPVersionIsNewer(NSString *candidate, NSString *current) {
     @try {
         NSString *cleaned = [candidate stringByTrimmingCharactersInSet:
@@ -121,8 +241,11 @@ static BOOL LCNPVersionIsNewer(NSString *candidate, NSString *current) {
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = @"设置";
-    self.tableView.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    LCNPApplyNativeTableStyle(self, @"设置", @"LC原生插件");
+}
+
+- (void)lcnp_refreshPage {
+    [self.tableView reloadData];
 }
 
 #pragma mark 数据
@@ -130,13 +253,18 @@ static BOOL LCNPVersionIsNewer(NSString *candidate, NSString *current) {
 - (NSArray<NSDictionary *> *)switchRows {
     return @[
         @{@"title": @"桌面", @"detail": @"关掉后回 LC 原生界面，点浮动「桌面」按钮可临时回来改",
-          @"key": @"desktop"},
+          @"key": @"desktop", @"symbol": @"square.grid.2x2.fill",
+          @"color": [UIColor systemBlueColor]},
         @{@"title": @"进应用动画", @"detail": @"点图标放大进入应用；关掉直接打开",
-          @"key": @"launchAnimation"},
+          @"key": @"launchAnimation", @"symbol": @"arrow.up.left.and.arrow.down.right",
+          @"color": [UIColor systemPurpleColor]},
         @{@"title": @"关闭手势", @"detail": @"多任务/经典模式底部上滑回桌面",
-          @"key": @"closeGesture"},
-        @{@"title": @"Dock", @"detail": @"桌面底部玻璃 Dock", @"key": @"dock"},
-        @{@"title": @"搜索", @"detail": @"桌面搜索入口", @"key": @"search"},
+          @"key": @"closeGesture", @"symbol": @"hand.draw.fill",
+          @"color": [UIColor systemOrangeColor]},
+        @{@"title": @"Dock", @"detail": @"桌面底部玻璃 Dock", @"key": @"dock",
+          @"symbol": @"dock.rectangle", @"color": [UIColor systemTealColor]},
+        @{@"title": @"搜索", @"detail": @"桌面搜索入口", @"key": @"search",
+          @"symbol": @"magnifyingglass", @"color": [UIColor systemGrayColor]},
     ];
 }
 
@@ -201,12 +329,15 @@ titleForFooterInSection:(NSInteger)section {
 
 - (UITableViewCell *)tableView:(UITableView *)tableView
          cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    UITableViewCell *cell = LCNPCell(tableView, @"LCNPSettingsCell",
+                                     UITableViewCellStyleSubtitle);
+    cell.accessoryView = nil;
+    cell.accessoryType = UITableViewCellAccessoryNone;
     if (indexPath.section == 0) {
         NSDictionary *row = [self switchRows][indexPath.row];
-        UITableViewCell *cell = LCNPCell(tableView, @"LCNPSwitchCell",
-                                         UITableViewCellStyleSubtitle);
-        cell.textLabel.text = row[@"title"];
-        cell.detailTextLabel.text = row[@"detail"];
+        LCNPConfigureNativeCell(cell,
+            LCNPSymbolSquareImage(row[@"symbol"], row[@"color"]),
+            row[@"title"], row[@"detail"]);
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
         UISwitch *toggle = [[UISwitch alloc] initWithFrame:CGRectZero];
         toggle.tag = indexPath.row;
@@ -217,35 +348,50 @@ titleForFooterInSection:(NSInteger)section {
         cell.accessoryView = toggle;
         return cell;
     }
-    UITableViewCell *cell = LCNPCell(tableView, @"LCNPValueCell",
-                                     UITableViewCellStyleSubtitle);
-    cell.accessoryView = nil;
-    cell.accessoryType = UITableViewCellAccessoryNone;
     if (indexPath.section == 1) {
         if (indexPath.row == 0) {
-            cell.textLabel.text = @"当前版本";
-            cell.detailTextLabel.text =
-                [NSString stringWithFormat:@"LC-iOSNative v%@", LCNPVersion];
+            LCNPConfigureNativeCell(cell,
+                LCNPSymbolSquareImage(@"info.circle.fill",
+                                      [UIColor systemBlueColor]),
+                @"当前版本",
+                [NSString stringWithFormat:@"LC-iOSNative v%@", LCNPVersion]);
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
         } else if (indexPath.row == 1) {
-            cell.textLabel.text = self.checkingUpdate ? @"正在检查更新…" : @"检查 LC-iOSNative 更新";
-            cell.detailTextLabel.text = @"从 GitHub Releases 查新版";
+            LCNPConfigureNativeCell(cell,
+                LCNPSymbolSquareImage(@"arrow.down.circle.fill",
+                                      [UIColor systemGreenColor]),
+                self.checkingUpdate ? @"正在检查更新…" : @"检查 LC-iOSNative 更新",
+                @"从 GitHub Releases 查新版");
             cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            if (self.checkingUpdate) {
+                UIActivityIndicatorView *spinner = [[UIActivityIndicatorView alloc]
+                    initWithActivityIndicatorStyle:
+                        UIActivityIndicatorViewStyleMedium];
+                [spinner startAnimating];
+                cell.accessoryView = spinner;
+                cell.accessoryType = UITableViewCellAccessoryNone;
+            }
         } else {
-            cell.textLabel.text = @"仓库地址（点按复制）";
-            cell.detailTextLabel.text = LCNPRepoURLString;
+            LCNPConfigureNativeCell(cell,
+                LCNPSymbolSquareImage(@"link", [UIColor systemIndigoColor]),
+                @"仓库地址（点按复制）", LCNPRepoURLString);
             cell.selectionStyle = UITableViewCellSelectionStyleDefault;
         }
     } else {
         if (indexPath.row == 0) {
-            cell.textLabel.text = @"回 LC 原生界面";
-            cell.detailTextLabel.text = @"隐藏桌面，点浮动「桌面」按钮回来";
+            LCNPConfigureNativeCell(cell,
+                LCNPSymbolSquareImage(@"arrow.uturn.backward.circle.fill",
+                                      [UIColor systemOrangeColor]),
+                @"回 LC 原生界面", @"隐藏桌面，点浮动「桌面」按钮回来");
             cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         } else {
-            cell.textLabel.text = LCNPDisplayName;
-            cell.detailTextLabel.text =
+            LCNPConfigureNativeCell(cell,
+                LCNPSymbolSquareImage(@"app.fill", [UIColor systemBlueColor]),
+                LCNPDisplayName,
                 [NSString stringWithFormat:@"版本 v%@ · 桌面 / 进应用 / 关闭应用",
-                                           LCNPVersion];
+                                           LCNPVersion]);
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
         }
     }
@@ -386,13 +532,346 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
 
 #pragma mark - 源页
 
+#pragma mark 源存储读取（多处多类型兜底）
+
+/// 把一个存储值里能认出的源地址都收集出来：字符串数组 / URL 数组 /
+/// 单个字符串（换行或分号分隔）/ Data（plist、JSON 或纯文本）/
+/// 字典（url/sourceURL/link 键）。认不出就跳过，绝不崩。
+static void LCNPCollectSourceURLStrings(id value,
+                                        NSMutableArray<NSString *> *output,
+                                        NSInteger depth) {
+    if (value == nil || depth > 4) {
+        return;
+    }
+    @try {
+        if ([value isKindOfClass:[NSString class]]) {
+            NSString *text = [(NSString *)value
+                stringByTrimmingCharactersInSet:
+                    [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if (text.length == 0) {
+                return;
+            }
+            // 单个字符串里塞了多个地址（换行/分号分隔）时拆开。
+            if ([text containsString:@"\n"] || [text containsString:@";"]) {
+                for (NSString *part in [text
+                         componentsSeparatedByCharactersInSet:
+                             [NSCharacterSet characterSetWithCharactersInString:
+                                                 @"\n;"]]) {
+                    LCNPCollectSourceURLStrings(part, output, depth + 1);
+                }
+                return;
+            }
+            if (![output containsObject:text]) {
+                [output addObject:text];
+            }
+        } else if ([value isKindOfClass:[NSURL class]]) {
+            LCNPCollectSourceURLStrings([(NSURL *)value absoluteString],
+                                        output, depth + 1);
+        } else if ([value isKindOfClass:[NSArray class]]) {
+            for (id item in (NSArray *)value) {
+                LCNPCollectSourceURLStrings(item, output, depth + 1);
+            }
+        } else if ([value isKindOfClass:[NSDictionary class]]) {
+            NSDictionary *dict = (NSDictionary *)value;
+            for (NSString *key in @[@"url", @"URL", @"sourceURL",
+                                    @"sourceUrl", @"link", @"address"]) {
+                if (dict[key] != nil) {
+                    LCNPCollectSourceURLStrings(dict[key], output, depth + 1);
+                    return;
+                }
+            }
+        } else if ([value isKindOfClass:[NSData class]]) {
+            NSData *data = (NSData *)value;
+            id plist = [NSPropertyListSerialization
+                propertyListWithData:data
+                             options:NSPropertyListImmutable
+                              format:NULL
+                               error:NULL];
+            if (plist != nil) {
+                LCNPCollectSourceURLStrings(plist, output, depth + 1);
+                return;
+            }
+            id json = [NSJSONSerialization JSONObjectWithData:data
+                                                      options:0
+                                                        error:NULL];
+            if (json != nil) {
+                LCNPCollectSourceURLStrings(json, output, depth + 1);
+                return;
+            }
+            NSString *text = [[NSString alloc] initWithData:data
+                                                   encoding:NSUTF8StringEncoding];
+            LCNPCollectSourceURLStrings(text, output, depth + 1);
+        }
+    } @catch (NSException *exception) {
+        // 单个值认不出跳过，不影响其他源。
+    }
+}
+
+/// 规范化源地址：没写协议补 https，本地路径转 file 地址；拼不出返回 nil。
+static NSString *LCNPNormalizedSourceURLString(NSString *raw) {
+    NSString *text = [raw stringByTrimmingCharactersInSet:
+        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (text.length == 0) {
+        return nil;
+    }
+    if ([text hasPrefix:@"/"]) {
+        return [NSURL fileURLWithPath:text].absoluteString;
+    }
+    if (![text containsString:@"://"]) {
+        text = [@"https://" stringByAppendingString:text];
+    }
+    NSURL *url = [NSURL URLWithString:text];
+    if (url == nil || (url.host.length == 0 && !url.isFileURL)) {
+        return nil;
+    }
+    return url.absoluteString;
+}
+
+/// 读 LC 已添加的源：lc-src 核实 LCAltStoreSourceURLs 存在
+/// standardUserDefaults、值是字符串数组；vaeann 二合一无证据不同。
+/// 为防版本差异，standard + 插件 defaults（应用组）+ 显式应用组 suite +
+/// LCUtils appGroupUserDefault 四处都读、去重合并。
+static NSArray<NSString *> *LCNPStoredSourceURLStrings(void) {
+    NSMutableArray<NSString *> *collected = [NSMutableArray array];
+    NSMutableArray<NSUserDefaults *> *candidates = [NSMutableArray array];
+    @try {
+        [candidates addObject:[NSUserDefaults standardUserDefaults]];
+        NSUserDefaults *plugin = [LCNPEnv pluginDefaults];
+        if (plugin != nil && ![candidates containsObject:plugin]) {
+            [candidates addObject:plugin];
+        }
+        // 显式应用组 suite（LCSharedUtils appGroupID）。
+        NSString *groupID = LCNPStringFromObject(
+            LCNPCallObjectClassMethod(@"LCSharedUtils", @"appGroupID"));
+        if (groupID.length > 0) {
+            NSUserDefaults *suite =
+                [[NSUserDefaults alloc] initWithSuiteName:groupID];
+            if (suite != nil && ![candidates containsObject:suite]) {
+                [candidates addObject:suite];
+            }
+        }
+        // LCUtils appGroupUserDefault（若该版本有这个入口）。
+        id lcDefaults = LCNPCallObjectClassMethod(@"LCUtils",
+                                                  @"appGroupUserDefault");
+        if ([lcDefaults isKindOfClass:[NSUserDefaults class]] &&
+            ![candidates containsObject:(NSUserDefaults *)lcDefaults]) {
+            [candidates addObject:(NSUserDefaults *)lcDefaults];
+        }
+        for (NSUserDefaults *defaults in candidates) {
+            LCNPCollectSourceURLStrings(
+                [defaults objectForKey:@"LCAltStoreSourceURLs"], collected, 0);
+        }
+    } @catch (NSException *exception) {
+        // 读不到按没源处理，页面给具体提示。
+    }
+    NSMutableArray<NSString *> *normalized = [NSMutableArray array];
+    for (NSString *raw in collected) {
+        NSString *url = LCNPNormalizedSourceURLString(raw);
+        if (url.length > 0 && ![normalized containsObject:url]) {
+            [normalized addObject:url];
+        }
+    }
+    return normalized;
+}
+
+#pragma mark 源 JSON 拉取与解析
+
+static NSString *LCNPFirstString(NSDictionary *dict, NSArray<NSString *> *keys) {
+    for (NSString *key in keys) {
+        NSString *value = LCNPStringFromObject(dict[key]);
+        if (value.length > 0) {
+            return value;
+        }
+    }
+    return @"";
+}
+
+/// 相对地址按源地址补全；已是完整地址原样返回。
+static NSString *LCNPAbsoluteURLString(NSString *value, NSURL *baseURL) {
+    if (value.length == 0) {
+        return @"";
+    }
+    NSURL *url = [NSURL URLWithString:value relativeToURL:baseURL];
+    return url.absoluteString ?: value;
+}
+
+/// 解析源 JSON（AltStore 格式及常见变体）。成功返回
+/// @{name, iconURL, apps:[{name,version,subtitle,downloadURL,iconURL}]}；
+/// 失败返回 nil 并在 errorMessage 给中文原因。
+static NSDictionary *LCNPParseSourceJSON(NSData *data, NSURL *sourceURL,
+                                         NSString **errorMessage) {
+    NSError *jsonError = nil;
+    id json = [NSJSONSerialization JSONObjectWithData:data
+                                              options:0
+                                                error:&jsonError];
+    if (json == nil) {
+        if (errorMessage != NULL) {
+            *errorMessage = @"源返回的不是 JSON（可能被代理/网关拦了，"
+                            @"或地址指向网页不是源文件）";
+        }
+        return nil;
+    }
+    NSDictionary *root = nil;
+    NSArray *rawApps = nil;
+    if ([json isKindOfClass:[NSArray class]]) {
+        rawApps = (NSArray *)json;
+        root = @{};
+    } else if ([json isKindOfClass:[NSDictionary class]]) {
+        root = (NSDictionary *)json;
+        for (NSString *key in @[@"apps", @"results", @"list", @"items"]) {
+            if ([root[key] isKindOfClass:[NSArray class]]) {
+                rawApps = root[key];
+                break;
+            }
+        }
+        if (rawApps == nil && [root[@"data"] isKindOfClass:[NSDictionary class]]) {
+            NSDictionary *nested = root[@"data"];
+            for (NSString *key in @[@"apps", @"results", @"list", @"items"]) {
+                if ([nested[key] isKindOfClass:[NSArray class]]) {
+                    rawApps = nested[key];
+                    break;
+                }
+            }
+            if (rawApps != nil && root[@"name"] == nil) {
+                root = nested;
+            }
+        }
+        if (rawApps == nil && [root[@"data"] isKindOfClass:[NSArray class]]) {
+            rawApps = root[@"data"];
+        }
+    }
+    if (rawApps == nil) {
+        if (errorMessage != NULL) {
+            *errorMessage = @"源格式不对：没找到 apps 应用数组";
+        }
+        return nil;
+    }
+    NSMutableArray<NSDictionary *> *apps = [NSMutableArray array];
+    for (id rawApp in rawApps) {
+        if (![rawApp isKindOfClass:[NSDictionary class]]) {
+            continue;
+        }
+        NSDictionary *appDict = (NSDictionary *)rawApp;
+        NSString *name = LCNPFirstString(appDict,
+            @[@"name", @"title", @"appName"]);
+        NSString *version = LCNPFirstString(appDict,
+            @[@"version", @"appVersion", @"latestVersion"]);
+        NSString *downloadURL = LCNPFirstString(appDict,
+            @[@"downloadURL", @"downloadUrl", @"url", @"ipaURL",
+              @"ipaUrl", @"link"]);
+        NSString *subtitle = LCNPFirstString(appDict,
+            @[@"subtitle", @"description", @"developerName",
+              @"localizedDescription"]);
+        NSString *iconURL = LCNPFirstString(appDict,
+            @[@"iconURL", @"iconUrl", @"icon"]);
+        id versions = appDict[@"versions"];
+        if ([versions isKindOfClass:[NSArray class]] &&
+            [(NSArray *)versions count] > 0) {
+            id first = [(NSArray *)versions firstObject];
+            if ([first isKindOfClass:[NSDictionary class]]) {
+                NSDictionary *versionDict = (NSDictionary *)first;
+                if (version.length == 0) {
+                    version = LCNPFirstString(versionDict,
+                        @[@"version", @"buildNumber", @"buildVersion"]);
+                }
+                if (downloadURL.length == 0) {
+                    downloadURL = LCNPFirstString(versionDict,
+                        @[@"downloadURL", @"downloadUrl", @"url",
+                          @"ipaURL", @"ipaUrl", @"link"]);
+                }
+            }
+        }
+        [apps addObject:@{
+            @"name": name.length > 0 ? name : @"未命名应用",
+            @"version": version,
+            @"subtitle": subtitle,
+            @"downloadURL": LCNPAbsoluteURLString(downloadURL, sourceURL),
+            @"iconURL": LCNPAbsoluteURLString(iconURL, sourceURL),
+        }];
+    }
+    return @{
+        @"name": LCNPFirstString(root, @[@"name", @"title"]),
+        @"iconURL": LCNPAbsoluteURLString(
+            LCNPFirstString(root, @[@"iconURL", @"iconUrl", @"icon"]),
+            sourceURL),
+        @"apps": apps,
+    };
+}
+
+/// 拉一个源：带 UA/Accept、跟随重定向（NSURLSession 默认）、查 HTTP 状态。
+/// completion 在主线程回调，成功给解析结果，失败给中文原因。
+static void LCNPFetchSource(NSString *urlString,
+    void (^completion)(NSDictionary *parsed, NSString *errorMessage)) {
+    NSURL *url = [NSURL URLWithString:urlString];
+    if (url == nil) {
+        completion(nil, @"源地址读不懂，请回 LC 原生源页检查");
+        return;
+    }
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
+    request.timeoutInterval = 20.0;
+    [request setValue:[NSString stringWithFormat:
+                           @"LiveContainer LC-iOSNative/%@ (iOS; AltStore source)",
+                           LCNPVersion]
+        forHTTPHeaderField:@"User-Agent"];
+    [request setValue:@"application/json, text/plain, */*"
+        forHTTPHeaderField:@"Accept"];
+    NSURLSessionDataTask *task = [[NSURLSession sharedSession]
+        dataTaskWithRequest:request
+          completionHandler:^(NSData *data, NSURLResponse *response,
+                              NSError *error) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            @try {
+                if (error != nil) {
+                    completion(nil, [NSString stringWithFormat:
+                        @"网络失败（%ld）：%@，检查网络或代理后重试",
+                        (long)error.code,
+                        error.localizedDescription ?: @"连不上这个源"]);
+                    return;
+                }
+                if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
+                    NSInteger status = [(NSHTTPURLResponse *)response statusCode];
+                    if (status < 200 || status > 299) {
+                        completion(nil, [NSString stringWithFormat:
+                            @"源服务器返回 HTTP %ld，地址可能失效或被拦",
+                            (long)status]);
+                        return;
+                    }
+                }
+                if (data.length == 0) {
+                    completion(nil, @"源返回了空内容");
+                    return;
+                }
+                NSString *parseError = nil;
+                NSDictionary *parsed = LCNPParseSourceJSON(data, url,
+                                                           &parseError);
+                if (parsed == nil) {
+                    completion(nil, parseError ?: @"源格式不对");
+                    return;
+                }
+                completion(parsed, nil);
+            } @catch (NSException *exception) {
+                completion(nil, @"读源时出错，请稍后再试");
+            }
+        });
+    }];
+    [task resume];
+}
+
 @interface LCNPSourcesViewController ()
 @property (nonatomic, strong) NSArray<NSString *> *sourceURLs;
-@property (nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *sourceNames;
+/// url -> @{name, count, error, iconURL}，预取后填，列表行直接显示。
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSDictionary *> *sourceMeta;
 @property (nonatomic, copy) NSString *openedSourceURL;
 @property (nonatomic, copy) NSString *openedSourceName;
 @property (nonatomic, strong) NSArray<NSDictionary *> *openedApps;
 @property (nonatomic, assign) BOOL loadingApps;
+@property (nonatomic, copy) NSString *loadError;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, UIImage *> *iconCache;
+@property (nonatomic, strong) NSMutableSet<NSString *> *iconLoading;
+@property (nonatomic, assign) NSUInteger prefetchToken;
+- (void)reloadSources;
+- (void)openSourceAtURL:(NSString *)urlString;
+- (void)confirmInstallApp:(NSDictionary *)app;
 @end
 
 @implementation LCNPSourcesViewController
@@ -403,9 +882,15 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = @"源";
-    self.tableView.backgroundColor = [UIColor systemGroupedBackgroundColor];
-    self.sourceNames = [NSMutableDictionary dictionary];
+    LCNPApplyNativeTableStyle(self, @"源", @"LC 已添加的软件源");
+    self.sourceMeta = [NSMutableDictionary dictionary];
+    self.iconCache = [NSMutableDictionary dictionary];
+    self.iconLoading = [NSMutableSet set];
+    UIRefreshControl *refresh = [[UIRefreshControl alloc] init];
+    [refresh addTarget:self
+                action:@selector(handlePullRefresh:)
+      forControlEvents:UIControlEventValueChanged];
+    self.refreshControl = refresh;
     [self reloadSources];
 }
 
@@ -416,30 +901,71 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     }
 }
 
-- (void)reloadSources {
-    @try {
-        // LC 源存储：standardUserDefaults 的 LCAltStoreSourceURLs（字符串数组）。
-        NSMutableArray<NSString *> *urls = [NSMutableArray array];
-        for (NSUserDefaults *defaults in
-             @[[NSUserDefaults standardUserDefaults], [LCNPEnv pluginDefaults]]) {
-            id stored = [defaults objectForKey:@"LCAltStoreSourceURLs"];
-            if (![stored isKindOfClass:[NSArray class]]) {
-                continue;
-            }
-            for (id item in (NSArray *)stored) {
-                if ([item isKindOfClass:[NSString class]] &&
-                    [(NSString *)item length] > 0 &&
-                    ![urls containsObject:(NSString *)item]) {
-                    [urls addObject:(NSString *)item];
-                }
-            }
+/// 切到源标签时刷新（子 VC 只改 hidden，viewWillAppear 不会再来，
+/// 不刷就会一直显示旧列表/空白——这是源加载不出的主因之一）。
+/// 已打开某个源时不打断，只重画；出错/空列表时自动重试一次。
+- (void)lcnp_refreshPage {
+    if (self.openedSourceURL != nil) {
+        if (!self.loadingApps &&
+            (self.loadError.length > 0 || self.openedApps.count == 0)) {
+            [self openSourceAtURL:self.openedSourceURL];
+        } else {
+            [self.tableView reloadData];
         }
-        self.sourceURLs = urls;
-    } @catch (NSException *exception) {
-        self.sourceURLs = @[];
+        return;
     }
-    [self.tableView reloadData];
+    [self reloadSources];
 }
+
+- (void)handlePullRefresh:(UIRefreshControl *)sender {
+    if (self.openedSourceURL != nil) {
+        [self openSourceAtURL:self.openedSourceURL];
+    } else {
+        [self.sourceMeta removeAllObjects];
+        [self reloadSources];
+    }
+    [sender endRefreshing];
+}
+
+- (void)reloadSources {
+    self.sourceURLs = LCNPStoredSourceURLStrings();
+    [self.tableView reloadData];
+    [self prefetchSourceMeta];
+}
+
+/// 预取每个源的名称/应用数/错误，列表行直接显示状态，不用点进去才知道坏没坏。
+- (void)prefetchSourceMeta {
+    self.prefetchToken += 1;
+    NSUInteger token = self.prefetchToken;
+    __weak typeof(self) weakSelf = self;
+    for (NSString *url in self.sourceURLs) {
+        if (self.sourceMeta[url] != nil) {
+            continue;
+        }
+        LCNPFetchSource(url, ^(NSDictionary *parsed, NSString *errorMessage) {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (strongSelf == nil || strongSelf.prefetchToken != token) {
+                return;
+            }
+            if (parsed != nil) {
+                strongSelf.sourceMeta[url] = @{
+                    @"name": parsed[@"name"] ?: @"",
+                    @"count": @([(NSArray *)parsed[@"apps"] count]),
+                    @"iconURL": parsed[@"iconURL"] ?: @"",
+                };
+            } else {
+                strongSelf.sourceMeta[url] = @{
+                    @"error": errorMessage ?: @"加载失败",
+                };
+            }
+            if (strongSelf.openedSourceURL == nil) {
+                [strongSelf.tableView reloadData];
+            }
+        });
+    }
+}
+
+#pragma mark 表格
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
     return 1;
@@ -448,7 +974,8 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
 - (NSString *)tableView:(UITableView *)tableView
 titleForHeaderInSection:(NSInteger)section {
     if (self.openedSourceURL != nil) {
-        return self.openedSourceName.length > 0 ? self.openedSourceName : @"源应用";
+        return self.openedSourceName.length > 0 ? self.openedSourceName
+                                                : @"源应用";
     }
     return @"已添加的源";
 }
@@ -456,20 +983,69 @@ titleForHeaderInSection:(NSInteger)section {
 - (NSString *)tableView:(UITableView *)tableView
 titleForFooterInSection:(NSInteger)section {
     if (self.openedSourceURL != nil) {
-        return @"点应用可通过 LC 安装。";
+        if (self.loadError.length > 0) {
+            return @"点上面错误行可重试；还不行就回 LC 原生源页看这个源。";
+        }
+        return @"点应用或「获取」可通过 LC 安装。";
     }
     if (self.sourceURLs.count == 0) {
-        return @"没读到 LC 已添加的源。先在 LC 原生源页添加源，再回来这里看。";
+        return @"没读到 LC 已添加的源（已查 LC 的 standard 与应用组两处存储）。"
+               @"先在 LC 原生源页添加源，再切回来这里看。";
     }
-    return @"点一个源看它的应用列表。";
+    return @"点一个源看它的应用列表；下拉可刷新。";
 }
 
 - (NSInteger)tableView:(UITableView *)tableView
  numberOfRowsInSection:(NSInteger)section {
     if (self.openedSourceURL != nil) {
-        return (NSInteger)self.openedApps.count + 1; // + 返回行
+        // 返回行 + （加载/错误/空状态行 或 应用行）
+        if (self.loadingApps || self.loadError.length > 0 ||
+            self.openedApps.count == 0) {
+            return 2;
+        }
+        return (NSInteger)self.openedApps.count + 1;
     }
-    return (NSInteger)self.sourceURLs.count + 1; // + 兜底入口行
+    // 源行（没源时一行空状态）+ 兜底入口行
+    return MAX(1, (NSInteger)self.sourceURLs.count) + 1;
+}
+
+/// 应用/源图标异步加载（带缓存），没加载好先用彩色符号方块占位。
+- (UIImage *)iconForURLString:(NSString *)urlString
+                     fallback:(UIImage *)fallback {
+    if (urlString.length == 0) {
+        return fallback;
+    }
+    UIImage *cached = self.iconCache[urlString];
+    if (cached != nil) {
+        return cached;
+    }
+    if (![self.iconLoading containsObject:urlString]) {
+        [self.iconLoading addObject:urlString];
+        NSURL *url = [NSURL URLWithString:urlString];
+        __weak typeof(self) weakSelf = self;
+        if (url != nil) {
+            [[[NSURLSession sharedSession] dataTaskWithURL:url
+                completionHandler:^(NSData *data, NSURLResponse *response,
+                                    NSError *error) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    __strong typeof(weakSelf) strongSelf = weakSelf;
+                    if (strongSelf == nil) {
+                        return;
+                    }
+                    [strongSelf.iconLoading removeObject:urlString];
+                    UIImage *image = data.length > 0
+                        ? [UIImage imageWithData:data] : nil;
+                    if (image != nil) {
+                        strongSelf.iconCache[urlString] = image;
+                        [strongSelf.tableView reloadData];
+                    }
+                });
+            }] resume];
+        } else {
+            [self.iconLoading removeObject:urlString];
+        }
+    }
+    return fallback;
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView
@@ -477,15 +1053,45 @@ titleForFooterInSection:(NSInteger)section {
     UITableViewCell *cell = LCNPCell(tableView, @"LCNPSourceCell",
                                      UITableViewCellStyleSubtitle);
     cell.accessoryView = nil;
+    cell.accessoryType = UITableViewCellAccessoryNone;
+    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+
     if (self.openedSourceURL != nil) {
         if (indexPath.row == 0) {
-            cell.textLabel.text = @"‹ 返回源列表";
-            cell.detailTextLabel.text = self.loadingApps ? @"正在加载应用…" : nil;
-            cell.accessoryType = UITableViewCellAccessoryNone;
+            LCNPConfigureNativeCell(cell,
+                LCNPSymbolSquareImage(@"chevron.backward",
+                                      [UIColor systemBlueColor]),
+                @"返回源列表", self.openedSourceURL);
+            return cell;
+        }
+        if (self.loadingApps) {
+            LCNPConfigureNativeCell(cell,
+                LCNPSymbolSquareImage(@"arrow.down.circle",
+                                      [UIColor systemGrayColor]),
+                @"正在加载应用…", @"拉取源列表中");
+            UIActivityIndicatorView *spinner = [[UIActivityIndicatorView alloc]
+                initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
+            [spinner startAnimating];
+            cell.accessoryView = spinner;
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+            return cell;
+        }
+        if (self.loadError.length > 0) {
+            LCNPConfigureNativeCell(cell,
+                LCNPSymbolSquareImage(@"exclamationmark.triangle.fill",
+                                      [UIColor systemOrangeColor]),
+                @"源加载失败（点按重试）", self.loadError);
+            return cell;
+        }
+        if (self.openedApps.count == 0) {
+            LCNPConfigureNativeCell(cell,
+                LCNPSymbolSquareImage(@"tray.fill",
+                                      [UIColor systemGrayColor]),
+                @"这个源没有应用", @"源里没读到应用，可回 LC 原生源页查看");
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
             return cell;
         }
         NSDictionary *app = self.openedApps[indexPath.row - 1];
-        cell.textLabel.text = app[@"name"];
         NSMutableString *detail = [NSMutableString string];
         if ([app[@"version"] length] > 0) {
             [detail appendFormat:@"版本 %@", app[@"version"]];
@@ -494,22 +1100,71 @@ titleForFooterInSection:(NSInteger)section {
             if (detail.length > 0) [detail appendString:@" · "];
             [detail appendString:app[@"subtitle"]];
         }
-        cell.detailTextLabel.text = detail;
-        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        UIImage *fallback = LCNPSymbolSquareImage(@"app.fill",
+                                                  [UIColor systemBlueColor]);
+        LCNPConfigureNativeCell(cell,
+            [self iconForURLString:app[@"iconURL"] fallback:fallback],
+            app[@"name"], detail);
+        // App Store 式「获取」胶囊按钮。
+        UIButton *getButton = [UIButton buttonWithType:UIButtonTypeSystem];
+        [getButton setTitle:@"获取" forState:UIControlStateNormal];
+        getButton.titleLabel.font =
+            [UIFont systemFontOfSize:15.0 weight:UIFontWeightBold];
+        getButton.backgroundColor =
+            [UIColor tertiarySystemFillColor];
+        getButton.layer.cornerRadius = 15.0;
+        getButton.frame = CGRectMake(0.0, 0.0, 64.0, 30.0);
+        getButton.tag = indexPath.row - 1;
+        [getButton addTarget:self
+                      action:@selector(handleGetButton:)
+            forControlEvents:UIControlEventTouchUpInside];
+        cell.accessoryView = getButton;
+        return cell;
+    }
+
+    if (self.sourceURLs.count == 0 && indexPath.row == 0) {
+        LCNPConfigureNativeCell(cell,
+            LCNPSymbolSquareImage(@"tray.fill", [UIColor systemGrayColor]),
+            @"没读到已添加的源",
+            @"先在 LC 原生源页添加源，再切回来");
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
         return cell;
     }
     if (indexPath.row < (NSInteger)self.sourceURLs.count) {
         NSString *url = self.sourceURLs[indexPath.row];
-        NSString *name = self.sourceNames[url];
-        cell.textLabel.text = name.length > 0 ? name : [NSURL URLWithString:url].host ?: url;
-        cell.detailTextLabel.text = url;
+        NSDictionary *meta = self.sourceMeta[url];
+        NSString *host = [NSURL URLWithString:url].host ?: url;
+        NSString *title = [meta[@"name"] length] > 0 ? meta[@"name"] : host;
+        NSString *detail = nil;
+        if ([meta[@"error"] length] > 0) {
+            detail = [NSString stringWithFormat:@"加载失败：%@", meta[@"error"]];
+        } else if (meta[@"count"] != nil) {
+            detail = [NSString stringWithFormat:@"%@ · %ld 个应用", host,
+                      (long)[meta[@"count"] integerValue]];
+        } else {
+            detail = [NSString stringWithFormat:@"%@ · 正在检查…", host];
+        }
+        UIImage *fallback = LCNPSymbolSquareImage(@"globe",
+                                                  [UIColor systemBlueColor]);
+        LCNPConfigureNativeCell(cell,
+            [self iconForURLString:meta[@"iconURL"] fallback:fallback],
+            title, detail);
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-    } else {
-        cell.textLabel.text = @"打开 LC 原生源页";
-        cell.detailTextLabel.text = @"隐藏桌面回 LC，在 LC 里管理源";
-        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        return cell;
     }
+    LCNPConfigureNativeCell(cell,
+        LCNPSymbolSquareImage(@"arrow.uturn.backward.circle.fill",
+                              [UIColor systemOrangeColor]),
+        @"打开 LC 原生源页", @"隐藏桌面回 LC，在 LC 里管理源");
+    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
     return cell;
+}
+
+- (void)handleGetButton:(UIButton *)sender {
+    if (sender.tag < 0 || sender.tag >= (NSInteger)self.openedApps.count) {
+        return;
+    }
+    [self confirmInstallApp:self.openedApps[sender.tag]];
 }
 
 - (void)tableView:(UITableView *)tableView
@@ -520,16 +1175,26 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
             if (indexPath.row == 0) {
                 self.openedSourceURL = nil;
                 self.openedApps = @[];
+                self.loadError = nil;
                 [self reloadSources];
                 return;
             }
-            NSDictionary *app = self.openedApps[indexPath.row - 1];
-            [self confirmInstallApp:app];
+            if (self.loadingApps) {
+                return;
+            }
+            if (self.loadError.length > 0) {
+                [self openSourceAtURL:self.openedSourceURL];
+                return;
+            }
+            if (self.openedApps.count == 0) {
+                return;
+            }
+            [self confirmInstallApp:self.openedApps[indexPath.row - 1]];
             return;
         }
         if (indexPath.row < (NSInteger)self.sourceURLs.count) {
             [self openSourceAtURL:self.sourceURLs[indexPath.row]];
-        } else {
+        } else if (self.sourceURLs.count > 0 || indexPath.row > 0) {
             [[LCNPDesktopManager sharedManager] hideDesktopToNativeInterface];
         }
     } @catch (NSException *exception) {
@@ -538,117 +1203,50 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
 }
 
 - (void)openSourceAtURL:(NSString *)urlString {
-    if (self.loadingApps) {
+    if (urlString.length == 0) {
         return;
     }
     self.openedSourceURL = urlString;
-    self.openedSourceName = self.sourceNames[urlString];
+    NSDictionary *meta = self.sourceMeta[urlString];
+    self.openedSourceName = [meta[@"name"] length] > 0 ? meta[@"name"] : nil;
     self.openedApps = @[];
+    self.loadError = nil;
     self.loadingApps = YES;
     [self.tableView reloadData];
     __weak typeof(self) weakSelf = self;
-    @try {
-        NSURL *url = [NSURL URLWithString:urlString];
-        if (url == nil) {
-            self.loadingApps = NO;
-            LCNPShowAlert(self, @"源地址不对", @"这个源的地址读不懂，请回 LC 原生源页检查。");
+    LCNPFetchSource(urlString, ^(NSDictionary *parsed, NSString *errorMessage) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf == nil ||
+            ![strongSelf.openedSourceURL isEqualToString:urlString]) {
             return;
         }
-        NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
-        request.timeoutInterval = 20.0;
-        NSURLSessionDataTask *task = [[NSURLSession sharedSession]
-            dataTaskWithRequest:request
-              completionHandler:^(NSData *data, NSURLResponse *response,
-                                  NSError *error) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                __strong typeof(weakSelf) strongSelf = weakSelf;
-                if (strongSelf == nil ||
-                    ![strongSelf.openedSourceURL isEqualToString:urlString]) {
-                    return;
-                }
-                strongSelf.loadingApps = NO;
-                @try {
-                    if (error != nil || data == nil) {
-                        LCNPShowAlert(strongSelf, @"源加载失败",
-                                      @"网络连不上这个源，请检查网络或代理后重试。");
-                        [strongSelf.tableView reloadData];
-                        return;
-                    }
-                    id json = [NSJSONSerialization JSONObjectWithData:data
-                                                              options:0
-                                                                error:NULL];
-                    if (![json isKindOfClass:[NSDictionary class]]) {
-                        LCNPShowAlert(strongSelf, @"源加载失败",
-                                      @"这个源返回的内容读不懂。");
-                        [strongSelf.tableView reloadData];
-                        return;
-                    }
-                    NSDictionary *source = (NSDictionary *)json;
-                    NSString *name = LCNPStringFromObject(source[@"name"]);
-                    if (name.length > 0) {
-                        strongSelf.openedSourceName = name;
-                        strongSelf.sourceNames[urlString] = name;
-                    }
-                    NSMutableArray<NSDictionary *> *apps = [NSMutableArray array];
-                    id rawApps = source[@"apps"];
-                    if ([rawApps isKindOfClass:[NSArray class]]) {
-                        for (id rawApp in (NSArray *)rawApps) {
-                            if (![rawApp isKindOfClass:[NSDictionary class]]) {
-                                continue;
-                            }
-                            NSDictionary *appDict = (NSDictionary *)rawApp;
-                            NSString *appName =
-                                LCNPStringFromObject(appDict[@"name"]) ?: @"未命名应用";
-                            NSString *version =
-                                LCNPStringFromObject(appDict[@"version"]) ?: @"";
-                            NSString *downloadURL =
-                                LCNPStringFromObject(appDict[@"downloadURL"]) ?: @"";
-                            id versions = appDict[@"versions"];
-                            if ([versions isKindOfClass:[NSArray class]] &&
-                                [(NSArray *)versions count] > 0) {
-                                id first = [(NSArray *)versions firstObject];
-                                if ([first isKindOfClass:[NSDictionary class]]) {
-                                    if (version.length == 0) {
-                                        version = LCNPStringFromObject(
-                                            [(NSDictionary *)first objectForKey:@"version"]) ?: @"";
-                                    }
-                                    if (downloadURL.length == 0) {
-                                        downloadURL = LCNPStringFromObject(
-                                            [(NSDictionary *)first objectForKey:@"downloadURL"]) ?: @"";
-                                    }
-                                }
-                            }
-                            [apps addObject:@{
-                                @"name": appName,
-                                @"version": version,
-                                @"subtitle": LCNPStringFromObject(appDict[@"subtitle"]) ?: @"",
-                                @"downloadURL": downloadURL,
-                            }];
-                        }
-                    }
-                    strongSelf.openedApps = apps;
-                    [strongSelf.tableView reloadData];
-                    if (apps.count == 0) {
-                        LCNPShowAlert(strongSelf, @"这个源没有应用",
-                                      @"源里没读到应用列表，可回 LC 原生源页查看。");
-                    }
-                } @catch (NSException *exception) {
-                    LCNPShowAlert(strongSelf, @"源加载失败", @"读源时出错，请稍后再试。");
-                    [strongSelf.tableView reloadData];
-                }
-            });
-        }];
-        [task resume];
-    } @catch (NSException *exception) {
-        self.loadingApps = NO;
-        LCNPShowAlert(self, @"源加载失败", @"读源时出错，请稍后再试。");
-    }
+        strongSelf.loadingApps = NO;
+        if (parsed == nil) {
+            // 错误直接显示在页面上（具体中文原因），不再只弹框/空白。
+            strongSelf.loadError = errorMessage ?: @"源加载失败";
+            strongSelf.sourceMeta[urlString] =
+                @{@"error": strongSelf.loadError};
+            [strongSelf.tableView reloadData];
+            return;
+        }
+        if ([parsed[@"name"] length] > 0) {
+            strongSelf.openedSourceName = parsed[@"name"];
+        }
+        strongSelf.openedApps = parsed[@"apps"] ?: @[];
+        strongSelf.sourceMeta[urlString] = @{
+            @"name": parsed[@"name"] ?: @"",
+            @"count": @(strongSelf.openedApps.count),
+            @"iconURL": parsed[@"iconURL"] ?: @"",
+        };
+        [strongSelf.tableView reloadData];
+    });
 }
 
 - (void)confirmInstallApp:(NSDictionary *)app {
     NSString *downloadURL = app[@"downloadURL"];
     if (downloadURL.length == 0) {
-        LCNPShowAlert(self, @"没有下载地址", @"这个应用没给下载地址，请回 LC 原生源页安装。");
+        LCNPShowAlert(self, @"没有下载地址",
+                      @"这个应用没给下载地址，请回 LC 原生源页安装。");
         return;
     }
     if (self.presentedViewController != nil) {
@@ -678,10 +1276,12 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
                                                    options:@{}
                                          completionHandler:nil];
             } else {
-                LCNPShowAlert(weakSelf, @"安装失败", @"拼不出安装链接，请回 LC 原生源页安装。");
+                LCNPShowAlert(weakSelf, @"安装失败",
+                              @"拼不出安装链接，请回 LC 原生源页安装。");
             }
         } @catch (NSException *exception) {
-            LCNPShowAlert(weakSelf, @"安装失败", @"安装时出错，请回 LC 原生源页安装。");
+            LCNPShowAlert(weakSelf, @"安装失败",
+                          @"安装时出错，请回 LC 原生源页安装。");
         }
     }]];
     [alert addAction:[UIAlertAction actionWithTitle:@"取消"
@@ -706,14 +1306,27 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = @"模块";
-    self.tableView.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    LCNPApplyNativeTableStyle(self, @"模块", @"Tweaks 插件");
+    UIRefreshControl *refresh = [[UIRefreshControl alloc] init];
+    [refresh addTarget:self
+                action:@selector(handlePullRefresh:)
+      forControlEvents:UIControlEventValueChanged];
+    self.refreshControl = refresh;
     [self reloadModules];
 }
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     [self reloadModules];
+}
+
+- (void)lcnp_refreshPage {
+    [self reloadModules];
+}
+
+- (void)handlePullRefresh:(UIRefreshControl *)sender {
+    [self reloadModules];
+    [sender endRefreshing];
 }
 
 /// 全局 Tweaks 目录候选：应用组 LiveContainer/Tweaks 与私有 Documents/Tweaks。
@@ -812,29 +1425,37 @@ titleForFooterInSection:(NSInteger)section {
          cellForRowAtIndexPath:(NSIndexPath *)indexPath {
     UITableViewCell *cell = LCNPCell(tableView, @"LCNPModuleCell",
                                      UITableViewCellStyleSubtitle);
+    cell.accessoryView = nil;
+    cell.accessoryType = UITableViewCellAccessoryNone;
     if (indexPath.row >= (NSInteger)self.modules.count) {
-        cell.textLabel.text = @"打开 LC 原生 Tweaks 页";
-        cell.detailTextLabel.text = @"隐藏桌面回 LC，在 LC 里管理模块";
-        cell.accessoryView = nil;
+        LCNPConfigureNativeCell(cell,
+            LCNPSymbolSquareImage(@"puzzlepiece.extension.fill",
+                                  [UIColor systemGrayColor]),
+            @"打开 LC 原生 Tweaks 页", @"隐藏桌面回 LC，在 LC 里管理模块");
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         cell.selectionStyle = UITableViewCellSelectionStyleDefault;
         return cell;
     }
     NSDictionary *module = self.modules[indexPath.row];
-    cell.textLabel.text = module[@"name"];
     long long bytes = [module[@"size"] longLongValue];
     NSString *sizeText = [NSByteCountFormatter stringFromByteCount:bytes
                                                         countStyle:NSByteCountFormatterCountStyleFile];
     BOOL enabled = [module[@"enabled"] boolValue];
-    cell.detailTextLabel.text =
-        [NSString stringWithFormat:@"%@ · %@", sizeText, enabled ? @"已启用" : @"已停用"];
+    BOOL isLoader = [module[@"name"] isEqualToString:@"TweakLoader.dylib"];
+    LCNPConfigureNativeCell(cell,
+        LCNPSymbolSquareImage(@"puzzlepiece.extension.fill",
+            enabled ? [UIColor systemPurpleColor]
+                    : [UIColor systemGrayColor]),
+        module[@"name"],
+        isLoader ? [NSString stringWithFormat:@"%@ · LC 加载器，不能停用", sizeText]
+                 : [NSString stringWithFormat:@"%@ · %@", sizeText,
+                       enabled ? @"已启用" : @"已停用"]);
     cell.selectionStyle = UITableViewCellSelectionStyleNone;
-    cell.accessoryType = UITableViewCellAccessoryNone;
     UISwitch *toggle = [[UISwitch alloc] initWithFrame:CGRectZero];
     toggle.tag = indexPath.row;
     toggle.on = enabled;
     // TweakLoader 是 LC 加载器本身，停用会让全部插件失效，不给关。
-    toggle.enabled = ![module[@"name"] isEqualToString:@"TweakLoader.dylib"];
+    toggle.enabled = !isLoader;
     [toggle addTarget:self
                action:@selector(handleModuleSwitch:)
      forControlEvents:UIControlEventValueChanged];
@@ -914,3 +1535,186 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
 }
 
 @end
+
+#pragma mark - 应用设置（LC 原生设置页复刻）
+
+@implementation LCNPAppSettingsViewController
+
+- (instancetype)initWithApp:(LCNPAppModel *)app {
+    self = [super initWithStyle:UITableViewStyleInsetGrouped];
+    if (self) {
+        _app = app;
+    }
+    return self;
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = self.app.displayName ?: @"应用设置";
+    self.tableView.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    self.tableView.separatorInset = UIEdgeInsetsMake(0.0, 57.0, 0.0, 0.0);
+    self.navigationItem.rightBarButtonItem =
+        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone
+                                                      target:self
+                                                      action:@selector(handleDone)];
+}
+
+- (void)handleDone {
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+- (NSArray<NSDictionary *> *)toggleRows {
+    return @[
+        @{@"title": @"隐藏应用", @"key": @"isHidden",
+          @"symbol": @"eye.slash.fill", @"color": [UIColor systemGrayColor],
+          @"detail": @"桌面不再显示，在 LC 里取消隐藏"},
+        @{@"title": @"锁定应用", @"key": @"isLocked",
+          @"symbol": @"lock.fill", @"color": [UIColor systemOrangeColor],
+          @"detail": @"打开时需要面容/密码验证"},
+        @{@"title": @"需要 JIT", @"key": @"isJITNeeded",
+          @"symbol": @"bolt.fill", @"color": [UIColor systemYellowColor],
+          @"detail": @"启动时需要 JIT 支持"},
+    ];
+}
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
+    return 3;
+}
+
+- (NSString *)tableView:(UITableView *)tableView
+titleForHeaderInSection:(NSInteger)section {
+    if (section == 0) return @"应用";
+    if (section == 1) return @"多任务";
+    return @"容器";
+}
+
+- (NSInteger)tableView:(UITableView *)tableView
+ numberOfRowsInSection:(NSInteger)section {
+    if (section == 0) return (NSInteger)[self toggleRows].count + 1;
+    if (section == 1) return 1;
+    return MAX(1, (NSInteger)[LCNPEnv containersForApp:self.app].count);
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView
+         cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"LCNPAppSettingCell"];
+    if (cell == nil) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle
+                                      reuseIdentifier:@"LCNPAppSettingCell"];
+    }
+    cell.accessoryView = nil;
+    cell.accessoryType = UITableViewCellAccessoryNone;
+    cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    NSDictionary *info = [LCNPEnv appInfoDictionaryForApp:self.app];
+
+    if (indexPath.section == 0 && indexPath.row < (NSInteger)[self toggleRows].count) {
+        NSDictionary *row = [self toggleRows][indexPath.row];
+        LCNPConfigureNativeCell(cell,
+            LCNPSymbolSquareImage(row[@"symbol"], row[@"color"]),
+            row[@"title"], row[@"detail"]);
+        UISwitch *toggle = [[UISwitch alloc] initWithFrame:CGRectZero];
+        toggle.tag = indexPath.row;
+        toggle.on = [info[row[@"key"]] boolValue];
+        [toggle addTarget:self
+                   action:@selector(handleToggle:)
+         forControlEvents:UIControlEventValueChanged];
+        cell.accessoryView = toggle;
+        return cell;
+    }
+    if (indexPath.section == 0) {
+        NSString *detail = [NSString stringWithFormat:@"%@ · 版本 %@",
+            self.app.bundleId.length > 0 ? self.app.bundleId : self.app.folderName,
+            self.app.versionString.length > 0 ? self.app.versionString : @"未知"];
+        LCNPConfigureNativeCell(cell,
+            LCNPSymbolSquareImage(@"app.fill", [UIColor systemBlueColor]),
+            self.app.displayName ?: @"应用", detail);
+        return cell;
+    }
+    if (indexPath.section == 1) {
+        NSInteger specified = [info[@"MultitaskSpecified"] integerValue];
+        BOOL multitask = specified == 2 ||
+            (specified == 0 && [[NSUserDefaults standardUserDefaults]
+                boolForKey:@"LCLaunchInMultitaskMode"]);
+        LCNPConfigureNativeCell(cell,
+            LCNPSymbolSquareImage(@"macwindow.badge.plus",
+                                  [UIColor systemPurpleColor]),
+            @"以多任务模式启动",
+            specified == 0 ? @"跟随 LC 全局设置" : @"已为此应用单独指定");
+        UISwitch *toggle = [[UISwitch alloc] initWithFrame:CGRectZero];
+        toggle.tag = 100;
+        toggle.on = multitask;
+        [toggle addTarget:self
+                   action:@selector(handleToggle:)
+         forControlEvents:UIControlEventValueChanged];
+        cell.accessoryView = toggle;
+        return cell;
+    }
+    NSArray<NSDictionary *> *containers = [LCNPEnv containersForApp:self.app];
+    if (containers.count == 0) {
+        LCNPConfigureNativeCell(cell,
+            LCNPSymbolSquareImage(@"shippingbox.fill",
+                                  [UIColor systemGrayColor]),
+            @"没有容器", @"首次启动时 LC 会自动创建");
+        return cell;
+    }
+    NSDictionary *container = containers[indexPath.row];
+    LCNPConfigureNativeCell(cell,
+        LCNPSymbolSquareImage(@"shippingbox.fill", [UIColor systemTealColor]),
+        container[@"name"], container[@"folderName"]);
+    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+    cell.accessoryType =
+        [container[@"folderName"] isEqualToString:
+            [LCNPEnv selectedContainerFolderNameForApp:self.app]]
+            ? UITableViewCellAccessoryCheckmark
+            : UITableViewCellAccessoryNone;
+    return cell;
+}
+
+- (void)tableView:(UITableView *)tableView
+didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if (indexPath.section != 2) {
+        return;
+    }
+    NSArray<NSDictionary *> *containers = [LCNPEnv containersForApp:self.app];
+    if (indexPath.row < 0 || indexPath.row >= (NSInteger)containers.count) {
+        return;
+    }
+    [LCNPEnv setSelectedContainerFolderName:
+        containers[indexPath.row][@"folderName"] forApp:self.app];
+    [tableView reloadData];
+    if (self.onChanged != nil) {
+        self.onChanged();
+    }
+}
+
+- (void)handleToggle:(UISwitch *)sender {
+    @try {
+        BOOL success = NO;
+        if (sender.tag == 100) {
+            success = [LCNPEnv setAppInfoValue:sender.isOn ? @2 : @1
+                                        forKey:@"MultitaskSpecified"
+                                           app:self.app];
+        } else if (sender.tag >= 0 &&
+                   sender.tag < (NSInteger)[self toggleRows].count) {
+            NSString *key = [self toggleRows][sender.tag][@"key"];
+            success = [LCNPEnv setAppInfoValue:@(sender.isOn)
+                                        forKey:key
+                                           app:self.app];
+        }
+        if (!success) {
+            sender.on = !sender.isOn;
+            LCNPShowAlert(self, @"改不了", @"写入应用设置失败，请回 LC 原生界面操作。");
+            return;
+        }
+        [self.tableView reloadData];
+        if (self.onChanged != nil) {
+            self.onChanged();
+        }
+    } @catch (NSException *exception) {
+        sender.on = !sender.isOn;
+    }
+}
+
+@end
+

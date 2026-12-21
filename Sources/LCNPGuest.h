@@ -1,5 +1,5 @@
 // LCNPGuest.h
-// LC原生插件（LC-iOSNative）v0.2
+// LC原生插件（LC-iOSNative）v1
 // 关闭/回桌面：多任务客体底部上滑手势 + home 指示条、经典客体 home 条。
 
 #import <Foundation/Foundation.h>

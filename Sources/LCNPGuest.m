@@ -1,5 +1,5 @@
 // LCNPGuest.m
-// LC原生插件（LC-iOSNative）v0.2
+// LC原生插件（LC-iOSNative）v1
 // 关闭/回桌面：多任务客体底部上滑手势 + home 指示条、经典客体 home 条。
 // 私有类与方法全部运行时防御调用，失败降级，绝不崩宿主/客体。
 
@@ -10,6 +10,12 @@
 #import <QuartzCore/QuartzCore.h>
 
 static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
+
+// 上滑触发带：距屏幕/客体底边 12~56pt。最底边 12pt 是 iOS 系统 home 手势区，
+// 不接管、留给系统（从最底边快速上滑仍是系统手势，会把 LC 滑走）；
+// 从 home 条上方一点（带区内）开始上滑才回插件桌面。
+static const CGFloat LCNPHomeGestureBandMinDistance = 12.0;
+static const CGFloat LCNPHomeGestureBandMaxDistance = 56.0;
 
 #pragma mark - 客体状态
 
@@ -49,9 +55,13 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
     CGFloat width = CGRectGetWidth(self.bounds);
     CGFloat centerHalfWidth = MIN(100.0, width / 2.0);
     CGFloat centerX = width / 2.0;
+    // 窗口高 56pt 贴底边：距底边 12~56pt 的带区才接触摸，
+    // 最底边 12pt 穿透给系统 home 手势，不抢。
+    CGFloat distanceFromBottom = CGRectGetHeight(self.bounds) - point.y;
     if (point.x < centerX - centerHalfWidth ||
         point.x > centerX + centerHalfWidth ||
-        point.y < 0.0 || point.y > CGRectGetHeight(self.bounds)) {
+        distanceFromBottom < LCNPHomeGestureBandMinDistance ||
+        distanceFromBottom > LCNPHomeGestureBandMaxDistance) {
         return nil;
     }
     return [super hitTest:point withEvent:event];
@@ -68,6 +78,18 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
 @end
 
 @implementation LCNPClassicHomeViewController
+
+// 延后 iOS 系统底部手势：第一次上滑先给插件回桌面，第二次才回 iOS 桌面。
+// 注意本窗口不是 key window（不抢客体键盘），系统是否查询到取决于客体根 VC，
+// 故触发带避开最底边仍是主要防线，这里是能生效则生效的加固。
+- (UIRectEdge)preferredScreenEdgesDeferringSystemGestures {
+    return [LCNPSettings closeGestureEnabled] ? UIRectEdgeBottom : UIRectEdgeNone;
+}
+
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    [self setNeedsUpdateOfScreenEdgesDeferringSystemGestures];
+}
 
 - (void)viewDidLoad {
     [super viewDidLoad];
@@ -102,8 +124,12 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
     UIWindowScene *scene = window.windowScene;
     if (scene != nil) {
         CGRect screenBounds = scene.coordinateSpace.bounds;
-        CGRect desired = CGRectMake(0.0, CGRectGetHeight(screenBounds) - 34.0,
-                                    CGRectGetWidth(screenBounds), 34.0);
+        // 触摸窗口高 56pt 覆盖触发带；home 条视觉位置仍在距底边 13pt 处不变。
+        CGRect desired = CGRectMake(0.0,
+                                    CGRectGetHeight(screenBounds) -
+                                        LCNPHomeGestureBandMaxDistance,
+                                    CGRectGetWidth(screenBounds),
+                                    LCNPHomeGestureBandMaxDistance);
         if (!CGRectEqualToRect(window.frame, desired)) {
             window.frame = desired;
         }
@@ -167,12 +193,31 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:
 @property (nonatomic, assign) BOOL classicObservingActive;
 @property (nonatomic, assign) BOOL classicReturning;
 @property (nonatomic, assign) NSUInteger classicReturnToken;
+@property (nonatomic, strong) NSMutableSet<NSString *> *deferralInstalledClasses;
+@property (nonatomic, assign) BOOL lastDeferralGate;
 - (void)dismissStateToDesktop:(LCNPGuestState *)state;
 - (void)springBackState:(LCNPGuestState *)state;
 - (void)syncDesktopAfterGuestRemoval;
 - (void)classicReturnHome;
 - (void)handleClassicDidBecomeActive;
+- (BOOL)deferralGateActive;
+- (void)installHostGestureDeferralIfNeeded;
 @end
+
+// 给 LC 宿主根 VC 注入的 preferredScreenEdgesDeferringSystemGestures 实现。
+// 只在桌面/客体前台且桌面与关闭手势模块都开时延后底部系统手势
+// （第一次上滑先给插件回桌面，第二次才回 iOS 桌面）；其余情况返回 None，
+// 与 UIViewController 默认行为一致，不改变 LC 原生界面手感。
+static UIRectEdge LCNPHostDeferredScreenEdges(id self, SEL _cmd) {
+    @try {
+        if ([[LCNPGuestManager sharedManager] deferralGateActive]) {
+            return UIRectEdgeBottom;
+        }
+    } @catch (NSException *exception) {
+        // 查询异常按不延后处理。
+    }
+    return UIRectEdgeNone;
+}
 
 @implementation LCNPGuestManager
 
@@ -480,6 +525,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:
 
 - (void)pollTick {
     @try {
+        [self installHostGestureDeferralIfNeeded];
         BOOL closeGestureEnabled = [LCNPSettings closeGestureEnabled];
         NSArray<UIViewController *> *guests = [self discoverGuestViewControllers];
         for (UIViewController *viewController in guests) {
@@ -516,6 +562,73 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:
     }
 }
 
+#pragma mark 系统手势延后（多任务宿主）
+
+- (BOOL)deferralGateActive {
+    if (![LCNPEnv isHostProcess] || ![LCNPSettings desktopEnabled] ||
+        ![LCNPSettings closeGestureEnabled]) {
+        return NO;
+    }
+    if ([[LCNPDesktopManager sharedManager] isDesktopVisible]) {
+        return YES;
+    }
+    for (LCNPGuestState *state in self.states) {
+        if (!state.hiddenFallback && [self isGuestViewVisible:state.guestView]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+/// 多任务时客体挂在 LC 宿主根 VC 下，系统查的是宿主根 VC 的延后设置，
+/// 桌面 VC 的实现查不到。防御性注入：仅当宿主根 VC 的类没有自己重写
+/// preferredScreenEdgesDeferringSystemGestures（实现与 UIViewController 相同）
+/// 时才 class_addMethod 加一份门控实现；LC 若已重写则完全不碰，
+/// 此时只靠触发带避开最底边。注入后门控开关变化时通知系统重查。
+- (void)installHostGestureDeferralIfNeeded {
+    if (![LCNPEnv isHostProcess]) {
+        return;
+    }
+    if (self.deferralInstalledClasses == nil) {
+        self.deferralInstalledClasses = [NSMutableSet set];
+    }
+    SEL selector = @selector(preferredScreenEdgesDeferringSystemGestures);
+    IMP baseImplementation =
+        class_getMethodImplementation([UIViewController class], selector);
+    BOOL gate = [self deferralGateActive];
+    BOOL gateChanged = (gate != self.lastDeferralGate);
+    self.lastDeferralGate = gate;
+    for (UIWindow *window in [LCNPEnv allWindows]) {
+        UIViewController *rootViewController = window.rootViewController;
+        if (rootViewController == nil) {
+            continue;
+        }
+        Class rootClass = [rootViewController class];
+        NSString *className = NSStringFromClass(rootClass);
+        if ([className hasPrefix:@"LCNP"]) {
+            continue; // 插件自己的 VC 已实现延后，不注入。
+        }
+        if (![self.deferralInstalledClasses containsObject:className]) {
+            [self.deferralInstalledClasses addObject:className];
+            IMP currentImplementation =
+                class_getMethodImplementation(rootClass, selector);
+            if (currentImplementation == baseImplementation) {
+                NSString *types = [NSString stringWithFormat:@"%s@:",
+                                                             @encode(UIRectEdge)];
+                class_addMethod(rootClass, selector,
+                                (IMP)LCNPHostDeferredScreenEdges,
+                                types.UTF8String);
+                [rootViewController
+                    setNeedsUpdateOfScreenEdgesDeferringSystemGestures];
+            }
+            // 类已重写则不交换、不覆盖，尊重 LC 自己的设置。
+        } else if (gateChanged) {
+            [rootViewController
+                setNeedsUpdateOfScreenEdgesDeferringSystemGestures];
+        }
+    }
+}
+
 #pragma mark 上滑手势
 
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gestureRecognizer {
@@ -534,8 +647,13 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:
     CGPoint location = [pan locationInView:guestView];
     CGPoint translation = [pan translationInView:guestView];
     // recognizer 开始时手指已移动，用位移反推触摸起点。
+    // 起点须落在距客体底边 12~56pt 带区：太贴底边（<12pt）是系统 home 手势区，
+    // 不接管留给系统；太靠上（>56pt）是客体自己的滚动，也不接管。
     CGFloat estimatedStartY = location.y - translation.y;
-    if (estimatedStartY < CGRectGetHeight(guestView.bounds) - 44.0) {
+    CGFloat distanceFromBottom =
+        CGRectGetHeight(guestView.bounds) - estimatedStartY;
+    if (distanceFromBottom < LCNPHomeGestureBandMinDistance ||
+        distanceFromBottom > LCNPHomeGestureBandMaxDistance) {
         return NO;
     }
     return translation.y < -3.0 &&
@@ -936,8 +1054,11 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:
             }
             CGRect screenBounds = scene.coordinateSpace.bounds;
             UIWindow *window = [[LCNPClassicHomeWindow alloc] initWithWindowScene:scene];
-            window.frame = CGRectMake(0.0, CGRectGetHeight(screenBounds) - 34.0,
-                                      CGRectGetWidth(screenBounds), 34.0);
+            window.frame = CGRectMake(0.0,
+                                      CGRectGetHeight(screenBounds) -
+                                          LCNPHomeGestureBandMaxDistance,
+                                      CGRectGetWidth(screenBounds),
+                                      LCNPHomeGestureBandMaxDistance);
             window.windowLevel = UIWindowLevelStatusBar + 1.0;
             window.backgroundColor = [UIColor clearColor];
             LCNPClassicHomeViewController *viewController =
@@ -949,6 +1070,7 @@ shouldRecognizeSimultaneouslyWithGestureRecognizer:
             window.rootViewController = viewController;
             self.classicHomeWindow = window;
             window.hidden = NO;
+            [viewController setNeedsUpdateOfScreenEdgesDeferringSystemGestures];
         } @catch (NSException *exception) {
             // home 条装不上不影响客体本身。
         }

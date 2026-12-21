@@ -1,5 +1,5 @@
 // LCNPCommon.h
-// LC原生插件（LC-iOSNative）v0.2
+// LC原生插件（LC-iOSNative）v1
 // 宿主判定、私有 API 防御调用、应用模型与扫描、启动与回首页。
 // 只用公开 UIKit/Foundation API；私有 API 一律运行时防御调用。
 
@@ -83,6 +83,22 @@ extern NSString *const LCNPDefaultsPrefix;
                                      sharedApplicationsURL:(nullable NSURL *)sharedURL;
 /// 便利入口：当场解析目录再扫描（解析目录涉及私有 API，调用方应在主线程；桌面刷新走上面的分工版）。
 + (NSArray<LCNPAppModel *> *)scanApps;
+/// 隐藏应用（编辑桌面减号用）：把 isHidden=YES 写进该应用 LCAppInfo.plist
+/// （与 LC 本体 setIsHidden 同一机制，保留其余键，二进制 plist 原子写并回读校验）。
+/// 成功返回 YES；路径异常/写失败/回读不符返回 NO，调用方给中文提示。
++ (BOOL)hideApp:(LCNPAppModel *)app;
+/// 读某应用 LCAppInfo.plist 全部键（读不到返回空字典）。
++ (NSDictionary *)appInfoDictionaryForApp:(LCNPAppModel *)app;
+/// 写 LCAppInfo.plist 一个键（保留其余键，二进制原子写并回读校验；value 为 nil 则删键）。
++ (BOOL)setAppInfoValue:(nullable id)value
+                 forKey:(NSString *)key
+                    app:(LCNPAppModel *)app;
+/// 应用容器列表（LCContainers，每项含 folderName/name；没有时用 LCDataUUID 兜底一项）。
++ (NSArray<NSDictionary *> *)containersForApp:(LCNPAppModel *)app;
+/// 插件里选中的容器 folderName（没选过返回默认容器/空串）。
++ (NSString *)selectedContainerFolderNameForApp:(LCNPAppModel *)app;
++ (void)setSelectedContainerFolderName:(NSString *)folderName
+                                forApp:(LCNPAppModel *)app;
 
 /// 插件自己的 defaults（优先 LC 应用组，宿主与经典客体进程能读到同一份开关；
 /// 取不到应用组时退回 standardUserDefaults）。永不返回 nil。
