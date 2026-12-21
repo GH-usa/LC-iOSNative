@@ -684,11 +684,8 @@ static NSString *LCNPCappedString(id object, NSUInteger maxLength) {
 
 + (NSURL *)privateApplicationsURL {
     @try {
-        // Live2/Live3 口径：scheme 不是 livecontainer 时跳过私有目录，只扫共享。
-        NSString *scheme = [[self currentAppURLScheme] lowercaseString];
-        if (![scheme isEqualToString:@"livecontainer"]) {
-            return nil;
-        }
+        // 私有目录恒扫：二合一宿主 scheme 可能不是 livecontainer，
+        // 按 scheme 跳过会整桌空白；目录不存在时扫描自然为空。
         NSArray<NSURL *> *documents =
             [[NSFileManager defaultManager] URLsForDirectory:NSDocumentDirectory
                                                    inDomains:NSUserDomainMask];

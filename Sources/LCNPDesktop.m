@@ -1410,8 +1410,12 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     }
 #endif
     @try {
-        if (tab < 0 || tab > 3 || self.launching) {
+        if (tab < 0 || tab > 3) {
             return;
+        }
+        if (self.launching) {
+            // 进应用动画残留的 launching 不能锁死标签栏。
+            [self resetLaunchVisualsAnimated:NO];
         }
         if (tab != 0) {
             [self closeFolderAnimated:NO];
@@ -1561,11 +1565,24 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     BOOL sizeChanged = fabs(self.lastLayoutSize.width - width) > 1.0 ||
                        fabs(self.lastLayoutSize.height - height) > 1.0;
     self.lastLayoutSize = bounds.size;
-    if (self.initialContentReady && sizeChanged) {
-        // 只因尺寸变化重建：needsRebuild 由 applyApps 自己排程，
-        // 布局回调再排一次会与填充互相触发、成环重建。
+    if (self.initialContentReady && (sizeChanged || self.needsRebuild)) {
+        // 尺寸变化或有待重建（首填时 scrollView frame 尚空被推迟）：
+        // 补排一次；scheduleRebuildGridAndDock 有 rebuildScheduled
+        // 守卫、重建完成清 needsRebuild，不会与填充成环。
         self.needsRebuild = YES;
         [self scheduleRebuildGridAndDock];
+    }
+    // 标签栏常驻最上层且可点：防覆盖层/子页盖住四按钮。
+    self.tabBarView.userInteractionEnabled = YES;
+    for (UIButton *button in self.tabButtons) {
+        button.userInteractionEnabled = YES;
+        button.enabled = YES;
+    }
+    if (self.tabBarView.superview == self.view &&
+        self.view.subviews.lastObject != self.tabBarView &&
+        (self.searchOverlayView == nil || self.searchOverlayView.hidden) &&
+        (self.folderOverlayView == nil || self.folderOverlayView.hidden)) {
+        [self.view bringSubviewToFront:self.tabBarView];
     }
 }
 
@@ -1845,6 +1862,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     NSArray<LCNPAppModel *> *newApps =
         [apps isKindOfClass:[NSArray class]] ? apps : @[];
     if (self.initialContentReady && self.dragCloneView == nil &&
+        (self.pageIconViews.count > 0 || self.dockIconViews.count > 0) &&
         newApps.count == self.apps.count && newApps.count > 0) {
         BOOL same = YES;
         for (NSUInteger i = 0; i < newApps.count; i++) {
@@ -1901,6 +1919,11 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     }
     self.initialContentReady = YES;
     self.needsRebuild = YES;
+    if (!self.isViewLoaded) {
+        // 视图还没 load：先触发 load，布局后凭 needsRebuild 补排重建，
+        // 首填不丢。
+        (void)self.view;
+    }
     if (self.isViewLoaded) {
         [self.view setNeedsLayout];
         // 空桌面先完成一帧，下一轮对账后分批填充图标。
@@ -2060,7 +2083,8 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     }
 
     // Dock 最多 4 个，先建好露出来；网格再分批填。
-    [self rebuildDock];
+    // Dock 建格异常绝不挡网格填充（曾整桌空白）。
+    @try { [self rebuildDock]; } @catch (NSException *exception) {}
 
     self.gridFillPageWidth = pageWidth;
     self.gridFillPageHeight = pageHeight;
@@ -4861,6 +4885,14 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
                 [window makeKeyWindow];
             }
             [strongSelf refreshApps];
+            // 首扫可能赶上目录未就绪扫空：2 秒后补扫一次（去重挡重复重建）。
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                         (int64_t)(2.0 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                if (strongSelf.mode == LCNPDesktopModeVisible) {
+                    [strongSelf refreshApps];
+                }
+            });
             if (![LCNPSettings desktopEnabled]) {
                 [strongSelf hideDesktopToNativeInterface];
             }
