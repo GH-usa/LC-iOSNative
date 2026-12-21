@@ -538,13 +538,6 @@ static NSInteger LCNPPreferredIconStyle(void) {
         NSMutableArray<NSURLQueryItem *> *queryItems = [NSMutableArray array];
         [queryItems addObject:[NSURLQueryItem queryItemWithName:@"bundle-name"
                                                           value:folderName]];
-        NSString *container = [[self pluginDefaults] stringForKey:
-            [LCNPDefaultsPrefix stringByAppendingFormat:
-                @"selectedContainer.%@", folderName]];
-        if (container.length > 0) {
-            [queryItems addObject:[NSURLQueryItem
-                queryItemWithName:@"container-folder-name" value:container]];
-        }
         components.queryItems = queryItems;
         return components.URL;
     } @catch (NSException *exception) {
@@ -603,17 +596,6 @@ static NSInteger LCNPPreferredIconStyle(void) {
     return [[app.appURL URLByAppendingPathComponent:@"LCAppInfo.plist"] path];
 }
 
-+ (NSDictionary *)appInfoDictionaryForApp:(LCNPAppModel *)app {
-    @try {
-        NSString *path = [self lcAppInfoPathForApp:app];
-        NSDictionary *info = path.length > 0
-            ? [NSDictionary dictionaryWithContentsOfFile:path] : nil;
-        return [info isKindOfClass:[NSDictionary class]] ? info : @{};
-    } @catch (NSException *exception) {
-        return @{};
-    }
-}
-
 + (BOOL)setAppInfoValue:(id)value forKey:(NSString *)key app:(LCNPAppModel *)app {
     @try {
         NSString *path = [self lcAppInfoPathForApp:app];
@@ -650,73 +632,6 @@ static NSInteger LCNPPreferredIconStyle(void) {
         return [verify[key] isEqual:value];
     } @catch (NSException *exception) {
         return NO;
-    }
-}
-
-+ (NSArray<NSDictionary *> *)containersForApp:(LCNPAppModel *)app {
-    @try {
-        id raw = [self appInfoDictionaryForApp:app][@"LCContainers"];
-        NSMutableArray<NSDictionary *> *result = [NSMutableArray array];
-        if ([raw isKindOfClass:[NSArray class]]) {
-            for (id item in (NSArray *)raw) {
-                if (![item isKindOfClass:[NSDictionary class]]) {
-                    continue;
-                }
-                NSString *folder = LCNPStringFromObject(item[@"folderName"]);
-                if (folder.length == 0) {
-                    continue;
-                }
-                NSString *name = LCNPStringFromObject(item[@"name"]);
-                [result addObject:@{@"folderName": folder,
-                                    @"name": name.length > 0 ? name : folder}];
-            }
-        }
-        if (result.count == 0 && app.dataUUID.length > 0) {
-            [result addObject:@{@"folderName": app.dataUUID,
-                                @"name": app.dataUUID}];
-        }
-        return result;
-    } @catch (NSException *exception) {
-        return @[];
-    }
-}
-
-+ (NSString *)selectedContainerFolderNameForApp:(LCNPAppModel *)app {
-    @try {
-        if (app.folderName.length == 0) {
-            return @"";
-        }
-        NSString *stored = [[self pluginDefaults] stringForKey:
-            [LCNPDefaultsPrefix stringByAppendingFormat:
-                @"selectedContainer.%@", app.folderName]];
-        NSArray<NSDictionary *> *containers = [self containersForApp:app];
-        for (NSDictionary *container in containers) {
-            if ([container[@"folderName"] isEqualToString:stored]) {
-                return stored;
-            }
-        }
-        return app.dataUUID ?: @"";
-    } @catch (NSException *exception) {
-        return app.dataUUID ?: @"";
-    }
-}
-
-+ (void)setSelectedContainerFolderName:(NSString *)folderName
-                                forApp:(LCNPAppModel *)app {
-    @try {
-        if (app.folderName.length == 0) {
-            return;
-        }
-        NSUserDefaults *defaults = [self pluginDefaults];
-        NSString *key = [LCNPDefaultsPrefix stringByAppendingFormat:
-            @"selectedContainer.%@", app.folderName];
-        if (folderName.length > 0) {
-            [defaults setObject:folderName forKey:key];
-        } else {
-            [defaults removeObjectForKey:key];
-        }
-        [defaults synchronize];
-    } @catch (NSException *exception) {
     }
 }
 

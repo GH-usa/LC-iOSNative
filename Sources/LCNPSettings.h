@@ -16,12 +16,22 @@ NS_ASSUME_NONNULL_BEGIN
 + (BOOL)closeGestureEnabled;
 + (BOOL)dockEnabled;
 + (BOOL)searchEnabled;
+/// 悬浮球：默认关（主动开才出现，不打扰）；进应用显示、点按回桌面。
++ (BOOL)floatingBallEnabled;
 
 + (void)setDesktopEnabled:(BOOL)enabled;
 + (void)setLaunchAnimationEnabled:(BOOL)enabled;
 + (void)setCloseGestureEnabled:(BOOL)enabled;
 + (void)setDockEnabled:(BOOL)enabled;
 + (void)setSearchEnabled:(BOOL)enabled;
++ (void)setFloatingBallEnabled:(BOOL)enabled;
+
+/// 自定义桌面背景：选图压缩后存插件 defaults（应用组），桌面启动/设置后读取。
+/// 没设过返回 nil（桌面用默认渐变）；存取防御性，失败返回 NO/nil 不崩。
++ (nullable UIImage *)customWallpaperImage;
++ (BOOL)hasCustomWallpaper;
++ (BOOL)setCustomWallpaperImage:(UIImage *)image;
++ (void)clearCustomWallpaper;
 
 @end
 
@@ -41,14 +51,6 @@ NS_ASSUME_NONNULL_BEGIN
 /// 模块页（iOS 原生列表风）：Tweaks 目录 dylib 列表，可启用/停用（.disabled 后缀机制）。
 @interface LCNPModulesViewController : UITableViewController
 - (void)lcnp_refreshPage;
-@end
-
-/// 应用设置（LC 原生设置页复刻）：隐藏/锁定/JIT/多任务/容器，写 LCAppInfo.plist。
-/// 长按图标 LC 原生菜单「设置」打开。
-@interface LCNPAppSettingsViewController : UITableViewController
-@property (nonatomic, strong) LCNPAppModel *app;
-@property (nonatomic, copy, nullable) void (^onChanged)(void);
-- (instancetype)initWithApp:(LCNPAppModel *)app;
 @end
 
 NS_ASSUME_NONNULL_END
