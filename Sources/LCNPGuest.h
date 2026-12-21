@@ -68,6 +68,12 @@ NS_ASSUME_NONNULL_BEGIN
 /// 点悬浮竖列图标进应用：点当前前台软件留在该软件（只收竖列），
 /// 点其他软件切换（保活恢复不重启），首页才回桌面。
 - (void)activateFloatingDockApp:(LCNPAppModel *)app;
+/// 红叉/长按悬浮竖列图标真关闭该应用。竖列模型可能是按标题兜底
+/// 配出的（强标识与客体对不上），不能再走 closeGuestForApp 的强
+/// 标识查找（会找不到直接返回、看着像没反应）；按竖列同一宽松
+/// 身份认回原客体对象再关。没找到返回 NO。
+- (BOOL)closeFloatingDockApp:(LCNPAppModel *)app
+                  completion:(nullable void (^)(void))completion;
 /// 长按悬浮球：真关闭全部多任务客体（含最小化保活）并回插件桌面。
 /// 没有运行客体返回 NO，调用方直接露桌面。
 - (BOOL)closeAllGuestsAndReturnDesktop;

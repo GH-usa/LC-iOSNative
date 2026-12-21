@@ -1433,7 +1433,9 @@ didReceiveResponse:(NSURLResponse *)response
           dataTask:(NSURLSessionDataTask *)dataTask
     didReceiveData:(NSData *)data {
     NSArray<NSString *> *parts = [dataTask.taskDescription componentsSeparatedByString:@"|"];
-    if (parts.count != 2) return;
+    // taskDescription 是 jobID|分段号|开工已写字节 三段，这里只取前两段；
+    // 写成 != 2 会把所有下载数据整段丢弃，下载/更新必然失败、重试也一样。
+    if (parts.count < 2) return;
     NSString *jobID = parts[0];
     NSUInteger segmentIndex = (NSUInteger)parts[1].integerValue;
     dispatch_async(_queue, ^{

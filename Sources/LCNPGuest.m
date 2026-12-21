@@ -518,6 +518,9 @@ static void LCNPVideoSignalCallback(CFNotificationCenterRef center,
 - (BOOL)isStateForegroundVisible:(LCNPGuestState *)state;
 - (void)markStateForeground:(LCNPGuestState *)state;
 - (LCNPGuestState *)stateForApp:(LCNPAppModel *)app;
+- (BOOL)closeGuestState:(LCNPGuestState *)state
+              iconFrame:(CGRect)iconFrame
+             completion:(nullable void (^)(void))completion;
 - (void)syncDesktopAfterGuestRemoval;
 - (void)noteVisibleState:(LCNPGuestState *)state;
 - (NSArray<UIViewController *> *)discoverGuestViewControllers;
@@ -2040,6 +2043,50 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
     }
 }
 
+- (BOOL)closeFloatingDockApp:(LCNPAppModel *)app
+                  completion:(void (^ _Nullable)(void))completion {
+    if (app == nil) return NO;
+    @try {
+        NSArray<LCNPGuestState *> *states = [self orderedSwitcherStates];
+        // 先强标识精确认，再宽松认：竖列模型按标题兜底配出时
+        // bundleId/dataUUID 可能与客体对不上，matchesApp 会判不
+        // 匹配，旧路 closeGuestForApp 找不到客体直接返回 NO，
+        // 红叉/长按看着就没反应。宽松口径与点竖列切换一致，
+        // 且只在已打开客体里认，不会关到未打开的应用。
+        LCNPGuestState *target = nil;
+        for (LCNPGuestState *state in states) {
+            if ([self state:state matchesApp:app] ||
+                (state.folderName.length > 0 &&
+                 [state.folderName isEqualToString:app.folderName])) {
+                target = state;
+                break;
+            }
+        }
+        if (target == nil) {
+            for (LCNPGuestState *state in states) {
+                [self updateIdentifiersForState:state];
+                BOOL sameApp =
+                    (state.title.length > 0 &&
+                     ([state.title isEqualToString:app.displayName] ||
+                      [state.title isEqualToString:app.folderName])) ||
+                    (state.bundleId.length > 0 &&
+                     ([state.bundleId isEqualToString:app.bundleId] ||
+                      [state.bundleId isEqualToString:app.folderName]));
+                if (sameApp) {
+                    target = state;
+                    break;
+                }
+            }
+        }
+        if (target == nil) return NO;
+        return [self closeGuestState:target
+                           iconFrame:CGRectZero
+                          completion:completion];
+    } @catch (NSException *exception) {
+        return NO;
+    }
+}
+
 - (BOOL)closeAllGuestsAndReturnDesktop {
     @try {
         for (UIViewController *viewController in
@@ -2716,7 +2763,15 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
 - (BOOL)closeGuestForApp:(LCNPAppModel *)app
                iconFrame:(CGRect)iconFrame
               completion:(void (^ _Nullable)(void))completion {
-    LCNPGuestState *state = [self stateForApp:app];
+    return [self closeGuestState:[self stateForApp:app]
+                       iconFrame:iconFrame
+                      completion:completion];
+}
+
+/// 按原客体对象真关闭（身份已在调用方认准，不再按模型强标识查找）。
+- (BOOL)closeGuestState:(LCNPGuestState *)state
+              iconFrame:(CGRect)iconFrame
+             completion:(void (^ _Nullable)(void))completion {
     if (state == nil || state.guestViewController == nil) {
         return NO;
     }

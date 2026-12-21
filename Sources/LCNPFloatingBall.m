@@ -100,6 +100,18 @@ typedef NS_ENUM(NSInteger, LCNPFloatingButtonEdge) {
 }
 @end
 
+/// 竖列红叉：视觉 18pt 不变，命中区四周放大 10pt，
+/// 手指点角上不落空（下方应用按钮不抢这一圈）。
+@interface LCNPCloseButton : UIButton
+@end
+
+@implementation LCNPCloseButton
+- (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
+    return CGRectContainsPoint(CGRectInset(self.bounds, -10.0, -10.0),
+                               point);
+}
+@end
+
 #pragma mark - 按钮触摸视图（单一状态机入口）
 
 @interface LCNPBallView : UIView
@@ -1250,7 +1262,10 @@ static const CGFloat LCNPdockItemSpacing = 10.0;
                 [[UILongPressGestureRecognizer alloc]
                     initWithTarget:self
                             action:@selector(handleDockAppLongPress:)];
-            longPress.minimumPressDuration = 0.5;
+            longPress.minimumPressDuration = 0.45;
+            longPress.allowableMovement = 20.0;
+            // 认出长按就取消按钮点按，松手不误进应用。
+            longPress.cancelsTouchesInView = YES;
             [button addGestureRecognizer:longPress];
         } else {
             button = [self dockCircleButtonWithSymbol:@"house.fill"
@@ -1263,7 +1278,7 @@ static const CGFloat LCNPdockItemSpacing = 10.0;
         if (index < apps.count) {
             // 右上角红色 x：跨在图标角上，点它真关闭该应用。
             UIButton *closeButton =
-                [UIButton buttonWithType:UIButtonTypeCustom];
+                [LCNPCloseButton buttonWithType:UIButtonTypeCustom];
             closeButton.tag = 1000 + (NSInteger)index;
             closeButton.accessibilityLabel = [NSString stringWithFormat:
                 @"关闭%@", apps[index].displayName ?: @"应用"];
@@ -1399,9 +1414,8 @@ static const CGFloat LCNPdockItemSpacing = 10.0;
     [self ballActionFeedback];
     __weak typeof(self) weakSelf = self;
     BOOL closed = [[LCNPGuestManager sharedManager]
-        closeGuestForApp:app
-               iconFrame:CGRectZero
-              completion:^{
+        closeFloatingDockApp:app
+                  completion:^{
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (strongSelf != nil && strongSelf.dockExpanded) {
             [strongSelf rebuildDock];
