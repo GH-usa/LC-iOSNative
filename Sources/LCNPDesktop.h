@@ -16,9 +16,6 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)installDesktop;
 /// 桌面当前是否显示（自动被客体盖住或逃生隐藏时为 NO）。
 @property (nonatomic, readonly, getter=isDesktopVisible) BOOL desktopVisible;
-/// 是否已逃生回 LC 原生界面（与被客体自动盖住区分：逃生时系统手势
-/// 延后门控关闭，原生界面上滑走系统手势）。
-@property (nonatomic, readonly, getter=isHiddenToNativeInterface) BOOL hiddenToNativeInterface;
 
 /// 后台重扫应用并刷新桌面。
 - (void)refreshApps;
@@ -53,9 +50,6 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)reclaimKeyWindow;
 /// 设置里改了模块开关后即时生效（桌面显隐、Dock、搜索）。
 - (void)applyModuleSettings;
-/// 设置里换了自定义背景后即时生效（读插件 defaults 里的图铺满桌面，
-/// 没有则恢复默认渐变）。源/模块/设置页保持系统列表背景，不跟随。
-- (void)applyCustomWallpaper;
 
 @end
 

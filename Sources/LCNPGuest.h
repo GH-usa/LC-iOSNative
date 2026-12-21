@@ -16,17 +16,18 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)startHostMonitoring;
 /// 当前是否有可见的多任务客体窗口。
 - (BOOL)hasVisibleGuestWindow;
+/// 某应用是否多任务运行中（按 bundleId / dataUUID / 标题匹配）。
+- (BOOL)isGuestRunningForApp:(LCNPAppModel *)app;
+/// 真关闭某应用的多任务客体：先缩小动画再 closeWindow。没找到返回 NO。
+- (BOOL)closeGuestForApp:(LCNPAppModel *)app
+               iconFrame:(CGRect)iconFrame
+              completion:(nullable void (^)(void))completion;
 /// 降级路径恢复：minimize 不可用而被本插件隐藏保活的客体，放大动画恢复。
 /// 命中并开始恢复返回 YES；没有这类客体返回 NO（走正常 launch）。
 - (BOOL)restoreHiddenGuestForApp:(LCNPAppModel *)app iconFrame:(CGRect)iconFrame;
 
 /// 经典客体进程：装底部 home 条（回首页 API 不可用时不装）。
 - (void)installClassicHomeBar;
-
-/// 悬浮球开关变化后立即同步显隐（宿主设置页调用；经典客体靠轮询跟上）。
-- (void)refreshFloatingBall;
-/// 某窗口是否悬浮球窗口（找 LC 原生主窗口时排除）。
-- (BOOL)isFloatingBallWindow:(UIWindow *)window;
 
 @end
 

@@ -6,34 +6,11 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 
-// 闪退隔离变体（build.sh 用 -DLCNP_VARIANT=<n> 区分，同批十二包）：
-//   0 = 完整版（默认，LC-iOSNative_v1.dylib）
-//   1 = A 对照：constructor 完全不做事，只验证 dylib 装载本身
-//   2 = B 只轮询：只装宿主轮询/home 条，不装桌面窗口
-//   3 = C 完整关延后：完整功能，但彻底关上滑延后包裹
-//   4 = D 空桌面不扫描：装桌面窗口+空网格+标签栏，不扫应用/不填充/
-//       不生成图标/不读文件夹与自定义壁纸
-//   5 = E 只建窗：只建透明空窗口不装桌面 VC，其余轮询照常
-//   6 = F 只扫描不填充：扫应用并登记结果，网格/Dock 保持空；
-//       文件夹/角标/自定义壁纸全关
-//   7 = G 填充占位不读图标：按扫描顺序填充网格/Dock，图标全占位、
-//       不读包内图标文件；文件夹/角标/自定义壁纸全关
-//   8 = H 填充读图标关其余：同 G 填充并读包内图标文件；
-//       文件夹对账/角标/自定义壁纸全关
-//   9 = I 只填网格不建 Dock：同 G 占位填充网格，Dock 不建格；
-//       文件夹/角标/自定义壁纸全关
-//  10 = J 只建 Dock 不填网格：Dock 建 4 格占位，网格保持空；
-//       文件夹/角标/自定义壁纸全关
-//  11 = K 网格极简格：同 I 不建 Dock，网格用纯 UIView 色块填充
-//       （无标签/无手势/无图标视图）；文件夹/角标/自定义壁纸全关
-#ifndef LCNP_VARIANT
-#define LCNP_VARIANT 0
-#endif
-#if LCNP_VARIANT < 0 || LCNP_VARIANT > 11
-#error "LCNP_VARIANT must be 0 through 11"
-#endif
-
 NS_ASSUME_NONNULL_BEGIN
+#ifndef LCNP_VARIANT
+#define LCNP_VARIANT 1
+#endif
+#define LCNP_IS_FULL (LCNP_VARIANT == 2)
 
 /// 插件版本号（显示用）。
 extern NSString *const LCNPVersion;
@@ -64,13 +41,16 @@ extern NSString *const LCNPDefaultsPrefix;
 @property (nonatomic, assign) BOOL isJITNeeded;
 /// 是否来自私有目录（同名时私有优先）。
 @property (nonatomic, assign) BOOL isFromPrivateDirectory;
+/// B包文件夹：成员 folderName 列表（空=普通应用）；角标数（源有新版=1）。
+@property (nonatomic, copy) NSArray<NSString *> *folderMemberNames;
+@property (nonatomic, assign) NSInteger badgeCount;
 
-/// 图标（带缓存；没加载到返回 nil，格子露蓝色圆角底占位）。
-/// 只读包内图标文件，主线程分片加载；后台调用只返回缓存。
+/// 图标（带缓存，永不返回 nil；私有生成失败时逐级兜底）。
+/// 涉及 UIKit 与私有图标生成，只在主线程真正加载；后台调用只返回缓存或占位。
 - (nullable UIImage *)iconImage;
 /// 仅查缓存的图标，没有返回 nil（不触发加载）。
 - (nullable UIImage *)cachedIconImage;
-/// 占位不给图，恒返回 nil（零尺寸空图进 UIImageView 是闪退嫌疑，已去掉）。
+/// 共享占位图标（主线程生成并缓存），图标未加载完时先显示它。
 - (nullable UIImage *)placeholderIconImage;
 
 @end
@@ -114,10 +94,19 @@ extern NSString *const LCNPDefaultsPrefix;
 /// （与 LC 本体 setIsHidden 同一机制，保留其余键，二进制 plist 原子写并回读校验）。
 /// 成功返回 YES；路径异常/写失败/回读不符返回 NO，调用方给中文提示。
 + (BOOL)hideApp:(LCNPAppModel *)app;
+/// 读某应用 LCAppInfo.plist 全部键（读不到返回空字典）。
++ (NSDictionary *)appInfoDictionaryForApp:(LCNPAppModel *)app;
 /// 写 LCAppInfo.plist 一个键（保留其余键，二进制原子写并回读校验；value 为 nil 则删键）。
 + (BOOL)setAppInfoValue:(nullable id)value
                  forKey:(NSString *)key
                     app:(LCNPAppModel *)app;
+/// 应用容器列表（LCContainers，每项含 folderName/name；没有时用 LCDataUUID 兜底一项）。
++ (NSArray<NSDictionary *> *)containersForApp:(LCNPAppModel *)app;
+/// 插件里选中的容器 folderName（没选过返回默认容器/空串）。
++ (NSString *)selectedContainerFolderNameForApp:(LCNPAppModel *)app;
++ (void)setSelectedContainerFolderName:(NSString *)folderName
+                                forApp:(LCNPAppModel *)app;
+
 /// 插件自己的 defaults（优先 LC 应用组，宿主与经典客体进程能读到同一份开关；
 /// 取不到应用组时退回 standardUserDefaults）。永不返回 nil。
 + (NSUserDefaults *)pluginDefaults;
