@@ -11,6 +11,7 @@
 #import "LCNPSettings.h"
 #import "LCNPDesktop.h"
 #import <AVFoundation/AVFoundation.h>
+#import <QuartzCore/QuartzCore.h>
 #import <ImageIO/ImageIO.h>
 #import <Security/Security.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
@@ -999,9 +1000,10 @@ static NSDictionary *LCNPSBInspectRemoteIPA(NSURL *url, long long totalBytes,
     [request setValue:@"bytes=0-0" forHTTPHeaderField:@"Range"];
     [request setValue:@"LC-iOSNative/1 SourceBox" forHTTPHeaderField:@"User-Agent"];
     __weak typeof(self) weakSelf = self;
+    dispatch_queue_t queue = _queue;
     [[[NSURLSession sharedSession] dataTaskWithRequest:request
         completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
-        dispatch_async(weakSelf->_queue, ^{
+        dispatch_async(queue, ^{
             __strong typeof(weakSelf) strongSelf = weakSelf;
             NSMutableDictionary *target = [strongSelf jobWithID:jobID];
             if (target == nil || ![target[@"state"] isEqualToString:@"preparing"]) return;
@@ -1672,7 +1674,7 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         _installedByBundleID = [NSMutableDictionary dictionary];
         _installedByNameKey = [NSMutableDictionary dictionary];
         _githubUpdates = [NSMutableArray array];
-        _githubStatusTextText = @"";
+        _githubStatusText = @"";
         _fetchData = [NSMutableDictionary dictionary];
         _fetchCandidates = [NSMutableDictionary dictionary];
         _fetchCompletions = [NSMutableDictionary dictionary];
@@ -4408,6 +4410,18 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
 @class LCNPSBSourceDetailViewController;
 @class LCNPSBAppDetailViewController;
 
+@interface LCNPSourcesViewController (Sheets)
+- (void)presentAddSource;
+- (void)presentEditSource:(NSDictionary *)record;
+- (void)presentSourceError:(NSDictionary *)record;
+- (void)openSourceDetail:(NSDictionary *)record;
+- (void)openAppDetail:(NSDictionary *)entry;
+- (void)presentUnlockForRecord:(NSDictionary *)record;
+- (void)presentTokenEditor;
+- (void)presentLinkDownload;
+- (void)presentLinkDownloadWithText:(NSString *)text;
+@end
+
 @interface LCNPSourcesViewController () <UITableViewDataSource, UITableViewDelegate,
     UITextFieldDelegate, UIDocumentPickerDelegate, UIImagePickerControllerDelegate,
     UINavigationControllerDelegate>
@@ -4441,6 +4455,11 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
 @property (nonatomic, strong) NSMutableArray<UIButton *> *layoutButtons;
 @property (nonatomic, strong) NSTimer *reloadTimer;
 @property (nonatomic, assign) BOOL pickerForWallpaper;
+- (LCNPSBCardView *)appCard:(NSDictionary *)entry
+                      width:(CGFloat)width height:(CGFloat)height
+                    compact:(BOOL)compact update:(BOOL)isUpdate;
+- (void)handlePillTapForEntry:(NSDictionary *)entry;
+- (void)showToast:(NSString *)text;
 @end
 
 @implementation LCNPSourcesViewController
@@ -6383,23 +6402,6 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
 @end
 
 #pragma mark - 弹窗与详情页
-
-@interface LCNPSourcesViewController (Sheets)
-- (void)presentAddSource;
-- (void)presentEditSource:(NSDictionary *)record;
-- (void)presentSourceError:(NSDictionary *)record;
-- (void)openSourceDetail:(NSDictionary *)record;
-- (void)openAppDetail:(NSDictionary *)entry;
-- (void)presentUnlockForRecord:(NSDictionary *)record;
-- (void)presentTokenEditor;
-- (void)presentLinkDownload;
-- (void)presentLinkDownloadWithText:(NSString *)text;
-- (LCNPSBCardView *)appCard:(NSDictionary *)entry
-                      width:(CGFloat)width height:(CGFloat)height
-                    compact:(BOOL)compact update:(BOOL)isUpdate;
-- (void)handlePillTapForEntry:(NSDictionary *)entry;
-- (void)showToast:(NSString *)text;
-@end
 
 static UINavigationController *LCNPSBSheet(UIViewController *root) {
     UINavigationController *navigation =

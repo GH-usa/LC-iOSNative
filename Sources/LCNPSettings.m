@@ -828,7 +828,7 @@ didFinishPickingMediaWithInfo:(NSDictionary *)info {
     return @[@"开关与手势", @"大小与透明度", @"闲置淡化", @"贴边吸附", @"红点"][section];
 }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    return @[@4, @2, @3, @2, @1][section].integerValue;
+    return [@[@4, @2, @3, @2, @1][section] integerValue];
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView
