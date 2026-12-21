@@ -207,11 +207,7 @@ static NSString *LCNPCappedString(id object, NSUInteger maxLength) {
         [LCNPIconCache() setObject:image forKey:[self iconCacheKey]];
         return image;
     }
-    UIImage *placeholder = [self placeholderIconImage];
-    if (placeholder != nil) {
-        [LCNPIconCache() setObject:placeholder forKey:[self iconCacheKey]];
-    }
-    return placeholder ?: [[UIImage alloc] init];
+    return [self placeholderIconImage];
 #endif
 }
 
@@ -339,16 +335,12 @@ static NSString *LCNPCappedString(id object, NSUInteger maxLength) {
 }
 
 - (UIImage *)placeholderIconImage {
-    // 零绘制占位：返回共享空图，图标格以蓝色圆角底显示占位。
-    // 隔离证明填充段闪退且 G 占位填充也闪：原占位图走
-    // UIGraphicsImageRenderer + SF Symbol tint 绘制，是填充时
-    // 唯一独有的图形绘制路径，彻底去掉，不再绘制任何占位图。
-    static UIImage *sharedPlaceholder = nil;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        sharedPlaceholder = [[UIImage alloc] init];
-    });
-    return sharedPlaceholder;
+    // 占位不给图：返回 nil，图标格以蓝色圆角底显示占位。
+    // 隔离：K 极简色块不闪，I/J 建格闪；所有闪退变体建格时都把
+    // 零尺寸空图 [[UIImage alloc] init] 塞进 aspect-fill 的
+    // UIImageView，是填充路径唯一独有的异常对象，彻底去掉，
+    // 不绘制、不构造任何占位图。
+    return nil;
 }
 
 @end

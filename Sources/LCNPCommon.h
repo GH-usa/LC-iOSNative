@@ -65,13 +65,13 @@ extern NSString *const LCNPDefaultsPrefix;
 /// 是否来自私有目录（同名时私有优先）。
 @property (nonatomic, assign) BOOL isFromPrivateDirectory;
 
-/// 图标（带缓存，永不返回 nil；私有生成失败时逐级兜底）。
-/// 涉及 UIKit 与私有图标生成，只在主线程真正加载；后台调用只返回缓存或占位。
-- (UIImage *)iconImage;
+/// 图标（带缓存；没加载到返回 nil，格子露蓝色圆角底占位）。
+/// 只读包内图标文件，主线程分片加载；后台调用只返回缓存。
+- (nullable UIImage *)iconImage;
 /// 仅查缓存的图标，没有返回 nil（不触发加载）。
 - (nullable UIImage *)cachedIconImage;
-/// 共享占位图标（主线程生成并缓存），图标未加载完时先显示它。
-- (UIImage *)placeholderIconImage;
+/// 占位不给图，恒返回 nil（零尺寸空图进 UIImageView 是闪退嫌疑，已去掉）。
+- (nullable UIImage *)placeholderIconImage;
 
 @end
 

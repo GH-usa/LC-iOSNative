@@ -333,7 +333,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 - (void)setBadgeCount:(NSInteger)count;
 @end
 
-@interface LCNPAppIconView () <UIGestureRecognizerDelegate>
+@interface LCNPAppIconView ()
 - (void)ensureFolderBackground;
 - (void)ensureMinusButton;
 - (void)ensureBadgeLabel;
@@ -368,19 +368,15 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     }
     self.didSetup = YES;
     self.backgroundColor = [UIColor clearColor];
-    self.isAccessibilityElement = YES;
-    self.accessibilityTraits = UIAccessibilityTraitButton;
+    // 格子极简化（K 不闪 I/J 闪，元凶在格子本身）：不做无障碍元素、
+    // 无阴影、无边框、无手势代理，只留图标 + 名称 + 点按 + 长按。
 
     self.iconImageView = [[UIImageView alloc] initWithFrame:CGRectZero];
     self.iconImageView.contentMode = UIViewContentModeScaleAspectFill;
     self.iconImageView.clipsToBounds = YES;
     self.iconImageView.layer.cornerRadius = 13.2;
-    self.iconImageView.layer.borderWidth = 0.5;
-    self.iconImageView.layer.borderColor =
-        [UIColor colorWithWhite:1.0 alpha:0.18].CGColor;
     self.iconImageView.userInteractionEnabled = NO;
-    // 占位阶段露蓝色圆角底（占位图已改为零绘制空图，见 LCNPCommon）；
-    // 真图标 aspect-fill 盖满后底色不可见。
+    // 占位阶段 image 为 nil，露蓝色圆角底；真图标 aspect-fill 盖满后不可见。
     self.iconImageView.backgroundColor =
         [UIColor colorWithRed:0.30 green:0.36 blue:0.72 alpha:1.0];
     [self addSubview:self.iconImageView];
@@ -391,8 +387,6 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     self.nameLabel.textAlignment = NSTextAlignmentCenter;
     self.nameLabel.numberOfLines = 2;
     self.nameLabel.lineBreakMode = NSLineBreakByTruncatingTail;
-    self.nameLabel.shadowColor = [UIColor colorWithWhite:0.0 alpha:0.45];
-    self.nameLabel.shadowOffset = CGSizeMake(0.0, 1.0);
     self.nameLabel.userInteractionEnabled = NO;
     [self addSubview:self.nameLabel];
 
@@ -404,7 +398,6 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     // 由 Changed 事件全程跟踪，不受此限。
     longPress.allowableMovement = 15.0;
     longPress.cancelsTouchesInView = NO;
-    longPress.delegate = self;
     // 桌面与 Dock 图标长按都进抖动编辑并可立即拖动（iOS 原生），常开。
     self.iconLongPress = longPress;
     [self addGestureRecognizer:longPress];
@@ -422,9 +415,6 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         [[UIVisualEffectView alloc] initWithEffect:folderBlur];
     self.folderBackgroundView.layer.cornerRadius = 13.2;
     self.folderBackgroundView.clipsToBounds = YES;
-    self.folderBackgroundView.layer.borderWidth = 0.5;
-    self.folderBackgroundView.layer.borderColor =
-        [UIColor colorWithWhite:1.0 alpha:0.22].CGColor;
     self.folderBackgroundView.userInteractionEnabled = NO;
     self.folderBackgroundView.hidden = YES;
     [self addSubview:self.folderBackgroundView];
@@ -448,10 +438,6 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     self.minusButton = [UIButton buttonWithType:UIButtonTypeCustom];
     self.minusButton.backgroundColor = [UIColor colorWithWhite:0.96 alpha:1.0];
     self.minusButton.layer.cornerRadius = 11.0;
-    self.minusButton.layer.shadowColor = [UIColor blackColor].CGColor;
-    self.minusButton.layer.shadowOpacity = 0.25;
-    self.minusButton.layer.shadowRadius = 3.0;
-    self.minusButton.layer.shadowOffset = CGSizeMake(0.0, 1.0);
     if (@available(iOS 13.0, *)) {
         UIImageSymbolConfiguration *configuration =
             [UIImageSymbolConfiguration configurationWithPointSize:11.0
@@ -462,8 +448,6 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     }
     self.minusButton.tintColor = [UIColor colorWithWhite:0.15 alpha:1.0];
     self.minusButton.hidden = YES;
-    self.minusButton.isAccessibilityElement = YES;
-    self.minusButton.accessibilityLabel = @"隐藏应用";
     [self.minusButton addTarget:self
                          action:@selector(handleMinusTap)
                forControlEvents:UIControlEventTouchUpInside];
@@ -483,23 +467,17 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     self.badgeLabel.textAlignment = NSTextAlignmentCenter;
     self.badgeLabel.layer.cornerRadius = 9.5;
     self.badgeLabel.clipsToBounds = YES;
-    self.badgeLabel.layer.borderWidth = 1.5;
-    self.badgeLabel.layer.borderColor =
-        [UIColor colorWithWhite:1.0 alpha:0.9].CGColor;
     self.badgeLabel.userInteractionEnabled = NO;
     self.badgeLabel.hidden = YES;
     [self addSubview:self.badgeLabel];
 
 }
 
-- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
-    shouldRecognizeSimultaneouslyWithGestureRecognizer:
-        (UIGestureRecognizer *)otherGestureRecognizer {
-    // 与桌面翻页滚动同时识别；拖动开始后由控制器锁住滚动。
-    return YES;
-}
-
 - (void)setBadgeCount:(NSInteger)count {
+    if (count <= 0 && self.badgeLabel == nil) {
+        self.badgeCount = 0;
+        return;
+    }
     [self setupIfNeeded];
     if (count > 0) { [self ensureBadgeLabel]; }
     self.badgeCount = count;
@@ -533,7 +511,6 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
             self.dragPan = [[UIPanGestureRecognizer alloc]
                 initWithTarget:self action:@selector(handleDragPan:)];
             self.dragPan.cancelsTouchesInView = NO;
-            self.dragPan.delegate = self;
             [self addGestureRecognizer:self.dragPan];
         }
     }
@@ -588,7 +565,6 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 #endif
     self.nameLabel.text = app.displayName;
     self.nameLabel.hidden = !showsLabel;
-    self.accessibilityLabel = app.displayName;
 #if LCNP_VARIANT == 7 || LCNP_VARIANT == 8 || LCNP_VARIANT == 9 || LCNP_VARIANT == 10 || LCNP_VARIANT == 11
     // G/H/I/J/K 隔离变体角标全关，建格时不读角标数据。
     [self setBadgeCount:0];
@@ -611,7 +587,6 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     self.folderBackgroundView.hidden = NO;
     self.nameLabel.text = folder.name.length > 0 ? folder.name : @"文件夹";
     self.nameLabel.hidden = !showsLabel;
-    self.accessibilityLabel = self.nameLabel.text;
 #if LCNP_VARIANT == 7 || LCNP_VARIANT == 8 || LCNP_VARIANT == 9 || LCNP_VARIANT == 10 || LCNP_VARIANT == 11
     [self setBadgeCount:0];
 #else
@@ -718,19 +693,8 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 }
 
 - (void)setPressedVisual:(BOOL)pressed {
-    [UIView animateWithDuration:0.14
-                          delay:0.0
-                        options:UIViewAnimationOptionBeginFromCurrentState |
-                                UIViewAnimationOptionAllowUserInteraction
-                     animations:^{
-        if (pressed) {
-            self.transform = CGAffineTransformMakeScale(0.92, 0.92);
-            self.alpha = 0.7;
-        } else {
-            self.transform = CGAffineTransformIdentity;
-            self.alpha = 1.0;
-        }
-    } completion:nil];
+    // 极简按压反馈：只改透明度，不做 transform 动画。
+    self.alpha = pressed ? 0.7 : 1.0;
 }
 
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
