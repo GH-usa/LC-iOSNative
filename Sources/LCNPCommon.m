@@ -190,6 +190,11 @@ static NSString *LCNPCappedString(id object, NSUInteger maxLength) {
 }
 
 - (UIImage *)iconImage {
+#if LCNP_VARIANT == 7
+    // G 填充占位不读图标变体：任何路径都只给共享占位图，
+    // 不查/不写图标缓存，更不读包内图标文件。
+    return [self placeholderIconImage];
+#else
     UIImage *cached = [self cachedIconImage];
     if (cached != nil) {
         return cached;
@@ -208,9 +213,13 @@ static NSString *LCNPCappedString(id object, NSUInteger maxLength) {
         [LCNPIconCache() setObject:placeholder forKey:[self iconCacheKey]];
     }
     return placeholder ?: [[UIImage alloc] init];
+#endif
 }
 
 - (UIImage *)loadIconImage {
+#if LCNP_VARIANT == 7
+    return nil;
+#else
     // 只读包内图标文件。隔离已证明完整版在扫描/填充段闪退，私有
     // 图标生成走 IconServices，异常包可能硬崩且 @try 救不了，
     // 完整版彻底停用、不再调用。
@@ -220,6 +229,7 @@ static NSString *LCNPCappedString(id object, NSUInteger maxLength) {
     } @catch (NSException *exception) {
         return nil;
     }
+#endif
 }
 
 - (UIImage *)iconImageFromBundleFiles {

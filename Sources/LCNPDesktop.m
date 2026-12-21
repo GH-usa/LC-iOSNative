@@ -560,11 +560,20 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     self.showsLabel = showsLabel;
     // 只查缓存：没加载完先占位，真图标由主线程分片加载后 refreshIconFromCache 换上，
     // 避免批量建格时逐个同步生成图标卡住桌面刷新。
+#if LCNP_VARIANT == 7
+    self.iconImageView.image = [app placeholderIconImage];
+#else
     self.iconImageView.image = [app cachedIconImage] ?: [app placeholderIconImage];
+#endif
     self.nameLabel.text = app.displayName;
     self.nameLabel.hidden = !showsLabel;
     self.accessibilityLabel = app.displayName;
+#if LCNP_VARIANT == 7 || LCNP_VARIANT == 8
+    // G/H 隔离变体角标全关，建格时不读角标数据。
+    [self setBadgeCount:0];
+#else
     [self setBadgeCount:[LCNPSettings badgeCountForAppFolderName:app.folderName]];
+#endif
     [self setNeedsLayout];
 }
 
@@ -582,11 +591,15 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     self.nameLabel.text = folder.name.length > 0 ? folder.name : @"文件夹";
     self.nameLabel.hidden = !showsLabel;
     self.accessibilityLabel = self.nameLabel.text;
+#if LCNP_VARIANT == 7 || LCNP_VARIANT == 8
+    [self setBadgeCount:0];
+#else
     NSInteger badgeTotal = 0;
     for (LCNPAppModel *member in self.folderApps) {
         badgeTotal += [LCNPSettings badgeCountForAppFolderName:member.folderName];
     }
     [self setBadgeCount:badgeTotal];
+#endif
     [self refreshIconFromCache];
     [self setNeedsLayout];
 }
@@ -604,7 +617,11 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
                 continue;
             }
             LCNPAppModel *member = self.folderApps[index];
+#if LCNP_VARIANT == 7
+            UIImage *cached = nil;
+#else
             UIImage *cached = [member cachedIconImage];
+#endif
             mini.image = cached ?: [member placeholderIconImage];
             mini.hidden = NO;
             if (cached == nil) {
@@ -613,6 +630,11 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         }
         return allCached;
     }
+#if LCNP_VARIANT == 7
+    // G 不读图标：刷新也只保持占位图。
+    self.iconImageView.image = [self.app placeholderIconImage];
+    return YES;
+#else
     UIImage *cached = [self.app cachedIconImage];
     if (cached == nil) {
         return NO;
@@ -621,6 +643,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         self.iconImageView.image = cached;
     }
     return YES;
+#endif
 }
 
 - (CGRect)iconImageFrameInBounds {
@@ -1063,8 +1086,8 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 /// 读插件 defaults 里的自定义背景并铺满桌面（aspect fill）；
 /// 没有/读不出则隐藏图片层，恢复默认渐变。设置页换图后调用，立即生效。
 - (void)reloadWallpaper {
-#if LCNP_VARIANT == 4
-    // D 空桌面不扫描变体：不读自定义壁纸，只露默认渐变。
+#if LCNP_VARIANT == 4 || LCNP_VARIANT == 6 || LCNP_VARIANT == 7 || LCNP_VARIANT == 8
+    // D/F/G/H 隔离变体：不读自定义壁纸，只露默认渐变。
     self.wallpaperImageView.image = nil;
     self.wallpaperImageView.hidden = YES;
     return;
@@ -1278,8 +1301,8 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 }
 
 - (void)refreshBadges {
-#if LCNP_VARIANT == 4
-    // D 空桌面不扫描变体：无图标无角标，不读角标数据。
+#if LCNP_VARIANT == 4 || LCNP_VARIANT == 6 || LCNP_VARIANT == 7 || LCNP_VARIANT == 8
+    // D/F/G/H 隔离变体：角标全关，不读角标数据。
     return;
 #endif
     if (self.applyingApps) { return; }
@@ -1393,8 +1416,8 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 }
 
 - (void)selectTab:(NSInteger)tab {
-#if LCNP_VARIANT == 4
-    // D 空桌面不扫描变体：标签栏只作显示，不切源/模块/设置页，
+#if LCNP_VARIANT == 4 || LCNP_VARIANT == 6 || LCNP_VARIANT == 7 || LCNP_VARIANT == 8
+    // D/F/G/H 隔离变体：标签栏只作显示，不切源/模块/设置页，
     // 避免那三页的加载/预取污染桌面首启隔离。
     if (tab != 0) {
         return;
@@ -1758,6 +1781,18 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 /// Dock 桌面项：存过的令牌优先（拖空尊重）；没存过按最近打开/前几个
 /// 非文件夹成员应用自动排（文件夹只在拖进 Dock 后出现）。
 - (NSArray<LCNPDesktopItem *> *)dockItems {
+#if LCNP_VARIANT == 7 || LCNP_VARIANT == 8
+    // G/H 文件夹全关：Dock 只取扫描顺序前 4 个应用，
+    // 不读 Dock 顺序/最近打开/文件夹成员数据。
+    NSMutableArray<LCNPDesktopItem *> *isolationResult = [NSMutableArray array];
+    for (LCNPAppModel *app in self.apps) {
+        if (isolationResult.count >= 4) {
+            break;
+        }
+        [isolationResult addObject:[LCNPDesktopItem itemWithApp:app]];
+    }
+    return isolationResult;
+#else
     NSArray<NSString *> *tokens = LCNPDockOrderFolderNames();
     NSMutableArray<LCNPDesktopItem *> *result = [NSMutableArray array];
     if (tokens != nil) {
@@ -1805,6 +1840,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         [used addObject:app.folderName];
     }
     return result;
+#endif
 }
 
 - (void)applyApps:(NSArray<LCNPAppModel *> *)apps {
@@ -1816,6 +1852,27 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     // 只登记扫描结果：文件夹对账延后到下一轮 runloop 的重建开头，
     // 角标延后到网格分批填充完之后，扫描回调里不同步做重活。
     self.apps = [apps isKindOfClass:[NSArray class]] ? apps : @[];
+#if LCNP_VARIANT == 6
+    // F 只扫描不填充变体：扫描与模型登记照常，但不建桌面项、
+    // 不重建网格/Dock、不加载图标，initialContentReady 保持 NO。
+    self.folders = [NSMutableArray array];
+    self.desktopItems = [NSMutableArray array];
+    self.initialContentReady = NO;
+    self.needsRebuild = NO;
+    return;
+#elif LCNP_VARIANT == 7 || LCNP_VARIANT == 8
+    // G/H 文件夹全关：桌面项直接按扫描顺序由应用构成，
+    // 不读文件夹/自定义顺序，也不做文件夹对账。
+    self.folders = [NSMutableArray array];
+    if (self.dragCloneView == nil) {
+        NSMutableArray<LCNPDesktopItem *> *isolationItems =
+            [NSMutableArray arrayWithCapacity:self.apps.count];
+        for (LCNPAppModel *app in self.apps) {
+            [isolationItems addObject:[LCNPDesktopItem itemWithApp:app]];
+        }
+        self.desktopItems = isolationItems;
+    }
+#endif
     if (self.dragCloneView != nil) {
         // 拖动进行中不重建网格打断手势，收尾时再重建（对账随重建走）。
         self.needsRebuild = YES;
@@ -1871,6 +1928,10 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 /// 角标延后：网格填充完再把已装版本喂给角标重算并刷新，
 /// 不跟扫描回调/建格挤在同一轮 runloop。令牌防旧一轮覆盖新结果。
 - (void)scheduleDeferredBadgeRefresh {
+#if LCNP_VARIANT == 7 || LCNP_VARIANT == 8
+    // G/H 角标全关：不登记已装版本、不读/不刷角标数据。
+    return;
+#else
     self.deferredBadgeToken += 1;
     NSUInteger token = self.deferredBadgeToken;
     NSArray<LCNPAppModel *> *snapshot = self.apps ?: @[];
@@ -1893,6 +1954,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
             strongSelf.applyingApps = NO;
         }
     });
+#endif
 }
 
 - (void)rebuildGridAndDock {
@@ -1912,10 +1974,15 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     self.gridFillInProgress = NO;
     self.rebuildingGrid = YES;
     @try {
+#if LCNP_VARIANT == 7 || LCNP_VARIANT == 8
+    // G/H 文件夹全关：桌面项已在 applyApps 按扫描顺序建好，
+    // 重建时绝不读文件夹结构、不做对账。
+#else
     if (self.dragCloneView == nil && self.folderDragCloneView == nil) {
         // 文件夹对账延后到这里（扫描回调的下一轮 runloop）才做。
         [self reconcileFoldersAndItems];
     }
+#endif
     if (!self.isViewLoaded || CGRectIsEmpty(self.scrollView.frame)) {
         self.needsRebuild = YES;
         return;
@@ -2067,6 +2134,10 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 /// 包内图标在主线程分片加载：Dock 与当前页优先，其余随后；每批少量、
 /// 批间让出主线程，桌面先用占位图显示，图标到了再刷新对应格子。
 - (void)scheduleIconLoading {
+#if LCNP_VARIANT == 7
+    // G 填充占位不读图标变体：不排图标加载队列。
+    return;
+#else
     self.iconLoadToken += 1;
     NSUInteger token = self.iconLoadToken;
 
@@ -2132,6 +2203,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
                    dispatch_get_main_queue(), ^{
         [weakSelf loadNextIconBatchWithToken:token queue:queue];
     });
+#endif
 }
 
 - (void)loadNextIconBatchWithToken:(NSUInteger)token
@@ -2986,6 +3058,10 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 }
 
 - (void)updateFolderHoverAtPoint:(CGPoint)point {
+#if LCNP_VARIANT == 7 || LCNP_VARIANT == 8
+    // G/H 文件夹全关：拖动不武装建文件夹/入文件夹。
+    return;
+#else
     LCNPAppIconView *target = [self folderHoverTargetAtPoint:point];
     self.folderHoverPoint = point;
     if (target == nil) {
@@ -3028,6 +3104,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
             weakTarget.transform = CGAffineTransformMakeScale(1.18, 1.18);
         } completion:nil];
     });
+#endif
 }
 
 - (void)updateDragAtPoint:(CGPoint)point {
@@ -3852,6 +3929,10 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 
 - (void)openFolder:(LCNPFolderModel *)folder
       fromIconView:(LCNPAppIconView *)iconView {
+#if LCNP_VARIANT == 7 || LCNP_VARIANT == 8
+    // G/H 文件夹全关：不建文件夹覆盖层。
+    return;
+#else
     @try {
         if (folder == nil || self.launching || self.selectedTab != 0) {
             return;
@@ -3886,6 +3967,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         self.folderOverlayView.hidden = YES;
         self.openFolderID = nil;
     }
+#endif
 }
 
 - (void)handleFolderRenameEnd {
@@ -4784,11 +4866,16 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
             } @catch (NSException *exception) {
                 apps = @[];
             }
+#if LCNP_VARIANT == 6 || LCNP_VARIANT == 7 || LCNP_VARIANT == 8
+            // F/G/H 文件夹全关：后台只扫应用，不读文件夹结构。
+            folders = nil;
+#else
             @try {
                 folders = LCNPLoadFolders();
             } @catch (NSException *exception) {
                 folders = nil;
             }
+#endif
             }
             dispatch_async(dispatch_get_main_queue(), ^{
                 self.scanning = NO;
