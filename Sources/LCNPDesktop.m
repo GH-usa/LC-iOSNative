@@ -1173,7 +1173,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
             strongSelf.versionNoticePresented = NO;
             return;
         }
-        NSString *message =
+        NSString *updateText =
             @"更新内容\n"
             @"• iOS 原生桌面\n"
             @"• 进应用关闭动画\n"
@@ -1181,17 +1181,61 @@ oppositeMultitask:(BOOL)currentlyMultitask;
             @"• 软件源 / 模块 / 设置 / 商店\n"
             @"• 风景主题\n"
             @"• 检查更新\n"
-            @"• 保活恢复\n\n"
+            @"• 保活恢复\n\n";
+        NSString *floatingText =
             @"悬浮按钮使用说明\n"
             @"• 单击：展开竖列\n"
             @"• 双击：应用切换卡\n"
             @"• 长按：关闭全部应用\n"
             @"• 拖动：四边吸附";
+        NSString *message = [updateText stringByAppendingString:floatingText];
+        NSString *title = [NSString stringWithFormat:
+            @"v%@ 更新内容", LCNPVersion];
         UIAlertController *alert = [UIAlertController
-            alertControllerWithTitle:[NSString stringWithFormat:
-                @"v%@ 更新内容", LCNPVersion]
+            alertControllerWithTitle:title
                              message:message
                       preferredStyle:UIAlertControllerStyleAlert];
+        // 标题蓝色、更新内容黑色、悬浮按钮说明（标题+正文）红色。
+        // UIAlertController 无公开富文本接口，走 KVC 并兜底，
+        // 失败时保留上面的纯文本标题/正文照常弹出。
+        @try {
+            NSAttributedString *attributedTitle =
+                [[NSAttributedString alloc] initWithString:title attributes:@{
+                    NSFontAttributeName:
+                        [UIFont boldSystemFontOfSize:17.0],
+                    NSForegroundColorAttributeName:
+                        [UIColor systemBlueColor],
+                }];
+            NSMutableAttributedString *attributedMessage =
+                [[NSMutableAttributedString alloc] init];
+            [attributedMessage appendAttributedString:
+                [[NSAttributedString alloc] initWithString:updateText
+                    attributes:@{
+                        NSFontAttributeName:
+                            [UIFont systemFontOfSize:13.0],
+                        NSForegroundColorAttributeName:
+                            [UIColor blackColor],
+                    }]];
+            [attributedMessage appendAttributedString:
+                [[NSAttributedString alloc] initWithString:floatingText
+                    attributes:@{
+                        NSFontAttributeName:
+                            [UIFont systemFontOfSize:13.0],
+                        NSForegroundColorAttributeName:
+                            [UIColor systemRedColor],
+                    }]];
+            // 两段小标题加粗，颜色沿用各段颜色。
+            [attributedMessage addAttribute:NSFontAttributeName
+                value:[UIFont boldSystemFontOfSize:13.0]
+                range:NSMakeRange(0, @"更新内容".length)];
+            [attributedMessage addAttribute:NSFontAttributeName
+                value:[UIFont boldSystemFontOfSize:13.0]
+                range:NSMakeRange(updateText.length,
+                                  @"悬浮按钮使用说明".length)];
+            [alert setValue:attributedTitle forKey:@"attributedTitle"];
+            [alert setValue:attributedMessage forKey:@"attributedMessage"];
+        } @catch (NSException *exception) {
+        }
         [alert addAction:[UIAlertAction actionWithTitle:@"知道了"
             style:UIAlertActionStyleDefault
           handler:^(UIAlertAction *action) {
@@ -1506,7 +1550,11 @@ oppositeMultitask:(BOOL)currentlyMultitask;
             [[LCNPSourcesViewController alloc] init];
         __weak typeof(self) weakSelf = self;
         self.sourcesViewController.onBackToDesktop = ^{
-            [weakSelf selectTab:0];
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            [strongSelf selectTab:0];
+            // 根页返回直接回桌面并清栈，不落到设置页。
+            [strongSelf.settingsNavigationController
+                popToRootViewControllerAnimated:NO];
         };
     }
     return self.sourcesViewController;
@@ -2716,10 +2764,8 @@ oppositeMultitask:(BOOL)currentlyMultitask;
 - (void)startSourcesPrefetchIfNeeded {
     if (self.sourcesPrefetchStarted) return;
     self.sourcesPrefetchStarted = YES;
-    if (self.sourcesViewController == nil) {
-        self.sourcesViewController = [[LCNPSourcesViewController alloc] init];
-    }
-    (void)self.sourcesViewController.view;
+    // 预取也走 ensure，接好回桌面回调，否则左上角返回会 pop 到设置页。
+    (void)[self ensureSourcesViewController].view;
     [[NSNotificationCenter defaultCenter] addObserver:self
         selector:@selector(refreshBlueDots)
             name:@"LCNPSourceVersionsUpdated" object:nil];

@@ -13,6 +13,11 @@ NS_ASSUME_NONNULL_BEGIN
 
 + (instancetype)sharedManager;
 
+/// 客体进程（LiveProcess / 经典客体）：装视频自动暂停/恢复。
+/// 宿主进程绝不调用，宿主自己的播放器不碰。classic=YES 时另靠
+/// 客体自身前后台通知暂停/恢复（经典客体没有宿主客体状态可信号）。
++ (void)startGuestVideoAutoPauseClassic:(BOOL)classic;
+
 /// 宿主进程：开始轮询多任务客体窗口，同步桌面与悬浮球显隐。
 - (void)startHostMonitoring;
 /// 立刻轮询一次（启动应用后快速发现客体，不等 0.8 秒常规轮询）。
@@ -60,7 +65,8 @@ NS_ASSUME_NONNULL_BEGIN
 /// 悬浮竖列（贴边圆图标列）数据源：已打开/运行中客体
 /// 对应的应用模型，按最近使用顺序、去重。未打开应用不进列。
 - (NSArray<LCNPAppModel *> *)floatingDockRunningApps;
-/// 点悬浮竖列图标进应用：前台的直接带回，保活的恢复不重启。
+/// 点悬浮竖列图标进应用：点当前前台软件留在该软件（只收竖列），
+/// 点其他软件切换（保活恢复不重启），首页才回桌面。
 - (void)activateFloatingDockApp:(LCNPAppModel *)app;
 /// 长按悬浮球：真关闭全部多任务客体（含最小化保活）并回插件桌面。
 /// 没有运行客体返回 NO，调用方直接露桌面。

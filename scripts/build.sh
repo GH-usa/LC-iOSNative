@@ -51,6 +51,7 @@ build() {
     -framework UniformTypeIdentifiers \
     -framework LocalAuthentication \
     -framework AVFoundation \
+    -framework AVKit \
     -framework ImageIO \
     -lz \
     -I Sources \

@@ -2765,7 +2765,7 @@ didFinishPickingMediaWithInfo:(NSDictionary *)info {
             @[@"双击", @"打开应用切换卡，竖列留在右侧"],
             @[@"长按", @"按住 0.5 秒关闭全部应用并回桌面"],
             @[@"拖动", @"松手按速度吸附左/右/上/下四边"],
-            @[@"竖列", @"点图标进应用、首页回桌面保活，点后竖列收起"],
+            @[@"竖列", @"点当前软件留在该软件、点其他切换、首页回桌面，点后收起"],
         ];
         title = rows[indexPath.row][0];
         detail = rows[indexPath.row][1];

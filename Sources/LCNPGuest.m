@@ -41,6 +41,8 @@ static BOOL LCNPSuppressingNativeChrome = NO;
 @property (nonatomic, copy) NSString *bundleId;
 @property (nonatomic, copy) NSString *title;
 @property (nonatomic, copy) NSString *dataUUID;
+@property (nonatomic, copy) NSString *folderName;
+@property (nonatomic, assign) BOOL videoWasVisible;
 @property (nonatomic, assign) BOOL transitioning;
 @property (nonatomic, assign) BOOL hiddenFallback;
 /// 已由插件 minimizeWindow 收回桌面。LC 的最小化是异步隐藏，隐藏完成前
@@ -62,6 +64,430 @@ static BOOL LCNPSuppressingNativeChrome = NO;
 @end
 
 @implementation LCNPGuestState
+@end
+
+#pragma mark - 客体视频自动暂停/恢复
+
+// 照三合一口径：回桌面/切换器/后台时，只暂停真正在播的视频
+// （含声音），切回按原速率恢复。纯音乐（无视频轨）、画中画、
+// AirPlay 外部播放、用户手动暂停一律不动。播放器在客体进程里，
+// 宿主只按应用+容器发 Darwin 信号，客体暂停/恢复自己的播放器；
+// 宿主进程不装钩子，宿主自己的播放器永不碰。经典客体没有宿主
+// 客体状态，另靠自身前后台通知；LiveProcess 不靠自身后台通知
+// （旋转也可能触发，会误停正在看的视频），只认宿主信号。
+
+#import <AVFoundation/AVFoundation.h>
+#import <AVKit/AVKit.h>
+#import <CoreFoundation/CoreFoundation.h>
+#import <stdlib.h>
+
+@interface LCNPGuestVideoAutoPause : NSObject
++ (void)startClassic:(BOOL)classic;
++ (void)pauseNow;
+@end
+
+static NSHashTable<AVPlayer *> *LCNPTrackedPlayers;
+static NSMapTable<AVPlayer *, NSDictionary *> *LCNPAutoPausedPlayers;
+static NSHashTable<AVPictureInPictureController *> *LCNPTrackedPiPControllers;
+static BOOL LCNPVideoHomePaused = NO;
+static BOOL LCNPVideoAutoPauseStarted = NO;
+
+static BOOL LCNPPlayerIsVideo(AVPlayer *player) {
+    @try {
+        AVPlayerItem *item = player.currentItem;
+        if (item == nil) return NO;
+        if (!CGSizeEqualToSize(item.presentationSize, CGSizeZero)) {
+            return YES;
+        }
+        for (AVPlayerItemTrack *track in item.tracks) {
+            if (track.enabled &&
+                [track.assetTrack.mediaType isEqualToString:AVMediaTypeVideo]) {
+                return YES;
+            }
+        }
+    } @catch (NSException *exception) {
+    }
+    return NO;
+}
+
+static void LCNPTrackPlayer(AVPlayer *player) {
+    if (player == nil) return;
+    @synchronized (LCNPGuestVideoAutoPause.class) {
+        if (LCNPTrackedPlayers == nil) {
+            LCNPTrackedPlayers = [NSHashTable weakObjectsHashTable];
+        }
+        [LCNPTrackedPlayers addObject:player];
+    }
+}
+
+static void LCNPForgetAutoPaused(AVPlayer *player) {
+    if (player == nil) return;
+    @synchronized (LCNPGuestVideoAutoPause.class) {
+        [LCNPAutoPausedPlayers removeObjectForKey:player];
+    }
+}
+
+static AVPlayer *LCNPPiPControllerPlayer(AVPictureInPictureController *controller) {
+    @try {
+        AVPlayer *player = controller.playerLayer.player;
+        if (player != nil) return player;
+        id source = nil;
+        if ([controller respondsToSelector:@selector(contentSource)]) {
+            source = [controller valueForKey:@"contentSource"];
+        }
+        id layer = [source valueForKey:@"playerLayer"];
+        if ([layer isKindOfClass:[AVPlayerLayer class]]) {
+            return ((AVPlayerLayer *)layer).player;
+        }
+    } @catch (NSException *exception) {
+    }
+    return nil;
+}
+
+// 画中画是用户主动浮窗播放：关联播放器绝不暂停；关联查不到时
+// 只要有画中画在播就整批不碰，宁可漏停不误停。
+static BOOL LCNPPlayerInActivePiP(AVPlayer *player) {
+    NSArray<AVPictureInPictureController *> *controllers = nil;
+    @synchronized (LCNPGuestVideoAutoPause.class) {
+        controllers = LCNPTrackedPiPControllers.allObjects ?: @[];
+    }
+    for (AVPictureInPictureController *controller in controllers) {
+        if (!controller.isPictureInPictureActive) continue;
+        AVPlayer *pipPlayer = LCNPPiPControllerPlayer(controller);
+        if (pipPlayer == nil || pipPlayer == player) return YES;
+    }
+    return NO;
+}
+
+static void (*LCNPOriginalSetRate)(id, SEL, float);
+
+static void LCNPPausePlayingVideo(void) {
+    NSArray<AVPlayer *> *players = nil;
+    @synchronized (LCNPGuestVideoAutoPause.class) {
+        players = LCNPTrackedPlayers.allObjects ?: @[];
+        if (LCNPAutoPausedPlayers == nil) {
+            LCNPAutoPausedPlayers =
+                [NSMapTable weakToStrongObjectsMapTable];
+        }
+    }
+    for (AVPlayer *player in players) {
+        @try {
+            float rate = player.rate;
+            if (rate <= 0 || player.isExternalPlaybackActive ||
+                !LCNPPlayerIsVideo(player) ||
+                LCNPPlayerInActivePiP(player)) {
+                continue;
+            }
+            @synchronized (LCNPGuestVideoAutoPause.class) {
+                // 重复暂停信号保留第一次的原速率。
+                if ([LCNPAutoPausedPlayers objectForKey:player] == nil) {
+                    [LCNPAutoPausedPlayers setObject:@{
+                        @"rate": @(rate),
+                        @"item": player.currentItem ?: (id)[NSNull null],
+                    } forKey:player];
+                }
+            }
+            // 直调原 IMP，不走钩子，避免被当成手动暂停清掉恢复记录。
+            if (LCNPOriginalSetRate != NULL) {
+                LCNPOriginalSetRate(player, @selector(setRate:), 0);
+            } else {
+                [player setRate:0];
+            }
+        } @catch (NSException *exception) {
+        }
+    }
+}
+
+static void LCNPResumeAutoPausedVideo(void) {
+    if (LCNPVideoHomePaused) return;
+    NSMutableArray<NSArray *> *paused = [NSMutableArray array];
+    @synchronized (LCNPGuestVideoAutoPause.class) {
+        for (AVPlayer *player in LCNPAutoPausedPlayers) {
+            NSDictionary *state =
+                [LCNPAutoPausedPlayers objectForKey:player];
+            if (state != nil) [paused addObject:@[player, state]];
+        }
+        [LCNPAutoPausedPlayers removeAllObjects];
+    }
+    for (NSArray *entry in paused) {
+        AVPlayer *player = entry[0];
+        NSDictionary *state = entry[1];
+        @try {
+            // 应用已换条目、已自己恢复、转 AirPlay/画中画：都不碰，
+            // 按应用当前状态走，不替用户恢复。
+            if (player.currentItem != state[@"item"] ||
+                player.rate != 0 || player.isExternalPlaybackActive ||
+                LCNPPlayerInActivePiP(player)) {
+                continue;
+            }
+            float rate = [state[@"rate"] floatValue];
+            if (rate > 0 && LCNPOriginalSetRate != NULL) {
+                LCNPOriginalSetRate(player, @selector(setRate:), rate);
+            } else if (rate > 0) {
+                [player setRate:rate];
+            }
+        } @catch (NSException *exception) {
+        }
+    }
+}
+
+static void (*LCNPOriginalPlay)(id, SEL);
+static void LCNPPlayHook(AVPlayer *self, SEL selector) {
+    LCNPTrackPlayer(self);
+    // 应用自己再播，盖过待恢复记录。
+    LCNPForgetAutoPaused(self);
+    if (LCNPOriginalPlay != NULL) LCNPOriginalPlay(self, selector);
+}
+static void (*LCNPOriginalPause)(id, SEL);
+static void LCNPPauseHook(AVPlayer *self, SEL selector) {
+    // 手动暂停绝不在切回时被恢复。
+    LCNPForgetAutoPaused(self);
+    if (LCNPOriginalPause != NULL) LCNPOriginalPause(self, selector);
+}
+static void LCNPSetRateHook(AVPlayer *self, SEL selector, float rate) {
+    if (rate > 0) {
+        LCNPTrackPlayer(self);
+        LCNPForgetAutoPaused(self);
+    } else {
+        // 应用自己 setRate:0 也是手动暂停；我们暂停走原 IMP 不进这里。
+        LCNPForgetAutoPaused(self);
+    }
+    if (LCNPOriginalSetRate != NULL) {
+        LCNPOriginalSetRate(self, selector, rate);
+    }
+}
+static void (*LCNPOriginalPlayImmediately)(id, SEL, float);
+static void LCNPPlayImmediatelyHook(AVPlayer *self, SEL selector, float rate) {
+    if (rate > 0) {
+        LCNPTrackPlayer(self);
+        LCNPForgetAutoPaused(self);
+    } else {
+        LCNPForgetAutoPaused(self);
+    }
+    if (LCNPOriginalPlayImmediately != NULL) {
+        LCNPOriginalPlayImmediately(self, selector, rate);
+    }
+}
+static id (*LCNPOriginalPlayerInitItem)(id, SEL, id);
+static id LCNPPlayerInitItemHook(AVPlayer *self, SEL selector, id item) {
+    id result = LCNPOriginalPlayerInitItem != NULL
+        ? LCNPOriginalPlayerInitItem(self, selector, item) : self;
+    LCNPTrackPlayer(result);
+    return result;
+}
+static id (*LCNPOriginalPlayerInitURL)(id, SEL, id);
+static id LCNPPlayerInitURLHook(AVPlayer *self, SEL selector, id url) {
+    id result = LCNPOriginalPlayerInitURL != NULL
+        ? LCNPOriginalPlayerInitURL(self, selector, url) : self;
+    LCNPTrackPlayer(result);
+    return result;
+}
+static id (*LCNPOriginalPiPInitLayer)(id, SEL, id);
+static id LCNPPiPInitLayerHook(AVPictureInPictureController *self,
+                               SEL selector, id layer) {
+    id result = LCNPOriginalPiPInitLayer != NULL
+        ? LCNPOriginalPiPInitLayer(self, selector, layer) : self;
+    if (result != nil) {
+        @synchronized (LCNPGuestVideoAutoPause.class) {
+            if (LCNPTrackedPiPControllers == nil) {
+                LCNPTrackedPiPControllers =
+                    [NSHashTable weakObjectsHashTable];
+            }
+            [LCNPTrackedPiPControllers addObject:result];
+        }
+    }
+    return result;
+}
+static id (*LCNPOriginalPiPInitSource)(id, SEL, id);
+static id LCNPPiPInitSourceHook(AVPictureInPictureController *self,
+                                SEL selector, id source) {
+    id result = LCNPOriginalPiPInitSource != NULL
+        ? LCNPOriginalPiPInitSource(self, selector, source) : self;
+    if (result != nil) {
+        @synchronized (LCNPGuestVideoAutoPause.class) {
+            if (LCNPTrackedPiPControllers == nil) {
+                LCNPTrackedPiPControllers =
+                    [NSHashTable weakObjectsHashTable];
+            }
+            [LCNPTrackedPiPControllers addObject:result];
+        }
+    }
+    return result;
+}
+
+// 只换目标类自己的实现并保存原 IMP 直调，不与超类交换。
+static void LCNPInstallVideoHook(Class cls, SEL selector, IMP hook,
+                                 IMP *original) {
+    if (cls == Nil || hook == NULL || original == NULL) return;
+    // 只换目标类自己直接实现的方法：继承来的方法改了等于改超类
+    // （如 AVPlayer 的 init 实为 NSObject 的，绝不能碰）。
+    unsigned int count = 0;
+    Method *methods = class_copyMethodList(cls, &count);
+    Method method = NULL;
+    for (unsigned int i = 0; i < count; i++) {
+        if (method_getName(methods[i]) == selector) {
+            method = methods[i];
+            break;
+        }
+    }
+    if (methods != NULL) free(methods);
+    if (method == NULL) return;
+    *original = method_getImplementation(method);
+    method_setImplementation(method, hook);
+}
+
+static BOOL LCNPVideoSignalComponentOK(NSString *component) {
+    return [component isKindOfClass:[NSString class]] &&
+        component.length > 0 && component.length < 200 &&
+        [component rangeOfString:@"/"].location == NSNotFound &&
+        ![component isEqualToString:@"."] &&
+        ![component isEqualToString:@".."];
+}
+
+static NSString *LCNPGuestVideoContainer(void) {
+    @try {
+        const char *raw = getenv("HOME");
+        NSString *home = raw != NULL
+            ? [NSString stringWithUTF8String:raw] : nil;
+        if ([home.stringByDeletingLastPathComponent.lastPathComponent
+                isEqualToString:@"Application"]) {
+            return home.lastPathComponent;
+        }
+        id guest = LCNPCallObjectClassMethod(@"NSUserDefaults",
+                                             @"guestAppInfo");
+        if ([guest isKindOfClass:[NSDictionary class]]) {
+            id container = guest[@"LCDataUUID"] ?: guest[@"dataUUID"];
+            if ([container isKindOfClass:[NSString class]]) {
+                return container;
+            }
+        }
+    } @catch (NSException *exception) {
+    }
+    return nil;
+}
+
+static void LCNPVideoSignalCallback(CFNotificationCenterRef center,
+                                    void *observer,
+                                    CFNotificationName name,
+                                    const void *object,
+                                    CFDictionaryRef userInfo) {
+    NSString *signal = (__bridge NSString *)name;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if ([signal containsString:@".guest-video-background."]) {
+            LCNPVideoHomePaused = YES;
+            LCNPPausePlayingVideo();
+        } else if ([signal containsString:@".guest-video-playing."]) {
+            LCNPVideoHomePaused = NO;
+            LCNPResumeAutoPausedVideo();
+        }
+    });
+}
+
+@implementation LCNPGuestVideoAutoPause
+
++ (void)pauseNow {
+    LCNPVideoHomePaused = YES;
+    LCNPPausePlayingVideo();
+}
+
++ (void)startClassic:(BOOL)classic {
+    if (LCNPVideoAutoPauseStarted) return;
+    LCNPVideoAutoPauseStarted = YES;
+    @try {
+        LCNPInstallVideoHook(AVPlayer.class, @selector(play),
+                             (IMP)LCNPPlayHook,
+                             (IMP *)&LCNPOriginalPlay);
+        LCNPInstallVideoHook(AVPlayer.class, @selector(pause),
+                             (IMP)LCNPPauseHook,
+                             (IMP *)&LCNPOriginalPause);
+        LCNPInstallVideoHook(AVPlayer.class, @selector(setRate:),
+                             (IMP)LCNPSetRateHook,
+                             (IMP *)&LCNPOriginalSetRate);
+        LCNPInstallVideoHook(AVPlayer.class,
+                             @selector(playImmediatelyAtRate:),
+                             (IMP)LCNPPlayImmediatelyHook,
+                             (IMP *)&LCNPOriginalPlayImmediately);
+        LCNPInstallVideoHook(AVPlayer.class,
+                             @selector(initWithPlayerItem:),
+                             (IMP)LCNPPlayerInitItemHook,
+                             (IMP *)&LCNPOriginalPlayerInitItem);
+        LCNPInstallVideoHook(AVPlayer.class, @selector(initWithURL:),
+                             (IMP)LCNPPlayerInitURLHook,
+                             (IMP *)&LCNPOriginalPlayerInitURL);
+        Class pipClass = NSClassFromString(
+            @"AVPictureInPictureController");
+        LCNPInstallVideoHook(pipClass,
+                             @selector(initWithPlayerLayer:),
+                             (IMP)LCNPPiPInitLayerHook,
+                             (IMP *)&LCNPOriginalPiPInitLayer);
+        LCNPInstallVideoHook(pipClass,
+                             @selector(initWithContentSource:),
+                             (IMP)LCNPPiPInitSourceHook,
+                             (IMP *)&LCNPOriginalPiPInitSource);
+    } @catch (NSException *exception) {
+    }
+    if (classic) {
+        // 经典客体回首页/切后台时自身会 resign active，切回 active
+        // 再恢复；画中画/AirPlay/手动暂停仍由暂停判定挡住。
+        [[NSNotificationCenter defaultCenter]
+            addObserverForName:UIApplicationWillResignActiveNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification *note) {
+            LCNPVideoHomePaused = YES;
+            LCNPPausePlayingVideo();
+        }];
+        [[NSNotificationCenter defaultCenter]
+            addObserverForName:UIApplicationDidBecomeActiveNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification *note) {
+            LCNPVideoHomePaused = NO;
+            LCNPResumeAutoPausedVideo();
+        }];
+        return;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @try {
+            NSString *container = LCNPGuestVideoContainer();
+            if (!LCNPVideoSignalComponentOK(container)) return;
+            NSMutableSet<NSString *> *bundles = [NSMutableSet set];
+            NSString *install =
+                NSBundle.mainBundle.bundlePath.lastPathComponent;
+            if (install.length > 0) {
+                [bundles addObject:install];
+                if ([install hasSuffix:@".app"]) {
+                    [bundles addObject:
+                        [install stringByDeletingPathExtension]];
+                }
+            }
+            id identifier = LCNPCallObjectClassMethod(
+                @"NSUserDefaults", @"lcGuestAppId");
+            if ([identifier isKindOfClass:[NSString class]] &&
+                [identifier length] > 0) {
+                [bundles addObject:identifier];
+            }
+            if (NSBundle.mainBundle.bundleIdentifier.length > 0) {
+                [bundles addObject:NSBundle.mainBundle.bundleIdentifier];
+            }
+            for (NSString *bundle in bundles) {
+                if (!LCNPVideoSignalComponentOK(bundle)) continue;
+                for (NSString *action in @[@"background", @"playing"]) {
+                    NSString *name = [NSString stringWithFormat:
+                        @"com.boshao1996.lc-iosnative.guest-video-%@.%@.%@",
+                        action, bundle, container];
+                    CFNotificationCenterAddObserver(
+                        CFNotificationCenterGetDarwinNotifyCenter(),
+                        NULL, LCNPVideoSignalCallback,
+                        (__bridge CFStringRef)name, NULL,
+                        CFNotificationSuspensionBehaviorDeliverImmediately);
+                }
+            }
+        } @catch (NSException *exception) {
+        }
+    });
+}
+
 @end
 
 #pragma mark - 客体管理器
@@ -111,6 +537,15 @@ static BOOL LCNPSuppressingNativeChrome = NO;
 - (BOOL)callPluginGuestDismissalSelector:(NSString *)selectorName
                       onViewController:(UIViewController *)viewController;
 - (void)activateStateDirectly:(LCNPGuestState *)state;
+- (BOOL)isGuestViewVisible:(UIView *)view;
+- (LCNPAppModel *)appForSwitcherState:(LCNPGuestState *)state;
+- (BOOL)isHostPiPActive;
+- (void)signalVideoAction:(NSString *)action
+                 forState:(LCNPGuestState *)state;
+- (void)pauseVideoForState:(LCNPGuestState *)state;
+- (void)resumeVideoForState:(LCNPGuestState *)state;
+- (void)handleHostDidEnterBackground;
+- (void)handleHostDidBecomeActive;
 @end
 
 
@@ -232,6 +667,95 @@ static BOOL LCNPSuppressingNativeChrome = NO;
         manager.transitionWindows = [NSMutableSet set];
     });
     return manager;
+}
+
++ (void)startGuestVideoAutoPauseClassic:(BOOL)classic {
+    [LCNPGuestVideoAutoPause startClassic:classic];
+}
+
+#pragma mark 视频自动暂停/恢复（宿主信号）
+
+// LC 自己的画中画在播时不发暂停信号（客体侧另有画中画判定兜底）。
+- (BOOL)isHostPiPActive {
+    @try {
+        id manager = LCNPCallObjectClassMethod(@"PiPManager", @"shared");
+        SEL active = NSSelectorFromString(@"isPiP");
+        if (manager != nil && [manager respondsToSelector:active]) {
+            return ((BOOL (*)(id, SEL))objc_msgSend)(manager, active);
+        }
+    } @catch (NSException *exception) {
+    }
+    return NO;
+}
+
+- (void)signalVideoAction:(NSString *)action
+                 forState:(LCNPGuestState *)state {
+    if (state == nil) return;
+    @try {
+        [self updateIdentifiersForState:state];
+        if (state.folderName.length == 0) {
+            LCNPAppModel *app = [self appForSwitcherState:state];
+            if (app.folderName.length > 0) {
+                state.folderName = app.folderName;
+            }
+            if (state.dataUUID.length == 0 &&
+                app.dataUUID.length > 0) {
+                state.dataUUID = app.dataUUID;
+            }
+        }
+        NSString *container = state.dataUUID;
+        if (!LCNPVideoSignalComponentOK(container)) return;
+        NSMutableSet<NSString *> *bundles = [NSMutableSet set];
+        if (state.folderName.length > 0) {
+            [bundles addObject:state.folderName];
+            if ([state.folderName hasSuffix:@".app"]) {
+                [bundles addObject:
+                    [state.folderName stringByDeletingPathExtension]];
+            }
+        }
+        if (state.bundleId.length > 0) {
+            [bundles addObject:state.bundleId];
+        }
+        for (NSString *bundle in bundles) {
+            if (!LCNPVideoSignalComponentOK(bundle)) continue;
+            NSString *name = [NSString stringWithFormat:
+                @"com.boshao1996.lc-iosnative.guest-video-%@.%@.%@",
+                action, bundle, container];
+            CFNotificationCenterPostNotification(
+                CFNotificationCenterGetDarwinNotifyCenter(),
+                (__bridge CFStringRef)name, NULL, NULL, YES);
+        }
+    } @catch (NSException *exception) {
+    }
+}
+
+- (void)pauseVideoForState:(LCNPGuestState *)state {
+    if (state == nil || [self isHostPiPActive]) return;
+    [self signalVideoAction:@"background" forState:state];
+}
+
+- (void)resumeVideoForState:(LCNPGuestState *)state {
+    if (state == nil) return;
+    [self signalVideoAction:@"playing" forState:state];
+}
+
+- (void)handleHostDidEnterBackground {
+    // LC 切后台：全部运行客体暂停视频（画中画/AirPlay/纯音乐
+    // 由客体侧判定挡住）。切回只恢复仍在前台的那个，保活在
+    // 桌面底下的不恢复。
+    if ([self isHostPiPActive]) return;
+    for (LCNPGuestState *state in [self.states copy]) {
+        [self pauseVideoForState:state];
+    }
+}
+
+- (void)handleHostDidBecomeActive {
+    if (self.switcherPresented) return;
+    for (LCNPGuestState *state in [self.states copy]) {
+        if ([self isStateForegroundVisible:state]) {
+            [self resumeVideoForState:state];
+        }
+    }
 }
 
 #pragma mark 多任务客体发现与轮询
@@ -453,6 +977,7 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
         for (LCNPGuestState *state in self.states) {
             if (state.guestViewController == viewController) {
                 if (minimize) {
+                    [self pauseVideoForState:state];
                     state.minimizedByPlugin = YES;
                     state.hiddenFallback = NO;
                 }
@@ -789,6 +1314,16 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
         @try {
             if (self.monitoring) return;
             self.monitoring = YES;
+            [[NSNotificationCenter defaultCenter]
+                addObserver:self
+                   selector:@selector(handleHostDidEnterBackground)
+                       name:UIApplicationDidEnterBackgroundNotification
+                     object:nil];
+            [[NSNotificationCenter defaultCenter]
+                addObserver:self
+                   selector:@selector(handleHostDidBecomeActive)
+                       name:UIApplicationDidBecomeActiveNotification
+                     object:nil];
             [self pollTick];
             self.pollTimer = [NSTimer scheduledTimerWithTimeInterval:0.8
                                                               target:self
@@ -832,8 +1367,17 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
                 state.minimizedByPlugin = NO;
                 state.hiddenFallback = NO;
             }
-            if (![self isStateForegroundVisible:state]) continue;
+            if (![self isStateForegroundVisible:state]) {
+                state.videoWasVisible = NO;
+                continue;
+            }
             anyVisible = YES;
+            if (!state.videoWasVisible && !self.switcherPresented) {
+                // 客体刚切回前台（启动链接带回等路径）：恢复被
+                // 自动暂停的视频；切换器盖着时不恢复。
+                [self resumeVideoForState:state];
+            }
+            state.videoWasVisible = YES;
             [self noteVisibleState:state];
             if (state.lastSnapshotAt <= 0.0) {
                 // 客体刚出现先不截快照：全屏渲染+空白检测是主线程
@@ -1219,6 +1763,9 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
             }
         }
         if (visibleStates.count == 0) return NO;
+        for (LCNPGuestState *state in visibleStates) {
+            [self pauseVideoForState:state];
+        }
         LCNPGuestState *topState = self.lastVisibleState != nil &&
             [visibleStates containsObject:self.lastVisibleState]
             ? self.lastVisibleState : visibleStates.firstObject;
@@ -1269,6 +1816,9 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
         if (state != nil) {
             state.minimizedByPlugin = NO;
             state.hiddenFallback = NO;
+            if (app.folderName.length > 0) {
+                state.folderName = app.folderName;
+            }
         }
         [self noteVisibleState:state];
     } @catch (NSException *exception) {
@@ -1356,7 +1906,12 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
     NSArray<LCNPAppModel *> *apps =
         [[LCNPDesktopManager sharedManager] installedAppsForSwitcherIconLookup];
     for (LCNPAppModel *app in apps) {
-        if ([self state:state matchesApp:app]) return app;
+        if ([self state:state matchesApp:app]) {
+            if (app.folderName.length > 0) {
+                state.folderName = app.folderName;
+            }
+            return app;
+        }
     }
     // 强标识对不上时再按标题兜底找图标（只用于显示/启动入口，
     // 关闭仍按原客体对象，不会关错应用）。
@@ -1364,6 +1919,9 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
         for (LCNPAppModel *app in apps) {
             if ([app.displayName isEqualToString:state.title] ||
                 [app.folderName isEqualToString:state.title]) {
+                if (app.folderName.length > 0) {
+                    state.folderName = app.folderName;
+                }
                 return app;
             }
         }
@@ -1375,6 +1933,15 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
     @try {
         NSArray<LCNPGuestState *> *states = [self orderedSwitcherStates];
         if (states.count == 0) return NO;
+        if (!self.switcherPresented) {
+            // 切换器盖住当前应用：暂停它真正在播的视频，点卡
+            // 切回才恢复；取消回桌面保持暂停。
+            for (LCNPGuestState *state in states) {
+                if ([self isStateForegroundVisible:state]) {
+                    [self pauseVideoForState:state];
+                }
+            }
+        }
         // 打开前给前台客体补一张最新快照，卡片预览是真画面。
         for (LCNPGuestState *state in states) {
             if ([self isStateForegroundVisible:state]) {
@@ -1435,13 +2002,39 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
     if (app == nil) return;
     @try {
         [self dismissAppSwitcher];
+        // 点当前已打开软件：留在该软件，只收竖列（竖列在悬浮球
+        // 侧已收起），绝不走启动/最小化回桌面。判定看真实视图
+        // 是否在前台，不看 minimizedByPlugin 等标记——标记残留时
+        // isStateForegroundVisible 为假，旧逻辑会误走 launch，
+        // 把当前客体最小化、桌面盖上来，看着像点它就回桌面。
+        // 身份除强标识外再认标题/bundleId 宽松匹配：竖列模型是
+        // 按标题兜底配出来的，容器 UUID 对不上时强标识会判不
+        // 匹配，同样会误把当前客体当别人最小化掉。
         for (LCNPGuestState *state in [self orderedSwitcherStates]) {
-            if ([self state:state matchesApp:app] &&
-                [self isStateForegroundVisible:state]) {
+            UIView *loadedView = state.guestViewController.isViewLoaded
+                ? state.guestViewController.view : nil;
+            BOOL reallyVisible =
+                [self isGuestViewVisible:state.guestView] ||
+                (loadedView != state.guestView &&
+                 [self isGuestViewVisible:loadedView]);
+            if (!reallyVisible) continue;
+            [self updateIdentifiersForState:state];
+            BOOL sameApp = [self state:state matchesApp:app] ||
+                (state.title.length > 0 &&
+                 ([state.title isEqualToString:app.displayName] ||
+                  [state.title isEqualToString:app.folderName])) ||
+                (state.bundleId.length > 0 &&
+                 ([state.bundleId isEqualToString:app.bundleId] ||
+                  [state.bundleId isEqualToString:app.folderName]));
+            if (sameApp) {
+                if (app.folderName.length > 0) {
+                    state.folderName = app.folderName;
+                }
                 [self activateStateDirectly:state];
                 return;
             }
         }
+        // 点其他软件才切换；首页回桌面走 handleDockHomeTap。
         [[LCNPDesktopManager sharedManager] launchAppFromFloatingDock:app];
     } @catch (NSException *exception) {
     }
@@ -2187,7 +2780,9 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
     // 原生列表盖住，看着像恢复失败。按官方恢复路径提父视图层级。
     [guestView.superview bringSubviewToFront:guestView];
     [self noteVisibleState:state];
+    state.videoWasVisible = YES;
     [[LCNPDesktopManager sharedManager] guestReturnedToForeground];
+    [self resumeVideoForState:state];
 }
 
 - (void)minimizeVisibleGuestsExceptApp:(LCNPAppModel *)app {
@@ -2198,10 +2793,23 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
         }
         [self cleanupDeadStates];
         for (LCNPGuestState *state in [self.states copy]) {
-            if (![self isStateForegroundVisible:state] ||
-                (app != nil && [self state:state matchesApp:app])) {
-                continue;
+            if (![self isStateForegroundVisible:state]) continue;
+            if (app != nil) {
+                // 目标客体绝不最小化：强标识对不上时再认标题/
+                // bundleId 宽松匹配（竖列模型标题兜底配出时
+                // 容器 UUID 可能对不上），否则点当前软件会被
+                // 当别人收回桌面。
+                [self updateIdentifiersForState:state];
+                BOOL isTarget = [self state:state matchesApp:app] ||
+                    (state.title.length > 0 &&
+                     ([state.title isEqualToString:app.displayName] ||
+                      [state.title isEqualToString:app.folderName])) ||
+                    (state.bundleId.length > 0 &&
+                     ([state.bundleId isEqualToString:app.bundleId] ||
+                      [state.bundleId isEqualToString:app.folderName]));
+                if (isTarget) continue;
             }
+            [self pauseVideoForState:state];
             state.transitioning = YES;
             state.originalTransform = state.guestView.transform;
             state.originalCornerRadius = state.guestView.layer.cornerRadius;
@@ -2278,7 +2886,9 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
         if (state.dismissGeneration != generation) return;
         if ([strongSelf isGuestViewVisible:guestView]) {
             [strongSelf noteVisibleState:state];
+            state.videoWasVisible = YES;
             [[LCNPDesktopManager sharedManager] guestReturnedToForeground];
+            [strongSelf resumeVideoForState:state];
             return;
         }
         // 恢复后客体仍不可见/进程已死：不藏桌面露白屏，标记
@@ -2299,6 +2909,7 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
     if (self.classicReturning) {
         return YES;
     }
+    [LCNPGuestVideoAutoPause pauseNow];
     self.classicReturning = YES;
     // selected=ui 回宿主后 LC 原生列表必然在底下；先在共享 defaults
     // 记“待露插件桌面”，宿主桌面安装/回前台时消费并锁定显示，

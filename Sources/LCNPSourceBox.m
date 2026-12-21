@@ -93,7 +93,15 @@ static NSString *LCNPSBElapsed(NSTimeInterval seconds) {
 
 static NSDate *LCNPSBParseDate(NSString *value) {
     if (value.length == 0) return nil;
-    NSISO8601DateFormatter *iso = [[NSISO8601DateFormatter alloc] init];
+    static NSISO8601DateFormatter *iso = nil;
+    static NSDateFormatter *formatter = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        iso = [[NSISO8601DateFormatter alloc] init];
+        formatter = [[NSDateFormatter alloc] init];
+        formatter.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+    });
+    @synchronized (iso) {
     iso.formatOptions = NSISO8601DateFormatWithInternetDateTime |
                         NSISO8601DateFormatWithFractionalSeconds;
     NSDate *date = [iso dateFromString:value];
@@ -101,14 +109,13 @@ static NSDate *LCNPSBParseDate(NSString *value) {
     iso.formatOptions = NSISO8601DateFormatWithInternetDateTime;
     date = [iso dateFromString:value];
     if (date != nil) return date;
-    NSDateFormatter *formatter = [[NSDateFormatter alloc] init];
-    formatter.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
     for (NSString *format in @[@"yyyy-MM-dd'T'HH:mm:ss", @"yyyy-MM-dd HH:mm:ss", @"yyyy-MM-dd"]) {
         formatter.dateFormat = format;
         date = [formatter dateFromString:value];
         if (date != nil) return date;
     }
     return nil;
+    }
 }
 
 static NSString *LCNPSBRelativeDate(NSDate *date) {
@@ -264,6 +271,7 @@ static UIButton *LCNPSBBlueCapsule(NSString *title, NSString *symbol) {
     NSCache<NSString *, UIImage *> *_memory;
     NSMutableDictionary<NSString *, NSMutableArray *> *_waiters;
     dispatch_queue_t _queue;
+    dispatch_semaphore_t _slots;
 }
 
 + (instancetype)sharedCache {
@@ -280,6 +288,7 @@ static UIButton *LCNPSBBlueCapsule(NSString *title, NSString *symbol) {
         _memory.countLimit = 400;
         _waiters = [NSMutableDictionary dictionary];
         _queue = dispatch_queue_create("LCNPSourceBox.icon", DISPATCH_QUEUE_CONCURRENT);
+        _slots = dispatch_semaphore_create(6);
     }
     return self;
 }
@@ -333,6 +342,7 @@ static UIButton *LCNPSBBlueCapsule(NSString *title, NSString *symbol) {
                                           : [NSMutableArray array];
     }
     dispatch_async(_queue, ^{
+        dispatch_semaphore_wait(self->_slots, DISPATCH_TIME_FOREVER);
         UIImage *image = nil;
         @try {
             NSURL *directory = LCNPSBSubdirectory(@"Icons");
@@ -374,6 +384,7 @@ static UIButton *LCNPSBBlueCapsule(NSString *title, NSString *symbol) {
             waiters = [self->_waiters[key] copy];
             [self->_waiters removeObjectForKey:key];
         }
+        dispatch_semaphore_signal(self->_slots);
         dispatch_async(dispatch_get_main_queue(), ^{
             for (void (^waiter)(UIImage *) in waiters) waiter(image);
         });
@@ -556,6 +567,7 @@ static NSDictionary *LCNPSBInspectIPAFile(NSURL *fileURL) {
     NSURLSession *_session;
     NSMutableDictionary<NSString *, NSMutableArray<NSURLSessionDataTask *> *> *_tasks;
     NSMutableDictionary<NSString *, NSMutableDictionary *> *_speedSamples;
+    NSMutableDictionary<NSString *, NSFileHandle *> *_segmentHandles;
     dispatch_queue_t _queue;
     UIBackgroundTaskIdentifier _backgroundTask;
     NSTimer *_notifyTimer;
@@ -575,6 +587,7 @@ static NSDictionary *LCNPSBInspectIPAFile(NSURL *fileURL) {
         _jobs = [NSMutableArray array];
         _tasks = [NSMutableDictionary dictionary];
         _speedSamples = [NSMutableDictionary dictionary];
+        _segmentHandles = [NSMutableDictionary dictionary];
         _queue = dispatch_queue_create("LCNPSourceBox.download", DISPATCH_QUEUE_SERIAL);
         _backgroundTask = UIBackgroundTaskInvalid;
         NSURLSessionConfiguration *configuration =
@@ -763,9 +776,8 @@ static NSDictionary *LCNPSBInspectIPAFile(NSURL *fileURL) {
 }
 
 - (void)pumpQueue {
-    // SourceBox 批量队列串行派发安装；下载本身最多 3 个任务并行，
-    // 每个任务内部再分段多连接，避免大批任务把连接打满。
-    while ([self activeDownloadCount] < 3) {
+    // 多线程下载：最多 2 个任务并行，每任务 8 路分段连接。
+    while ([self activeDownloadCount] < 2) {
         NSMutableDictionary *next = nil;
         for (NSMutableDictionary *job in [_jobs reverseObjectEnumerator]) {
             if ([job[@"state"] isEqualToString:@"queued"]) { next = job; break; }
@@ -878,8 +890,8 @@ static NSDictionary *LCNPSBInspectIPAFile(NSURL *fileURL) {
         [segments addObject:@{@"start": @0, @"end": @-1}];
     } else {
         // 约 8MB 一段、最多 16 段并行；小文件不硬拆。
-        long long segmentSize = 8LL * 1024 * 1024;
-        NSInteger count = (NSInteger)MIN(16, MAX(1, (total + segmentSize - 1) / segmentSize));
+        long long segmentSize = 4LL * 1024 * 1024;
+        NSInteger count = (NSInteger)MIN(8, MAX(1, (total + segmentSize - 1) / segmentSize));
         long long each = (total + count - 1) / count;
         for (NSInteger i = 0; i < count; i++) {
             long long start = i * each;
@@ -1133,11 +1145,17 @@ didReceiveResponse:(NSURLResponse *)response
             [[NSFileManager defaultManager] createFileAtPath:file.path
                                                     contents:nil attributes:nil];
         }
-        NSFileHandle *handle = [NSFileHandle fileHandleForWritingToURL:file error:NULL];
+        NSString *handleKey = [NSString stringWithFormat:@"%@|%lu", jobID, (unsigned long)segmentIndex];
+        NSFileHandle *handle = self->_segmentHandles[handleKey];
+        if (handle == nil) {
+            handle = [NSFileHandle fileHandleForWritingToURL:file error:NULL];
+            if (handle != nil) {
+                [handle seekToEndOfFile];
+                self->_segmentHandles[handleKey] = handle;
+            }
+        }
         @try {
-            [handle seekToEndOfFile];
             [handle writeData:data];
-            [handle closeFile];
         } @catch (NSException *exception) {
             job[@"state"] = @"failed";
             job[@"errorMessage"] = @"写入下载文件失败";
@@ -1167,6 +1185,9 @@ didCompleteWithError:(NSError *)error {
     if (parts.count != 2) return;
     NSString *jobID = parts[0];
     dispatch_async(_queue, ^{
+        NSString *handleKey = [NSString stringWithFormat:@"%@|%@", jobID, parts[1]];
+        [self->_segmentHandles[handleKey] closeFile];
+        [self->_segmentHandles removeObjectForKey:handleKey];
         NSMutableDictionary *job = [self jobWithID:jobID];
         if (job == nil) return;
         if ([job[@"state"] isEqualToString:@"paused"] ||
@@ -1438,6 +1459,19 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     BOOL _dispatching;
     NSMutableArray<NSString *> *_dispatchQueue;
     NSTimer *_dispatchTimer;
+    NSDictionary *_updateSummaryCache;
+    NSDictionary *_recordCountsCache;
+    NSArray *_sortedCatalogCache;
+    NSString *_sortedCatalogKey;
+    NSSet *_ignoredKeysCache;
+    NSDictionary *_skippedCache;
+    NSDictionary *_aliasesCache;
+    NSString *_udidCache;
+    BOOL _udidCacheLoaded;
+    NSUInteger _rebuildToken;
+    NSMutableArray *_refreshQueue;
+    NSInteger _activeRefreshes;
+    NSMutableDictionary *_progressPostedAt;
 }
 
 + (instancetype)sharedStore {
@@ -1465,6 +1499,8 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         _fetchCandidates = [NSMutableDictionary dictionary];
         _fetchCompletions = [NSMutableDictionary dictionary];
         _dispatchQueue = [NSMutableArray array];
+        _refreshQueue = [NSMutableArray array];
+        _progressPostedAt = [NSMutableDictionary dictionary];
         _workQueue = dispatch_queue_create("LCNPSourceBox.store", DISPATCH_QUEUE_SERIAL);
         NSURLSessionConfiguration *configuration =
             [NSURLSessionConfiguration defaultSessionConfiguration];
@@ -1510,7 +1546,6 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     NSUserDefaults *defaults = [self defaults];
     if (object == nil) [defaults removeObjectForKey:[self defaultsKey:key]];
     else [defaults setObject:object forKey:[self defaultsKey:key]];
-    [defaults synchronize];
 }
 
 #pragma mark 源列表与 LC 同步
@@ -1555,11 +1590,9 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     }
     @try {
         [[NSUserDefaults standardUserDefaults] setObject:urls forKey:@"LCAltStoreSourceURLs"];
-        [[NSUserDefaults standardUserDefaults] synchronize];
         id appGroup = LCNPCallObjectClassMethod(@"LCUtils", @"appGroupUserDefault");
         if ([appGroup isKindOfClass:[NSUserDefaults class]]) {
             [(NSUserDefaults *)appGroup setObject:urls forKey:@"LCAltStoreSourceURLs"];
-            [(NSUserDefaults *)appGroup synchronize];
         }
     } @catch (NSException *exception) {
     }
@@ -1671,9 +1704,13 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
                            date:(NSString **)date {
     NSString *result = name ?: @"";
     // 91/聚合类商店名尾巴：丨版本号、|日期、🆕 等只清尾巴，地区后缀保留。
-    NSRegularExpression *regex = [NSRegularExpression
-        regularExpressionWithPattern:@"[丨|]\\s*(?:🆕\\s*)?v?(\\d+\\.\\d+(?:\\.\\d+){0,3})\\s*$"
-                             options:0 error:NULL];
+    static NSRegularExpression *regex = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        regex = [NSRegularExpression
+            regularExpressionWithPattern:@"[丨|]\\s*(?:🆕\\s*)?v?(\\d+\\.\\d+(?:\\.\\d+){0,3})\\s*$"
+                                 options:0 error:NULL];
+    });
     NSTextCheckingResult *match = [regex firstMatchInString:result options:0
                                                        range:NSMakeRange(0, result.length)];
     if (match != nil) {
@@ -1958,8 +1995,24 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     NSString *name = LCNPSBTrim(app[@"name"] ?: @"");
     if (name.length == 0) return @"占位条目";
     NSString *lower = name.lowercaseString;
-    NSSet *placeholders = [NSSet setWithArray:
-        @[@"test", @"demo", @"示例", @"样本", @"未命名", @"unknown", @"null", @"暂无"]];
+    static NSSet *placeholders = nil;
+    static NSArray *certTokens = nil, *blockerTokens = nil, *promoTokens = nil;
+    static dispatch_once_t junkOnce;
+    dispatch_once(&junkOnce, ^{
+        placeholders = [NSSet setWithArray:
+            @[@"test", @"demo", @"示例", @"样本", @"未命名", @"unknown", @"null", @"暂无"]];
+        certTokens = @[@"p12", @"个人证书", @"企业证书", @"证书购买",
+            @"购买证书", @"出售证书", @"证书出售", @"卖证书",
+            @"证书批发", @"批发证书", @"证书零售", @"共享证书",
+            @"独享证书", @"证书定制", @"定制证书", @"证书卡密",
+            @"卡密证书", @"二次认证", @"爱锋助手"];
+        blockerTokens = @[@"拦截", @"屏蔽", @"去广告", @"无广告", @"过滤", @"净化"];
+        promoTokens = @[@"推广", @"加群", @"进群", @"联系客服", @"客服微信",
+            @"微信客服", @"加微信", @"qq群", @"扫码进群", @"兼职",
+            @"刷单", @"日赚", @"月入", @"免费领取", @"领取红包",
+            @"博彩", @"赌博", @"代理加盟", @"招代理", @"加vx",
+            @"点下载", @"点击下载"];
+    });
     if ([placeholders containsObject:lower] ||
         [lower containsString:@"测试"] || [lower containsString:@"占位"] ||
         [lower containsString:@"placeholder"]) return @"占位条目";
@@ -1969,11 +2022,7 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         ![app[@"bundleIdentifier"] hasPrefix:@"sb.store."] &&
         [[app[@"versions"] firstObject][@"size"] longLongValue] > 0;
     if (!realIdentity) {
-        for (NSString *token in @[@"p12", @"个人证书", @"企业证书", @"证书购买",
-                                  @"购买证书", @"出售证书", @"证书出售", @"卖证书",
-                                  @"证书批发", @"批发证书", @"证书零售", @"共享证书",
-                                  @"独享证书", @"证书定制", @"定制证书", @"证书卡密",
-                                  @"卡密证书", @"二次认证", @"爱锋助手"]) {
+        for (NSString *token in certTokens) {
             if ([haystack containsString:token]) return @"证书贩卖";
         }
         if ([haystack containsString:@"已破解"]) {
@@ -1983,14 +2032,10 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         }
     }
     BOOL blockerContext = NO;
-    for (NSString *token in @[@"拦截", @"屏蔽", @"去广告", @"无广告", @"过滤", @"净化"]) {
+    for (NSString *token in blockerTokens) {
         if ([haystack containsString:token]) blockerContext = YES;
     }
-    for (NSString *token in @[@"推广", @"加群", @"进群", @"联系客服", @"客服微信",
-                              @"微信客服", @"加微信", @"qq群", @"扫码进群", @"兼职",
-                              @"刷单", @"日赚", @"月入", @"免费领取", @"领取红包",
-                              @"博彩", @"赌博", @"代理加盟", @"招代理", @"加vx",
-                              @"点下载", @"点击下载"]) {
+    for (NSString *token in promoTokens) {
         if ([haystack containsString:token]) return @"推广广告";
     }
     if (!blockerContext && [haystack containsString:@"广告"]) return @"推广广告";
@@ -2071,10 +2116,20 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
 }
 
 - (void)rebuildCatalog {
+    // 多源先后刷完只合并重建一次，避免目录反复全量重算卡界面。
+    NSUInteger token = ++_rebuildToken;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (token != self->_rebuildToken) return;
+        [self rebuildCatalogNow];
+    });
+}
+- (void)rebuildCatalogNow {
     dispatch_async(_workQueue, ^{
         NSMutableArray<NSDictionary *> *flat = [NSMutableArray array];
         NSMutableDictionary<NSString *, NSMutableArray<NSDictionary *> *> *bySource =
             [NSMutableDictionary dictionary];
+        NSMutableDictionary *counts = [NSMutableDictionary dictionary];
         NSInteger flatIndex = 0;
         NSArray<NSDictionary *> *records = nil;
         NSDictionary *payloads = nil;
@@ -2106,6 +2161,19 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
                 [flat addObject:entry];
             }
             bySource[record[@"id"]] = entries;
+            NSInteger locked = 0, filtered = 0, downloadable = 0;
+            for (NSDictionary *entry in entries) {
+                if (entry[@"junkReason"] != nil) { filtered++; continue; }
+                NSDictionary *app = entry[@"app"];
+                NSDictionary *latest = [app[@"versions"] firstObject];
+                if (LCNPSBBool(app[@"locked"], NO) ||
+                    LCNPSBBool(latest[@"locked"], NO)) locked++;
+                if (LCNPSBBool(app[@"isStoreApp"], NO) && latest != nil &&
+                    !LCNPSBBool(latest[@"locked"], NO) &&
+                    [self isValidDownloadURL:latest[@"downloadURL"]]) downloadable++;
+            }
+            counts[record[@"id"]] = @{@"locked": @(locked),
+                @"filtered": @(filtered), @"downloadable": @(downloadable)};
         }
         BOOL showFiltered = [self showFilteredEntries];
         NSMutableDictionary<NSString *, NSMutableArray<NSDictionary *> *> *groups =
@@ -2143,6 +2211,9 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
             self->_catalog = catalog;
             self->_catalogNewest = newest;
             self->_sourceEntries = bySource;
+            self->_recordCountsCache = counts;
+            self->_updateSummaryCache = nil;
+            self->_sortedCatalogCache = nil;
             [self publishSourceAppInfos];
             LCNPSBPostChanged();
         });
@@ -2298,6 +2369,7 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
             self->_installedScanning = NO;
             self->_installedByBundleID = byBundle;
             self->_installedByNameKey = byName;
+            self->_updateSummaryCache = nil;
             [self checkPendingDispatches];
             LCNPSBPostChanged();
         });
@@ -2305,7 +2377,11 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
 }
 
 - (NSString *)realBundleIDForSourceBundleID:(NSString *)bundleID {
-    NSDictionary *aliases = [self storedObjectForKey:LCNPSBBIDAliasKey];
+    if (_aliasesCache == nil) {
+        id stored = [self storedObjectForKey:LCNPSBBIDAliasKey];
+        _aliasesCache = [stored isKindOfClass:[NSDictionary class]] ? stored : @{};
+    }
+    NSDictionary *aliases = _aliasesCache;
     if ([aliases isKindOfClass:[NSDictionary class]] &&
         LCNPSBString(aliases[bundleID]).length > 0) {
         return aliases[bundleID];
@@ -2320,6 +2396,7 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         [[self storedObjectForKey:LCNPSBBIDAliasKey] mutableCopy] ?:
         [NSMutableDictionary dictionary];
     aliases[sourceBundleID] = realBundleID;
+    _aliasesCache = [aliases copy];
     [self storeObject:aliases forKey:LCNPSBBIDAliasKey];
 }
 
@@ -2413,13 +2490,19 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
 #pragma mark 更新列表
 
 - (NSSet<NSString *> *)ignoredKeys {
-    id stored = [self storedObjectForKey:LCNPSBIgnoredKey];
-    return [stored isKindOfClass:[NSArray class]]
-        ? [NSSet setWithArray:stored] : [NSSet set];
+    if (_ignoredKeysCache == nil) {
+        id stored = [self storedObjectForKey:LCNPSBIgnoredKey];
+        _ignoredKeysCache = [stored isKindOfClass:[NSArray class]]
+            ? [NSSet setWithArray:stored] : [NSSet set];
+    }
+    return _ignoredKeysCache;
 }
 - (NSDictionary *)skippedVersions {
-    id stored = [self storedObjectForKey:LCNPSBSkippedKey];
-    return [stored isKindOfClass:[NSDictionary class]] ? stored : @{};
+    if (_skippedCache == nil) {
+        id stored = [self storedObjectForKey:LCNPSBSkippedKey];
+        _skippedCache = [stored isKindOfClass:[NSDictionary class]] ? stored : @{};
+    }
+    return _skippedCache;
 }
 - (BOOL)isIgnoredEntry:(NSDictionary *)entry {
     return [[self ignoredKeys] containsObject:entry[@"groupKey"]];
@@ -2430,6 +2513,7 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
 - (void)ignoreEntry:(NSDictionary *)entry {
     NSMutableSet *keys = [[self ignoredKeys] mutableCopy];
     [keys addObject:entry[@"groupKey"]];
+    _ignoredKeysCache = [keys copy]; _updateSummaryCache = nil;
     [self storeObject:[keys allObjects] forKey:LCNPSBIgnoredKey];
     LCNPSBPostChanged();
 }
@@ -2439,15 +2523,18 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     if (version.length == 0) return;
     NSMutableDictionary *skipped = [[self skippedVersions] mutableCopy];
     skipped[entry[@"groupKey"]] = version;
+    _skippedCache = [skipped copy]; _updateSummaryCache = nil;
     [self storeObject:skipped forKey:LCNPSBSkippedKey];
     LCNPSBPostChanged();
 }
 - (void)unignoreEntry:(NSDictionary *)entry {
     NSMutableSet *keys = [[self ignoredKeys] mutableCopy];
     [keys removeObject:entry[@"groupKey"]];
+    _ignoredKeysCache = [keys copy];
     [self storeObject:[keys allObjects] forKey:LCNPSBIgnoredKey];
     NSMutableDictionary *skipped = [[self skippedVersions] mutableCopy];
     [skipped removeObjectForKey:entry[@"groupKey"]];
+    _skippedCache = [skipped copy]; _updateSummaryCache = nil;
     [self storeObject:skipped forKey:LCNPSBSkippedKey];
     LCNPSBPostChanged();
 }
@@ -2462,66 +2549,50 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     return LCNPVersionIsNewer(latest[@"version"], installed.versionString);
 }
 
-- (NSArray<NSDictionary *> *)visibleUpdates {
-    NSMutableDictionary<NSString *, NSDictionary *> *byKey = [NSMutableDictionary dictionary];
-    NSMutableArray<NSString *> *order = [NSMutableArray array];
-    void (^offer)(NSDictionary *) = ^(NSDictionary *entry) {
-        if ([self isIgnoredEntry:entry]) return;
-        NSDictionary *best = [self bestEntryForEntry:entry];
-        NSString *version = [best[@"app"][@"versions"] firstObject][@"version"];
-        if ([[self skippedVersionForEntry:entry] isEqualToString:version]) return;
-        if (![self entryIsUpdate:entry]) return;
+- (NSDictionary *)updateSummary {
+    if (_updateSummaryCache != nil) return _updateSummaryCache;
+    NSSet *ignored = [self ignoredKeys];
+    NSDictionary *skipped = [self skippedVersions];
+    NSMutableDictionary *byKey = [NSMutableDictionary dictionary];
+    NSMutableArray *order = [NSMutableArray array];
+    NSMutableArray *upToDate = [NSMutableArray array];
+    NSMutableSet *seenUp = [NSMutableSet set];
+    NSMutableArray *ignoredList = [NSMutableArray array];
+    for (NSDictionary *entry in _catalog) {
         LCNPAppModel *installed = [self installedAppForEntry:entry];
-        NSString *key = installed.bundleId.length > 0
-            ? installed.bundleId : entry[@"groupKey"];
+        if (installed == nil) continue;
+        NSDictionary *best = [self bestEntryForEntry:entry];
+        NSDictionary *latest = [best[@"app"][@"versions"] firstObject];
+        BOOL isUpdate = latest != nil && !LCNPSBBool(latest[@"locked"], NO) &&
+            [self isValidDownloadURL:latest[@"downloadURL"]] &&
+            LCNPVersionIsNewer(latest[@"version"], installed.versionString);
+        NSString *key = installed.bundleId.length > 0 ? installed.bundleId : entry[@"groupKey"];
+        if (!isUpdate) {
+            if (![seenUp containsObject:key]) {
+                [seenUp addObject:key]; [upToDate addObject:entry];
+            }
+            continue;
+        }
+        BOOL isIgnored = [ignored containsObject:entry[@"groupKey"]] ||
+            [skipped[entry[@"groupKey"]] isEqualToString:latest[@"version"]];
+        if (isIgnored) { [ignoredList addObject:entry]; continue; }
         NSDictionary *existing = byKey[key];
-        if (existing == nil) {
-            byKey[key] = entry;
-            [order addObject:key];
-            return;
-        }
-        NSString *existingVersion =
-            [[self bestEntryForEntry:existing][@"app"][@"versions"] firstObject][@"version"];
-        if (LCNPVersionIsNewer(version, existingVersion)) byKey[key] = entry;
-    };
-    for (NSDictionary *entry in _catalog) offer(entry);
-    NSMutableArray *result = [NSMutableArray array];
-    for (NSString *key in order) [result addObject:byKey[key]];
-    return result;
-}
-
-- (NSArray<NSDictionary *> *)upToDateEntries {
-    NSMutableArray *result = [NSMutableArray array];
-    NSMutableSet *seen = [NSMutableSet set];
-    for (NSDictionary *entry in _catalog) {
-        LCNPAppModel *installed = [self installedAppForEntry:entry];
-        if (installed == nil || [self entryIsUpdate:entry]) continue;
-        NSString *key = installed.bundleId.length > 0
-            ? installed.bundleId : entry[@"groupKey"];
-        if ([seen containsObject:key]) continue;
-        [seen addObject:key];
-        [result addObject:entry];
-    }
-    return result;
-}
-
-- (NSArray<NSDictionary *> *)ignoredEntries {
-    NSMutableArray *result = [NSMutableArray array];
-    for (NSDictionary *entry in _catalog) {
-        if (![self entryIsUpdate:entry]) continue;
-        NSDictionary *best = [self bestEntryForEntry:entry];
-        NSString *version = [best[@"app"][@"versions"] firstObject][@"version"];
-        if ([self isIgnoredEntry:entry] ||
-            [[self skippedVersionForEntry:entry] isEqualToString:version]) {
-            [result addObject:entry];
+        if (existing == nil) { byKey[key] = entry; [order addObject:key]; }
+        else {
+            NSString *ev = [[self bestEntryForEntry:existing][@"app"][@"versions"] firstObject][@"version"];
+            if (LCNPVersionIsNewer(latest[@"version"], ev)) byKey[key] = entry;
         }
     }
-    return result;
+    NSMutableArray *updates = [NSMutableArray array];
+    for (NSString *key in order) [updates addObject:byKey[key]];
+    _updateSummaryCache = @{@"updates": updates, @"upToDate": upToDate,
+                            @"ignored": ignoredList};
+    return _updateSummaryCache;
 }
-
-- (NSInteger)badgeUpdateCount {
-    return (NSInteger)[self visibleUpdates].count;
-}
+- (NSArray<NSDictionary *> *)visibleUpdates { return [self updateSummary][@"updates"]; }
+- (NSArray<NSDictionary *> *)upToDateEntries { return [self updateSummary][@"upToDate"]; }
+- (NSArray<NSDictionary *> *)ignoredEntries { return [self updateSummary][@"ignored"]; }
+- (NSInteger)badgeUpdateCount { return (NSInteger)[self visibleUpdates].count; }
 
 - (BOOL)showFilteredEntries {
     return LCNPSBBool([self storedObjectForKey:LCNPSBShowFilteredKey], NO);
@@ -2558,39 +2629,17 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
 }
 
 - (NSInteger)filteredCountForRecord:(NSDictionary *)record {
-    NSInteger count = 0;
-    for (NSDictionary *entry in _sourceEntries[record[@"id"]] ?: @[]) {
-        if (entry[@"junkReason"] != nil) count++;
-    }
-    if (count == 0) {
-        NSDictionary *meta = _metadata[record[@"id"]];
-        count = [meta[@"filteredCount"] integerValue];
-    }
-    return count;
+    NSNumber *cached = _recordCountsCache[record[@"id"]][@"filtered"];
+    if (cached != nil) return cached.integerValue;
+    return [_metadata[record[@"id"]][@"filteredCount"] integerValue];
 }
 
 - (NSInteger)lockedCountForRecord:(NSDictionary *)record {
-    NSInteger count = 0;
-    for (NSDictionary *entry in _sourceEntries[record[@"id"]] ?: @[]) {
-        if (entry[@"junkReason"] != nil) continue;
-        NSDictionary *app = entry[@"app"];
-        NSDictionary *latest = [app[@"versions"] firstObject];
-        if (LCNPSBBool(app[@"locked"], NO) || LCNPSBBool(latest[@"locked"], NO)) count++;
-    }
-    return count;
+    return [_recordCountsCache[record[@"id"]][@"locked"] integerValue];
 }
 
 - (NSInteger)downloadableCountForRecord:(NSDictionary *)record {
-    NSInteger count = 0;
-    for (NSDictionary *entry in _sourceEntries[record[@"id"]] ?: @[]) {
-        if (entry[@"junkReason"] != nil) continue;
-        NSDictionary *app = entry[@"app"];
-        NSDictionary *latest = [app[@"versions"] firstObject];
-        if (LCNPSBBool(app[@"isStoreApp"], NO) && latest != nil &&
-            !LCNPSBBool(latest[@"locked"], NO) &&
-            [self isValidDownloadURL:latest[@"downloadURL"]]) count++;
-    }
-    return count;
+    return [_recordCountsCache[record[@"id"]][@"downloadable"] integerValue];
 }
 
 - (BOOL)isStoreRecord:(NSDictionary *)record {
@@ -2841,7 +2890,11 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     if (_lastAutoRefresh != nil &&
         [[NSDate date] timeIntervalSinceDate:_lastAutoRefresh] < 5 * 60) return;
     _lastAutoRefresh = [NSDate date];
-    [self refreshAllForce:NO completion:nil];
+    // 先读本地缓存秒开，后台延迟刷新，不与首帧抢主线程/网络。
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        [self refreshAllForce:NO completion:nil];
+    });
 }
 
 - (void)refreshAllForce:(BOOL)force completion:(void (^)(void))completion {
@@ -2910,6 +2963,15 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         if (completion != nil) completion();
         return;
     }
+    if (_activeRefreshes >= 3) {
+        [_refreshQueue addObject:@{@"id": recordID, @"force": @(force)}];
+        if (completion != nil) {
+            NSMutableArray *c = _fetchCompletions[recordID] ?: [NSMutableArray array];
+            [c addObject:[completion copy]]; _fetchCompletions[recordID] = c;
+        }
+        return;
+    }
+    _activeRefreshes++;
     [_refreshing addObject:recordID];
     _refreshProgress[recordID] = @0;
     _fetchData[recordID] = [NSMutableData data];
@@ -2959,6 +3021,29 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
                 errorMessage:(NSString *)errorMessage {
     NSString *recordID = record[@"id"];
     [_refreshing removeObject:recordID];
+    if (_activeRefreshes > 0) _activeRefreshes--;
+    while (_activeRefreshes < 3 && _refreshQueue.count > 0) {
+        NSDictionary *next = _refreshQueue.firstObject;
+        [_refreshQueue removeObjectAtIndex:0];
+        NSMutableDictionary *target = [self recordWithID:next[@"id"]];
+        if (target != nil) {
+            NSArray *pending = [_fetchCompletions[next[@"id"]] copy];
+            [_fetchCompletions removeObjectForKey:next[@"id"]];
+            __block NSInteger left = pending.count;
+            if (left == 0) [self refreshRecord:target force:[next[@"force"] boolValue] completion:nil];
+            for (void (^done)(void) in pending) {
+                [self refreshRecord:target force:[next[@"force"] boolValue] completion:^{
+                    if (--left <= 0) done();
+                }];
+                break;
+            }
+            // 其余完成回调挂到正在刷新的同一源上
+            for (NSUInteger i = 1; i < pending.count; i++) {
+                NSMutableArray *c = _fetchCompletions[next[@"id"]] ?: [NSMutableArray array];
+                [c addObject:pending[i]]; _fetchCompletions[next[@"id"]] = c;
+            }
+        }
+    }
     [_refreshProgress removeObjectForKey:recordID];
     [_fetchData removeObjectForKey:recordID];
     [_fetchCandidates removeObjectForKey:recordID];
@@ -2977,9 +3062,12 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
             NSDictionary *payload = [self parseSourceData:data
                                              fallbackName:[self sourceNameForRecord:record]
                                                     error:&parseError];
+            if (payload != nil) {
+                [data writeToURL:[self payloadCacheURLForRecord:record] atomically:YES];
+                [self saveMetadataForRecord:record payload:payload];
+            }
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (payload != nil) {
-                    [data writeToURL:[self payloadCacheURLForRecord:record] atomically:YES];
                     self->_payloads[recordID] = payload;
                     record[@"lastFetchedAt"] = @([NSDate date].timeIntervalSince1970);
                     record[@"lastBytes"] = @(data.length);
@@ -2987,7 +3075,6 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
                     [record removeObjectForKey:@"lastError"];
                     [record removeObjectForKey:@"lastErrorDetail"];
                     self->_refreshFinishedAt[recordID] = [NSDate date];
-                    [self saveMetadataForRecord:record payload:payload];
                     [self saveRecords];
                     [self rebuildCatalog];
                 } else {
@@ -3032,7 +3119,11 @@ didReceiveResponse:(NSURLResponse *)response
         if (expected > 0) {
             self->_refreshProgress[recordID] =
                 @(MIN(1.0, (double)buffer.length / (double)expected));
-            LCNPSBPostChanged();
+            NSTimeInterval now = [NSDate date].timeIntervalSince1970;
+            if (now - [self->_progressPostedAt[recordID] doubleValue] > 0.6) {
+                self->_progressPostedAt[recordID] = @(now);
+                LCNPSBPostChanged();
+            }
         }
     });
 }
@@ -3078,13 +3169,17 @@ didCompleteWithError:(NSError *)error {
 #pragma mark UDID 解锁
 
 - (NSString *)effectiveUDIDForRecord:(NSDictionary *)record {
-    NSString *udid = LCNPSBString(record[@"udid"]) ?:
-                     LCNPSBString([self storedObjectForKey:LCNPSBUDIDKey]);
+    if (!_udidCacheLoaded) {
+        _udidCacheLoaded = YES;
+        _udidCache = LCNPSBString([self storedObjectForKey:LCNPSBUDIDKey]);
+    }
+    NSString *udid = LCNPSBString(record[@"udid"]) ?: _udidCache;
     return LCNPSBTrim(udid ?: @"").length > 0 ? LCNPSBTrim(udid) : nil;
 }
 
 - (void)setUDID:(NSString *)udid forRecord:(NSDictionary *)record {
     NSString *clean = LCNPSBTrim(udid ?: @"");
+    _udidCacheLoaded = YES; _udidCache = clean.length > 0 ? clean : nil;
     [self storeObject:clean.length > 0 ? clean : nil forKey:LCNPSBUDIDKey];
     NSMutableDictionary *target = [self recordWithID:record[@"id"]];
     if (target != nil) {
@@ -3143,6 +3238,11 @@ didCompleteWithError:(NSError *)error {
     __weak typeof(self) weakSelf = self;
     [[[NSURLSession sharedSession] dataTaskWithRequest:request
         completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+        // 解锁响应可能是整源 JSON：后台解析，能复用就不二次拉源。
+        NSDictionary *payload = data.length > 0
+            ? [weakSelf parseSourceData:data
+                           fallbackName:[weakSelf sourceNameForRecord:record]
+                                  error:NULL] : nil;
         dispatch_async(dispatch_get_main_queue(), ^{
             __strong typeof(weakSelf) strongSelf = weakSelf;
             NSInteger status = [response isKindOfClass:[NSHTTPURLResponse class]]
@@ -3163,11 +3263,34 @@ didCompleteWithError:(NSError *)error {
                     initWithData:[data subdataWithRange:NSMakeRange(0, MIN(data.length, 200))]
                         encoding:NSUTF8StringEncoding] ?: @"");
             }
-            if ([message containsString:@"成功"]) {
+            if ([message containsString:@"成功"] ||
+                [payload[@"apps"] count] > 0) {
                 NSMutableDictionary *target = [strongSelf recordWithID:record[@"id"]];
                 if (target != nil) target[@"unlockCode"] = cleanCode;
-                [strongSelf setUDID:cleanUDID forRecord:record];
-                if (completion != nil) completion(YES, message);
+                if ([payload[@"apps"] count] > 0 && target != nil) {
+                    target[@"udid"] = cleanUDID;
+                    strongSelf->_udidCacheLoaded = YES;
+                    strongSelf->_udidCache = cleanUDID;
+                    [strongSelf storeObject:cleanUDID forKey:LCNPSBUDIDKey];
+                    [target removeObjectForKey:@"etag"];
+                    [target removeObjectForKey:@"lastModified"];
+                    target[@"lastFetchedAt"] = @([NSDate date].timeIntervalSince1970);
+                    target[@"lastBytes"] = @(data.length);
+                    target[@"isStore"] = payload[@"isStore"] ?: @NO;
+                    dispatch_async(strongSelf->_workQueue, ^{
+                        [data writeToURL:[strongSelf payloadCacheURLForRecord:target]
+                              atomically:YES];
+                    });
+                    strongSelf->_payloads[target[@"id"]] = payload;
+                    [strongSelf saveMetadataForRecord:target payload:payload];
+                    [strongSelf saveRecords];
+                    [strongSelf rebuildCatalog];
+                } else {
+                    [strongSelf setUDID:cleanUDID forRecord:record];
+                }
+                if (completion != nil) {
+                    completion(YES, message.length > 0 ? message : @"解锁成功");
+                }
             } else if (completion != nil) {
                 completion(NO, message.length > 0 ? message : @"解锁失败");
             }
@@ -3564,7 +3687,14 @@ didCompleteWithError:(NSError *)error {
         name, [self sortAscending] ? @"↑" : @"↓"];
 }
 - (NSArray<NSDictionary *> *)catalogEntries {
-    return [self sortedEntries:_catalog ?: @[]];
+    NSString *key = [NSString stringWithFormat:@"%p|%ld|%d",
+        _catalog, (long)[self sortMode], [self sortAscending]];
+    if (_sortedCatalogCache != nil && [_sortedCatalogKey isEqualToString:key]) {
+        return _sortedCatalogCache;
+    }
+    _sortedCatalogCache = [self sortedEntries:_catalog ?: @[]];
+    _sortedCatalogKey = key;
+    return _sortedCatalogCache;
 }
 - (NSArray<NSDictionary *> *)entriesForRecord:(NSDictionary *)record {
     return [self entriesForRecord:record newest:NO];
@@ -3960,7 +4090,7 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
     _dockSelectedPage = -1;
     _selectedKeys = [NSMutableSet set];
     _searchText = @"";
-    _revealLimit = 240;
+    _revealLimit = 120;
     _pageViews = [NSMutableArray array];
     _tables = [NSMutableArray array];
     _rowsByPage = [@[@[], @[], @[], @[]] mutableCopy];
@@ -4491,13 +4621,14 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
                 ? @"拖动右侧手柄调整顺序 · 点「完成」保存"
                 : @"点按源查看软件 · 开关可暂停使用该源 · 长按更多操作"}];
     }
-    _rowsByPage[0] = sourceRows;
-    // 软件页
-    NSMutableArray *appRows = [NSMutableArray array];
+    if (_page == 0) _rowsByPage[0] = sourceRows;
     NSInteger refreshing = 0;
     for (NSDictionary *record in _store.records) {
         if ([_store.refreshing containsObject:record[@"id"]]) refreshing++;
     }
+    // 软件页（只建当前页，其余切页时再建）
+    if (_page == 1) {
+    NSMutableArray *appRows = [NSMutableArray array];
     if (refreshing > 0) {
         [appRows addObject:@{@"kind": @"banner",
             @"text": [NSString stringWithFormat:@"正在刷新 %ld 个软件源…", (long)refreshing],
@@ -4525,7 +4656,9 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
         }
     }
     _rowsByPage[1] = appRows;
+    }
     // 更新页
+    if (_page == 2) {
     NSMutableArray *updateRows = [NSMutableArray array];
     if (refreshing > 0) {
         [updateRows addObject:@{@"kind": @"banner",
@@ -4564,6 +4697,7 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
         }
     }
     _rowsByPage[2] = updateRows;
+    }
     // 下载页
     NSMutableArray *downloadRows = [NSMutableArray array];
     if (!_clipboardDismissed && [self clipboardHasProbableLink]) {
@@ -4600,7 +4734,7 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
         }
     }
     _rowsByPage[3] = downloadRows;
-    for (UITableView *table in _tables) [table reloadData];
+    if (_page >= 0 && _page < (NSInteger)_tables.count) [_tables[_page] reloadData];
     [self refreshHeaderState];
     [self refreshDock];
     [self rebuildChips];
@@ -4647,14 +4781,8 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
             }
             if (!inSource) continue;
         }
-        if (query.length > 0) {
-            NSDictionary *app = entry[@"app"];
-            NSString *haystack = [[NSString stringWithFormat:@"%@ %@ %@ %@",
-                app[@"name"] ?: @"", app[@"bundleIdentifier"] ?: @"",
-                app[@"developerName"] ?: @"", app[@"subtitle"] ?: @""]
-                lowercaseString];
-            if (![haystack containsString:query]) continue;
-        }
+        if (query.length > 0 &&
+            ![entry[@"searchText"] containsString:query]) continue;
         [visible addObject:entry];
     }
     return visible;
@@ -4702,7 +4830,7 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
 
 - (void)chipTapped:(UIButton *)sender {
     _sourceFilterID = objc_getAssociatedObject(sender, @"chipID");
-    _revealLimit = 240;
+    _revealLimit = 120;
     [self reloadAll];
 }
 
@@ -5674,7 +5802,7 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
 
 - (void)searchChanged {
     _searchText = _searchField.text ?: @"";
-    _revealLimit = 240;
+    _revealLimit = 120;
     [self storeChanged];
 }
 
@@ -6746,7 +6874,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     [self lcnp_installEdgeSwipeBackWithTarget:self
                                        action:@selector(backTapped)];
     self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
-    _revealLimit = 240;
+    _revealLimit = 120;
     CGFloat width = self.view.bounds.size.width;
     UIButton *back = [UIButton buttonWithType:UIButtonTypeCustom];
     back.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];

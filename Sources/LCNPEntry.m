@@ -21,6 +21,9 @@ static void LCNPEntryAttempt(void) {
             // 事件入口，不装这个在应用里摸任意处球不出来。
             LCNPEntryInstalled = YES;
             [LCNPFloatingBallManager installLiveProcessTouchListener];
+            // 视频自动暂停：播放器在客体进程里，宿主只按应用+容器
+            // 发信号，这里暂停/恢复自己真正在播的视频。
+            [LCNPGuestManager startGuestVideoAutoPauseClassic:NO];
             return;
         }
         if ([LCNPEnv isHostProcess]) {
@@ -34,6 +37,7 @@ static void LCNPEntryAttempt(void) {
         }
         if ([LCNPEnv isClassicGuestProcess]) {
             LCNPEntryInstalled = YES;
+            [LCNPGuestManager startGuestVideoAutoPauseClassic:YES];
             [[LCNPFloatingBallManager sharedManager] installClassicFloatingBall];
             return;
         }
