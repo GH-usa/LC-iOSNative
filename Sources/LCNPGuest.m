@@ -223,7 +223,7 @@ static LCNPMPVCommandAsyncIMP LCNPMPVOriginalCommandAsync = NULL;
 static LCNPMPVWaitEventIMP LCNPMPVOriginalWaitEvent = NULL;
 static LCNPMPVObserveIMP LCNPMPVOriginalObserveProperty = NULL;
 static LCNPMPVSetStringIMP LCNPMPVOriginalSetOptionString = NULL;
-static LCNPMPVSetStringIMP LCNPMPVOriginalLoadConfigFile = NULL;
+static LCNPMPVCommandStringIMP LCNPMPVOriginalLoadConfigFile = NULL;
 static LCNPMPVFreeIMP LCNPMPVOriginalFree = NULL;
 
 // handle(指针) -> @{@"autoPaused": @BOOL}
