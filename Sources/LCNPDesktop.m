@@ -4841,6 +4841,7 @@ oppositeMultitask:(BOOL)currentlyMultitask {
         return CGPointMake(CGRectGetMinX(frame) + inset, CGRectGetMidY(frame));
     }
     // 原生网格图标+标题整组在格内垂直居中，中心随图标边长算。
+    CGFloat pageWidth = CGRectGetWidth(self.scrollView.bounds);
     CGFloat iconSide = LCNPNativeIconSideForScreenWidth(pageWidth);
     CGFloat iconTop = MAX(2.0,
         (CGRectGetHeight(frame) - iconSide - 19.0) / 2.0);

@@ -3941,7 +3941,8 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     NSString *languageDetail = @"自动";
     if (language.length > 0) {
         languageDetail = [[NSLocale currentLocale]
-            localizedStringForIdentifier:language] ?: language;
+            displayNameForKey:NSLocaleIdentifier value:language]
+            ?: language;
     }
     [sections addObject:@{@"header": @"", @"footer": @"",
         @"rows": @[@{@"kind": @"language", @"title": @"语言",
@@ -4601,9 +4602,9 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
             NSString *code = [name stringByDeletingPathExtension];
             if ([code isEqualToString:@"Base"]) continue;
             NSString *localized = [[NSLocale localeWithLocaleIdentifier:code]
-                localizedStringForIdentifier:code] ?: code;
+                displayNameForKey:NSLocaleIdentifier value:code] ?: code;
             NSString *current = [[NSLocale currentLocale]
-                localizedStringForIdentifier:code] ?: @"";
+                displayNameForKey:NSLocaleIdentifier value:code] ?: @"";
             [options addObject:@{@"title": localized,
                                  @"detail": [NSString stringWithFormat:
                                      @"%@ - %@", current, code],
