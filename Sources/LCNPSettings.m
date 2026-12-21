@@ -1087,7 +1087,7 @@ didCompleteWithError:(NSError *)error {
 
 - (NSArray<NSDictionary *> *)switchRows {
     return @[
-        @{@"title": @"进应用动画", @"detail": @"点图标放大进入应用；关掉直接打开",
+        @{@"title": @"进应用动画", @"detail": @"关掉直接打开",
           @"key": @"launchAnimation", @"symbol": @"arrow.up.left.and.arrow.down.right",
           @"color": [UIColor systemPurpleColor]},
         @{@"title": @"Dock", @"detail": @"桌面底部玻璃 Dock", @"key": @"dock",
@@ -1164,9 +1164,9 @@ titleForFooterInSection:(NSInteger)section {
 - (NSInteger)tableView:(UITableView *)tableView
  numberOfRowsInSection:(NSInteger)section {
     if (section == 0) {
-        // 悬浮球入口 + 功能开关 + 隐藏应用说明。
+        // 悬浮球入口 + 功能开关。
         return [self sourceModuleEntryCount] + 1
-            + (NSInteger)[self switchRows].count + 1;
+            + (NSInteger)[self switchRows].count;
     }
     if (section == 1) return 5;
     if (section == 2) return (NSInteger)[self updateRows].count;
@@ -1196,16 +1196,6 @@ titleForFooterInSection:(NSInteger)section {
             LCNPConfigureNativeCell(cell,
                 LCNPSymbolSquareImage(@"circle.circle.fill", [UIColor systemOrangeColor]),
                 @"悬浮球", @"单击竖列、双击切换卡、长按关闭全部");
-            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-            return cell;
-        }
-        if (indexPath.row == entryCount + 1
-                + (NSInteger)[self switchRows].count) {
-            LCNPConfigureNativeCell(cell,
-                LCNPSymbolSquareImage(@"eye.slash.fill",
-                    [UIColor systemGrayColor]),
-                @"隐藏应用",
-                @"长按隐藏；双击应用数量验证后显示");
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
             return cell;
         }
@@ -1394,13 +1384,6 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
             } else if (indexPath.row == entryCount
                        && self.onOpenFloatingBall != nil) {
                 self.onOpenFloatingBall();
-            } else if (indexPath.row == entryCount + 1
-                       + (NSInteger)[self switchRows].count) {
-                LCNPShowAlert(self, @"隐藏应用",
-                    @"隐藏：长按桌面上的应用，点「隐藏应用」。隐藏后应用同时锁定，未显示时桌面、Dock、搜索和文件夹里都不出现。\n\n"
-                    @"显示：回到桌面，连续点两下搜索胶囊下方的「小房子 + 应用数量」那一行（不是双击搜索胶囊），通过 Face ID、Touch ID 或设备密码验证后，隐藏应用会临时显示在桌面，可点按打开。\n\n"
-                    @"取消隐藏：临时显示时长按要恢复的应用，点「解锁隐藏应用」，只取消这一个应用的隐藏和锁定，其余隐藏应用会重新藏回。\n\n"
-                    @"严格隐藏：在「设置 → 外观 → 原生设置 → 杂项」打开「严格隐藏模式」后，隐藏应用不留占位或入口，只能双击应用数量验证后显示和启动。");
             }
             return;
         }
@@ -2758,9 +2741,6 @@ didFinishPickingMediaWithInfo:(NSDictionary *)info {
     return @[@"开关与手势", @"大小与透明度", @"贴边吸附", @"闲置淡化", @"红点"][section];
 }
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    if (section == 3) {
-        return @"闲置默认停 3 秒先贴边露半，停 5 秒再淡化，最后完全隐藏；摸屏幕任意处恢复。竖列展开时不闲置。关掉闲置淡化后不贴边、不淡化、不隐藏。";
-    }
     return nil;
 }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
@@ -2780,7 +2760,7 @@ didFinishPickingMediaWithInfo:(NSDictionary *)info {
     UISlider *slider = nil;
     if (indexPath.section == 0) {
         NSArray *rows = @[
-            @[@"显示悬浮球", @"桌面、多任务与经典模式都显示，未选过默认开"],
+            @[@"显示悬浮球", @"桌面、多任务与经典模式都显示"],
             @[@"单击", @"展开/收起竖列（运行应用、加号、首页）"],
             @[@"双击", @"打开应用切换卡，竖列留在右侧"],
             @[@"长按", @"按住 0.5 秒关闭全部应用并回桌面"],
@@ -2811,7 +2791,7 @@ didFinishPickingMediaWithInfo:(NSDictionary *)info {
         }
     } else if (indexPath.section == 2) {
         if (indexPath.row == 0) {
-            title = @"贴边吸附"; detail = @"停一会儿先自动贴边露半（默认 3 秒）";
+            title = @"贴边吸附"; detail = @"";
             toggle = [[UISwitch alloc] init]; toggle.tag = 400;
             toggle.on = [LCNPSettings floatingBallEdgeSnapEnabled];
         } else {
@@ -2825,7 +2805,7 @@ didFinishPickingMediaWithInfo:(NSDictionary *)info {
         }
     } else if (indexPath.section == 3) {
         if (indexPath.row == 0) {
-            title = @"闲置淡化"; detail = @"贴边后再变淡、隐藏（默认 5 秒）；关掉全停";
+            title = @"闲置淡化"; detail = @"";
             toggle = [[UISwitch alloc] init]; toggle.tag = 300;
             toggle.on = [LCNPSettings floatingBallIdleFadeEnabled];
         } else {
@@ -3017,7 +2997,7 @@ didFinishPickingMediaWithInfo:(NSDictionary *)info {
                           @{@"title": @"原生窗口", @"value": @1}]}];
     }
     NSDictionary *launchRow = [self toggleRow:@"默认以多任务模式启动"
-        detail:@"插件默认多任务，关掉后启动应用时可能被重新打开"
+        detail:@""
         key:@"LCLaunchInMultitaskMode" store:@"standard" default:NO
         symbol:@"macwindow.badge.plus" color:[UIColor systemBlueColor]];
     [multitaskRows addObject:launchRow];
@@ -3163,7 +3143,7 @@ didFinishPickingMediaWithInfo:(NSDictionary *)info {
                 key:@"LCOpenWebPageWithoutAsking" store:@"standard"
                 default:NO symbol:@"safari" color:[UIColor systemTealColor]],
             [self toggleRow:@"严格隐藏模式"
-                detail:@"只能双击应用数量启动隐藏应用"
+                detail:@""
                 key:@"LCStrictHiding" store:@"group" default:NO
                 symbol:@"eye.slash.fill" color:[UIColor systemGrayColor]],
             [self toggleRow:@"不签名新App"

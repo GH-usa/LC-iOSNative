@@ -5491,68 +5491,31 @@ oppositeMultitask:(BOOL)currentlyMultitask {
             [[LCNPDesktopManager sharedManager] isDesktopVisible]];
     });
 
-    // iOS 原生打开动画：圆角玻璃框从图标展开到全屏；背景是当前
-    // 整桌面快照（图标/Dock/搜索都在）模糊并朝图标位置放大，
-    // 不是只模糊壁纸/背景图。绝不取图标平均色整屏铺（豆瓣整屏
-    // 绿教训），客体未就绪时也不露纯色整屏。图标居中适度放大
-    // 后淡出，不拉伸。真实桌面在快照下不动，返回/复位移除快照
-    // 即恢复原样；快照拿不到才退回旧的内容淡出+壁纸缩放。
+    // iOS 原生打开动画：图标位置的圆角矩形窗口展开成全屏，
+    // 桌面同步缩小退后，图标早淡出，客体出来直接接窗口内容。
+    // 窗口内部透明（透出退后的桌面），不建整屏玻璃克隆、不截
+    // 桌面快照、不加任何全屏模糊/白层——旧版叠加就是整屏白。
     [self.launchDesktopSnapshotView removeFromSuperview];
     self.launchDesktopSnapshotView = nil;
     self.launchDesktopBlurView = nil;
-    UIView *desktopSnapshot = [self.view snapshotViewAfterScreenUpdates:NO];
-    UIView *desktopBackdrop = nil;
-    UIVisualEffectView *desktopBlur = nil;
-    if (desktopSnapshot != nil) {
-        desktopBackdrop = [[UIView alloc] initWithFrame:
-            [window convertRect:self.view.bounds fromView:self.view]];
-        desktopBackdrop.userInteractionEnabled = NO;
-        desktopBackdrop.tag = LCNPLaunchBackdropTag;
-        desktopSnapshot.frame = desktopBackdrop.bounds;
-        desktopSnapshot.autoresizingMask =
-            UIViewAutoresizingFlexibleWidth |
-            UIViewAutoresizingFlexibleHeight;
-        [desktopBackdrop addSubview:desktopSnapshot];
-        // 模糊效果预置、只动画 alpha：动画 effect 本身会逐帧重算
-        // 全屏模糊半径，是白雾卡顿主因之一。
-        desktopBlur = [[UIVisualEffectView alloc] initWithEffect:
-            [UIBlurEffect effectWithStyle:
-                UIBlurEffectStyleSystemUltraThinMaterial]];
-        desktopBlur.alpha = 0.0;
-        desktopBlur.frame = desktopBackdrop.bounds;
-        desktopBlur.autoresizingMask =
-            UIViewAutoresizingFlexibleWidth |
-            UIViewAutoresizingFlexibleHeight;
-        desktopBlur.userInteractionEnabled = NO;
-        [desktopBackdrop addSubview:desktopBlur];
-        [window addSubview:desktopBackdrop];
-        self.launchDesktopSnapshotView = desktopBackdrop;
-        self.launchDesktopBlurView = desktopBlur;
-    }
     [self.launchCloneView removeFromSuperview];
     UIView *clone = [[UIView alloc] initWithFrame:iconFrame];
     clone.backgroundColor = [UIColor clearColor];
     clone.clipsToBounds = YES;
     clone.layer.cornerRadius = CGRectGetWidth(iconFrame) * 0.225;
     clone.layer.cornerCurve = kCACornerCurveContinuous;
+    clone.layer.shadowColor = [UIColor blackColor].CGColor;
+    clone.layer.shadowOpacity = 0.25;
+    clone.layer.shadowRadius = 24.0;
+    clone.layer.shadowOffset = CGSizeMake(0, 10);
     clone.userInteractionEnabled = NO;
     clone.tag = LCNPLaunchCloneTag;
-    UIVisualEffectView *cloneGlass =
-        LCNPCreateLiquidGlassView(CGRectGetWidth(iconFrame) * 0.225);
-    cloneGlass.frame = clone.bounds;
-    cloneGlass.autoresizingMask = UIViewAutoresizingFlexibleWidth |
-                                  UIViewAutoresizingFlexibleHeight;
-    cloneGlass.userInteractionEnabled = NO;
-    cloneGlass.tag = 2002;
-    // 玻璃只作图标展开时的薄衬底，绝不整屏白雾：展开同步淡到 0，
-    // 画面主体是放大的图标 + 退后的桌面（原生打开效果）。
-    cloneGlass.alpha = 0.35;
-    [clone addSubview:cloneGlass];
     UIImageView *cloneIcon = [[UIImageView alloc] initWithFrame:clone.bounds];
     cloneIcon.image = [app iconImage];
     cloneIcon.contentMode = UIViewContentModeScaleAspectFill;
     cloneIcon.clipsToBounds = YES;
     cloneIcon.layer.cornerRadius = CGRectGetWidth(iconFrame) * 0.225;
+    cloneIcon.layer.cornerCurve = kCACornerCurveContinuous;
     cloneIcon.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin |
                                  UIViewAutoresizingFlexibleRightMargin |
                                  UIViewAutoresizingFlexibleTopMargin |
@@ -5562,21 +5525,8 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     [window addSubview:clone];
     self.launchCloneView = clone;
 
-    // 图标是打开动画主体：居中放大（原生图标展开成应用），
-    // 不早淡出留整屏玻璃白雾；客体接管时整克隆再淡出移除。
-    [UIView animateWithDuration:0.32
-                          delay:0.0
-                        options:UIViewAnimationOptionCurveEaseOut
-                     animations:^{
-        cloneIcon.alpha = 0.92;
-        cloneIcon.transform = CGAffineTransformMakeScale(1.9, 1.9);
-        cloneGlass.alpha = 0.0;
-    } completion:nil];
-
     __weak typeof(self) weakSelf = self;
-    // 启动与放大动画并行：以前等 0.45 秒弹簧播完才 openURL，
-    // 再加客体冷启动+0.8 秒轮询，点图标到应用出来约 1 秒白雾。
-    // 现在点下即启动，动画只盖住客体就绪前的空档。
+    // 启动与展开动画并行：点下即启动，动画只盖客体就绪前空档。
     [[LCNPDesktopManager sharedManager] resignKeyToNativeWindow];
     [LCNPEnv launchAppWithFolderName:app.folderName
                           completion:^(BOOL success) {
@@ -5609,53 +5559,38 @@ oppositeMultitask:(BOOL)currentlyMultitask {
             }
         });
     }
-    [UIView animateWithDuration:0.32
+    // 图标早淡出，圆角窗口弹簧展开全屏，桌面缩小退后。
+    [UIView animateWithDuration:0.16
                           delay:0.0
-         usingSpringWithDamping:0.86
-          initialSpringVelocity:0.15
+                        options:UIViewAnimationOptionCurveEaseOut
+                     animations:^{
+        cloneIcon.alpha = 0.0;
+    } completion:nil];
+    [UIView animateWithDuration:0.34
+                          delay:0.0
+         usingSpringWithDamping:0.88
+          initialSpringVelocity:0.1
                         options:UIViewAnimationOptionBeginFromCurrentState
                      animations:^{
         clone.frame = window.bounds;
         clone.layer.cornerRadius = 48.0;
-        if (desktopBackdrop != nil) {
-            // 整桌面快照朝图标位置放大并模糊（超薄材质，图标/Dock
-            // 轮廓还看得见，不糊成一团壁纸色）；不淡到 0，否则克隆
-            // 玻璃下又只剩模糊壁纸。客体接管/复位时快照再淡出移除。
-            CGFloat scale = 1.08;
-            CGPoint center = CGPointMake(CGRectGetMidX(window.bounds),
-                                         CGRectGetMidY(window.bounds));
-            CGPoint iconCenter = CGPointMake(CGRectGetMidX(iconFrame),
-                                             CGRectGetMidY(iconFrame));
-            CGAffineTransform zoom =
-                CGAffineTransformMakeScale(scale, scale);
-            zoom.tx = (1.0 - scale) * (iconCenter.x - center.x);
-            zoom.ty = (1.0 - scale) * (iconCenter.y - center.y);
-            desktopBackdrop.transform = zoom;
-            // 桌面退后只轻模糊，图标轮廓还在，不糊成整屏白雾。
-            desktopBlur.alpha = 0.45;
-        } else {
-            weakSelf.contentView.transform =
-                CGAffineTransformMakeScale(1.06, 1.06);
-            weakSelf.contentView.alpha = 0.0;
-            weakSelf.wallpaperView.transform =
-                CGAffineTransformMakeScale(1.04, 1.04);
-        }
+        weakSelf.contentView.transform =
+            CGAffineTransformMakeScale(0.92, 0.92);
+        weakSelf.wallpaperView.transform =
+            CGAffineTransformMakeScale(0.96, 0.96);
     } completion:nil];
 }
 
 - (void)reverseLaunchAnimationToRect:(CGRect)iconFrame {
     UIView *clone = self.launchCloneView;
     UIView *desktopBackdrop = self.launchDesktopSnapshotView;
-    UIVisualEffectView *desktopBlur = self.launchDesktopBlurView;
     UIView *cloneIcon = [clone viewWithTag:2001];
-    UIView *cloneGlass = [clone viewWithTag:2002];
     [UIView animateWithDuration:0.18
                           delay:0.20
                         options:UIViewAnimationOptionCurveEaseOut
                      animations:^{
         cloneIcon.alpha = 1.0;
         cloneIcon.transform = CGAffineTransformIdentity;
-        cloneGlass.alpha = 0.35;
     } completion:nil];
     __weak typeof(self) weakSelf = self;
     // 反向同款：圆角矩形弹簧缩回图标位置，图标图在末段淡回；
@@ -5668,14 +5603,9 @@ oppositeMultitask:(BOOL)currentlyMultitask {
                      animations:^{
         clone.frame = iconFrame;
         clone.layer.cornerRadius = CGRectGetWidth(iconFrame) * 0.225;
-        if (desktopBackdrop != nil) {
-            desktopBackdrop.transform = CGAffineTransformIdentity;
-            desktopBlur.alpha = 0.0;
-        } else {
-            weakSelf.contentView.transform = CGAffineTransformIdentity;
-            weakSelf.contentView.alpha = 1.0;
-            weakSelf.wallpaperView.transform = CGAffineTransformIdentity;
-        }
+        weakSelf.contentView.transform = CGAffineTransformIdentity;
+        weakSelf.contentView.alpha = 1.0;
+        weakSelf.wallpaperView.transform = CGAffineTransformIdentity;
     } completion:^(BOOL finished) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         [clone removeFromSuperview];
