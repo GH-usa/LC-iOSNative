@@ -180,7 +180,8 @@ void LCNPMarkAppOpenedForUpdates(LCNPAppModel *_Nullable app);
 NSArray<NSDictionary *> *LCNPUpdateRecords(void);
 /// 源应用信息全量存取（bundleId -> name/version/downloadURL/iconURL/
 /// description/date/sourceName），App 更新页离线先渲染、刷新后覆盖；
-/// 存入时回填版本匹配的更新记录说明。
+/// 其中 isUpdateCandidate 标记与更新页同一批统一更新候选
+/// （同包同源比对），App 更新页只认带标记的。存入时回填说明。
 void LCNPStoreSourceAppInfos(NSDictionary<NSString *, NSDictionary *> *infos);
 NSDictionary<NSString *, NSDictionary *> *LCNPStoredSourceAppInfos(void);
 /// 应用在更新记录里的稳定键（bundleId 优先，folderName 兜底）。

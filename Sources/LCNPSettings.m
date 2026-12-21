@@ -3912,10 +3912,14 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
                 ? [NSString stringWithFormat:@"刷新失败：%@", errorMessage]
                 : @"刷新失败，检查网络后重试";
         } else if (strongSelf.availableRows.count == 0) {
-            strongSelf.refreshStatusText = @"已是最新";
+            strongSelf.refreshStatusText = errorMessage.length > 0
+                ? [NSString stringWithFormat:@"已是最新（%@）", errorMessage]
+                : @"已是最新";
         } else {
-            strongSelf.refreshStatusText =
-                [NSString stringWithFormat:@"有 %ld 个可用更新",
+            strongSelf.refreshStatusText = errorMessage.length > 0
+                ? [NSString stringWithFormat:@"有 %ld 个可用更新（%@）",
+                    (long)strongSelf.availableRows.count, errorMessage]
+                : [NSString stringWithFormat:@"有 %ld 个可用更新",
                     (long)strongSelf.availableRows.count];
         }
         [strongSelf.tableView reloadData];
@@ -3962,34 +3966,56 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
     @try {
         LCNPReconcileInstalledAppsForUpdates(self.installedApps ?: @[]);
         NSDictionary *infos = LCNPStoredSourceAppInfos();
-        NSMutableArray *available = [NSMutableArray array];
+        // 与更新页统一口径：只认源管理发布的更新候选（同包同源比对、
+        // 已排除忽略/跳过），不再拿任意源的最高版本自己比一遍。
+        // 同包名多份拷贝只按最高版本那份算，避免重复报更新。
+        NSMutableDictionary<NSString *, LCNPAppModel *> *byBundle =
+            [NSMutableDictionary dictionary];
+        NSMutableArray<NSString *> *bundleOrder = [NSMutableArray array];
         for (LCNPAppModel *app in self.installedApps ?: @[]) {
-            if (app.isPluginPseudoApp || app.folderMemberNames.count > 1) {
-                continue;
+            if (app.isPluginPseudoApp || app.folderMemberNames.count > 1 ||
+                app.bundleId.length == 0) continue;
+            LCNPAppModel *existing = byBundle[app.bundleId];
+            if (existing == nil) {
+                byBundle[app.bundleId] = app;
+                [bundleOrder addObject:app.bundleId];
+            } else if (LCNPVersionIsNewer(app.versionString,
+                                          existing.versionString)) {
+                byBundle[app.bundleId] = app;
             }
-            NSDictionary *info = app.bundleId.length > 0
-                ? infos[app.bundleId] : nil;
+        }
+        NSMutableArray *available = [NSMutableArray array];
+        for (NSString *bundleId in bundleOrder) {
+            LCNPAppModel *app = byBundle[bundleId];
+            NSDictionary *info = infos[bundleId];
+            if (![info[@"isUpdateCandidate"] boolValue]) continue;
             NSString *sourceVersion =
                 LCNPStringFromObject(info[@"version"]);
             if (!LCNPVersionIsNewer(sourceVersion, app.versionString)) {
                 continue;
             }
+            NSString *sourceName =
+                LCNPStringFromObject(info[@"sourceName"]);
             NSDate *date = LCNPParseSourceDate(
                 LCNPStringFromObject(info[@"date"]));
-            NSString *description =
+            NSString *notes =
                 LCNPStringFromObject(info[@"description"]);
-            if (description.length == 0) {
-                description = LCNPStringFromObject(info[@"subtitle"]);
+            if (notes.length == 0) {
+                notes = LCNPStringFromObject(info[@"subtitle"]);
             }
-            if (description.length == 0) {
-                description = [NSString stringWithFormat:@"更新到版本 %@",
-                    sourceVersion];
-            }
+            // 简介第一行固定显示版本号和来源，跟更新页对得上。
+            NSString *headline = sourceName.length > 0
+                ? [NSString stringWithFormat:@"版本 %@ · 来源 %@",
+                      sourceVersion, sourceName]
+                : [NSString stringWithFormat:@"版本 %@", sourceVersion];
+            NSString *description = notes.length > 0
+                ? [NSString stringWithFormat:@"%@\n%@", headline, notes]
+                : headline;
             [available addObject:@{
                 @"app": app,
                 @"name": app.displayName ?: @"应用",
                 @"date": date != nil ? LCNPUpdateDateText(date)
-                    : [NSString stringWithFormat:@"版本 %@", sourceVersion],
+                    : (sourceName.length > 0 ? sourceName : headline),
                 @"description": description,
                 @"action": @"更新",
                 @"info": info ?: @{},
@@ -4013,10 +4039,21 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
                     NSOrderedSame) {
                 description = LCNPStringFromObject(info[@"description"]);
             }
-            if (description.length == 0) {
-                description = [NSString stringWithFormat:@"已更新到版本 %@",
-                    LCNPStringFromObject(record[@"toVersion"]) ?: @""];
+            NSString *toVersion =
+                LCNPStringFromObject(record[@"toVersion"]) ?: @"";
+            NSString *recentSource = @"";
+            if (info != nil &&
+                LCNPCompareVersions(LCNPStringFromObject(info[@"version"]),
+                                    toVersion) == NSOrderedSame) {
+                recentSource = LCNPStringFromObject(info[@"sourceName"]) ?: @"";
             }
+            NSString *headline = recentSource.length > 0
+                ? [NSString stringWithFormat:@"版本 %@ · 来源 %@",
+                      toVersion, recentSource]
+                : [NSString stringWithFormat:@"版本 %@", toVersion];
+            description = description.length > 0
+                ? [NSString stringWithFormat:@"%@\n%@", headline, description]
+                : headline;
             NSDate *date = [record[@"date"] isKindOfClass:[NSDate class]]
                 ? record[@"date"] : nil;
             [recent addObject:@{
