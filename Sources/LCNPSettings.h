@@ -99,7 +99,7 @@ typedef NS_ENUM(NSInteger, LCNPDesktopLayoutMode) {
 - (void)lcnp_refreshPage;
 @end
 
-/// 软件源管理（照 Jonny SourceBox 四页：软件源 / 软件 / 更新 / 下载）：
+/// 软件源管理（照 Jonny SourceBox 四页：软件源 / 应用 / 更新 / 下载）：
 /// 源列表与 LC 已添加源同步，含搜索、多选批量、更新检查、分段下载与派发安装。
 @interface LCNPSourcesViewController : UIViewController
 /// 桌面「软件源」伪应用进入时返回桌面（不再回设置）。

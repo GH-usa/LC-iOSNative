@@ -1100,7 +1100,7 @@ didCompleteWithError:(NSError *)error {
 - (NSArray<NSDictionary *> *)sourceModuleEntryRows {
     return @[
         @{@"title": @"软件源",
-          @"detail": @"SourceBox 式软件源、软件、更新与下载管理",
+          @"detail": @"SourceBox 式软件源、应用、更新与下载管理",
           @"symbol": @"books.vertical.fill",
           @"color": [UIColor systemTealColor]},
         @{@"title": @"模块",

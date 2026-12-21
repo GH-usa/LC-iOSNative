@@ -1,8 +1,8 @@
 // LCNPSourceBox.m
 // LC原生插件（LC-iOSNative）v1
 // 软件源管理：照 Jonny SourceBox（Jonny-Zhou/Source 仓库 SourceBox 源码）
-// 四页结构与功能口径用 UIKit 复刻：软件源 / 软件 / 更新 / 下载，底部玻璃
-// Dock、渐隐切页、源卡片、软件横幅/双列卡、状态胶囊、搜索与源筛选、
+// 四页结构与功能口径用 UIKit 复刻：软件源 / 应用 / 更新 / 下载，底部玻璃
+// Dock、渐隐切页、源卡片、应用横幅/双列卡、状态胶囊、搜索与源筛选、
 // 多选批量安装、更新/已忽略、分段下载/断点续传、下载后
 // 派发本地 IPA 给 LiveContainer 安装。插件在 LC 宿主内运行，源列表与
 // LC 的 LCAltStoreSourceURLs 同步；不照抄 SourceBox 源码，界面尺寸与
@@ -546,6 +546,7 @@ static NSDictionary *LCNPSBInspectIPAFile(NSURL *fileURL) {
 - (NSMutableDictionary *)enqueueJob:(NSDictionary *)job;
 - (void)pauseJob:(NSDictionary *)job;
 - (void)resumeJob:(NSDictionary *)job;
+- (void)prioritizeJob:(NSDictionary *)job;
 - (void)cancelJob:(NSDictionary *)job deleteFiles:(BOOL)deleteFiles;
 - (void)clearFinished;
 - (void)updateJob:(NSDictionary *)job values:(NSDictionary *)values;
@@ -752,13 +753,33 @@ static NSDictionary *LCNPSBInspectIPAFile(NSURL *fileURL) {
     NSString *bundleID = LCNPSBString(jobInfo[@"bundleIdentifier"]) ?: @"";
     NSString *version = LCNPSBString(jobInfo[@"version"]) ?: @"";
     NSDictionary *active = [self activeJobForBundleID:bundleID version:version];
-    if (active != nil) return (NSMutableDictionary *)active;
+    if (active != nil) {
+        // 已有同应用任务不能直接返回了事：已暂停/失败要点安装就续传，
+        // 排队中要优先并重新泵队列，否则点了像没反应。
+        NSMutableDictionary *existing = (NSMutableDictionary *)active;
+        NSString *state = existing[@"state"];
+        if ([state isEqualToString:@"paused"] ||
+            [state isEqualToString:@"failed"]) {
+            [self resumeJob:existing];
+        } else if ([state isEqualToString:@"queued"]) {
+            [self prioritizeJob:existing];
+        } else {
+            [self pumpQueue];
+            LCNPSBPostChanged();
+        }
+        return existing;
+    }
     NSMutableDictionary *job = [jobInfo mutableCopy];
     if (LCNPSBString(job[@"id"]).length == 0) job[@"id"] = [NSUUID UUID].UUIDString;
     if (job[@"state"] == nil) job[@"state"] = @"queued";
     if (job[@"dispatchState"] == nil) job[@"dispatchState"] = @"notDispatched";
     if (job[@"createdAt"] == nil) job[@"createdAt"] = @([NSDate date].timeIntervalSince1970);
     if (job[@"segments"] == nil) job[@"segments"] = @[];
+    if (LCNPSBBool(jobInfo[@"userInitiated"], NO)) {
+        job[@"priorityAt"] = @([NSDate date].timeIntervalSince1970);
+    }
+    [job removeObjectForKey:@"userInitiated"];
+    job[@"stateChangedAt"] = @([NSDate date].timeIntervalSince1970);
     [_jobs insertObject:job atIndex:0];
     [self saveJobs];
     LCNPSBPostChanged();
@@ -766,21 +787,64 @@ static NSDictionary *LCNPSBInspectIPAFile(NSURL *fileURL) {
     return job;
 }
 
+// 真正在跑才占并发位：downloading 却没有活任务、preparing 探活
+// 超时（探活请求 45 秒超时）的僵尸任务不占位，新点安装能立刻开始。
+- (BOOL)jobIsLiveActive:(NSDictionary *)job {
+    NSString *state = job[@"state"];
+    NSTimeInterval age = [NSDate date].timeIntervalSince1970 -
+        [job[@"stateChangedAt"] doubleValue];
+    if ([state isEqualToString:@"downloading"]) {
+        return [_tasks[job[@"id"]] count] > 0 || age < 10.0;
+    }
+    if ([state isEqualToString:@"preparing"]) {
+        return [job[@"stateChangedAt"] doubleValue] <= 0 || age < 50.0;
+    }
+    return NO;
+}
+
 - (NSUInteger)activeDownloadCount {
     NSUInteger count = 0;
     for (NSDictionary *job in _jobs) {
-        if ([job[@"state"] isEqualToString:@"downloading"] ||
-            [job[@"state"] isEqualToString:@"preparing"]) count++;
+        if ([self jobIsLiveActive:job]) count++;
     }
     return count;
 }
 
+// 把僵尸任务重新排队（保留已下分段续传），避免永久占位/假进度。
+- (void)reviveZombieJobs {
+    BOOL changed = NO;
+    for (NSMutableDictionary *job in _jobs) {
+        NSString *state = job[@"state"];
+        if (![state isEqualToString:@"downloading"] &&
+            ![state isEqualToString:@"preparing"]) continue;
+        if ([self jobIsLiveActive:job]) continue;
+        for (NSURLSessionDataTask *task in _tasks[job[@"id"]] ?: @[]) [task cancel];
+        [_tasks removeObjectForKey:job[@"id"]];
+        job[@"state"] = @"queued";
+        job[@"stateChangedAt"] = @([NSDate date].timeIntervalSince1970);
+        [job removeObjectForKey:@"errorMessage"];
+        changed = YES;
+    }
+    if (changed) {
+        [self saveJobs];
+        LCNPSBPostChanged();
+    }
+}
+
 - (void)pumpQueue {
+    [self reviveZombieJobs];
     // 多线程下载：最多 2 个任务并行，每任务 8 路分段连接。
+    // 用户刚点的安装优先，其余按入队先后。
     while ([self activeDownloadCount] < 2) {
         NSMutableDictionary *next = nil;
+        double bestPriority = 0;
         for (NSMutableDictionary *job in [_jobs reverseObjectEnumerator]) {
-            if ([job[@"state"] isEqualToString:@"queued"]) { next = job; break; }
+            if (![job[@"state"] isEqualToString:@"queued"]) continue;
+            double priority = [job[@"priorityAt"] doubleValue];
+            if (next == nil || priority > bestPriority) {
+                next = job;
+                bestPriority = priority;
+            }
         }
         if (next == nil) break;
         [self startJob:next];
@@ -819,6 +883,7 @@ static NSDictionary *LCNPSBInspectIPAFile(NSURL *fileURL) {
         return;
     }
     job[@"state"] = @"preparing";
+    job[@"stateChangedAt"] = @([NSDate date].timeIntervalSince1970);
     [job removeObjectForKey:@"errorMessage"];
     [self saveJobs];
     LCNPSBPostChanged();
@@ -950,6 +1015,7 @@ static NSDictionary *LCNPSBInspectIPAFile(NSURL *fileURL) {
         return;
     }
     job[@"state"] = @"downloading";
+    job[@"stateChangedAt"] = @([NSDate date].timeIntervalSince1970);
     _tasks[jobID] = tasks;
     _speedSamples[jobID] = [@{@"bytes": @([self downloadedBytesForJob:job]),
                                 @"time": @([NSDate date].timeIntervalSince1970),
@@ -963,8 +1029,26 @@ static NSDictionary *LCNPSBInspectIPAFile(NSURL *fileURL) {
     NSMutableDictionary *target = [self jobWithID:job[@"id"]];
     if (target == nil) return;
     target[@"state"] = @"paused";
+    target[@"stateChangedAt"] = @([NSDate date].timeIntervalSince1970);
+    [target removeObjectForKey:@"priorityAt"];
     for (NSURLSessionDataTask *task in _tasks[target[@"id"]] ?: @[]) [task cancel];
     [_tasks removeObjectForKey:target[@"id"]];
+    NSString *handlePrefix = [NSString stringWithFormat:@"%@|", target[@"id"]];
+    for (NSString *key in [_segmentHandles.allKeys copy]) {
+        if ([key hasPrefix:handlePrefix]) {
+            [_segmentHandles[key] closeFile];
+            [_segmentHandles removeObjectForKey:key];
+        }
+    }
+    [self saveJobs];
+    LCNPSBPostChanged();
+    [self pumpQueue];
+}
+
+- (void)prioritizeJob:(NSDictionary *)job {
+    NSMutableDictionary *target = [self jobWithID:job[@"id"]];
+    if (target == nil) return;
+    target[@"priorityAt"] = @([NSDate date].timeIntervalSince1970);
     [self saveJobs];
     LCNPSBPostChanged();
     [self pumpQueue];
@@ -977,7 +1061,14 @@ static NSDictionary *LCNPSBInspectIPAFile(NSURL *fileURL) {
         if (self.onJobCompleted != nil) self.onJobCompleted(target);
         return;
     }
+    if ([self jobIsLiveActive:target]) {
+        LCNPSBPostChanged();
+        return;
+    }
+    // 已暂停/失败/排队/僵尸：重新排队并优先，立刻泵队列开始下载。
     target[@"state"] = @"queued";
+    target[@"stateChangedAt"] = @([NSDate date].timeIntervalSince1970);
+    target[@"priorityAt"] = @([NSDate date].timeIntervalSince1970);
     [target removeObjectForKey:@"errorMessage"];
     [self saveJobs];
     LCNPSBPostChanged();
@@ -1173,6 +1264,7 @@ didReceiveResponse:(NSURLResponse *)response
             sample[@"bytes"] = @(bytes);
             sample[@"time"] = @(now);
             sample[@"speed"] = @(speed);
+            job[@"stateChangedAt"] = @(now);
         }
         [self notifyChangedSoon];
     });
@@ -1419,7 +1511,7 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
 - (void)unignoreEntry:(NSDictionary *)entry;
 - (BOOL)isIgnoredEntry:(NSDictionary *)entry;
 - (nullable NSString *)skippedVersionForEntry:(NSDictionary *)entry;
-- (void)enqueueEntry:(NSDictionary *)entry version:(nullable NSDictionary *)version;
+- (nullable NSDictionary *)enqueueEntry:(NSDictionary *)entry version:(nullable NSDictionary *)version;
 - (NSInteger)enqueueBatchEntries:(NSArray<NSDictionary *> *)entries;
 - (void)enqueueLinkURL:(NSURL *)url name:(NSString *)name
                version:(nullable NSString *)version isAPK:(BOOL)isAPK;
@@ -1958,7 +2050,7 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
                 @{@"name": fallbackName ?: @"未命名源", @"apps": json}
                 fallbackName:fallbackName];
             if ([payload[@"apps"] count] == 0) {
-                if (errorMessage != NULL) *errorMessage = @"源里没有可识别的软件条目";
+                if (errorMessage != NULL) *errorMessage = @"源里没有可识别的应用条目";
                 return nil;
             }
             return payload;
@@ -1971,7 +2063,7 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
                 payload = [self parseSourceDictionary:wrapped fallbackName:fallbackName];
                 if ([payload[@"apps"] count] > 0) return payload;
             }
-            if (errorMessage != NULL) *errorMessage = @"源里没有可识别的软件条目";
+            if (errorMessage != NULL) *errorMessage = @"源里没有可识别的应用条目";
             return nil;
         }
         NSString *full = [[NSString alloc] initWithData:bytes encoding:NSUTF8StringEncoding] ?: @"";
@@ -3200,9 +3292,9 @@ didCompleteWithError:(NSError *)error {
     NSInteger locked = [self lockedCountForRecord:record];
     if (downloadable > 0) {
         return locked > 0
-            ? [NSString stringWithFormat:@"已绑定 · %ld 个软件可下载 · %ld 个待解锁",
+            ? [NSString stringWithFormat:@"已绑定 · %ld 个应用可下载 · %ld 个待解锁",
                 (long)downloadable, (long)locked]
-            : [NSString stringWithFormat:@"已绑定 · %ld 个软件可下载", (long)downloadable];
+            : [NSString stringWithFormat:@"已绑定 · %ld 个应用可下载", (long)downloadable];
     }
     return @"已填写 UDID · 尚未解锁（需要解锁码绑定）";
 }
@@ -3300,7 +3392,7 @@ didCompleteWithError:(NSError *)error {
 
 #pragma mark 下载入队与派发安装
 
-- (void)enqueueEntry:(NSDictionary *)entry version:(NSDictionary *)version {
+- (NSDictionary *)enqueueEntry:(NSDictionary *)entry version:(NSDictionary *)version {
     NSDictionary *best = [self bestEntryForEntry:entry];
     NSDictionary *app = best[@"app"];
     NSDictionary *targetVersion = version ?: [app[@"versions"] firstObject];
@@ -3308,7 +3400,7 @@ didCompleteWithError:(NSError *)error {
         ![self isValidDownloadURL:targetVersion[@"downloadURL"]]) {
         _globalError = @"这个应用没有可下载的安装包";
         LCNPSBPostChanged();
-        return;
+        return nil;
     }
     NSURL *url = [NSURL URLWithString:targetVersion[@"downloadURL"]];
     NSString *extension = url.pathExtension.lowercaseString;
@@ -3316,7 +3408,7 @@ didCompleteWithError:(NSError *)error {
     NSString *fileName = [NSString stringWithFormat:@"%@-%@.%@",
         app[@"name"] ?: @"app", targetVersion[@"version"] ?: @"",
         isAPK ? @"apk" : @"ipa"];
-    [[LCNPSBDownloadEngine sharedEngine] enqueueJob:@{
+    return [[LCNPSBDownloadEngine sharedEngine] enqueueJob:@{
         @"bundleIdentifier": app[@"bundleIdentifier"] ?: @"",
         @"appName": app[@"name"] ?: @"",
         @"version": targetVersion[@"version"] ?: @"",
@@ -3327,6 +3419,7 @@ didCompleteWithError:(NSError *)error {
         @"sourceName": best[@"sourceName"] ?: @"",
         @"fileName": fileName,
         @"isAPK": @(isAPK),
+        @"userInitiated": @YES,
     }];
 }
 
@@ -3742,6 +3835,7 @@ static void LCNPSBStyleCard(UIView *card) {
     [self addSubview:_fillView];
     _titleLabel = LCNPSBLabel(@"", 13.0, UIFontWeightSemibold, [UIColor whiteColor]);
     _titleLabel.textAlignment = NSTextAlignmentCenter;
+    _titleLabel.userInteractionEnabled = NO;
     [self addSubview:_titleLabel];
     [self addTarget:self action:@selector(handleTap)
    forControlEvents:UIControlEventTouchUpInside];
@@ -3974,7 +4068,8 @@ static void LCNPSBStyleCard(UIView *card) {
 @end
 
 /// 通用卡片容器：点按 + 长按菜单 + 内部子视图由配置方填充。
-@interface LCNPSBCardView : UIView <UIContextMenuInteractionDelegate>
+@interface LCNPSBCardView : UIView <UIContextMenuInteractionDelegate,
+    UIGestureRecognizerDelegate>
 @property (nonatomic, copy) void (^onTap)(void);
 @property (nonatomic, copy) UIMenu * (^menuProvider)(void);
 @end
@@ -3986,9 +4081,24 @@ static void LCNPSBStyleCard(UIView *card) {
     if (self == nil) return nil;
     UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc]
         initWithTarget:self action:@selector(handleTap:)];
+    // 关键：默认 cancelsTouchesInView 会把卡片内安装胶囊/按钮的
+    // TouchUpInside 取消掉，表现为点安装没反应。点到控件时手势
+    // 直接不接收，控件自己处理。
+    tap.cancelsTouchesInView = NO;
+    tap.delegate = self;
     [self addGestureRecognizer:tap];
     [self addInteraction:[[UIContextMenuInteraction alloc] initWithDelegate:self]];
     return self;
+}
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
+       shouldReceiveTouch:(UITouch *)touch {
+    UIView *view = touch.view;
+    while (view != nil && view != self) {
+        if ([view isKindOfClass:[UIControl class]]) return NO;
+        view = view.superview;
+    }
+    return YES;
 }
 
 - (void)handleTap:(UITapGestureRecognizer *)recognizer {
@@ -4002,6 +4112,11 @@ static void LCNPSBStyleCard(UIView *card) {
     (UIContextMenuInteraction *)interaction
     configurationForMenuAtLocation:(CGPoint)location {
     if (self.menuProvider == nil) return nil;
+    UIView *hit = [self hitTest:location withEvent:nil];
+    while (hit != nil && hit != self) {
+        if ([hit isKindOfClass:[UIControl class]]) return nil;
+        hit = hit.superview;
+    }
     __weak typeof(self) weakSelf = self;
     return [UIContextMenuConfiguration configurationWithIdentifier:nil
         previewProvider:nil
@@ -4054,6 +4169,10 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
 @property (nonatomic, strong) UILabel *dockBadge;
 @property (nonatomic, assign) NSInteger dockSelectedPage;
 @property (nonatomic, assign) BOOL editingSources;
+@property (nonatomic, strong) NSIndexPath *sourceDragIndexPath;
+@property (nonatomic, assign) CGPoint sourceDragStartPoint;
+@property (nonatomic, assign) BOOL sourceDragActive;
+@property (nonatomic, assign) BOOL sourceDragWasEditing;
 @property (nonatomic, assign) BOOL selecting;
 @property (nonatomic, strong) NSMutableSet<NSString *> *selectedKeys;
 @property (nonatomic, copy) NSString *searchText;
@@ -4076,6 +4195,7 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
                     compact:(BOOL)compact update:(BOOL)isUpdate;
 - (void)handlePillTapForEntry:(NSDictionary *)entry;
 - (void)showToast:(NSString *)text;
+- (void)finishSourceDragInTable:(UITableView *)table cancelled:(BOOL)cancelled;
 @end
 
 @implementation LCNPSourcesViewController
@@ -4097,7 +4217,7 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
     _sortButtons = [NSMutableArray array];
     _layoutButtons = [NSMutableArray array];
     self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
-    NSArray<NSString *> *titles = @[@"软件源", @"软件", @"更新", @"下载"];
+    NSArray<NSString *> *titles = @[@"软件源", @"应用", @"更新", @"下载"];
     for (NSInteger i = 0; i < 4; i++) {
         UIView *pageView = [self buildPage:i title:titles[i]];
         pageView.alpha = i == 0 ? 1.0 : 0.0;
@@ -4284,7 +4404,7 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
             magnifier.frame = CGRectMake(12.0, 14.0, 18.0, 18.0);
             [searchBox addSubview:magnifier];
             _searchField = [[UITextField alloc] initWithFrame:CGRectZero];
-            _searchField.placeholder = @"搜索软件";
+            _searchField.placeholder = @"搜索应用";
             _searchField.font = [UIFont systemFontOfSize:16.0];
             _searchField.clearButtonMode = UITextFieldViewModeWhileEditing;
             _searchField.returnKeyType = UIReturnKeySearch;
@@ -4340,6 +4460,15 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
     table.autoresizingMask = UIViewAutoresizingFlexibleWidth |
                              UIViewAutoresizingFlexibleHeight;
     [pageView addSubview:table];
+    if (page == 0) {
+        // 长按源卡后拖动直接换位；长按停住不拖仍出原菜单。
+        UILongPressGestureRecognizer *drag = [[UILongPressGestureRecognizer alloc]
+            initWithTarget:self action:@selector(handleSourceDrag:)];
+        drag.minimumPressDuration = 0.3;
+        drag.allowableMovement = 1000.0;
+        drag.cancelsTouchesInView = NO;
+        [table addGestureRecognizer:drag];
+    }
     [_tables addObject:table];
     // 顶部按钮靠右定位（autoresizing 左边距配合初始 frame 在 layout 时修正）
     objc_setAssociatedObject(pageView, @"tableY", @(tableY),
@@ -4375,7 +4504,7 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
     _dockView.layer.shadowRadius = 16.0;
     _dockView.layer.shadowOffset = CGSizeMake(0, 6.0);
     [self.view addSubview:_dockView];
-    NSArray<NSString *> *titles = @[@"软件源", @"软件", @"更新", @"下载"];
+    NSArray<NSString *> *titles = @[@"软件源", @"应用", @"更新", @"下载"];
     NSArray<NSString *> *symbols = @[@"books.vertical", @"square.grid.3x3",
                                      @"arrow.up.circle", @"icloud.and.arrow.down"];
     _dockButtons = [NSMutableArray array];
@@ -4578,13 +4707,16 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
 
 - (void)reloadTimerFired {
     _reloadTimer = nil;
+    if (_sourceDragActive) return; // 拖动结束时统一刷新，避免打断换位
     [self reloadAll];
 }
 
 - (NSArray<NSDictionary *> *)groupedRows:(NSArray<NSDictionary *> *)entries
                                      kind:(NSString *)kind {
     NSMutableArray *rows = [NSMutableArray array];
-    if ([_store layoutMode] == 1) {
+    // 下载卡含图标、名称、大小/速度与进度胶囊，始终整行；
+    // 跟随应用页网格压成半宽会让名称、进度和大小互相重叠。
+    if ([_store layoutMode] == 1 && ![kind isEqualToString:@"download"]) {
         for (NSUInteger i = 0; i < entries.count; i += 2) {
             NSUInteger length = MIN((NSUInteger)2, entries.count - i);
             [rows addObject:@{@"kind": kind,
@@ -4619,14 +4751,14 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
         [sourceRows addObject:@{@"kind": @"footer",
             @"text": _editingSources
                 ? @"拖动右侧手柄调整顺序 · 点「完成」保存"
-                : @"点按源查看软件 · 开关可暂停使用该源 · 长按更多操作"}];
+                : @"点按源查看应用 · 开关可暂停使用该源 · 长按拖动调整顺序 · 长按停住更多操作"}];
     }
     if (_page == 0) _rowsByPage[0] = sourceRows;
     NSInteger refreshing = 0;
     for (NSDictionary *record in _store.records) {
         if ([_store.refreshing containsObject:record[@"id"]]) refreshing++;
     }
-    // 软件页（只建当前页，其余切页时再建）
+    // 应用页（只建当前页，其余切页时再建）
     if (_page == 1) {
     NSMutableArray *appRows = [NSMutableArray array];
     if (refreshing > 0) {
@@ -4637,14 +4769,14 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
     }
     NSArray<NSDictionary *> *visible = [self visibleAppEntries];
     if (visible.count == 0) {
-        NSString *message = @"添加软件源后，这里会汇总全部软件";
+        NSString *message = @"添加软件源后，这里会汇总全部应用";
         if (_searchText.length > 0) {
             message = [NSString stringWithFormat:@"没有找到“%@”", _searchText];
         } else if (_sourceFilterID.length > 0) {
-            message = @"这个源里暂时没有软件";
+            message = @"这个源里暂时没有应用";
         }
         [appRows addObject:@{@"kind": @"empty", @"icon": @"square.grid.3x3",
-                             @"title": @"没有软件", @"message": message}];
+                             @"title": @"没有应用", @"message": message}];
     } else {
         NSArray<NSDictionary *> *limited = visible.count > (NSUInteger)_revealLimit
             ? [visible subarrayWithRange:NSMakeRange(0, _revealLimit)] : visible;
@@ -4672,7 +4804,7 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
     if (updates.count == 0) {
         [updateRows addObject:@{@"kind": @"empty", @"icon": @"checkmark.circle",
                                 @"title": @"已是最新",
-                                @"message": @"容器里已安装的软件没有可用更新"}];
+                                @"message": @"容器里已安装的应用没有可用更新"}];
     } else {
         [updateRows addObject:@{@"kind": @"allUpdate",
                                 @"count": @(updates.count)}];
@@ -4718,7 +4850,7 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
     if (jobs.count == 0) {
         [downloadRows addObject:@{@"kind": @"empty",
             @"icon": @"icloud.and.arrow.down", @"title": @"暂无下载",
-            @"message": @"在软件页点安装，或点上方「链接下载」粘贴 IPA 链接"}];
+            @"message": @"在应用页点安装，或点上方「链接下载」粘贴 IPA 链接"}];
     } else {
         if (active.count > 0) {
             [downloadRows addObject:@{@"kind": @"section", @"text": @"进行中"}];
@@ -4798,7 +4930,8 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
     for (NSDictionary *record in _store.records) {
         if (!LCNPSBBool(record[@"enabled"], YES)) continue;
         [chips addObject:@{@"id": record[@"id"],
-                           @"name": [_store sourceNameForRecord:record]}];
+                           @"name": [_store sourceNameForRecord:record],
+                           @"urlString": record[@"urlString"] ?: @""}];
     }
     CGFloat x = 16.0;
     for (NSDictionary *chip in chips) {
@@ -4822,6 +4955,15 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         [button addTarget:self action:@selector(chipTapped:)
          forControlEvents:UIControlEventTouchUpInside];
+        if ([chip[@"urlString"] length] > 0) {
+            objc_setAssociatedObject(button, @"chipURL", chip[@"urlString"],
+                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            UILongPressGestureRecognizer *copyLink =
+                [[UILongPressGestureRecognizer alloc]
+                    initWithTarget:self action:@selector(chipLongPressed:)];
+            copyLink.minimumPressDuration = 0.45;
+            [button addGestureRecognizer:copyLink];
+        }
         [_chipsScroll addSubview:button];
         x += chipWidth + 8.0;
     }
@@ -4832,6 +4974,18 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
     _sourceFilterID = objc_getAssociatedObject(sender, @"chipID");
     _revealLimit = 120;
     [self reloadAll];
+}
+
+/// 应用页源导航栏长按复制该源链接（「全部」无链接，不挂手势）。
+- (void)chipLongPressed:(UILongPressGestureRecognizer *)recognizer {
+    if (recognizer.state != UIGestureRecognizerStateBegan) return;
+    NSString *urlString = objc_getAssociatedObject(recognizer.view, @"chipURL");
+    if (urlString.length == 0) return;
+    [UIPasteboard generalPasteboard].string = urlString;
+    UIImpactFeedbackGenerator *feedback = [[UIImpactFeedbackGenerator alloc]
+        initWithStyle:UIImpactFeedbackStyleMedium];
+    [feedback impactOccurred];
+    [self showToast:@"已复制源链接"];
 }
 
 - (BOOL)clipboardHasProbableLink {
@@ -4881,7 +5035,7 @@ heightForRowAtIndexPath:(NSIndexPath *)indexPath {
     if ([kind isEqualToString:@"app"]) return grid ? 112.0 : 88.0;
     if ([kind isEqualToString:@"update"]) return grid ? 126.0 : 104.0;
     if ([kind isEqualToString:@"ignored"]) return grid ? 112.0 : 88.0;
-    if ([kind isEqualToString:@"download"]) return grid ? 126.0 : 100.0;
+    if ([kind isEqualToString:@"download"]) return 118.0;
     if ([kind isEqualToString:@"empty"]) return 240.0;
     if ([kind isEqualToString:@"banner"]) return 52.0;
     if ([kind isEqualToString:@"clipboard"]) return 64.0;
@@ -4949,19 +5103,121 @@ forRowAtIndexPath:(NSIndexPath *)indexPath {
     [self confirmDeleteRecord:record];
 }
 
+- (NSInteger)sourceRecordIndexForRow:(NSInteger)row {
+    NSInteger index = -1;
+    for (NSInteger i = 0; i <= row && i < (NSInteger)_rowsByPage[0].count; i++) {
+        if ([_rowsByPage[0][i][@"kind"] isEqualToString:@"source"]) index++;
+    }
+    return index;
+}
+
+- (NSIndexPath *)tableView:(UITableView *)tableView
+targetIndexPathForMoveFromRowAtIndexPath:(NSIndexPath *)sourceIndexPath
+      toProposedIndexPath:(NSIndexPath *)proposedDestinationIndexPath {
+    if (tableView.tag != 0) return proposedDestinationIndexPath;
+    NSInteger first = -1, last = -1;
+    for (NSInteger i = 0; i < (NSInteger)_rowsByPage[0].count; i++) {
+        if ([_rowsByPage[0][i][@"kind"] isEqualToString:@"source"]) {
+            if (first < 0) first = i;
+            last = i;
+        }
+    }
+    if (first < 0) return sourceIndexPath;
+    NSInteger row = MAX(first, MIN(last, proposedDestinationIndexPath.row));
+    return [NSIndexPath indexPathForRow:row inSection:0];
+}
+
 - (void)tableView:(UITableView *)tableView
 moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
       toIndexPath:(NSIndexPath *)destinationIndexPath {
     NSMutableArray<NSString *> *ids = [NSMutableArray array];
     for (NSDictionary *record in _store.records) [ids addObject:record[@"id"]];
-    NSInteger from = sourceIndexPath.row;
-    NSInteger to = destinationIndexPath.row;
-    if (from < 0 || from >= (NSInteger)ids.count) return;
+    NSInteger from = [self sourceRecordIndexForRow:sourceIndexPath.row];
+    NSInteger to = [self sourceRecordIndexForRow:destinationIndexPath.row];
+    if (from < 0 || from >= (NSInteger)ids.count || to < 0) return;
     NSString *moved = ids[from];
     [ids removeObjectAtIndex:from];
     to = MAX(0, MIN(to, (NSInteger)ids.count));
     [ids insertObject:moved atIndex:to];
     [_store applyRecordOrder:ids];
+}
+
+/// 长按源卡拖动换位：按住停住仍出原长按菜单，移动超过阈值才开始拖。
+- (void)handleSourceDrag:(UILongPressGestureRecognizer *)recognizer {
+    UITableView *table = _tables.count > 0 ? _tables[0] : nil;
+    if (table == nil) return;
+    CGPoint point = [recognizer locationInView:table];
+    switch (recognizer.state) {
+        case UIGestureRecognizerStateBegan: {
+            NSIndexPath *indexPath = [table indexPathForRowAtPoint:point];
+            if (indexPath == nil ||
+                indexPath.row >= (NSInteger)_rowsByPage[0].count ||
+                ![_rowsByPage[0][indexPath.row][@"kind"]
+                    isEqualToString:@"source"]) {
+                _sourceDragIndexPath = nil;
+                return;
+            }
+            _sourceDragIndexPath = indexPath;
+            _sourceDragStartPoint = point;
+            _sourceDragActive = NO;
+            table.panGestureRecognizer.enabled = NO;
+            break;
+        }
+        case UIGestureRecognizerStateChanged: {
+            if (_sourceDragIndexPath == nil) return;
+            if (!_sourceDragActive) {
+                if (hypot(point.x - _sourceDragStartPoint.x,
+                          point.y - _sourceDragStartPoint.y) < 14.0) return;
+                _sourceDragWasEditing = _editingSources;
+                if (!_editingSources) {
+                    _editingSources = YES;
+                    [table setEditing:YES animated:NO];
+                    [self refreshHeaderState];
+                }
+                if (![table beginInteractiveMovementForItemAtIndexPath:
+                        _sourceDragIndexPath]) {
+                    [self finishSourceDragInTable:table cancelled:YES];
+                    return;
+                }
+                _sourceDragActive = YES;
+                UIImpactFeedbackGenerator *feedback =
+                    [[UIImpactFeedbackGenerator alloc]
+                        initWithStyle:UIImpactFeedbackStyleMedium];
+                [feedback impactOccurred];
+            }
+            [table updateInteractiveMovementTargetPosition:point];
+            break;
+        }
+        case UIGestureRecognizerStateEnded:
+            if (_sourceDragActive) [table endInteractiveMovement];
+            [self finishSourceDragInTable:table cancelled:NO];
+            break;
+        case UIGestureRecognizerStateCancelled:
+        case UIGestureRecognizerStateFailed:
+            if (_sourceDragActive) [table cancelInteractiveMovement];
+            [self finishSourceDragInTable:table cancelled:YES];
+            break;
+        default:
+            break;
+    }
+}
+
+- (void)finishSourceDragInTable:(UITableView *)table cancelled:(BOOL)cancelled {
+    BOOL wasActive = _sourceDragActive;
+    _sourceDragActive = NO;
+    _sourceDragIndexPath = nil;
+    table.panGestureRecognizer.enabled = YES;
+    if (!wasActive) return;
+    if (!_sourceDragWasEditing && _editingSources) {
+        _editingSources = NO;
+        [table setEditing:NO animated:YES];
+    }
+    if (!cancelled) {
+        NSMutableArray<NSString *> *ids = [NSMutableArray array];
+        for (NSDictionary *record in _store.records) [ids addObject:record[@"id"]];
+        [_store applyRecordOrder:ids];
+    }
+    [self reloadAll];
 }
 
 - (void)buildRow:(NSDictionary *)row
@@ -5114,7 +5370,9 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
         return;
     }
     NSArray *entries = row[@"entries"];
-    BOOL grid = entries.count > 1 || [_store layoutMode] == 1;
+    // 下载页不跟随网格布局，单任务整行，避免半宽卡内元素重叠。
+    BOOL grid = ![kind isEqualToString:@"download"] &&
+        (entries.count > 1 || [_store layoutMode] == 1);
     CGFloat cardWidth = grid ? (width - 32.0 - 10.0) / 2.0 : width - 32.0;
     for (NSUInteger i = 0; i < entries.count; i++) {
         CGFloat x = 16.0 + i * (cardWidth + 10.0);
@@ -5205,7 +5463,7 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
     [card addSubview:url];
     NSNumber *count = [_store appCountForRecord:record];
     UILabel *countLabel = LCNPSBLabel(
-        count != nil ? [NSString stringWithFormat:@"%@ 个软件", count] : @"—",
+        count != nil ? [NSString stringWithFormat:@"%@ 个应用", count] : @"—",
         12.0, UIFontWeightSemibold, [UIColor labelColor]);
     countLabel.textAlignment = NSTextAlignmentCenter;
     countLabel.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.55];
@@ -5288,8 +5546,27 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
     LCNPSBDownloadEngine *engine = [LCNPSBDownloadEngine sharedEngine];
     if ([kind isEqualToString:@"notInstalled"] ||
         [kind isEqualToString:@"updateAvailable"]) {
-        [_store enqueueEntry:entry version:nil];
-        [self showToast:@"已加入下载"];
+        NSDictionary *queued = [_store enqueueEntry:entry version:nil];
+        NSString *state = queued[@"state"];
+        if (queued == nil) {
+            [self showToast:@"这个应用没有可下载的安装包"];
+        } else if ([state isEqualToString:@"downloading"] ||
+                   [state isEqualToString:@"preparing"]) {
+            [self showToast:@"开始下载"];
+        } else if ([state isEqualToString:@"queued"]) {
+            [self showToast:@"已加入下载，排队中"];
+        } else if ([state isEqualToString:@"paused"]) {
+            [self showToast:@"继续下载"];
+        } else {
+            [self showToast:@"已加入下载"];
+        }
+        [self reloadAll];
+    } else if ([kind isEqualToString:@"queued"]) {
+        [engine prioritizeJob:job];
+        [self showToast:@"已优先下载"];
+        [self reloadAll];
+    } else if ([kind isEqualToString:@"installing"]) {
+        [self showToast:@"正在安装"];
     } else if ([kind isEqualToString:@"installed"]) {
         [self openInstalledForEntry:entry];
     } else if ([kind isEqualToString:@"locked"]) {
@@ -5300,15 +5577,19 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
                 return;
             }
         }
-        [self showToast:@"这个软件需要解锁后才能下载"];
+        [self showToast:@"这个应用需要解锁后才能下载"];
     } else if ([kind isEqualToString:@"downloading"] ||
                [kind isEqualToString:@"connecting"] ||
                [kind isEqualToString:@"preparing"]) {
         [engine pauseJob:job];
     } else if ([kind isEqualToString:@"paused"]) {
         [engine resumeJob:job];
+        [self showToast:@"继续下载"];
+        [self reloadAll];
     } else if ([kind isEqualToString:@"downloadFailed"]) {
         [engine resumeJob:job];
+        [self showToast:@"重新下载"];
+        [self reloadAll];
     } else if ([kind isEqualToString:@"installFailed"]) {
         [_store queueDispatchForJob:job];
         [self showToast:@"正在重新发送安装"];
@@ -5605,19 +5886,20 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
     NSString *state = job[@"state"];
     BOOL active = ![state isEqualToString:@"completed"] &&
                   ![state isEqualToString:@"failed"];
+    // 整行布局：上半区图标+名称+大小，下半区进度/操作按钮，
+    // 三个区域互不重叠；compact 参数保留兼容，下载卡不再用紧凑排版。
+    (void)compact;
     LCNPSBIconView *icon = [[LCNPSBIconView alloc]
-        initWithFrame:CGRectMake(12.0, 12.0, 56.0, 56.0)];
+        initWithFrame:CGRectMake(14.0, 14.0, 54.0, 54.0)];
     [icon configureWithURLString:job[@"iconURL"] name:job[@"appName"]
                             tint:[UIColor systemBlueColor]
                        localPath:job[@"localIconPath"]];
     [card addSubview:icon];
-    CGFloat textX = compact ? 12.0 : 80.0;
-    CGFloat textY = compact ? 74.0 : 12.0;
-    CGFloat textWidth = width - textX - 12.0;
-    if (!compact) textWidth = width - textX - 116.0;
-    UILabel *name = LCNPSBLabel(job[@"appName"], compact ? 15.0 : 16.0,
+    CGFloat textX = 80.0;
+    CGFloat textWidth = MAX(0.0, width - textX - 14.0);
+    UILabel *name = LCNPSBLabel(job[@"appName"], 16.0,
                                 UIFontWeightSemibold, [UIColor labelColor]);
-    name.frame = CGRectMake(textX, textY, textWidth, 21.0);
+    name.frame = CGRectMake(textX, 14.0, textWidth, 22.0);
     [card addSubview:name];
     long long total = [job[@"totalBytes"] longLongValue];
     long long downloaded = [[LCNPSBDownloadEngine sharedEngine]
@@ -5642,7 +5924,7 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
         [job[@"dispatchState"] isEqualToString:@"failed"]
             ? [UIColor systemRedColor] : [UIColor secondaryLabelColor]);
     detailLabel.numberOfLines = 2;
-    detailLabel.frame = CGRectMake(textX, textY + 23.0, textWidth, 30.0);
+    detailLabel.frame = CGRectMake(textX, 38.0, textWidth, 30.0);
     [card addSubview:detailLabel];
     __weak typeof(self) weakSelf = self;
     LCNPSBDownloadEngine *engine = [LCNPSBDownloadEngine sharedEngine];
@@ -5656,10 +5938,10 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
             @"progress": @([engine progressForJob:job]),
             @"speed": @([engine speedForJob:job]),
         };
+        CGFloat pillWidth = MIN(168.0, MAX(0.0, width - textX - 14.0));
         LCNPSBStatePill *pill = [[LCNPSBStatePill alloc] initWithFrame:
-            compact ? CGRectMake(12.0, height - 35.0, 92.0, 26.0)
-                    : CGRectMake(width - 116.0, (height - 30.0) / 2.0, 104.0, 30.0)];
-        [pill configureWithState:pillState compact:compact];
+            CGRectMake(textX, height - 40.0, pillWidth, 28.0)];
+        [pill configureWithState:pillState compact:NO];
         pill.onTap = ^{
             if ([job[@"state"] isEqualToString:@"paused"]) [engine resumeJob:job];
             else [engine pauseJob:job];
@@ -5704,11 +5986,11 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
             ^(__kindof UIAction *action) { [engine cancelJob:job deleteFiles:YES]; }]
             forControlEvents:UIControlEventTouchUpInside];
         [buttons addObject:delete];
-        CGFloat buttonX = width - 12.0;
+        CGFloat buttonX = width - 14.0;
         for (UIButton *button in buttons) {
             CGFloat buttonWidth = button.titleLabel.text.length > 0 ? 84.0 : 36.0;
             buttonX -= buttonWidth;
-            button.frame = CGRectMake(buttonX, height - 42.0, buttonWidth, 32.0);
+            button.frame = CGRectMake(buttonX, height - 40.0, buttonWidth, 28.0);
             [card addSubview:button];
             buttonX -= 6.0;
         }
@@ -6693,7 +6975,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
             initWithFrame:CGRectMake(16.0, y, width - 32.0, 48.0)];
         banner.backgroundColor = [[UIColor systemOrangeColor] colorWithAlphaComponent:0.16];
         banner.layer.cornerRadius = 16.0;
-        UILabel *label = LCNPSBLabel(@"这个软件需要解锁后才能下载", 14.0,
+        UILabel *label = LCNPSBLabel(@"这个应用需要解锁后才能下载", 14.0,
                                      UIFontWeightMedium, [UIColor systemOrangeColor]);
         label.frame = CGRectMake(14.0, 4.0, width - 140.0, 40.0);
         [banner addSubview:label];
@@ -6849,8 +7131,10 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
         [_presenter handlePillTapForEntry:[self currentEntry]];
         return;
     }
-    [_store enqueueEntry:[self currentEntry] version:version];
-    [_presenter showToast:@"已加入下载"];
+    NSDictionary *queued =
+        [_store enqueueEntry:[self currentEntry] version:version];
+    [_presenter showToast:queued == nil
+        ? @"这个应用没有可下载的安装包" : @"开始下载"];
 }
 
 @end
@@ -7079,7 +7363,7 @@ heightForRowAtIndexPath:(NSIndexPath *)indexPath {
     banner.layer.cornerCurve = kCACornerCurveContinuous;
     [cell.contentView addSubview:banner];
     if ([kind isEqualToString:@"empty"]) {
-        UILabel *label = LCNPSBLabel(@"这个源里暂时没有软件", 16.0,
+        UILabel *label = LCNPSBLabel(@"这个源里暂时没有应用", 16.0,
                                      UIFontWeightSemibold, [UIColor labelColor]);
         label.textAlignment = NSTextAlignmentCenter;
         label.frame = CGRectMake(16.0, 70.0, width - 64.0, 26.0);
