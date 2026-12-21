@@ -824,6 +824,14 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
         BOOL anyVisible = NO;
         NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
         for (LCNPGuestState *state in self.states) {
+            // 标记自愈：非过渡中且真实视图已可见，旧最小化标记
+            // 必是 launch URL 官方带回后残留，清掉免得桌面盖客体。
+            if (!state.transitioning &&
+                (state.minimizedByPlugin || state.hiddenFallback) &&
+                [self isGuestViewVisible:state.guestView]) {
+                state.minimizedByPlugin = NO;
+                state.hiddenFallback = NO;
+            }
             if (![self isStateForegroundVisible:state]) continue;
             anyVisible = YES;
             [self noteVisibleState:state];
@@ -1063,18 +1071,20 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
     [self.transitionWindows addObject:window];
     window.hidden = NO;
     __weak typeof(self) weakSelf = self;
-    // 硬兜底：动画 completion 被打断/暂停时也必须撤过渡窗，
-    // 否则玻璃克隆整屏白雾盖住回到的桌面。
+    __block BOOL completed = NO;
+    void (^finish)(void) = ^{
+        if (completed) return;
+        completed = YES;
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        window.hidden = YES;
+        [strongSelf.transitionWindows removeObject:window];
+        if (completion != nil) completion();
+    };
+    // 硬兜底：动画 completion 被打断/暂停时也必须撤过渡窗并回调，
+    // 否则恢复保活客体时桌面永远不藏，第二次点应用像没进去。
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                                  (int64_t)(0.6 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (strongSelf != nil &&
-            [strongSelf.transitionWindows containsObject:window]) {
-            window.hidden = YES;
-            [strongSelf.transitionWindows removeObject:window];
-        }
-    });
+                   dispatch_get_main_queue(), finish);
     [UIView animateWithDuration:0.34 delay:0.0
          usingSpringWithDamping:0.86 initialSpringVelocity:0.08
                         options:UIViewAnimationOptionBeginFromCurrentState |
@@ -1087,10 +1097,7 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
             clone.alpha = 0.0;
         }
     } completion:^(BOOL finished) {
-        __strong typeof(weakSelf) strongSelf = weakSelf;
-        window.hidden = YES;
-        [strongSelf.transitionWindows removeObject:window];
-        if (completion != nil) completion();
+        finish();
     }];
 }
 
@@ -1255,11 +1262,14 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
 - (void)noteGuestLaunchForApp:(LCNPAppModel *)app {
     @try {
         LCNPGuestState *state = [self stateForApp:app];
-        // 只记最近可见，绝不在此清保活标记：桌面启动顺序是先
-        // prepareForGuestLaunch 再查保活恢复，清了标记且最小化
-        // 动画被打断时 guestView 只是 alpha=0 未 hidden，
-        // 恢复判定会误判没保活、走 launch URL 重开（整屏白雾
-        // 等几秒被杀/退回桌面）。标记由恢复/激活路径自己清。
+        // 主动点开即清旧保活标记：恢复判定看真实 hidden/alpha/
+        // superview，不靠标记；若恢复被拒走 launch URL，官方会把
+        // 已最小化客体带回 LC 窗口，标记不清轮询会误判客体仍
+        // 不可见，插件桌面一直盖住，第二次点开像根本没进去。
+        if (state != nil) {
+            state.minimizedByPlugin = NO;
+            state.hiddenFallback = NO;
+        }
         [self noteVisibleState:state];
     } @catch (NSException *exception) {
     }
@@ -2222,11 +2232,15 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
     // 就按保活恢复。进程已死/视图已摘除则返回 NO，桌面走
     // 正常启动重新拉起，不恢复一具白屏空壳等几秒退回。
     if (state == nil || state.guestView == nil ||
+        state.guestView.superview == nil ||
         state.guestView.window == nil ||
-        [self isStateForegroundVisible:state] ||
-        ![self isStateOpenedForSwitcher:state]) {
+        [self isStateForegroundVisible:state]) {
         return NO;
     }
+    // 不拿 isAppRunning 当恢复门槛：pid 回填/进程组判定偶发
+    // 为假时，客体明明还挂在宿主却被拒恢复，随后 launch URL
+    // 把它带回底下、桌面又盖住。先按真实视图恢复，动画完
+    // 再验真实可见性，失败才走正常启动。
     UIView *guestView = state.guestView;
     state.minimizedByPlugin = NO;
     state.hiddenFallback = NO;
@@ -2262,8 +2276,7 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
         if (strongSelf == nil) return;
         state.transitioning = NO;
         if (state.dismissGeneration != generation) return;
-        if ([strongSelf isStateForegroundVisible:state] &&
-            [strongSelf isStateOpenedForSwitcher:state]) {
+        if ([strongSelf isGuestViewVisible:guestView]) {
             [strongSelf noteVisibleState:state];
             [[LCNPDesktopManager sharedManager] guestReturnedToForeground];
             return;

@@ -41,7 +41,7 @@ build() {
     -miphoneos-version-min=16.0 \
     -fobjc-arc \
     -fblocks \
-    -O2 \
+    -Os \
     -dynamiclib \
     -install_name "@rpath/LC-iOSNative.dylib" \
     -framework UIKit \

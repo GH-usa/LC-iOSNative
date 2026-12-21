@@ -4,7 +4,7 @@
 // 默认 44pt，竖列图标跟随设置大小与球同大，大小/不透明度/贴边露半/
 // 闲置淡化/红点闪烁设置恢复，旧键名尊重旧存值）+ 新功能：
 // - 单击展开/收起竖列（圆图标与球同大、同轴居中，排在球下方/上方），
-//   点图标切换应用、加号开切换卡、首页回插件桌面保活；
+//   点图标切换应用、首页回插件桌面保活，点后竖列立即收起；
 // - 双击开应用切换卡且竖列同屏；长按 0.5 秒关闭全部应用回桌面（中等震动）；
 // - 拖动松手按速度投影吸附左/右/上/下四边；
 // - 闲置先贴边露半、再淡化、最后完全隐藏，摸屏幕任意处恢复。
@@ -1088,7 +1088,7 @@ static const NSTimeInterval LCNPBallDoubleTapWindow = 0.32;
 
 // 竖列：圆图标大小跟随悬浮球设置（球多大图标多大），中心与悬浮球中心
 // 同轴，排在球下方（放不下排上方），不与球重叠、不盖桌面主要区域；
-// 球展开时保持原大小不放大。点图标进应用，加号开切换卡，首页回插件桌面。
+// 球展开时保持原大小不放大。点图标进应用，首页回插件桌面，点后立即收起。
 static const CGFloat LCNPdockItemSpacing = 10.0;
 
 - (CGFloat)dockItemDiameter {
@@ -1118,7 +1118,7 @@ static const CGFloat LCNPdockItemSpacing = 10.0;
     NSInteger maxItems = (NSInteger)floor(
         (available + LCNPdockItemSpacing) /
         (itemDiameter + LCNPdockItemSpacing));
-    NSInteger maxApps = MAX(0, maxItems - 2); // 加号 + 首页
+    NSInteger maxApps = MAX(0, maxItems - 1); // 首页
     if ((NSInteger)apps.count > maxApps) {
         apps = [apps subarrayWithRange:NSMakeRange(0, (NSUInteger)maxApps)];
     }
@@ -1142,7 +1142,7 @@ static const CGFloat LCNPdockItemSpacing = 10.0;
     UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom];
     button.accessibilityLabel = label;
     button.layer.shadowColor = [UIColor blackColor].CGColor;
-    button.layer.shadowOpacity = 0.28;
+    button.layer.shadowOpacity = 0.16;
     button.layer.shadowRadius = 10.0;
     button.layer.shadowOffset = CGSizeMake(0, 4);
     CGFloat itemDiameter = [self dockItemDiameter];
@@ -1150,19 +1150,14 @@ static const CGFloat LCNPdockItemSpacing = 10.0;
         LCNPCreateLiquidGlassView(itemDiameter / 2.0);
     glass.frame = CGRectMake(0, 0, itemDiameter, itemDiameter);
     glass.userInteractionEnabled = NO;
-    // 视频里加号/首页是深灰玻璃圆、白符号。
-    UIView *tint = [[UIView alloc] initWithFrame:glass.bounds];
-    tint.backgroundColor =
-        [UIColor colorWithRed:0.10 green:0.11 blue:0.14 alpha:0.55];
-    tint.userInteractionEnabled = NO;
-    [glass.contentView addSubview:tint];
+    // 清透液态玻璃：不加深灰/黑 tint，背景色彩透出来。
     [button addSubview:glass];
     UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration
         configurationWithPointSize:itemDiameter * 18.0 / 44.0
                            weight:UIImageSymbolWeightSemibold];
     UIImageView *symbolView = [[UIImageView alloc] initWithImage:
         [UIImage systemImageNamed:symbol withConfiguration:config]];
-    symbolView.tintColor = [UIColor whiteColor];
+    symbolView.tintColor = [UIColor labelColor];
     symbolView.contentMode = UIViewContentModeCenter;
     symbolView.frame = glass.bounds;
     symbolView.userInteractionEnabled = NO;
@@ -1180,7 +1175,7 @@ static const CGFloat LCNPdockItemSpacing = 10.0;
     NSArray<LCNPAppModel *> *apps = [self currentDockApps];
     self.dockApps = apps;
     self.dockSignature = [self signatureForDockApps:apps];
-    NSUInteger itemCount = apps.count + 2;
+    NSUInteger itemCount = apps.count + 1;
     CGFloat itemDiameter = [self dockItemDiameter];
     CGFloat totalHeight = itemCount * itemDiameter +
         (itemCount - 1) * LCNPdockItemSpacing;
@@ -1219,9 +1214,14 @@ static const CGFloat LCNPdockItemSpacing = 10.0;
             button.tag = (NSInteger)index;
             button.accessibilityLabel = app.displayName ?: @"应用";
             button.layer.shadowColor = [UIColor blackColor].CGColor;
-            button.layer.shadowOpacity = 0.28;
+            button.layer.shadowOpacity = 0.16;
             button.layer.shadowRadius = 10.0;
             button.layer.shadowOffset = CGSizeMake(0, 4);
+            UIVisualEffectView *glass =
+                LCNPCreateLiquidGlassView(itemDiameter / 2.0);
+            glass.frame = CGRectMake(0, 0, itemDiameter, itemDiameter);
+            glass.userInteractionEnabled = NO;
+            [button addSubview:glass];
             UIImage *icon = [app cachedIconImage] ?: [app iconImage]
                 ?: [app placeholderIconImage];
             UIImageView *iconView =
@@ -1239,10 +1239,6 @@ static const CGFloat LCNPdockItemSpacing = 10.0;
             [button addSubview:iconView];
             [button addTarget:self action:@selector(handleDockAppTap:)
              forControlEvents:UIControlEventTouchUpInside];
-        } else if (index == apps.count) {
-            button = [self dockCircleButtonWithSymbol:@"plus"
-                                                label:@"应用切换卡"
-                                               action:@selector(handleDockPlusTap)];
         } else {
             button = [self dockCircleButtonWithSymbol:@"house.fill"
                                                 label:@"回桌面"
@@ -1343,25 +1339,15 @@ static const CGFloat LCNPdockItemSpacing = 10.0;
     }
     LCNPAppModel *app = self.dockApps[sender.tag];
     [self ballActionFeedback];
-    [self collapseDockAnimated:YES];
+    // 立即移除，不留淡出残影盖在应用/桌面上。
+    [self collapseDockAnimated:NO];
     [[LCNPGuestManager sharedManager] activateFloatingDockApp:app];
-    [self scheduleIdleHide];
-}
-
-- (void)handleDockPlusTap {
-    [self ballActionFeedback];
-    // 加号开应用切换卡，竖列留在卡片右侧；没有运行应用回桌面选应用。
-    if (self.classicMode ||
-        ![[LCNPGuestManager sharedManager] presentAppSwitcher]) {
-        [self collapseDockAnimated:YES];
-        [self returnToDesktop];
-    }
     [self scheduleIdleHide];
 }
 
 - (void)handleDockHomeTap {
     [self ballActionFeedback];
-    [self collapseDockAnimated:YES];
+    [self collapseDockAnimated:NO];
     [self returnToDesktop];
     [self scheduleIdleHide];
 }

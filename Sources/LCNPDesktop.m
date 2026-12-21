@@ -9,8 +9,7 @@
 #import <QuartzCore/QuartzCore.h>
 #import <objc/message.h>
 
-/// 进应用模糊克隆标记：属性被覆盖/动画被打断时也能按标记扫净残留。
-static const NSInteger LCNPLaunchBackdropTag = 9101;
+/// 进应用窗口克隆标记：属性被覆盖/动画被打断时也能按标记扫净残留。
 static const NSInteger LCNPLaunchCloneTag = 9102;
 
 /// 极简图标（iOS 原生桌面）几何：一排四个占满屏宽，图标与 Dock
@@ -782,6 +781,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 - (void)selectTab:(NSInteger)tab;
 - (void)launchApp:(LCNPAppModel *)app fromRect:(CGRect)iconFrame;
 - (void)refreshBlueDots;
+- (void)maybePresentVersionNoticeIfNeeded;
 @end
 
 @interface LCNPDesktopViewController ()
@@ -808,11 +808,8 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 @property (nonatomic, strong) NSArray<LCNPAppModel *> *searchResults;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, UIImage *> *thumbnailCache;
 @property (nonatomic, strong) UIView *launchCloneView;
-/// 打开动画的桌面快照层（整桌面含图标/Dock/搜索）与其模糊层：
-/// 动画期间快照模糊放大，真实桌面不动，返回/复位时移除恢复。
-@property (nonatomic, strong) UIView *launchDesktopSnapshotView;
-@property (nonatomic, strong) UIVisualEffectView *launchDesktopBlurView;
 @property (nonatomic, assign) BOOL launching;
+@property (nonatomic, assign) BOOL versionNoticePresented;
 @property (nonatomic, assign) NSUInteger launchToken;
 @property (nonatomic, assign) NSInteger currentPage;
 @property (nonatomic, assign) BOOL didRestorePage;
@@ -976,7 +973,6 @@ oppositeMultitask:(BOOL)currentlyMultitask;
 - (void)refreshIconViewsFromCache;
 - (void)showMessage:(NSString *)message attempt:(NSInteger)attempt;
 - (void)showMessage:(NSString *)message;
-- (void)launchApp:(LCNPAppModel *)app fromRect:(CGRect)iconFrame;
 - (void)reverseLaunchAnimationToRect:(CGRect)iconFrame;
 @end
 
@@ -1147,6 +1143,64 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     editBlankTap.delaysTouchesEnded = NO;
     self.editBlankTapGesture = editBlankTap;
     [self.view addGestureRecognizer:editBlankTap];
+}
+
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    [self maybePresentVersionNoticeIfNeeded];
+}
+
+- (void)maybePresentVersionNoticeIfNeeded {
+    if (self.versionNoticePresented || self.presentedViewController != nil ||
+        self.selectedTab != 0 || self.view.window == nil ||
+        self.view.window.hidden) {
+        return;
+    }
+    NSUserDefaults *defaults = [LCNPEnv pluginDefaults];
+    NSString *key = [LCNPDefaultsPrefix
+        stringByAppendingString:@"versionNoticeSeenVersion"];
+    if ([[defaults stringForKey:key] isEqualToString:LCNPVersion]) return;
+    self.versionNoticePresented = YES;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(0.35 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf == nil || strongSelf.presentedViewController != nil ||
+            strongSelf.selectedTab != 0 || strongSelf.launching ||
+            strongSelf.view.window == nil ||
+            strongSelf.view.window.hidden) {
+            strongSelf.versionNoticePresented = NO;
+            return;
+        }
+        NSString *message =
+            @"更新内容\n"
+            @"• iOS 原生桌面\n"
+            @"• 进应用关闭动画\n"
+            @"• 悬浮按钮竖列切换卡\n"
+            @"• 软件源 / 模块 / 设置 / 商店\n"
+            @"• 风景主题\n"
+            @"• 检查更新\n"
+            @"• 保活恢复\n\n"
+            @"悬浮按钮使用说明\n"
+            @"• 单击：展开竖列\n"
+            @"• 双击：应用切换卡\n"
+            @"• 长按：关闭全部应用\n"
+            @"• 拖动：四边吸附";
+        UIAlertController *alert = [UIAlertController
+            alertControllerWithTitle:[NSString stringWithFormat:
+                @"v%@ 更新内容", LCNPVersion]
+                             message:message
+                      preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"知道了"
+            style:UIAlertActionStyleDefault
+          handler:^(UIAlertAction *action) {
+            [defaults setObject:LCNPVersion forKey:key];
+            [defaults synchronize];
+            strongSelf.versionNoticePresented = NO;
+        }]];
+        [strongSelf presentViewController:alert animated:YES completion:nil];
+    });
 }
 
 - (void)handleEditBlankTap {
@@ -5495,9 +5549,6 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     // 桌面同步缩小退后，图标早淡出，客体出来直接接窗口内容。
     // 窗口内部透明（透出退后的桌面），不建整屏玻璃克隆、不截
     // 桌面快照、不加任何全屏模糊/白层——旧版叠加就是整屏白。
-    [self.launchDesktopSnapshotView removeFromSuperview];
-    self.launchDesktopSnapshotView = nil;
-    self.launchDesktopBlurView = nil;
     [self.launchCloneView removeFromSuperview];
     UIView *clone = [[UIView alloc] initWithFrame:iconFrame];
     clone.backgroundColor = [UIColor clearColor];
@@ -5583,7 +5634,6 @@ oppositeMultitask:(BOOL)currentlyMultitask {
 
 - (void)reverseLaunchAnimationToRect:(CGRect)iconFrame {
     UIView *clone = self.launchCloneView;
-    UIView *desktopBackdrop = self.launchDesktopSnapshotView;
     UIView *cloneIcon = [clone viewWithTag:2001];
     [UIView animateWithDuration:0.18
                           delay:0.20
@@ -5593,8 +5643,7 @@ oppositeMultitask:(BOOL)currentlyMultitask {
         cloneIcon.transform = CGAffineTransformIdentity;
     } completion:nil];
     __weak typeof(self) weakSelf = self;
-    // 反向同款：圆角矩形弹簧缩回图标位置，图标图在末段淡回；
-    // 桌面快照同步缩小、去模糊，落回原位后移除，露出真实桌面。
+    // 反向同款：圆角矩形弹簧缩回图标位置，图标图在末段淡回。
     [UIView animateWithDuration:0.32
                           delay:0.0
          usingSpringWithDamping:0.86
@@ -5609,14 +5658,8 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     } completion:^(BOOL finished) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         [clone removeFromSuperview];
-        [desktopBackdrop removeFromSuperview];
         if (strongSelf != nil && strongSelf.launchCloneView == clone) {
             strongSelf.launchCloneView = nil;
-        }
-        if (strongSelf != nil &&
-            strongSelf.launchDesktopSnapshotView == desktopBackdrop) {
-            strongSelf.launchDesktopSnapshotView = nil;
-            strongSelf.launchDesktopBlurView = nil;
         }
         strongSelf.launching = NO;
     }];
@@ -5624,25 +5667,18 @@ oppositeMultitask:(BOOL)currentlyMultitask {
 
 - (void)clearLaunchVisualsImmediately {
     // 回桌面必清：递增 token 让启动回调/兜底失效，属性与按标记
-    // 扫到的孤儿克隆/模糊快照一并移除，不等动画 completion
-    // （窗口隐藏期间动画可能暂停，completion 迟迟不来就是白雾残留）。
+    // 扫到的孤儿克隆一并移除，不等动画 completion。
     self.launchToken += 1;
     self.launching = NO;
     UIView *clone = self.launchCloneView;
-    UIView *desktopBackdrop = self.launchDesktopSnapshotView;
     self.launchCloneView = nil;
-    self.launchDesktopSnapshotView = nil;
-    self.launchDesktopBlurView = nil;
     [clone.layer removeAllAnimations];
-    [desktopBackdrop.layer removeAllAnimations];
     [clone removeFromSuperview];
-    [desktopBackdrop removeFromSuperview];
     for (UIView *host in @[self.view.window ?: [NSNull null],
                            self.view ?: [NSNull null]]) {
         if (![host isKindOfClass:[UIView class]]) continue;
         for (UIView *subview in [host.subviews copy]) {
-            if (subview.tag == LCNPLaunchBackdropTag ||
-                subview.tag == LCNPLaunchCloneTag) {
+            if (subview.tag == LCNPLaunchCloneTag) {
                 [subview.layer removeAllAnimations];
                 [subview removeFromSuperview];
             }
@@ -5664,12 +5700,9 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     }
     self.launchToken += 1;
     UIView *clone = self.launchCloneView;
-    UIView *desktopBackdrop = self.launchDesktopSnapshotView;
     self.launchCloneView = nil;
-    self.launchDesktopSnapshotView = nil;
-    self.launchDesktopBlurView = nil;
     self.launching = NO;
-    if (clone == nil && desktopBackdrop == nil) {
+    if (clone == nil) {
         [self clearLaunchVisualsImmediately];
         return;
     }
@@ -5679,21 +5712,16 @@ oppositeMultitask:(BOOL)currentlyMultitask {
                         options:UIViewAnimationOptionBeginFromCurrentState
                      animations:^{
         clone.alpha = 0.0;
-        desktopBackdrop.alpha = 0.0;
         weakSelf.contentView.transform = CGAffineTransformIdentity;
         weakSelf.contentView.alpha = 1.0;
         weakSelf.wallpaperView.transform = CGAffineTransformIdentity;
     } completion:^(BOOL finished) {
         [clone removeFromSuperview];
-        [desktopBackdrop removeFromSuperview];
     }];
-    // 硬兜底：动画被窗口隐藏/打断暂停时 completion 可能不来，
-    // 0.4 秒后强制移除这批克隆，绝不留全屏白雾盖桌面。
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                                  (int64_t)(0.4 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         [clone removeFromSuperview];
-        [desktopBackdrop removeFromSuperview];
     });
 }
 
@@ -6338,6 +6366,7 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
     self.desktopWindow.windowLevel = UIWindowLevelNormal + 1.0;
     [self.desktopWindow makeKeyAndVisible];
     [self.desktopViewController selectTab:tab];
+    [self.desktopViewController maybePresentVersionNoticeIfNeeded];
     [self refreshApps];
 }
 
@@ -6547,6 +6576,7 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
         [self.desktopWindow makeKeyAndVisible];
     }
     [self consumePendingTabIfNeeded];
+    [self.desktopViewController maybePresentVersionNoticeIfNeeded];
     [self refreshApps];
 }
 
@@ -6587,6 +6617,7 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
     if (self.desktopWindow != nil) {
         [self.desktopWindow makeKeyAndVisible];
     }
+    [self.desktopViewController maybePresentVersionNoticeIfNeeded];
     [self refreshApps];
 }
 
