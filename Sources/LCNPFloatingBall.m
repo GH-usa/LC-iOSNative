@@ -1,8 +1,10 @@
 // LCNPFloatingBall.m
 // LC原生插件（LC-iOSNative）v1
-// 三合一微珠悬浮球核心适配，液态玻璃球体：
-// - 单击：像原生 iOS 上滑回应用页（插件桌面，快照收回图标，保活不关闭）；
-// - 双击：原生堆叠应用切换器；拖动：移动悬浮球。
+// zContainer 式悬浮按钮，液态玻璃球体：
+// - 单击：展开/收起右侧竖列（运行中应用圆图标 + 加号 + 首页按钮）；
+// - 双击：应用切换卡（堆叠横滑）并展开竖列；拖动：移动悬浮球。
+// - 竖列点图标进应用、加号开切换卡（无运行应用回桌面选应用）、
+//   首页按钮回插件桌面（保活不关闭）。
 // - 三击、长按无动作。
 // - 闲置淡化最低可见度提高，贴边露出大半颗，不再几乎看不见。
 
@@ -21,6 +23,7 @@
 /// 全屏悬浮窗口只在球/坞面板处接触摸，其余穿透到客体，不挡应用操作。
 @interface LCNPFloatingWindow : UIWindow
 @property (nonatomic, weak) UIView *ballView;
+@property (nonatomic, weak) UIView *dockView;
 @end
 
 @implementation LCNPFloatingWindow
@@ -28,7 +31,8 @@
     if (self.hidden || self.alpha <= 0.01 || !self.userInteractionEnabled) {
         return nil;
     }
-    for (UIView *candidate in @[self.ballView ?: [NSNull null]]) {
+    for (UIView *candidate in @[self.dockView ?: [NSNull null],
+                                 self.ballView ?: [NSNull null]]) {
         if (![candidate isKindOfClass:[UIView class]]) continue;
         UIView *view = (UIView *)candidate;
         if (view.hidden || view.alpha <= 0.01 || view.superview == nil) continue;
@@ -103,6 +107,10 @@
 @property (nonatomic, assign) CGPoint touchStartPoint;
 @property (nonatomic, assign) BOOL touchMovedBeyondThreshold;
 @property (nonatomic, assign) NSTimeInterval touchStartTime;
+@property (nonatomic, strong) UIView *dockView;
+@property (nonatomic, assign) BOOL dockExpanded;
+@property (nonatomic, strong) NSArray<LCNPAppModel *> *dockApps;
+@property (nonatomic, copy) NSString *dockSignature;
 @property (nonatomic, strong) NSTimer *pendingSingleTapTimer;
 @property (nonatomic, assign) NSTimeInterval lastDoubleTapTime;
 - (void)ballTouchesBegan:(NSSet<UITouch *> *)touches;
@@ -112,6 +120,10 @@
 - (void)performSingleTap;
 - (void)performDoubleTap;
 - (void)handleTap;
+- (void)expandDock;
+- (void)collapseDockAnimated:(BOOL)animated;
+- (void)rebuildDockIfNeeded;
+- (void)returnToDesktop;
 - (CGFloat)ballDiameter;
 - (CGFloat)ballNormalAlpha;
 - (void)updateBallAppearance;
@@ -257,6 +269,7 @@
     if (![self shouldShow]) {
         [self.fadeTimer invalidate];
         [self.snapTimer invalidate];
+        [self collapseDockAnimated:NO];
         self.window.hidden = YES;
         return;
     }
@@ -267,6 +280,7 @@
     // 客体轮询每 0.8 秒调到这里：触摸期间不重排球位、
     // 不重置淡化吸附定时，否则手指下球跳位、淡化永远等不到。
     if (self.activeTouch != nil) return;
+    if (self.dockExpanded) [self rebuildDockIfNeeded];
     [self layoutBallAnimated:NO];
     if (!self.fadeTimer.isValid &&
         !self.snapTimer.isValid) {
@@ -318,7 +332,7 @@
     ball.isAccessibilityElement = YES;
     ball.accessibilityTraits = UIAccessibilityTraitButton;
     ball.accessibilityLabel = @"悬浮球";
-    ball.accessibilityHint = @"单击回应用页，双击应用切换器，拖动移动";
+    ball.accessibilityHint = @"单击展开右侧竖列，双击应用切换卡，拖动移动";
     ball.layer.shadowColor = [UIColor blackColor].CGColor;
     ball.layer.shadowOpacity = 0.22;
     ball.layer.shadowRadius = 10.0;
@@ -445,7 +459,7 @@
 - (void)scheduleFadeAndSnap {
     [self.fadeTimer invalidate];
     [self.snapTimer invalidate];
-    if (self.ball == nil || self.window.hidden) return;
+    if (self.ball == nil || self.window.hidden || self.dockExpanded) return;
     __weak typeof(self) weakSelf = self;
     if (!self.faded && [LCNPSettings floatingBallIdleFadeEnabled]) {
         self.fadeTimer = [NSTimer
@@ -490,7 +504,7 @@
 
 #pragma mark 手势状态机（单击/双击/拖动）
 
-// 单击回应用页、双击原生堆叠切换器、拖动移动；三击与长按无动作。
+// 单击展开竖列、双击切换卡、拖动移动；三击与长按无动作。
 // 单击等双击窗口确认，移动超过阈值改拖球。
 static const CGFloat LCNPBallDragThreshold = 16.0;
 static const NSTimeInterval LCNPBallMaximumTapDuration = 0.55;
@@ -577,8 +591,13 @@ static const NSTimeInterval LCNPBallDoubleTapWindow = 0.32;
 - (void)performSingleTap {
     [self ballActionFeedback];
     [self wakeBall];
-    // 单击回应用页：应用内快照收回图标、保活；桌面上收切换器露桌面。
-    [self returnToDesktop];
+    // 单击展开/收起右侧竖列（运行应用圆图标 + 加号 + 首页）。
+    if (self.dockExpanded) {
+        [self collapseDockAnimated:YES];
+        [self scheduleFadeAndSnap];
+    } else {
+        [self expandDock];
+    }
 }
 
 - (void)handleTap {
@@ -606,13 +625,16 @@ static const NSTimeInterval LCNPBallDoubleTapWindow = 0.32;
 - (void)performDoubleTap {
     [self ballActionFeedback];
     [self wakeBall];
+    // 双击开切换卡，竖列同时展开留在卡片右侧（照 zContainer 视频）。
+    [self expandDock];
     if (self.classicMode ||
         ![[LCNPGuestManager sharedManager] presentAppSwitcher]) {
-        [self scheduleFadeAndSnap];
+        if (!self.dockExpanded) [self scheduleFadeAndSnap];
     }
 }
 
 - (void)beginPanAtPoint:(CGPoint)point {
+    [self collapseDockAnimated:YES];
     [self.pendingSingleTapTimer invalidate];
     self.pendingSingleTapTimer = nil;
     self.panning = YES;
@@ -687,6 +709,244 @@ static const NSTimeInterval LCNPBallDoubleTapWindow = 0.32;
     }];
     [self layoutBallAnimated:YES];
     [self scheduleFadeAndSnap];
+}
+
+
+#pragma mark 右侧竖列（zContainer 式）
+
+// 竖列：运行中应用圆图标自上而下、圆点分隔、加号、首页按钮，
+// 全部液态玻璃圆，贴悬浮球所在一侧（默认右侧）。点图标进应用，
+// 加号开切换卡，首页回插件桌面。
+static const CGFloat LCNPdockItemDiameter = 58.0;
+static const CGFloat LCNPdockItemSpacing = 14.0;
+
+- (NSArray<LCNPAppModel *> *)currentDockApps {
+    if (self.classicMode) return @[];
+    NSArray<LCNPAppModel *> *apps =
+        [[LCNPGuestManager sharedManager] floatingDockRunningApps];
+    // 竖列放不下时只露最近的几个，其余在切换卡里选。
+    CGFloat height = CGRectGetHeight(self.window.bounds);
+    CGFloat available = MAX(0.0, height - 120.0);
+    NSInteger maxItems = (NSInteger)floor(
+        (available + LCNPdockItemSpacing) /
+        (LCNPdockItemDiameter + LCNPdockItemSpacing));
+    NSInteger maxApps = MAX(0, maxItems - 2); // 加号 + 首页
+    if ((NSInteger)apps.count > maxApps) {
+        apps = [apps subarrayWithRange:NSMakeRange(0, (NSUInteger)maxApps)];
+    }
+    return apps;
+}
+
+- (NSString *)signatureForDockApps:(NSArray<LCNPAppModel *> *)apps {
+    NSMutableArray<NSString *> *keys = [NSMutableArray array];
+    for (LCNPAppModel *app in apps) {
+        [keys addObject:app.folderName ?: app.bundleId ?: @""];
+    }
+    return [keys componentsJoinedByString:@"|"];
+}
+
+- (UIButton *)dockCircleButtonWithSymbol:(NSString *)symbol
+                                   label:(NSString *)label
+                                  action:(SEL)action {
+    UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom];
+    button.accessibilityLabel = label;
+    button.layer.shadowColor = [UIColor blackColor].CGColor;
+    button.layer.shadowOpacity = 0.28;
+    button.layer.shadowRadius = 10.0;
+    button.layer.shadowOffset = CGSizeMake(0, 4);
+    UIVisualEffectView *glass =
+        LCNPCreateLiquidGlassView(LCNPdockItemDiameter / 2.0);
+    glass.frame = CGRectMake(0, 0, LCNPdockItemDiameter,
+                             LCNPdockItemDiameter);
+    glass.userInteractionEnabled = NO;
+    // 视频里加号/首页是深灰玻璃圆、白符号。
+    UIView *tint = [[UIView alloc] initWithFrame:glass.bounds];
+    tint.backgroundColor =
+        [UIColor colorWithRed:0.10 green:0.11 blue:0.14 alpha:0.55];
+    tint.userInteractionEnabled = NO;
+    [glass.contentView addSubview:tint];
+    [button addSubview:glass];
+    UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration
+        configurationWithPointSize:24.0 weight:UIImageSymbolWeightSemibold];
+    UIImageView *symbolView = [[UIImageView alloc] initWithImage:
+        [UIImage systemImageNamed:symbol withConfiguration:config]];
+    symbolView.tintColor = [UIColor whiteColor];
+    symbolView.contentMode = UIViewContentModeCenter;
+    symbolView.frame = glass.bounds;
+    symbolView.userInteractionEnabled = NO;
+    [button addSubview:symbolView];
+    [button addTarget:self action:action
+     forControlEvents:UIControlEventTouchUpInside];
+    return button;
+}
+
+- (void)rebuildDock {
+    [self.dockView removeFromSuperview];
+    self.dockView = nil;
+    self.window.dockView = nil;
+    if (self.window == nil || self.rootViewController == nil) return;
+    NSArray<LCNPAppModel *> *apps = [self currentDockApps];
+    self.dockApps = apps;
+    self.dockSignature = [self signatureForDockApps:apps];
+    NSUInteger itemCount = apps.count + 2;
+    CGFloat totalHeight = itemCount * LCNPdockItemDiameter +
+        (itemCount - 1) * LCNPdockItemSpacing;
+    CGRect bounds = self.window.bounds;
+    UIEdgeInsets safe = self.window.safeAreaInsets;
+    CGFloat x = self.onLeft ? 10.0
+        : CGRectGetWidth(bounds) - LCNPdockItemDiameter - 10.0;
+    CGFloat centerY = self.ball != nil ? self.ball.center.y
+                                       : CGRectGetHeight(bounds) * 0.62;
+    CGFloat top = MAX(safe.top + 8.0, 24.0);
+    CGFloat bottom = CGRectGetHeight(bounds) - MAX(safe.bottom + 8.0, 24.0);
+    CGFloat y = LCNPClamp(centerY - totalHeight / 2.0, top,
+                          MAX(top, bottom - totalHeight));
+    UIView *dock = [[UIView alloc] initWithFrame:CGRectMake(
+        x, y, LCNPdockItemDiameter, totalHeight)];
+    dock.backgroundColor = [UIColor clearColor];
+    CGFloat itemY = 0.0;
+    for (NSUInteger index = 0; index < itemCount; index++) {
+        UIButton *button = nil;
+        if (index < apps.count) {
+            LCNPAppModel *app = apps[index];
+            button = [UIButton buttonWithType:UIButtonTypeCustom];
+            button.tag = (NSInteger)index;
+            button.accessibilityLabel = app.displayName ?: @"应用";
+            button.layer.shadowColor = [UIColor blackColor].CGColor;
+            button.layer.shadowOpacity = 0.28;
+            button.layer.shadowRadius = 10.0;
+            button.layer.shadowOffset = CGSizeMake(0, 4);
+            UIImage *icon = [app cachedIconImage] ?: [app iconImage]
+                ?: [app placeholderIconImage];
+            UIImageView *iconView =
+                [[UIImageView alloc] initWithImage:icon];
+            iconView.frame = CGRectMake(0, 0, LCNPdockItemDiameter,
+                                        LCNPdockItemDiameter);
+            iconView.contentMode = UIViewContentModeScaleAspectFill;
+            iconView.layer.cornerRadius = LCNPdockItemDiameter / 2.0;
+            iconView.layer.cornerCurve = kCACornerCurveContinuous;
+            iconView.layer.borderWidth = 1.0;
+            iconView.layer.borderColor =
+                [UIColor colorWithWhite:1.0 alpha:0.35].CGColor;
+            iconView.clipsToBounds = YES;
+            iconView.userInteractionEnabled = NO;
+            [button addSubview:iconView];
+            [button addTarget:self action:@selector(handleDockAppTap:)
+             forControlEvents:UIControlEventTouchUpInside];
+        } else if (index == apps.count) {
+            button = [self dockCircleButtonWithSymbol:@"plus"
+                                                label:@"应用切换卡"
+                                               action:@selector(handleDockPlusTap)];
+        } else {
+            button = [self dockCircleButtonWithSymbol:@"house.fill"
+                                                label:@"回桌面"
+                                               action:@selector(handleDockHomeTap)];
+        }
+        button.frame = CGRectMake(0, itemY, LCNPdockItemDiameter,
+                                  LCNPdockItemDiameter);
+        [dock addSubview:button];
+        if (index + 1 < itemCount) {
+            // 图标之间的小白圆点分隔（照视频）。
+            UIView *dot = [[UIView alloc] initWithFrame:CGRectMake(
+                LCNPdockItemDiameter / 2.0 - 2.0,
+                itemY + LCNPdockItemDiameter +
+                    LCNPdockItemSpacing / 2.0 - 2.0, 4.0, 4.0)];
+            dot.backgroundColor =
+                [UIColor colorWithWhite:1.0 alpha:0.75];
+            dot.layer.cornerRadius = 2.0;
+            dot.userInteractionEnabled = NO;
+            [dock addSubview:dot];
+        }
+        itemY += LCNPdockItemDiameter + LCNPdockItemSpacing;
+    }
+    [self.rootViewController.view addSubview:dock];
+    self.dockView = dock;
+    self.window.dockView = dock;
+}
+
+- (void)rebuildDockIfNeeded {
+    if (!self.dockExpanded) return;
+    NSArray<LCNPAppModel *> *apps = [self currentDockApps];
+    if (![[self signatureForDockApps:apps]
+            isEqualToString:self.dockSignature ?: @""]) {
+        [self rebuildDock];
+    }
+}
+
+- (void)expandDock {
+    if (![self ensureWindow]) return;
+    [self.fadeTimer invalidate];
+    [self.snapTimer invalidate];
+    self.dockExpanded = YES;
+    [self rebuildDock];
+    if (self.dockView == nil) return;
+    if (UIAccessibilityIsReduceMotionEnabled()) return;
+    // 自悬浮球一侧逐个弹入。
+    CGFloat shift = self.onLeft ? -18.0 : 18.0;
+    NSUInteger order = 0;
+    for (UIView *subview in self.dockView.subviews) {
+        if (![subview isKindOfClass:[UIButton class]]) continue;
+        subview.alpha = 0.0;
+        subview.transform = CGAffineTransformConcat(
+            CGAffineTransformMakeScale(0.6, 0.6),
+            CGAffineTransformMakeTranslation(shift, 0));
+        [UIView animateWithDuration:0.34
+                              delay:order * 0.045
+             usingSpringWithDamping:0.72
+              initialSpringVelocity:0.4
+                            options:UIViewAnimationOptionAllowUserInteraction
+                         animations:^{
+            subview.alpha = 1.0;
+            subview.transform = CGAffineTransformIdentity;
+        } completion:nil];
+        order++;
+    }
+}
+
+- (void)collapseDockAnimated:(BOOL)animated {
+    if (!self.dockExpanded && self.dockView == nil) return;
+    self.dockExpanded = NO;
+    UIView *dock = self.dockView;
+    self.dockView = nil;
+    self.window.dockView = nil;
+    self.dockSignature = nil;
+    if (dock == nil) return;
+    if (animated && !UIAccessibilityIsReduceMotionEnabled()) {
+        [UIView animateWithDuration:0.20 animations:^{
+            dock.alpha = 0.0;
+            dock.transform = CGAffineTransformMakeScale(0.92, 0.92);
+        } completion:^(BOOL finished) {
+            [dock removeFromSuperview];
+        }];
+    } else {
+        [dock removeFromSuperview];
+    }
+}
+
+- (void)handleDockAppTap:(UIButton *)sender {
+    if (sender.tag < 0 || sender.tag >= (NSInteger)self.dockApps.count) {
+        return;
+    }
+    LCNPAppModel *app = self.dockApps[sender.tag];
+    [self ballActionFeedback];
+    [self collapseDockAnimated:YES];
+    [[LCNPGuestManager sharedManager] activateFloatingDockApp:app];
+}
+
+- (void)handleDockPlusTap {
+    [self ballActionFeedback];
+    // 加号开应用切换卡；没有运行应用就回桌面选应用打开。
+    if (self.classicMode ||
+        ![[LCNPGuestManager sharedManager] presentAppSwitcher]) {
+        [self collapseDockAnimated:YES];
+        [self returnToDesktop];
+    }
+}
+
+- (void)handleDockHomeTap {
+    [self ballActionFeedback];
+    [self collapseDockAnimated:YES];
+    [self returnToDesktop];
 }
 
 #pragma mark 核心动作

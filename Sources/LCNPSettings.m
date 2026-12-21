@@ -27,17 +27,21 @@ static const BOOL LCNPSettingsShowSourceModuleEntries = NO;
 
 @implementation LCNPSettings
 
-+ (BOOL)boolForKey:(NSString *)key {
++ (BOOL)boolForKey:(NSString *)key defaultValue:(BOOL)defaultValue {
     @try {
         id value = [[LCNPEnv pluginDefaults]
             objectForKey:[LCNPDefaultsPrefix stringByAppendingString:key]];
         if ([value isKindOfClass:[NSNumber class]]) {
-            return [(NSNumber *)value boolValue];
+            return [(NSNumber *)value boolValue]; // 已选过 = 尊重存值
         }
-        return YES; // 没存过 = 默认开
+        return defaultValue; // 没存过 = 用该开关自己的默认
     } @catch (NSException *exception) {
-        return YES;
+        return defaultValue;
     }
+}
+
++ (BOOL)boolForKey:(NSString *)key {
+    return [self boolForKey:key defaultValue:YES];
 }
 
 + (void)setBool:(BOOL)value forKey:(NSString *)key {
@@ -83,7 +87,10 @@ static const BOOL LCNPSettingsShowSourceModuleEntries = NO;
 }
 
 + (BOOL)launchAnimationEnabled { return [self boolForKey:@"module.launchAnimation"]; }
-+ (BOOL)floatingBallEnabled { return [self boolForKey:@"module.floatingBall"]; }
+// 悬浮按钮先默认关闭，为 zContainer 悬浮功能让位；用户已选过则尊重存值。
++ (BOOL)floatingBallEnabled {
+    return [self boolForKey:@"module.floatingBall" defaultValue:NO];
+}
 + (BOOL)dockEnabled { return [self boolForKey:@"module.dock"]; }
 + (BOOL)searchEnabled { return [self boolForKey:@"module.search"]; }
 
@@ -644,7 +651,7 @@ titleForFooterInSection:(NSInteger)section {
         if (indexPath.row == entryCount) {
             LCNPConfigureNativeCell(cell,
                 LCNPSymbolSquareImage(@"circle.circle.fill", [UIColor systemOrangeColor]),
-                @"悬浮球", @"单击回应用页、双击应用切换器、拖动移动");
+                @"悬浮球", @"单击展开右侧竖列、双击应用切换卡、拖动移动");
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
             return cell;
         }
@@ -977,7 +984,7 @@ didFinishPickingMediaWithInfo:(NSDictionary *)info {
     return @[@"开关与手势", @"大小与透明度", @"闲置淡化", @"贴边吸附", @"红点"][section];
 }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    return [@[@4, @2, @3, @2, @1][section] integerValue];
+    return [@[@5, @2, @3, @2, @1][section] integerValue];
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView
@@ -996,8 +1003,9 @@ didFinishPickingMediaWithInfo:(NSDictionary *)info {
     if (indexPath.section == 0) {
         NSArray *rows = @[
             @[@"显示悬浮球", @"桌面、多任务与经典模式都显示"],
-            @[@"单击", @"回应用页，应用保活不关闭"],
-            @[@"双击", @"打开原生堆叠应用切换器"],
+            @[@"单击", @"展开/收起右侧竖列（运行应用、加号、首页）"],
+            @[@"双击", @"打开应用切换卡，竖列留在右侧"],
+            @[@"竖列", @"点图标进应用、加号开切换卡、首页回桌面"],
             @[@"拖动", @"移动悬浮球位置"],
         ];
         title = rows[indexPath.row][0];

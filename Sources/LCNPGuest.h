@@ -52,6 +52,11 @@ NS_ASSUME_NONNULL_BEGIN
 - (BOOL)presentAppSwitcher;
 /// 关闭应用切换器（不影响客体运行）。
 - (void)dismissAppSwitcher;
+/// 悬浮竖列（zContainer 式右侧圆图标列）数据源：已打开/运行中客体
+/// 对应的应用模型，按最近使用顺序、去重。未打开应用不进列。
+- (NSArray<LCNPAppModel *> *)floatingDockRunningApps;
+/// 点悬浮竖列图标进应用：前台的直接带回，保活的恢复不重启。
+- (void)activateFloatingDockApp:(LCNPAppModel *)app;
 /// 经典客体进程：悬浮球触发的回 LC 首页（带缩小动画）。成功开始返回 YES。
 - (BOOL)classicReturnHomeFromFloatingBall;
 

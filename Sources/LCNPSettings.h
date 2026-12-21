@@ -1,6 +1,7 @@
 // LCNPSettings.h
 // LC原生插件（LC-iOSNative）v1
-// 功能开关（存插件自己的 defaults，默认全开）与 iOS 原生列表风设置界面、更新检查。
+// 功能开关（存插件自己的 defaults；悬浮按钮默认关、其余默认开）与
+// iOS 原生列表风设置界面、更新检查。
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
@@ -19,7 +20,8 @@ typedef NS_ENUM(NSInteger, LCNPDesktopLayoutMode) {
     LCNPDesktopLayoutModeNativeList = 8,     // 原版列表
 };
 
-/// 功能开关（桌面默认常开、无开关）。全部默认开；读取防御性，任何异常按开处理，绝不因开关判断闪退。
+/// 功能开关（桌面默认常开、无开关）。悬浮按钮未选过时默认关、已选尊重存值，
+/// 其余默认开；读取防御性，任何异常按各自默认处理，绝不因开关判断闪退。
 @interface LCNPSettings : NSObject
 
 + (BOOL)launchAnimationEnabled;

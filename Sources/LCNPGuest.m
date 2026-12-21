@@ -889,6 +889,41 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
     }
 }
 
+- (NSArray<LCNPAppModel *> *)floatingDockRunningApps {
+    @try {
+        NSMutableArray<LCNPAppModel *> *apps = [NSMutableArray array];
+        NSMutableSet<NSString *> *seen = [NSMutableSet set];
+        for (LCNPGuestState *state in [self orderedSwitcherStates]) {
+            LCNPAppModel *app = [self appForSwitcherState:state];
+            if (app == nil) continue;
+            NSString *key = app.folderName.length > 0 ? app.folderName
+                : (app.bundleId ?: app.displayName ?: @"");
+            if (key.length == 0 || [seen containsObject:key]) continue;
+            [seen addObject:key];
+            [apps addObject:app];
+        }
+        return apps;
+    } @catch (NSException *exception) {
+        return @[];
+    }
+}
+
+- (void)activateFloatingDockApp:(LCNPAppModel *)app {
+    if (app == nil) return;
+    @try {
+        [self dismissAppSwitcher];
+        for (LCNPGuestState *state in [self orderedSwitcherStates]) {
+            if ([self state:state matchesApp:app] &&
+                [self isStateForegroundVisible:state]) {
+                [self activateStateDirectly:state];
+                return;
+            }
+        }
+        [[LCNPDesktopManager sharedManager] launchAppFromFloatingDock:app];
+    } @catch (NSException *exception) {
+    }
+}
+
 - (void)dismissAppSwitcher {
     if (!self.switcherPresented && self.switcherWindow == nil) return;
     self.switcherPresented = NO;
@@ -1077,10 +1112,10 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
         [gradientView.layer addSublayer:gradient];
         [rootView addSubview:gradientView];
     }
-    // 原生切换器背景是桌面壁纸模糊后变亮，不是压暗。
+    // zContainer 切换卡背景：壁纸强模糊后压暗成深蓝灰，卡片更突出。
     UIVisualEffectView *backdrop = [[UIVisualEffectView alloc]
         initWithEffect:[UIBlurEffect
-            effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterial]];
+            effectWithStyle:UIBlurEffectStyleSystemThinMaterialDark]];
     backdrop.frame = bounds;
     backdrop.autoresizingMask =
         UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
@@ -1089,7 +1124,7 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
     UIView *brighten = [[UIView alloc] initWithFrame:bounds];
     brighten.userInteractionEnabled = NO;
     brighten.backgroundColor =
-        [UIColor colorWithWhite:1.0 alpha:0.10];
+        [UIColor colorWithRed:0.03 green:0.05 blue:0.10 alpha:0.38];
     [rootView addSubview:brighten];
     UITapGestureRecognizer *backdropTap = [[UITapGestureRecognizer alloc]
         initWithTarget:self action:@selector(handleSwitcherBackdropTap)];
@@ -1101,15 +1136,15 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
     // 太大）；图标+名称在卡上方，底部不放图标排。
     CGFloat cardWidth = landscape
         ? MIN(width * 0.52, height * 1.05)
-        : width * 0.72;
+        : width * 0.76;
     // 预览本体正好屏宽/屏高 72%（整屏等比、无黑边不裁），
     // 上方 36pt 是图标+名称行，整组居中。
     CGFloat cardHeight = landscape ? height * 0.82
-                                   : 36.0 + height * 0.72;
+                                   : 36.0 + height * 0.76;
     CGFloat cardTop = (height - cardHeight) / 2.0;
     (void)safe;
     // 步距小于卡宽形成左右重叠堆叠，邻卡只露边和上方标题。
-    CGFloat stride = cardWidth * 0.86;
+    CGFloat stride = cardWidth * 0.82;
     self.switcherCardStride = stride;
 
     UIScrollView *scroll = [[UIScrollView alloc] initWithFrame:bounds];
