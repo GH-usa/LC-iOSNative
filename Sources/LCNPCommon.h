@@ -6,7 +6,7 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 
-// 闪退隔离变体（build.sh 用 -DLCNP_VARIANT=<n> 区分，同批九包）：
+// 闪退隔离变体（build.sh 用 -DLCNP_VARIANT=<n> 区分，同批十二包）：
 //   0 = 完整版（默认，LC-iOSNative_v1.dylib）
 //   1 = A 对照：constructor 完全不做事，只验证 dylib 装载本身
 //   2 = B 只轮询：只装宿主轮询/home 条，不装桌面窗口
@@ -20,11 +20,17 @@
 //       不读包内图标文件；文件夹/角标/自定义壁纸全关
 //   8 = H 填充读图标关其余：同 G 填充并读包内图标文件；
 //       文件夹对账/角标/自定义壁纸全关
+//   9 = I 只填网格不建 Dock：同 G 占位填充网格，Dock 不建格；
+//       文件夹/角标/自定义壁纸全关
+//  10 = J 只建 Dock 不填网格：Dock 建 4 格占位，网格保持空；
+//       文件夹/角标/自定义壁纸全关
+//  11 = K 网格极简格：同 I 不建 Dock，网格用纯 UIView 色块填充
+//       （无标签/无手势/无图标视图）；文件夹/角标/自定义壁纸全关
 #ifndef LCNP_VARIANT
 #define LCNP_VARIANT 0
 #endif
-#if LCNP_VARIANT < 0 || LCNP_VARIANT > 8
-#error "LCNP_VARIANT must be 0 through 8"
+#if LCNP_VARIANT < 0 || LCNP_VARIANT > 11
+#error "LCNP_VARIANT must be 0 through 11"
 #endif
 
 NS_ASSUME_NONNULL_BEGIN

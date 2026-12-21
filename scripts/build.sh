@@ -1,9 +1,10 @@
 #!/bin/bash
 # LC-iOSNative 构建脚本：在 macOS 上用 Xcode 自带 clang 把 Sources/*.m
-# 编成 arm64 动态库，同批九包：完整版 dist/LC-iOSNative_v<VERSION>.dylib，
+# 编成 arm64 动态库，同批十二包：完整版 dist/LC-iOSNative_v<VERSION>.dylib，
 # 加闪退隔离变体 A对照 / B只轮询 / C完整关延后 / D空桌面不扫描 / E只建窗 /
-# F只扫描不填充 / G填充占位不读图标 / H填充读图标关其余
-# （-DLCNP_VARIANT=1/2/3/4/5/6/7/8）。
+# F只扫描不填充 / G填充占位不读图标 / H填充读图标关其余 /
+# I只填网格不建Dock / J只建Dock不填网格 / K网格极简格
+# （-DLCNP_VARIANT=1/2/3/4/5/6/7/8/9/10/11）。
 #
 # 注意：不要加 -rpath / 预置 LC_RPATH。LiveContainer 签名注入时会自己加，
 # 重复的 LC_RPATH 会导致 dlopen 失败。
@@ -27,9 +28,12 @@ OUTPUT_E="dist/LC-iOSNative_v${VERSION}_E只建窗.dylib"
 OUTPUT_F="dist/LC-iOSNative_v${VERSION}_F只扫描不填充.dylib"
 OUTPUT_G="dist/LC-iOSNative_v${VERSION}_G填充占位不读图标.dylib"
 OUTPUT_H="dist/LC-iOSNative_v${VERSION}_H填充读图标关其余.dylib"
+OUTPUT_I="dist/LC-iOSNative_v${VERSION}_I只填网格不建Dock.dylib"
+OUTPUT_J="dist/LC-iOSNative_v${VERSION}_J只建Dock不填网格.dylib"
+OUTPUT_K="dist/LC-iOSNative_v${VERSION}_K网格极简格.dylib"
 
 # 编一个变体：$1=LCNP_VARIANT 值，$2=产物路径，$3=说明。
-# 九包除变体宏外编译参数完全一致，保证隔离对照成立。
+# 十二包除变体宏外编译参数完全一致，保证隔离对照成立。
 build_variant() {
   local variant="$1"
   local output="$2"
@@ -84,7 +88,7 @@ build() {
 
   # 清掉本版本旧产物，避免 artifact 混进上一批残包。
   rm -f "$OUTPUT" "$OUTPUT_A" "$OUTPUT_B" "$OUTPUT_C" "$OUTPUT_D" "$OUTPUT_E" \
-    "$OUTPUT_F" "$OUTPUT_G" "$OUTPUT_H"
+    "$OUTPUT_F" "$OUTPUT_G" "$OUTPUT_H" "$OUTPUT_I" "$OUTPUT_J" "$OUTPUT_K"
 
   build_variant 0 "$OUTPUT" "完整版" || return 1
   build_variant 1 "$OUTPUT_A" "A对照 constructor不做事" || return 1
@@ -95,9 +99,12 @@ build() {
   build_variant 6 "$OUTPUT_F" "F只扫描不填充" || return 1
   build_variant 7 "$OUTPUT_G" "G填充占位不读图标" || return 1
   build_variant 8 "$OUTPUT_H" "H填充读图标关其余" || return 1
+  build_variant 9 "$OUTPUT_I" "I只填网格不建Dock" || return 1
+  build_variant 10 "$OUTPUT_J" "J只建Dock不填网格" || return 1
+  build_variant 11 "$OUTPUT_K" "K网格极简格" || return 1
 
   ls -l dist/
-  echo "BUILD OK -> ${OUTPUT} ${OUTPUT_A} ${OUTPUT_B} ${OUTPUT_C} ${OUTPUT_D} ${OUTPUT_E} ${OUTPUT_F} ${OUTPUT_G} ${OUTPUT_H}"
+  echo "BUILD OK -> ${OUTPUT} ${OUTPUT_A} ${OUTPUT_B} ${OUTPUT_C} ${OUTPUT_D} ${OUTPUT_E} ${OUTPUT_F} ${OUTPUT_G} ${OUTPUT_H} ${OUTPUT_I} ${OUTPUT_J} ${OUTPUT_K}"
 }
 
 # 编译输出同时落日志；失败时把 error: 行单独打出来，

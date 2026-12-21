@@ -189,8 +189,8 @@ static NSString *LCNPCappedString(id object, NSUInteger maxLength) {
 }
 
 - (UIImage *)iconImage {
-#if LCNP_VARIANT == 7
-    // G 填充占位不读图标变体：任何路径都只给共享占位图，
+#if LCNP_VARIANT == 7 || LCNP_VARIANT == 9 || LCNP_VARIANT == 10 || LCNP_VARIANT == 11
+    // G/I/J/K 填充占位不读图标变体：任何路径都只给共享占位图，
     // 不查/不写图标缓存，更不读包内图标文件。
     return [self placeholderIconImage];
 #else
@@ -216,7 +216,7 @@ static NSString *LCNPCappedString(id object, NSUInteger maxLength) {
 }
 
 - (UIImage *)loadIconImage {
-#if LCNP_VARIANT == 7
+#if LCNP_VARIANT == 7 || LCNP_VARIANT == 9 || LCNP_VARIANT == 10 || LCNP_VARIANT == 11
     return nil;
 #else
     // 只读包内图标文件。隔离已证明完整版在扫描/填充段闪退，私有
