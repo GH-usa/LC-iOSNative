@@ -9,6 +9,10 @@
 #import <QuartzCore/QuartzCore.h>
 #import <objc/message.h>
 
+/// 进应用模糊克隆标记：属性被覆盖/动画被打断时也能按标记扫净残留。
+static const NSInteger LCNPLaunchBackdropTag = 9101;
+static const NSInteger LCNPLaunchCloneTag = 9102;
+
 /// 极简图标（iOS 原生桌面）几何：一排四个占满屏宽，图标与 Dock
 /// 同大小约 72（390pt 宽机型图标 72、左右边距约 18、图标间距
 /// 约 22；375pt 机型图标 69、边距约 17、间距约 21.5）。更宽机型
@@ -773,6 +777,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 - (CGRect)iconFrameForApp:(LCNPAppModel *)app;
 - (CGRect)dockFrameInWindow;
 - (void)resetLaunchVisualsAnimated:(BOOL)animated;
+- (void)clearLaunchVisualsImmediately;
 - (void)prepareForForegroundReturn;
 - (void)selectTab:(NSInteger)tab;
 - (void)launchApp:(LCNPAppModel *)app fromRect:(CGRect)iconFrame;
@@ -869,6 +874,8 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 @property (nonatomic, strong) NSMutableSet<NSString *> *revealedHiddenNames;
 @property (nonatomic, weak) LCNPAppIconView *folderCandidateView;
 @property (nonatomic, assign) CGPoint folderCandidateCenter;
+/// 候选判定半径（x/y 分开，按格步距算，须盖过让位翻格的半步距）。
+@property (nonatomic, assign) CGPoint folderCandidateRadii;
 @property (nonatomic, assign) BOOL folderArmed;
 @property (nonatomic, assign) CGPoint lastDragPoint;
 @property (nonatomic, assign) BOOL sourcesPrefetchStarted;
@@ -1560,7 +1567,9 @@ oppositeMultitask:(BOOL)currentlyMultitask;
             else [self openModulesPage];
             return;
         }
-        if (self.launching) [self resetLaunchVisualsAnimated:NO];
+        // 回桌面/切页必清进应用白雾克隆：launching 可能已被复位，
+        // 只看 launching 会漏掉动画打断后残留的全屏玻璃。
+        [self clearLaunchVisualsImmediately];
         if (tab != 0) {
             [self closeFolderOverlayAnimated:NO];
             [self dismissLongPressMenuAnimated:NO];
@@ -1659,7 +1668,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
 - (void)prepareForForegroundReturn {
     if (!self.isViewLoaded) return;
     @try {
-        if (self.launching) [self resetLaunchVisualsAnimated:NO];
+        [self clearLaunchVisualsImmediately];
         [self dismissLongPressMenuAnimated:NO];
         [self closeFolderOverlayAnimated:NO];
         NSArray<UIView *> *views = @[
@@ -2855,9 +2864,44 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     more.accessibilityLabel = @"文件夹菜单";
     [more setImage:[UIImage systemImageNamed:@"ellipsis"]
           forState:UIControlStateNormal];
-
-    [more addTarget:self action:@selector(handleFolderMoreTap:)
-        forControlEvents:UIControlEventTouchUpInside];
+    // 原生小菜单直接锚三点按钮（贴按钮下方、右对齐），
+    // 不走长按图标玻璃菜单，免得锚到桌面文件夹图标跑偏还带克隆。
+    __weak typeof(self) weakSelf = self;
+    UIAction *dissolveAction =
+        [UIAction actionWithTitle:@"解散文件夹"
+                            image:[UIImage systemImageNamed:
+                                       @"folder.badge.minus"]
+                       identifier:nil
+                          handler:^(__kindof UIAction *action) {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (strongSelf == nil) return;
+            if (strongSelf.folderTitleField.isFirstResponder) {
+                [strongSelf commitFolderTitleField:
+                    strongSelf.folderTitleField];
+                [strongSelf.folderTitleField resignFirstResponder];
+            }
+            [strongSelf dissolveFolderForApp:folder];
+        }];
+    // 解散是破坏性操作，菜单里标红（原生口径）。
+    dissolveAction.attributes = UIMenuElementAttributesDestructive;
+    more.showsMenuAsPrimaryAction = YES;
+    more.menu = [UIMenu menuWithTitle:@""
+                             children:@[
+        [UIAction actionWithTitle:@"重命名文件夹"
+                            image:[UIImage systemImageNamed:@"pencil"]
+                       identifier:nil
+                          handler:^(__kindof UIAction *action) {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (strongSelf == nil) return;
+            if (strongSelf.folderTitleField.isFirstResponder) {
+                [strongSelf commitFolderTitleField:
+                    strongSelf.folderTitleField];
+            }
+            [strongSelf.folderTitleField becomeFirstResponder];
+            [strongSelf.folderTitleField selectAll:nil];
+        }],
+        dissolveAction,
+    ]];
     [overlay addSubview:more];
 
     UIVisualEffectView *panel = LCNPCreateLiquidGlassView(40.0);
@@ -2880,7 +2924,6 @@ oppositeMultitask:(BOOL)currentlyMultitask;
                                     gridHeight);
     [panel.contentView addSubview:scroll];
 
-    __weak typeof(self) weakSelf = self;
     for (NSInteger index = 0; index < (NSInteger)members.count; index++) {
         LCNPAppModel *member = members[index];
         NSInteger page = index / perPage;
@@ -2946,28 +2989,6 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     [self closeFolderOverlayAnimated:YES];
 }
 
-- (void)handleFolderMoreTap:(UIButton *)sender {
-    LCNPAppModel *folder = self.folderOverlayIconView.app;
-    if (folder == nil || self.presentedViewController != nil) return;
-    if (self.folderTitleField.isFirstResponder) {
-        [self commitFolderTitleField:self.folderTitleField];
-        [self.folderTitleField resignFirstResponder];
-    }
-    __weak typeof(self) weakSelf = self;
-    [self showGlassMenuForIconView:self.folderOverlayIconView actions:@[
-        [self glassMenuActionWithTitle:@"重命名文件夹"
-            symbol:@"pencil" destructive:NO handler:^{
-            [weakSelf.folderTitleField becomeFirstResponder];
-            [weakSelf.folderTitleField selectAll:nil];
-        }],
-        [self glassMenuActionWithTitle:@"解散文件夹"
-            symbol:@"folder.badge.minus" destructive:YES handler:^{
-            [weakSelf dissolveFolderForApp:folder];
-        }],
-        [self glassMenuActionWithTitle:@"取消"
-            symbol:@"xmark" destructive:NO handler:^{}],
-    ]];
-}
 - (NSInteger)rowCountForScrollHeight:(CGFloat)scrollHeight {
     CGFloat factor = [LCNPSettings desktopLayoutDensityFactor];
     NSInteger rows = (NSInteger)floor(scrollHeight / (92.0 * factor));
@@ -4862,16 +4883,22 @@ oppositeMultitask:(BOOL)currentlyMultitask {
                        CGRectGetMinY(frame) + iconTop + iconSide / 2.0);
 }
 
-/// 靠近目标原始中心 30pt 内记为文件夹候选，但不冻结让位：
-/// 拖动中其他图标照常实时让位预览，停留 0.35 秒武装后才冻结成文件夹；
-/// 快速划过就是换位。旧版 48pt 就冻结，拖到相邻图标先被冻住永远不换位。
+/// 靠近目标原始中心记为文件夹候选。半径必须盖过让位翻格的半步距：
+/// 旧版半径 30pt 小于半步距（约 47pt），拖近时让位预览先把目标挤走一格，
+/// 用户追着挤走的图标停，永远进不了候选区，停留建不了文件夹。
+/// 半径按步距 0.52 倍（椭圆判定），进入候选后冻结让位布局（见 updateDrag），
+/// 停留 0.35 秒武装成文件夹；快速划过/松手仍按换位预览走，不挡换位。
 - (LCNPAppIconView *)folderCandidateAtPoint:(CGPoint)point
                                      center:(CGPoint *)outCenter {
-    if (self.folderCandidateView != nil &&
-        hypot(point.x - self.folderCandidateCenter.x,
-              point.y - self.folderCandidateCenter.y) <= 38.0) {
-        if (outCenter != NULL) *outCenter = self.folderCandidateCenter;
-        return self.folderCandidateView;
+    if (self.folderCandidateView != nil) {
+        CGFloat rx = MAX(1.0, self.folderCandidateRadii.x + 8.0);
+        CGFloat ry = MAX(1.0, self.folderCandidateRadii.y + 8.0);
+        CGFloat nd = hypot((point.x - self.folderCandidateCenter.x) / rx,
+                           (point.y - self.folderCandidateCenter.y) / ry);
+        if (nd <= 1.0) {
+            if (outCenter != NULL) *outCenter = self.folderCandidateCenter;
+            return self.folderCandidateView;
+        }
     }
     CGRect dockFrame = [self.dockView convertRect:self.dockView.bounds
                                            toView:self.view];
@@ -4880,9 +4907,15 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     NSArray<LCNPAppModel *> *apps = overDock
         ? (self.dragOriginalDockApps ?: @[])
         : (self.dragOriginalGridApps ?: @[]);
+    CGFloat radiusX = overDock
+        ? MAX(36.0, CGRectGetWidth(dockFrame) / 4.0 * 0.52)
+        : MAX(36.0, self.gridCellWidth * 0.52);
+    CGFloat radiusY = overDock
+        ? MAX(36.0, CGRectGetHeight(dockFrame) * 0.52)
+        : MAX(36.0, self.gridCellHeight * 0.52);
     LCNPAppIconView *candidate = nil;
     CGPoint candidateCenter = CGPointZero;
-    CGFloat bestDistance = 30.0;
+    CGFloat bestDistance = 1.0;
     for (LCNPAppModel *app in apps) {
         if ([app.folderName isEqualToString:self.draggingApp.folderName]) {
             continue;
@@ -4893,7 +4926,8 @@ oppositeMultitask:(BOOL)currentlyMultitask {
                                  center)) {
             continue;
         }
-        CGFloat distance = hypot(point.x - center.x, point.y - center.y);
+        CGFloat distance = hypot((point.x - center.x) / radiusX,
+                                 (point.y - center.y) / radiusY);
         if (distance < bestDistance) {
             LCNPAppIconView *view = [self dragIconViewForApp:app];
             if (view == nil) continue;
@@ -4902,8 +4936,9 @@ oppositeMultitask:(BOOL)currentlyMultitask {
             candidateCenter = center;
         }
     }
-    if (candidate != nil && outCenter != NULL) {
-        *outCenter = candidateCenter;
+    if (candidate != nil) {
+        self.folderCandidateRadii = CGPointMake(radiusX, radiusY);
+        if (outCenter != NULL) *outCenter = candidateCenter;
     }
     return candidate;
 }
@@ -4913,6 +4948,7 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     self.folderCandidateView.transform = CGAffineTransformIdentity;
     self.folderCandidateView = nil;
     self.folderCandidateCenter = CGPointZero;
+    self.folderCandidateRadii = CGPointZero;
     self.folderArmed = NO;
 }
 
@@ -4954,8 +4990,10 @@ oppositeMultitask:(BOOL)currentlyMultitask {
         }
     }
 
-    // 原生拖叠：靠近目标原始中心记候选但不冻结让位，
-    // 停留约 0.35 秒武装成文件夹；快速划过就是换位。
+    // 原生拖叠：靠近目标原始中心记候选，候选期间冻结让位布局，
+    // 目标不被挤走，用户停在它上面 0.35 秒武装成文件夹；
+    // 换位预览照常计算存着，划出候选区或松手未武装仍按换位走。
+    BOOL folderCandidatePending = NO;
     CGPoint dragPoint = [self dragIconCenter];
     self.lastDragPoint = dragPoint;
     CGPoint candidateCenter = CGPointZero;
@@ -4983,7 +5021,10 @@ oppositeMultitask:(BOOL)currentlyMultitask {
                 }
                 CGPoint ctr = strongSelf.folderCandidateCenter;
                 CGPoint last = strongSelf.lastDragPoint;
-                if (hypot(last.x - ctr.x, last.y - ctr.y) > 34.0) return;
+                CGFloat rx = MAX(1.0, strongSelf.folderCandidateRadii.x + 4.0);
+                CGFloat ry = MAX(1.0, strongSelf.folderCandidateRadii.y + 4.0);
+                if (hypot((last.x - ctr.x) / rx,
+                          (last.y - ctr.y) / ry) > 1.0) return;
                 strongSelf.folderArmed = YES;
                 // 武装后预览回到原始布局，目标回原槽位稳定成文件夹。
                 if ([strongSelf dragPreviewChangedToGrid:
@@ -5013,7 +5054,9 @@ oppositeMultitask:(BOOL)currentlyMultitask {
             }
             return;
         }
-        // 未武装：不冻结，继续往下算让位预览（划过=换位，停住=成文件夹）。
+        // 未武装：继续往下算让位预览存着，但不布局（目标不逃），
+        // 停住等计时武装成文件夹，划出或松手按预览换位。
+        folderCandidatePending = YES;
     } else if (self.folderCandidateView != nil) {
         [self clearFolderCandidate];
     }
@@ -5088,9 +5131,10 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     if ([self dragPreviewChangedToGrid:previewGrid dock:previewDock]) {
         self.dragPreviewGridApps = previewGrid;
         self.dragPreviewDockApps = previewDock;
-        [self layoutDragPreviewAnimated];
-        [[[UISelectionFeedbackGenerator alloc] init] selectionChanged];
-
+        if (!folderCandidatePending) {
+            [self layoutDragPreviewAnimated];
+            [[[UISelectionFeedbackGenerator alloc] init] selectionChanged];
+        }
     }
 }
 
@@ -5171,8 +5215,10 @@ oppositeMultitask:(BOOL)currentlyMultitask {
         self.folderCandidateView != nil) {
         CGPoint iconCenter = [self dragIconCenter];
         CGPoint ctr = self.folderCandidateCenter;
-        armedInRange = hypot(iconCenter.x - ctr.x,
-                             iconCenter.y - ctr.y) <= 38.0;
+        CGFloat rx = MAX(1.0, self.folderCandidateRadii.x + 8.0);
+        CGFloat ry = MAX(1.0, self.folderCandidateRadii.y + 8.0);
+        armedInRange = hypot((iconCenter.x - ctr.x) / rx,
+                             (iconCenter.y - ctr.y) / ry) <= 1.0;
     }
     if (armedInRange && self.folderCandidateView.app != nil &&
         self.draggingApp != nil) {
@@ -5461,6 +5507,7 @@ oppositeMultitask:(BOOL)currentlyMultitask {
         desktopBackdrop = [[UIView alloc] initWithFrame:
             [window convertRect:self.view.bounds fromView:self.view]];
         desktopBackdrop.userInteractionEnabled = NO;
+        desktopBackdrop.tag = LCNPLaunchBackdropTag;
         desktopSnapshot.frame = desktopBackdrop.bounds;
         desktopSnapshot.autoresizingMask =
             UIViewAutoresizingFlexibleWidth |
@@ -5489,6 +5536,7 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     clone.layer.cornerRadius = CGRectGetWidth(iconFrame) * 0.225;
     clone.layer.cornerCurve = kCACornerCurveContinuous;
     clone.userInteractionEnabled = NO;
+    clone.tag = LCNPLaunchCloneTag;
     UIVisualEffectView *cloneGlass =
         LCNPCreateLiquidGlassView(CGRectGetWidth(iconFrame) * 0.225);
     cloneGlass.frame = clone.bounds;
@@ -5496,6 +5544,9 @@ oppositeMultitask:(BOOL)currentlyMultitask {
                                   UIViewAutoresizingFlexibleHeight;
     cloneGlass.userInteractionEnabled = NO;
     cloneGlass.tag = 2002;
+    // 玻璃只作图标展开时的薄衬底，绝不整屏白雾：展开同步淡到 0，
+    // 画面主体是放大的图标 + 退后的桌面（原生打开效果）。
+    cloneGlass.alpha = 0.35;
     [clone addSubview:cloneGlass];
     UIImageView *cloneIcon = [[UIImageView alloc] initWithFrame:clone.bounds];
     cloneIcon.image = [app iconImage];
@@ -5511,13 +5562,15 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     [window addSubview:clone];
     self.launchCloneView = clone;
 
-    // 图标图初期快速淡出（不跟着矩形一起放大到全屏）。
-    [UIView animateWithDuration:0.12
+    // 图标是打开动画主体：居中放大（原生图标展开成应用），
+    // 不早淡出留整屏玻璃白雾；客体接管时整克隆再淡出移除。
+    [UIView animateWithDuration:0.32
                           delay:0.0
                         options:UIViewAnimationOptionCurveEaseOut
                      animations:^{
-        cloneIcon.alpha = 0.0;
-        cloneIcon.transform = CGAffineTransformMakeScale(1.18, 1.18);
+        cloneIcon.alpha = 0.92;
+        cloneIcon.transform = CGAffineTransformMakeScale(1.9, 1.9);
+        cloneGlass.alpha = 0.0;
     } completion:nil];
 
     __weak typeof(self) weakSelf = self;
@@ -5568,7 +5621,7 @@ oppositeMultitask:(BOOL)currentlyMultitask {
             // 整桌面快照朝图标位置放大并模糊（超薄材质，图标/Dock
             // 轮廓还看得见，不糊成一团壁纸色）；不淡到 0，否则克隆
             // 玻璃下又只剩模糊壁纸。客体接管/复位时快照再淡出移除。
-            CGFloat scale = 1.12;
+            CGFloat scale = 1.08;
             CGPoint center = CGPointMake(CGRectGetMidX(window.bounds),
                                          CGRectGetMidY(window.bounds));
             CGPoint iconCenter = CGPointMake(CGRectGetMidX(iconFrame),
@@ -5578,7 +5631,8 @@ oppositeMultitask:(BOOL)currentlyMultitask {
             zoom.tx = (1.0 - scale) * (iconCenter.x - center.x);
             zoom.ty = (1.0 - scale) * (iconCenter.y - center.y);
             desktopBackdrop.transform = zoom;
-            desktopBlur.alpha = 1.0;
+            // 桌面退后只轻模糊，图标轮廓还在，不糊成整屏白雾。
+            desktopBlur.alpha = 0.45;
         } else {
             weakSelf.contentView.transform =
                 CGAffineTransformMakeScale(1.06, 1.06);
@@ -5594,12 +5648,14 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     UIView *desktopBackdrop = self.launchDesktopSnapshotView;
     UIVisualEffectView *desktopBlur = self.launchDesktopBlurView;
     UIView *cloneIcon = [clone viewWithTag:2001];
+    UIView *cloneGlass = [clone viewWithTag:2002];
     [UIView animateWithDuration:0.18
                           delay:0.20
                         options:UIViewAnimationOptionCurveEaseOut
                      animations:^{
         cloneIcon.alpha = 1.0;
         cloneIcon.transform = CGAffineTransformIdentity;
+        cloneGlass.alpha = 0.35;
     } completion:nil];
     __weak typeof(self) weakSelf = self;
     // 反向同款：圆角矩形弹簧缩回图标位置，图标图在末段淡回；
@@ -5636,7 +5692,46 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     }];
 }
 
+- (void)clearLaunchVisualsImmediately {
+    // 回桌面必清：递增 token 让启动回调/兜底失效，属性与按标记
+    // 扫到的孤儿克隆/模糊快照一并移除，不等动画 completion
+    // （窗口隐藏期间动画可能暂停，completion 迟迟不来就是白雾残留）。
+    self.launchToken += 1;
+    self.launching = NO;
+    UIView *clone = self.launchCloneView;
+    UIView *desktopBackdrop = self.launchDesktopSnapshotView;
+    self.launchCloneView = nil;
+    self.launchDesktopSnapshotView = nil;
+    self.launchDesktopBlurView = nil;
+    [clone.layer removeAllAnimations];
+    [desktopBackdrop.layer removeAllAnimations];
+    [clone removeFromSuperview];
+    [desktopBackdrop removeFromSuperview];
+    for (UIView *host in @[self.view.window ?: [NSNull null],
+                           self.view ?: [NSNull null]]) {
+        if (![host isKindOfClass:[UIView class]]) continue;
+        for (UIView *subview in [host.subviews copy]) {
+            if (subview.tag == LCNPLaunchBackdropTag ||
+                subview.tag == LCNPLaunchCloneTag) {
+                [subview.layer removeAllAnimations];
+                [subview removeFromSuperview];
+            }
+        }
+    }
+    [self.contentView.layer removeAllAnimations];
+    [self.wallpaperView.layer removeAllAnimations];
+    self.contentView.transform = CGAffineTransformIdentity;
+    self.contentView.alpha = 1.0;
+    self.contentView.hidden = self.selectedTab != 0;
+    self.wallpaperView.transform = CGAffineTransformIdentity;
+    self.wallpaperView.alpha = 1.0;
+}
+
 - (void)resetLaunchVisualsAnimated:(BOOL)animated {
+    if (!animated) {
+        [self clearLaunchVisualsImmediately];
+        return;
+    }
     self.launchToken += 1;
     UIView *clone = self.launchCloneView;
     UIView *desktopBackdrop = self.launchDesktopSnapshotView;
@@ -5644,12 +5739,8 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     self.launchDesktopSnapshotView = nil;
     self.launchDesktopBlurView = nil;
     self.launching = NO;
-    if (!animated) {
-        [clone removeFromSuperview];
-        [desktopBackdrop removeFromSuperview];
-        self.contentView.transform = CGAffineTransformIdentity;
-        self.contentView.alpha = 1.0;
-        self.wallpaperView.transform = CGAffineTransformIdentity;
+    if (clone == nil && desktopBackdrop == nil) {
+        [self clearLaunchVisualsImmediately];
         return;
     }
     __weak typeof(self) weakSelf = self;
@@ -5658,7 +5749,6 @@ oppositeMultitask:(BOOL)currentlyMultitask {
                         options:UIViewAnimationOptionBeginFromCurrentState
                      animations:^{
         clone.alpha = 0.0;
-        // 快照淡出移除，露出快照下未动过的真实桌面（或客体画面）。
         desktopBackdrop.alpha = 0.0;
         weakSelf.contentView.transform = CGAffineTransformIdentity;
         weakSelf.contentView.alpha = 1.0;
@@ -5667,6 +5757,14 @@ oppositeMultitask:(BOOL)currentlyMultitask {
         [clone removeFromSuperview];
         [desktopBackdrop removeFromSuperview];
     }];
+    // 硬兜底：动画被窗口隐藏/打断暂停时 completion 可能不来，
+    // 0.4 秒后强制移除这批克隆，绝不留全屏白雾盖桌面。
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(0.4 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        [clone removeFromSuperview];
+        [desktopBackdrop removeFromSuperview];
+    });
 }
 
 #pragma mark 搜索
@@ -6065,6 +6163,7 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
 - (void)consumePendingTabIfNeeded;
 - (BOOL)consumePendingHomeDesktopIfNeeded;
 - (void)forceShowDesktopSelectingTab:(NSInteger)tab;
+- (void)clearLaunchVisuals;
 @end
 
 @implementation LCNPDesktopManager
@@ -6095,6 +6194,7 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
                     return;
                 }
                 if (self.mode == LCNPDesktopModeVisible) {
+                    [self clearLaunchVisuals];
                     [self.desktopWindow makeKeyAndVisible];
                 }
                 [self refreshApps];
@@ -6163,6 +6263,7 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
         }
         // 前台恢复必回桌面：原版窗口可能在后台期间被顶成 key/盖住桌面。
         if (![[LCNPGuestManager sharedManager] hasVisibleGuestWindow]) {
+            [self clearLaunchVisuals];
             self.desktopWindow.windowLevel = UIWindowLevelNormal + 1.0;
             self.desktopWindow.alpha = 1.0;
             [self.desktopWindow makeKeyAndVisible];
@@ -6292,7 +6393,15 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
     [[LCNPGuestManager sharedManager] noteGuestLaunchForApp:app];
 }
 
+- (void)clearLaunchVisuals {
+    @try {
+        [self.desktopViewController clearLaunchVisualsImmediately];
+    } @catch (NSException *exception) {
+    }
+}
+
 - (void)forceShowDesktopSelectingTab:(NSInteger)tab {
+    [self clearLaunchVisuals];
     self.homeDesktopPinned = YES;
     self.mode = LCNPDesktopModeVisible;
     self.escapeWindow.hidden = YES;
@@ -6341,6 +6450,7 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
             [self installDesktop];
             return;
         }
+        [self clearLaunchVisuals];
         self.mode = LCNPDesktopModeVisible;
         self.escapeWindow.hidden = YES;
         self.desktopWindow.windowLevel = UIWindowLevelNormal + 1.0;
@@ -6428,6 +6538,7 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
             self.mode != LCNPDesktopModeHiddenToNative) {
             // 回首页已锁定插件桌面：minimize 异步隐藏期间/误判客体可见时
             // 绝不藏桌面，否则只剩 LC 原生列表页。
+            [self clearLaunchVisuals];
             self.mode = LCNPDesktopModeVisible;
             self.escapeWindow.hidden = YES;
             self.desktopWindow.hidden = NO;
@@ -6439,9 +6550,11 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
             return;
         }
         if (guestVisible) {
+            // 不管当前模式（UnderGuest/AutoHidden 也一样）客体一可见
+            // 就清进应用克隆，否则回桌面时白雾还盖在桌面窗口上。
+            [self clearLaunchVisuals];
             if (self.mode == LCNPDesktopModeVisible) {
                 self.mode = LCNPDesktopModeAutoHiddenByGuest;
-                [self.desktopViewController resetLaunchVisualsAnimated:NO];
                 self.desktopWindow.hidden = YES;
             }
             // UnderGuest 是上滑过程中主动露出的，不藏。
@@ -6452,6 +6565,10 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
                  (self.desktopWindow.hidden ||
                   self.desktopWindow.alpha <= 0.01))) {
                 [self showDesktopAfterGuestDismissed];
+            } else if (self.mode == LCNPDesktopModeVisible) {
+                // 桌面已露着但克隆残留（快速回桌面抢在轮询前）：
+                // 不走 show 路径也要当场清白雾。
+                [self clearLaunchVisuals];
             }
         }
     });
@@ -6464,6 +6581,7 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
     }
     // 同步显示在 LC 主窗口之上（Normal+1）、快照过渡层（Normal+2）
     // 之下；绝不压到客体窗口之下，否则恢复动画露 LC 原生列表。
+    [self clearLaunchVisuals];
     self.mode = LCNPDesktopModeUnderGuest;
     self.desktopWindow.windowLevel = UIWindowLevelNormal + 1.0;
     self.desktopWindow.alpha = 1.0;
@@ -6484,8 +6602,17 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
         self.escapeWindow.hidden = NO;
         return;
     }
+    // 真从客体回桌面（曾藏起/压在客体下/窗口不可见）必清克隆；
+    // 桌面本就露着时多半是启动失败反向动画在播，保留让它缩回图标。
+    if (self.mode != LCNPDesktopModeVisible ||
+        self.desktopWindow.hidden ||
+        self.desktopWindow.alpha <= 0.01) {
+        [self clearLaunchVisuals];
+    }
     self.mode = LCNPDesktopModeVisible;
     self.desktopWindow.windowLevel = UIWindowLevelNormal + 1.0;
+    self.desktopWindow.alpha = 1.0;
+    self.desktopWindow.hidden = NO;
     if (self.desktopWindow != nil) {
         [self.desktopWindow makeKeyAndVisible];
     }
@@ -6522,6 +6649,7 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
 }
 
 - (void)showDesktopFromEscape {
+    [self clearLaunchVisuals];
     self.homeDesktopPinned = YES;
     self.mode = LCNPDesktopModeVisible;
     self.escapeWindow.hidden = YES;

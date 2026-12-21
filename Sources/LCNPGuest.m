@@ -988,6 +988,8 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
     }
     // 没截到真画面也不许空白纯色：液态玻璃海报 + 桌面同源图标 + 名称。
     UIVisualEffectView *glass = LCNPCreateLiquidGlassView(28.0);
+    // 无快照海报玻璃压低透明度，展开到全屏也不整屏白雾。
+    glass.alpha = 0.45;
     glass.frame = clone.bounds;
     glass.autoresizingMask =
         UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
@@ -1061,6 +1063,18 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
     [self.transitionWindows addObject:window];
     window.hidden = NO;
     __weak typeof(self) weakSelf = self;
+    // 硬兜底：动画 completion 被打断/暂停时也必须撤过渡窗，
+    // 否则玻璃克隆整屏白雾盖住回到的桌面。
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(0.6 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf != nil &&
+            [strongSelf.transitionWindows containsObject:window]) {
+            window.hidden = YES;
+            [strongSelf.transitionWindows removeObject:window];
+        }
+    });
     [UIView animateWithDuration:0.34 delay:0.0
          usingSpringWithDamping:0.86 initialSpringVelocity:0.08
                         options:UIViewAnimationOptionBeginFromCurrentState |
@@ -1241,7 +1255,12 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
 - (void)noteGuestLaunchForApp:(LCNPAppModel *)app {
     @try {
         LCNPGuestState *state = [self stateForApp:app];
-        [self markStateForeground:state];
+        // 只记最近可见，绝不在此清保活标记：桌面启动顺序是先
+        // prepareForGuestLaunch 再查保活恢复，清了标记且最小化
+        // 动画被打断时 guestView 只是 alpha=0 未 hidden，
+        // 恢复判定会误判没保活、走 launch URL 重开（整屏白雾
+        // 等几秒被杀/退回桌面）。标记由恢复/激活路径自己清。
+        [self noteVisibleState:state];
     } @catch (NSException *exception) {
     }
 }
@@ -2149,10 +2168,14 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
     [self markStateForeground:state];
     state.hiddenFallback = NO;
     UIView *guestView = state.guestView;
+    [guestView.layer removeAllAnimations];
     guestView.hidden = NO;
-    [self restoreGuestViewAppearance:state];
-    if (guestView.alpha <= 0.01) guestView.alpha = 1.0;
-    [guestView.window bringSubviewToFront:guestView];
+    guestView.alpha = 1.0;
+    guestView.transform = CGAffineTransformIdentity;
+    // guestView 的父视图是 LC 窗口宿主视图，不是 window 本身；
+    // 对 window 调 bringSubviewToFront 无效，客体会被别的客体/
+    // 原生列表盖住，看着像恢复失败。按官方恢复路径提父视图层级。
+    [guestView.superview bringSubviewToFront:guestView];
     [self noteVisibleState:state];
     [[LCNPDesktopManager sharedManager] guestReturnedToForeground];
 }
@@ -2192,28 +2215,39 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
 - (BOOL)restoreHiddenGuestForApp:(LCNPAppModel *)app iconFrame:(CGRect)iconFrame {
     LCNPGuestState *state = [self stateForApp:app];
     // 单击回应用页是 minimize 保活：再点图标必须恢复原客体，
-    // 不能因为 hiddenFallback=NO 就走 launch URL 重启/新建窗口。
-    BOOL keptAliveHidden = state != nil &&
-        (state.hiddenFallback || state.minimizedByPlugin ||
-         (state.guestView != nil && state.guestView.hidden));
-    if (state == nil || !keptAliveHidden || state.guestView == nil ||
+    // 不能走 launch URL 重启/新建窗口。保活判定不能只看标记/
+    // hidden：最小化动画被打断时官方 completion 直接 return，
+    // guestView 留在 alpha=0、scale=0.1 未 hidden；标记也可能
+    // 已被清。只要客体还挂在宿主、进程还在、当前不在前台，
+    // 就按保活恢复。进程已死/视图已摘除则返回 NO，桌面走
+    // 正常启动重新拉起，不恢复一具白屏空壳等几秒退回。
+    if (state == nil || state.guestView == nil ||
         state.guestView.window == nil ||
-        [self isStateForegroundVisible:state]) {
+        [self isStateForegroundVisible:state] ||
+        ![self isStateOpenedForSwitcher:state]) {
         return NO;
     }
     UIView *guestView = state.guestView;
     state.minimizedByPlugin = NO;
     state.hiddenFallback = NO;
     state.dismissGeneration += 1;
+    NSUInteger generation = state.dismissGeneration;
     state.transitioning = YES;
     // 桌面同步盖在 LC 主窗口之上，快照克隆从图标展开到全屏；
     // 真实客体在底下恢复全屏，动画完才藏桌面露客体，不闪原生列表。
     [[LCNPDesktopManager sharedManager]
         showDesktopUnderGuestWindow:guestView.window];
+    // 按官方 animateViewAppearance 恢复：先摘残留动画，再
+    // hidden=NO、alpha=1、transform 归位、提父视图层级。
+    // originalAlpha/originalTransform 可能是在最小化途中采的
+    // alpha=0/scale=0.1，照它恢复就是整屏白雾/看不见客体。
+    [guestView.layer removeAllAnimations];
     guestView.hidden = NO;
-    [self restoreGuestViewAppearance:state];
-    if (guestView.alpha <= 0.01) guestView.alpha = 1.0;
-    [guestView.window bringSubviewToFront:guestView];
+    guestView.alpha = 1.0;
+    guestView.transform = CGAffineTransformIdentity;
+    [guestView.superview bringSubviewToFront:guestView];
+    [guestView setNeedsLayout];
+    [guestView layoutIfNeeded];
     CGRect fromFrame = CGRectIsEmpty(iconFrame)
         ? [self targetFrameForState:state] : iconFrame;
     CGRect toFrame = [guestView convertRect:guestView.bounds toView:nil];
@@ -2227,8 +2261,21 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (strongSelf == nil) return;
         state.transitioning = NO;
-        [strongSelf noteVisibleState:state];
-        [[LCNPDesktopManager sharedManager] guestReturnedToForeground];
+        if (state.dismissGeneration != generation) return;
+        if ([strongSelf isStateForegroundVisible:state] &&
+            [strongSelf isStateOpenedForSwitcher:state]) {
+            [strongSelf noteVisibleState:state];
+            [[LCNPDesktopManager sharedManager] guestReturnedToForeground];
+            return;
+        }
+        // 恢复后客体仍不可见/进程已死：不藏桌面露白屏，标记
+        // 藏起并走正常启动重新拉起（此时死客体判定会让
+        // restore 返回 NO，不会循环恢复空壳）。
+        guestView.hidden = YES;
+        state.hiddenFallback = YES;
+        state.minimizedByPlugin = NO;
+        [[LCNPDesktopManager sharedManager] showDesktopAfterGuestDismissed];
+        [[LCNPDesktopManager sharedManager] launchAppFromFloatingDock:app];
     }];
     return YES;
 }
