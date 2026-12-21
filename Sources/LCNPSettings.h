@@ -1,6 +1,6 @@
 // LCNPSettings.h
 // LC原生插件（LC-iOSNative）v1
-// 模块开关（存插件自己的 defaults，默认全开）与 iOS 原生列表风设置界面、更新检查。
+// 功能开关（存插件自己的 defaults，默认全开）与 iOS 原生列表风设置界面、更新检查。
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
@@ -19,7 +19,7 @@ typedef NS_ENUM(NSInteger, LCNPDesktopLayoutMode) {
     LCNPDesktopLayoutModeNativeList = 8,     // 原版列表
 };
 
-/// 模块开关（桌面默认常开、无开关）。全部默认开；读取防御性，任何异常按开处理，绝不因开关判断闪退。
+/// 功能开关（桌面默认常开、无开关）。全部默认开；读取防御性，任何异常按开处理，绝不因开关判断闪退。
 @interface LCNPSettings : NSObject
 
 + (BOOL)launchAnimationEnabled;
@@ -64,9 +64,10 @@ typedef NS_ENUM(NSInteger, LCNPDesktopLayoutMode) {
 
 @end
 
-/// 设置页（iOS 原生分组列表风）：源/模块入口、模块开关、检查更新、
+/// 设置页（iOS 原生分组列表风）：功能开关（悬浮球入口与开关）、检查更新、
 /// 当前版本与仓库地址、回 LC 原生界面。桌面「设置」图标点开，
-/// 源/模块在设置导航栈里推入、返回回设置；左上角回桌面。
+/// 软件源/模块桌面伪应用进入、返回回桌面；设置里的软件源/模块入口先不删，
+/// 代码保留但隐藏不显示（见 LCNPSettingsShowSourceModuleEntries）；左上角回桌面。
 @interface LCNPSettingsViewController : UITableViewController
 @property (nonatomic, copy, nullable) void (^onBackToDesktop)(void);
 @property (nonatomic, copy, nullable) void (^onOpenSources)(void);
@@ -83,6 +84,8 @@ typedef NS_ENUM(NSInteger, LCNPDesktopLayoutMode) {
 /// 软件源管理（照 Jonny SourceBox 四页：软件源 / 软件 / 更新 / 下载）：
 /// 源列表与 LC 已添加源同步，含搜索、多选批量、更新检查、分段下载与派发安装。
 @interface LCNPSourcesViewController : UIViewController
+/// 桌面「软件源」伪应用进入时返回桌面（不再回设置）。
+@property (nonatomic, copy, nullable) void (^onBackToDesktop)(void);
 - (void)lcnp_refreshPage;
 /// 重新拉全部源（App 更新页下拉刷新用）；全部完成（成功或失败）后回调，
 /// 成功时源应用信息已全量存好并广播 LCNPSourceVersionsUpdated。
@@ -104,6 +107,8 @@ typedef NS_ENUM(NSInteger, LCNPDesktopLayoutMode) {
 
 /// 模块页（iOS 原生列表风）：Tweaks 目录 dylib 列表，可启用/停用（.disabled 后缀机制）。
 @interface LCNPModulesViewController : UITableViewController
+/// 桌面「模块」伪应用进入时返回桌面（不再回设置）。
+@property (nonatomic, copy, nullable) void (^onBackToDesktop)(void);
 - (void)lcnp_refreshPage;
 @end
 

@@ -38,16 +38,12 @@ NS_ASSUME_NONNULL_BEGIN
 /// 同上，全部客体收起并露插件桌面后回调（设置入口等收起完成再切页）。
 - (BOOL)returnVisibleGuestToDesktopWithCompletion:
     (nullable void (^)(void))completion;
-/// 是否有任一运行中客体（含已最小化保活、桌面上也能打开切换器）。
-- (BOOL)hasRunningGuest;
 /// 插件主动启动/唤回某应用前调用：清掉该客体的“已最小化回桌面”标记，
 /// 轮询恢复按真实前台客体处理。
 - (void)noteGuestLaunchForApp:(LCNPAppModel *)app;
 /// 用户明确逃生回 LC 原生界面时调用：清掉全部最小化标记，之后在原生
 /// 界面里恢复客体也能被轮询正常识别。
 - (void)clearMinimizedMarks;
-/// 切到上一个多任务客体；没有可切换客体返回 NO。
-- (BOOL)switchToPreviousGuest;
 /// 原生 iOS 上滑停留式堆叠应用切换器：壁纸模糊变亮背景、约屏宽/屏高72%大圆角卡居中
 /// 左右重叠、当前卡居中邻卡露边、卡上方小图标+应用名、底部模糊
 /// Dock 图标影；横滑吸附、点卡进入、上滑关卡。只列已打开/运行中
@@ -56,8 +52,6 @@ NS_ASSUME_NONNULL_BEGIN
 - (BOOL)presentAppSwitcher;
 /// 关闭应用切换器（不影响客体运行）。
 - (void)dismissAppSwitcher;
-@property (nonatomic, readonly, getter=isAppSwitcherPresented)
-    BOOL appSwitcherPresented;
 /// 经典客体进程：悬浮球触发的回 LC 首页（带缩小动画）。成功开始返回 YES。
 - (BOOL)classicReturnHomeFromFloatingBall;
 

@@ -16,6 +16,10 @@ NS_ASSUME_NONNULL_BEGIN
 extern NSString *const LCNPVersion;
 /// 插件显示名。
 extern NSString *const LCNPDisplayName;
+/// 数值夹取（全插件唯一一份，桌面/悬浮球共用）。
+static inline CGFloat LCNPClamp(CGFloat value, CGFloat low, CGFloat high) {
+    return MAX(low, MIN(high, value));
+}
 /// NSUserDefaults 键前缀。
 extern NSString *const LCNPDefaultsPrefix;
 
@@ -53,9 +57,13 @@ extern NSString *const LCNPDefaultsPrefix;
 @property (nonatomic, assign) BOOL isPluginSettings;
 /// 插件自带「App Store」伪应用：点开进「App 更新」页，不可删除。
 @property (nonatomic, assign) BOOL isPluginAppStore;
-/// 设置/App Store 任一伪应用。
+/// 插件自带「软件源」伪应用：点开进软件源管理页，不可删除。
+@property (nonatomic, assign) BOOL isPluginSources;
+/// 插件自带「模块」伪应用：点开进模块管理页，不可删除。
+@property (nonatomic, assign) BOOL isPluginModules;
+/// 设置/App Store/软件源/模块任一伪应用。
 @property (nonatomic, readonly) BOOL isPluginPseudoApp;
-/// 自绘图标（原生设置图标（浅灰渐变底深灰金属齿轮外齿内圈三辐）/App Store 原生商店图标（三根圆头棒拼 A）），有值时 iconImage 直接用它。
+/// 自绘图标（设置齿轮/App Store 三根圆头棒/软件源青色书架/模块紫色拼图），有值时 iconImage 直接用它。
 @property (nonatomic, strong, nullable) UIImage *customIconImage;
 
 /// 图标（带缓存，永不返回 nil；私有生成失败时逐级兜底）。

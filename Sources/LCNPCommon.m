@@ -259,14 +259,44 @@ void LCNPSetLiquidGlassCornerRadius(UIView *view, CGFloat cornerRadius) {
 
 #pragma mark - 图标缓存
 
-static NSCache<NSString *, UIImage *> *LCNPIconCache(void) {
-    static NSCache<NSString *, UIImage *> *cache = nil;
+// 图标缓存用强引用字典不用 NSCache：切到别的 App 再切回 LC 时
+// NSCache 会被系统清空，前台重扫重建后全部图标先变紫色占位、
+// 再逐批回填（真机视频实证）。强缓存切回直接命中、不闪占位；
+// 上限 200 个先入先出，防无限涨内存。
+static NSMutableDictionary<NSString *, UIImage *> *LCNPIconCache(void) {
+    static NSMutableDictionary<NSString *, UIImage *> *cache = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        cache = [[NSCache alloc] init];
-        cache.countLimit = 240;
+        cache = [NSMutableDictionary dictionary];
     });
     return cache;
+}
+
+static UIImage *LCNPCachedIconForKey(NSString *key) {
+    if (key.length == 0) return nil;
+    @synchronized (LCNPIconCache()) {
+        return LCNPIconCache()[key];
+    }
+}
+
+static void LCNPStoreIconForKey(UIImage *image, NSString *key) {
+    if (image == nil || key.length == 0) return;
+    static NSMutableArray<NSString *> *order = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        order = [NSMutableArray array];
+    });
+    @synchronized (LCNPIconCache()) {
+        if (LCNPIconCache()[key] == nil) {
+            [order addObject:key];
+        }
+        LCNPIconCache()[key] = image;
+        while (order.count > 200) {
+            NSString *oldest = order.firstObject;
+            [order removeObjectAtIndex:0];
+            [LCNPIconCache() removeObjectForKey:oldest];
+        }
+    }
 }
 
 static NSInteger LCNPPreferredIconStyle(void) {
@@ -304,7 +334,8 @@ static NSInteger LCNPPreferredIconStyle(void) {
 @implementation LCNPAppModel
 
 - (BOOL)isPluginPseudoApp {
-return self.isPluginSettings || self.isPluginAppStore;
+return self.isPluginSettings || self.isPluginAppStore ||
+           self.isPluginSources || self.isPluginModules;
 }
 
 - (NSString *)iconCacheKey {
@@ -320,7 +351,7 @@ return self.isPluginSettings || self.isPluginAppStore;
 
 - (UIImage *)cachedIconImage {
     if (self.customIconImage != nil) return self.customIconImage;
-    return [LCNPIconCache() objectForKey:[self iconCacheKey]];
+    return LCNPCachedIconForKey([self iconCacheKey]);
 }
 
 - (UIImage *)iconImage {
@@ -333,7 +364,7 @@ return self.isPluginSettings || self.isPluginAppStore;
     }
     UIImage *image = [self loadIconImage];
     if (image != nil) {
-        [LCNPIconCache() setObject:image forKey:[self iconCacheKey]];
+        LCNPStoreIconForKey(image, [self iconCacheKey]);
         return image;
     }
     return [self placeholderIconImage];
@@ -532,6 +563,15 @@ NSComparisonResult LCNPCompareVersions(NSString *left, NSString *right) {
         [NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
     NSString *b = [right stringByTrimmingCharactersInSet:
         [NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
+    // GitHub tag 带 v 前缀（v2），与裸版本号同口径比较。
+    if (a.length > 1 && ([a hasPrefix:@"v"] || [a hasPrefix:@"V"]) &&
+        [a characterAtIndex:1] >= '0' && [a characterAtIndex:1] <= '9') {
+        a = [a substringFromIndex:1];
+    }
+    if (b.length > 1 && ([b hasPrefix:@"v"] || [b hasPrefix:@"V"]) &&
+        [b characterAtIndex:1] >= '0' && [b characterAtIndex:1] <= '9') {
+        b = [b substringFromIndex:1];
+    }
     if ([a isEqualToString:b]) return NSOrderedSame;
     if (a.length == 0) return NSOrderedAscending;
     if (b.length == 0) return NSOrderedDescending;
@@ -1117,6 +1157,12 @@ void LCNPMarkAppOpenedForUpdates(LCNPAppModel *app) {
         if (path.length == 0 || key.length == 0) {
             return NO;
         }
+        // 防串应用：模型 folderName 必须与 appURL 末段一致，
+        // 不一致说明模型对错了包，宁可不写也不写到别的应用 plist。
+        if (app.folderName.length > 0 &&
+            ![app.appURL.lastPathComponent isEqualToString:app.folderName]) {
+            return NO;
+        }
         NSMutableDictionary *info =
             [NSMutableDictionary dictionaryWithContentsOfFile:path];
         if (![info isKindOfClass:[NSMutableDictionary class]]) {
@@ -1218,26 +1264,43 @@ void LCNPMarkAppOpenedForUpdates(LCNPAppModel *app) {
 }
 
 + (BOOL)hideApp:(LCNPAppModel *)app {
-    // 照 LC：隐藏即锁定，打开/取消隐藏都要先过验证。
+    if (app == nil || app.isPluginPseudoApp) return NO;
+    // 照 LC：隐藏即锁定。只写选中应用自己的 LCAppInfo.plist，
+    // 其他应用 plist 不动；两键都写成才算成功，失败回滚原值。
+    NSDictionary *before = [self appInfoDictionaryForApp:app];
     BOOL hidden = [self setAppInfoValue:@YES forKey:@"isHidden" app:app];
-    if (hidden) {
+    BOOL locked = hidden &&
         [self setAppInfoValue:@YES forKey:@"isLocked" app:app];
-        app.isHidden = YES;
-        app.isLocked = YES;
+    if (!locked) {
+        if (hidden) {
+            [self setAppInfoValue:before[@"isHidden"]
+                           forKey:@"isHidden" app:app];
+        }
+        return NO;
     }
-    return hidden;
+    app.isHidden = YES;
+    app.isLocked = YES;
+    return YES;
 }
 
 + (BOOL)unhideApp:(LCNPAppModel *)app {
     if (app == nil || app.isPluginPseudoApp) return NO;
+    // 照 LC 解锁口径：只清选中应用自己的 isHidden/isLocked，
+    // 其他隐藏应用仍隐藏、仍锁定；两键都写成才算成功，失败回滚。
+    NSDictionary *before = [self appInfoDictionaryForApp:app];
     BOOL unhidden = [self setAppInfoValue:@NO forKey:@"isHidden" app:app];
-    if (unhidden) {
-        // 照 LC 解锁口径：取消隐藏时锁定一并清，应用回主桌面正常打开。
+    BOOL unlocked = unhidden &&
         [self setAppInfoValue:@NO forKey:@"isLocked" app:app];
-        app.isHidden = NO;
-        app.isLocked = NO;
+    if (!unlocked) {
+        if (unhidden) {
+            [self setAppInfoValue:before[@"isHidden"]
+                           forKey:@"isHidden" app:app];
+        }
+        return NO;
     }
-    return unhidden;
+    app.isHidden = NO;
+    app.isLocked = NO;
+    return YES;
 }
 
 + (void)authenticateHiddenAppsWithCompletion:(void (^)(BOOL success))completion {

@@ -4013,7 +4013,7 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
     CGFloat top = 54.0;
     // 顶栏（固定 42 高，四页大标题基线对齐）
     UIButton *back = [self glassCircleButton:@"chevron.left"
-                                      action:@selector(backToSettings)];
+                                      action:@selector(backToDesktop)];
     back.frame = CGRectMake(16.0, top, 38.0, 38.0);
     [pageView addSubview:back];
     CGFloat titleY = top + 46.0;
@@ -4284,7 +4284,12 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
     [self.view addSubview:_batchBar];
 }
 
-- (void)backToSettings {
+- (void)backToDesktop {
+    // 桌面「软件源」伪应用进入：直接回桌面，不回设置。
+    if (self.onBackToDesktop != nil) {
+        self.onBackToDesktop();
+        return;
+    }
     [self.navigationController popViewControllerAnimated:YES];
 }
 

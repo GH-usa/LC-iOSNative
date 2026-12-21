@@ -16,10 +16,6 @@
 // 默认值与三合一微珠一致：球径 72、常态透明度 0.72、闲置 3 秒淡化到
 // 35%、5 秒贴边露半颗；实际取值走 LCNPSettings，设置页改完即时套用。
 
-static CGFloat LCNPClamp(CGFloat value, CGFloat low, CGFloat high) {
-    return MAX(low, MIN(value, high));
-}
-
 #pragma mark - 触摸穿透窗口
 
 /// 全屏悬浮窗口只在球/坞面板处接触摸，其余穿透到客体，不挡应用操作。
@@ -90,7 +86,6 @@ static CGFloat LCNPClamp(CGFloat value, CGFloat low, CGFloat high) {
 @property (nonatomic, strong) CAShapeLayer *ballRingLayer;
 @property (nonatomic, strong) CAShapeLayer *ballCoreLayer;
 @property (nonatomic, assign) BOOL classicMode;
-@property (nonatomic, assign) BOOL hostGuestVisible;
 @property (nonatomic, assign) BOOL classicInstallRequested;
 @property (nonatomic, assign) BOOL observingActive;
 @property (nonatomic, assign) BOOL faded;
@@ -154,8 +149,8 @@ static CGFloat LCNPClamp(CGFloat value, CGFloat low, CGFloat high) {
 - (void)syncHostGuestVisible:(BOOL)guestVisible {
     dispatch_async(dispatch_get_main_queue(), ^{
         @try {
-            self.hostGuestVisible = guestVisible;
-            // 桌面与应用内都显示：客体显隐只更新状态，不再隐藏球/关坞。
+            (void)guestVisible;
+            // 桌面与应用内都显示：客体显隐不隐藏球/关坞。
             [self refreshVisibility];
         } @catch (NSException *exception) {
             // 悬浮球异常不影响客体/桌面。

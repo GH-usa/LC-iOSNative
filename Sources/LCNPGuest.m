@@ -52,7 +52,6 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
 @property (nonatomic, strong) NSArray<LCNPGuestState *> *switcherStates;
 @property (nonatomic, assign) NSInteger switcherSelectedIndex;
 @property (nonatomic, assign) BOOL switcherPresented;
-@property (nonatomic, assign) CGSize switcherBuiltSize;
 @property (nonatomic, assign) CGFloat switcherCardStride;
 @property (nonatomic, strong) NSMutableSet<UIWindow *> *transitionWindows;
 @property (nonatomic, strong) NSTimer *pollTimer;
@@ -215,44 +214,6 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
     } @catch (NSException *exception) {
     }
     return NO;
-}
-
-- (BOOL)hasRunningGuest {
-    @try {
-        for (UIViewController *viewController in
-             [self discoverGuestViewControllers]) {
-            [self installStateForViewController:viewController];
-        }
-        [self cleanupDeadStates];
-        for (LCNPGuestState *state in self.states) {
-            if (state.guestViewController != nil || state.guestView != nil) {
-                return YES;
-            }
-        }
-    } @catch (NSException *exception) {
-    }
-    return NO;
-}
-
-- (BOOL)switchToPreviousGuest {
-    @try {
-        [self cleanupDeadStates];
-        LCNPGuestState *target = self.previousState;
-        if (target == nil || target.guestView == nil) {
-            for (LCNPGuestState *state in self.states) {
-                if (state != self.lastVisibleState &&
-                    state.guestView != nil) {
-                    target = state;
-                    break;
-                }
-            }
-        }
-        if (target == nil || target.guestView == nil) return NO;
-        [self activateStateDirectly:target];
-        return YES;
-    } @catch (NSException *exception) {
-        return NO;
-    }
 }
 
 - (void)updateIdentifiersForState:(LCNPGuestState *)state {
@@ -1076,7 +1037,6 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
     self.switcherScrollView = nil;
     CGRect bounds = self.switcherWindow.bounds;
     rootView.frame = bounds;
-    self.switcherBuiltSize = bounds.size;
     UIEdgeInsets safe = self.switcherWindow.safeAreaInsets;
     CGFloat width = CGRectGetWidth(bounds);
     CGFloat height = CGRectGetHeight(bounds);
@@ -1285,15 +1245,6 @@ static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
             changes();
         }
     }
-}
-
-- (void)scrollSwitcherToIndex:(NSInteger)index animated:(BOOL)animated {
-    if (index < 0 || index >= (NSInteger)self.switcherStates.count) return;
-    self.switcherSelectedIndex = index;
-    [self.switcherScrollView
-        setContentOffset:CGPointMake(index * self.switcherCardStride, 0.0)
-                animated:animated];
-    [self refreshSwitcherSelectionAnimated:animated];
 }
 
 - (void)handleSwitcherBackdropTap {

@@ -9,21 +9,19 @@
 #import <QuartzCore/QuartzCore.h>
 #import <objc/message.h>
 
-static CGFloat LCNPClamp(CGFloat value, CGFloat low, CGFloat high) {
-    return MAX(low, MIN(high, value));
-}
-
-/// 极简图标（iOS 原生桌面）几何：照原生主屏幕一排四个占满屏宽。
-/// 390pt 宽机型图标 64、左右边距约 27、图标间距约 26.7；
-/// 375pt 机型图标 60、边距/间距均 27；更宽机型图标封顶 64，
-/// 多出的宽度摊进边距与间距，始终四列贴满整行、不留大空边。
+/// 极简图标（iOS 原生桌面）几何：一排四个占满屏宽，图标与 Dock
+/// 同大小约 72（390pt 宽机型图标 72、左右边距约 18、图标间距
+/// 约 22；375pt 机型图标 69、边距约 17、间距约 21.5）。更宽机型
+/// 图标封顶 72，多出的宽度摊进边距与间距，始终四列贴满整行。
+/// 只改桌面极简格，Dock 图标固定 60 不动。
 static CGFloat LCNPNativeIconSideForScreenWidth(CGFloat width) {
-    if (width >= 390.0) return 64.0;
-    if (width >= 340.0) return 60.0;
-    return 56.0;
+    if (width >= 390.0) return 72.0;
+    if (width >= 375.0) return 69.0;
+    if (width >= 340.0) return 64.0;
+    return 58.0;
 }
 static CGFloat LCNPNativeEdgeMarginForScreenWidth(CGFloat width) {
-    return LCNPClamp(width * 0.069, 24.0, 32.0);
+    return LCNPClamp(width * 0.046, 14.0, 22.0);
 }
 
 #pragma mark - 最近打开记录
@@ -169,7 +167,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 @property (nonatomic, assign) BOOL showsLabel;
 /// 四套布局（极简图标无卡片，其余玻璃卡片）。
 @property (nonatomic, assign) LCNPDesktopLayoutMode layoutMode;
-/// 极简图标边长（桌面按屏宽 56/60/64；Dock/文件夹成员固定 60 不动）。
+/// 极简图标边长（桌面按屏宽 58/64/69/72；Dock/文件夹成员固定 60 不动）。
 @property (nonatomic, assign) CGFloat nativeIconSide;
 /// 是否桌面极简格（只有它用原生大图标几何；Dock/文件夹成员保持原样）。
 @property (nonatomic, assign) BOOL isNativeDesktopIcon;
@@ -187,10 +185,8 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 /// 编辑桌面模式（抖动 + 减号徽标 + 可拖动；桌面与 Dock 一致）。
 @property (nonatomic, assign, getter=isEditing) BOOL editing;
 @property (nonatomic, copy) LCNPAppIconViewHandler onTap;
-/// 编辑模式长按拖动全程回调（非编辑时长按走 LC 原生上下文菜单）。
+/// 长按全程回调（非编辑出玻璃菜单，编辑中拖动）。
 @property (nonatomic, copy) LCNPAppIconGestureHandler onLongPressGesture;
-/// LC 原生长按菜单（UIContextMenuInteraction，系统样式）；返回 nil 不弹。
-@property (nonatomic, copy) UIMenu * (^onContextMenu)(LCNPAppIconView *iconView);
 /// 编辑模式拖动（pan）全程回调。
 @property (nonatomic, copy) LCNPAppIconGestureHandler onDragGesture;
 /// 编辑模式点左上角减号徽标。
@@ -199,12 +195,11 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 /// 缓存里已有真图标就换上（占位图阶段用）。返回是否已是真图标。
 - (BOOL)refreshIconFromCache;
 - (CGRect)iconImageFrameInBounds;
-/// 当前显示的图标图（上下文菜单预览克隆用）。
+/// 当前显示的图标图（长按菜单突出克隆用）。
 - (UIImage *)currentIconImage;
 @end
 
-@interface LCNPAppIconView () <UIGestureRecognizerDelegate,
-                                UIContextMenuInteractionDelegate>
+@interface LCNPAppIconView () <UIGestureRecognizerDelegate>
 @property (nonatomic, strong) UIImageView *iconImageView;
 @property (nonatomic, strong) UIVisualEffectView *folderPreviewView;
 @property (nonatomic, strong) UIView *glassHighlightView;
@@ -349,27 +344,6 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     [self addGestureRecognizer:self.dragPan];
 }
 
-#pragma mark LC 原生长按菜单（系统上下文菜单）
-
-- (UIContextMenuConfiguration *)contextMenuInteraction:
-        (UIContextMenuInteraction *)interaction
-    configurationForMenuAtLocation:(CGPoint)location {
-    if (self.editing || self.onContextMenu == nil) {
-        return nil;
-    }
-    __weak typeof(self) weakSelf = self;
-    return [UIContextMenuConfiguration
-        configurationWithIdentifier:nil
-                    previewProvider:nil
-                     actionProvider:^UIMenu *(NSArray<UIMenuElement *> *suggested) {
-        LCNPAppIconView *strongSelf = weakSelf;
-        if (strongSelf == nil || strongSelf.onContextMenu == nil) {
-            return nil;
-        }
-        return strongSelf.onContextMenu(strongSelf);
-    }];
-}
-
 /// 编辑拖动 pan 与长按并行：互斥时先动手的 pan 会把长按打失败，
 /// Dock 里商店/设置长按拖动就像没反应；两者回调都走同一拖动状态机，
 /// begin 有克隆守卫、end 克隆为空直接返回，重复回调无害。
@@ -476,7 +450,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     // 只查缓存：没加载完先占位，真图标由主线程分片加载后 refreshIconFromCache 换上，
     // 避免批量建格时逐个同步生成图标卡住桌面刷新。
     BOOL isFolder = self.folderDisplayName != nil;
-    // 商店/设置伪应用一律用自绘原生图标，桌面/Dock/文件夹迷你格同一份，
+    // 伪应用一律用自绘图标，桌面/Dock/文件夹迷你格同一份，
     // 不走缓存/占位，免得 Dock 还显示旧图标不同步。
     self.iconImageView.image = app.isPluginPseudoApp
         ? (app.customIconImage ?: [app cachedIconImage])
@@ -571,7 +545,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         }
     }
     CGFloat side = self.nativeIconSide > 0.0
-        ? LCNPClamp(self.nativeIconSide, 56.0, 64.0) : 64.0;
+        ? LCNPClamp(self.nativeIconSide, 56.0, 72.0) : 72.0;
     side = MIN(side, MAX(40.0, CGRectGetWidth(self.bounds) - 8.0));
     CGFloat x = (CGRectGetWidth(self.bounds) - side) / 2.0;
     // 带标题时图标+标题整组在格内垂直居中（行高随密度/屏高均摊，
@@ -794,6 +768,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 - (CGRect)iconFrameForApp:(LCNPAppModel *)app;
 - (CGRect)dockFrameInWindow;
 - (void)resetLaunchVisualsAnimated:(BOOL)animated;
+- (void)prepareForForegroundReturn;
 - (void)selectTab:(NSInteger)tab;
 - (void)launchApp:(LCNPAppModel *)app fromRect:(CGRect)iconFrame;
 - (void)refreshBlueDots;
@@ -851,7 +826,6 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 @property (nonatomic, assign) CGPoint dragTouchOffset;
 @property (nonatomic, assign) CGPoint dragStartPoint;
 @property (nonatomic, assign) CGFloat dragMovedDistance;
-@property (nonatomic, assign) BOOL dragSourceWasDock;
 @property (nonatomic, strong) NSArray<LCNPAppModel *> *dragOriginalGridApps;
 @property (nonatomic, strong) NSArray<LCNPAppModel *> *dragOriginalDockApps;
 @property (nonatomic, strong) NSArray<LCNPAppModel *> *dragPreviewGridApps;
@@ -881,12 +855,13 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 /// LC 隐藏应用：未解锁时桌面/Dock/搜索/文件夹/更新页都不露，
 /// 严格隐藏（LCStrictHiding）时连占位/入口都不露；三击数量验证后显示在桌面。
 @property (nonatomic, strong) NSArray<LCNPAppModel *> *hiddenApps;
-/// 本次进程内已解锁隐藏应用（照 LC isHiddenAppUnlocked，不重复验证）。
-@property (nonatomic, assign) BOOL hiddenAppsUnlocked;
+/// 本次进程内三击验证后临时显示的隐藏应用（按 folderName 逐个记）。
+/// 只藏/只解选中的那个：藏一个不连带其他已显示的隐藏应用一起消失，
+/// 解锁一个后其余隐藏应用重新藏回，不再用全局开关一藏全藏、一露全露。
+@property (nonatomic, strong) NSMutableSet<NSString *> *revealedHiddenNames;
 #if LCNP_IS_FULL
 @property (nonatomic, weak) LCNPAppIconView *folderCandidateView;
 @property (nonatomic, assign) CGPoint folderCandidateCenter;
-@property (nonatomic, assign) NSTimeInterval folderCandidateSince;
 @property (nonatomic, assign) BOOL folderArmed;
 @property (nonatomic, assign) CGPoint lastDragPoint;
 @property (nonatomic, assign) BOOL sourcesPrefetchStarted;
@@ -910,8 +885,6 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 - (void)handleMinusTapForIconView:(LCNPAppIconView *)iconView;
 - (void)enterEditMode;
 - (void)exitEditMode;
-/// 长按图标的 LC 原生菜单（桌面与 Dock 共用，系统上下文菜单样式）。
-- (UIMenu *)lcNativeMenuForIconView:(LCNPAppIconView *)iconView;
 - (BOOL)shouldLaunchInMultitaskForApp:(LCNPAppModel *)app;
 - (void)ensureDefaultMultitaskLaunchForApp:(LCNPAppModel *)app;
 - (void)closeRunningApp:(LCNPAppModel *)app;
@@ -924,7 +897,6 @@ oppositeMultitask:(BOOL)currentlyMultitask;
                   container:(NSString *)containerFolder;
 - (void)saveIconForApp:(LCNPAppModel *)app
               iconView:(LCNPAppIconView *)iconView;
-- (void)confirmUninstallApp:(LCNPAppModel *)app;
 - (void)confirmDeleteApp:(LCNPAppModel *)app;
 - (void)confirmDeleteFolder:(LCNPAppModel *)app;
 - (void)showLongPressDeleteSheetForIconView:(LCNPAppIconView *)iconView;
@@ -1142,6 +1114,10 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     [self setupContent];
     [self setupSearchOverlay];
     self.selectedTab = 0;
+    // 应用设置里单独开「隐藏App」时，只把那个应用从临时显示名单摘掉。
+    [[NSNotificationCenter defaultCenter] addObserver:self
+        selector:@selector(handleAppRehideRequested:)
+            name:@"LCNPAppRehideRequested" object:nil];
 
     UILongPressGestureRecognizer *blankLongPress =
         [[UILongPressGestureRecognizer alloc] initWithTarget:self
@@ -1434,6 +1410,44 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     label.frame = CGRectMake(32.0, 0.0, CGRectGetWidth(pill.bounds) - 36.0, height);
 }
 
+- (LCNPSourcesViewController *)ensureSourcesViewController {
+    if (self.sourcesViewController == nil) {
+        self.sourcesViewController =
+            [[LCNPSourcesViewController alloc] init];
+        __weak typeof(self) weakSelf = self;
+        self.sourcesViewController.onBackToDesktop = ^{
+            [weakSelf selectTab:0];
+        };
+    }
+    return self.sourcesViewController;
+}
+
+- (void)openSourcesPage {
+    LCNPSourcesViewController *sources = [self ensureSourcesViewController];
+    if (self.settingsNavigationController.topViewController != sources) {
+        [self.settingsNavigationController pushViewController:sources
+                                                     animated:YES];
+    }
+    [sources lcnp_refreshPage];
+}
+
+- (void)openModulesPage {
+    if (self.modulesViewController == nil) {
+        self.modulesViewController =
+            [[LCNPModulesViewController alloc] init];
+        __weak typeof(self) weakSelf = self;
+        self.modulesViewController.onBackToDesktop = ^{
+            [weakSelf selectTab:0];
+        };
+    }
+    if (self.settingsNavigationController.topViewController !=
+        self.modulesViewController) {
+        [self.settingsNavigationController
+            pushViewController:self.modulesViewController animated:YES];
+    }
+    [self.modulesViewController lcnp_refreshPage];
+}
+
 - (UIViewController *)pageViewControllerForTab:(NSInteger)tab {
     if (tab == 4) {
         if (self.appUpdatesViewController == nil) {
@@ -1456,13 +1470,10 @@ oppositeMultitask:(BOOL)currentlyMultitask;
                     if (completion != nil) completion(NO, @"桌面未就绪");
                     return;
                 }
-                if (strongSelf.sourcesViewController == nil) {
-                    strongSelf.sourcesViewController =
-                        [[LCNPSourcesViewController alloc] init];
-                    (void)strongSelf.sourcesViewController.view;
-                }
-                [strongSelf.sourcesViewController
-                    refreshAllSourcesWithCompletion:
+                LCNPSourcesViewController *sources =
+                    [strongSelf ensureSourcesViewController];
+                (void)sources.view;
+                [sources refreshAllSourcesWithCompletion:
                         ^(BOOL success, NSString *errorMessage) {
                     if (completion != nil) completion(success, errorMessage);
                 }];
@@ -1478,35 +1489,14 @@ oppositeMultitask:(BOOL)currentlyMultitask;
         self.settingsViewController = settings;
         __weak typeof(self) weakSelf = self;
         settings.onBackToDesktop = ^{ [weakSelf selectTab:0]; };
+        // 设置里软件源/模块入口隐藏保留，回调仍接好，恢复显示即可用。
         settings.onOpenSources = ^{
             __strong typeof(weakSelf) strongSelf = weakSelf;
-            if (strongSelf == nil) return;
-            if (strongSelf.sourcesViewController == nil) {
-                strongSelf.sourcesViewController =
-                    [[LCNPSourcesViewController alloc] init];
-            }
-            if (strongSelf.settingsNavigationController.topViewController !=
-                strongSelf.sourcesViewController) {
-                [strongSelf.settingsNavigationController
-                    pushViewController:strongSelf.sourcesViewController
-                              animated:YES];
-            }
-            [strongSelf.sourcesViewController lcnp_refreshPage];
+            if (strongSelf != nil) [strongSelf openSourcesPage];
         };
         settings.onOpenModules = ^{
             __strong typeof(weakSelf) strongSelf = weakSelf;
-            if (strongSelf == nil) return;
-            if (strongSelf.modulesViewController == nil) {
-                strongSelf.modulesViewController =
-                    [[LCNPModulesViewController alloc] init];
-            }
-            if (strongSelf.settingsNavigationController.topViewController !=
-                strongSelf.modulesViewController) {
-                [strongSelf.settingsNavigationController
-                    pushViewController:strongSelf.modulesViewController
-                              animated:YES];
-            }
-            [strongSelf.modulesViewController lcnp_refreshPage];
+            if (strongSelf != nil) [strongSelf openModulesPage];
         };
         settings.onOpenFloatingBall = ^{
             __strong typeof(weakSelf) strongSelf = weakSelf;
@@ -1535,9 +1525,10 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     @try {
         if (tab < 0 || tab > 4) return;
         if (tab == 1 || tab == 2) {
+            // 软件源/模块桌面伪应用入口；设置入口隐藏保留。
             [self selectTab:3];
-            if (tab == 1) self.settingsViewController.onOpenSources();
-            else self.settingsViewController.onOpenModules();
+            if (tab == 1) [self openSourcesPage];
+            else [self openModulesPage];
             return;
         }
         if (self.launching) [self resetLaunchVisualsAnimated:NO];
@@ -1629,6 +1620,58 @@ oppositeMultitask:(BOOL)currentlyMultitask;
         [self.view setNeedsLayout];
         [self.view layoutIfNeeded];
     } @catch (NSException *e) {
+        self.needsRebuild = YES;
+        [self.view setNeedsLayout];
+    }
+}
+
+/// 切回 LC（前台恢复）时桌面复位：清掉进应用动画/长按菜单/拖动
+/// 残留的变换与透明度，关掉残留菜单，强制按当前布局重建网格
+/// 与 Dock 并立即上屏。切走期间窗口尺寸/安全区可能已变，
+/// 不重建会出现图标错位重叠；图标走强缓存，重建不闪占位。
+- (void)prepareForForegroundReturn {
+    if (!self.isViewLoaded) return;
+    @try {
+        if (self.launching) [self resetLaunchVisualsAnimated:NO];
+        [self dismissLongPressMenuAnimated:NO];
+        [self closeFolderOverlayAnimated:NO];
+        NSArray<UIView *> *views = @[
+            self.view ?: [NSNull null],
+            self.wallpaperView ?: [NSNull null],
+            self.contentView ?: [NSNull null],
+            self.scrollView ?: [NSNull null],
+            self.dockView ?: [NSNull null],
+            self.searchPillView ?: [NSNull null],
+            self.pageControl ?: [NSNull null],
+            self.appCountView ?: [NSNull null],
+        ];
+        for (id item in views) {
+            if (![item isKindOfClass:[UIView class]]) continue;
+            UIView *view = (UIView *)item;
+            [view.layer removeAllAnimations];
+            view.transform = CGAffineTransformIdentity;
+        }
+        self.contentView.alpha = 1.0;
+        self.wallpaperView.alpha = 1.0;
+        self.scrollView.alpha = 1.0;
+        self.dockView.alpha = 1.0;
+        for (LCNPAppIconView *iconView in self.pageIconViews) {
+            [iconView.layer removeAllAnimations];
+            iconView.transform = CGAffineTransformIdentity;
+            iconView.alpha = 1.0;
+        }
+        for (LCNPAppIconView *iconView in self.dockIconViews) {
+            [iconView.layer removeAllAnimations];
+            iconView.transform = CGAffineTransformIdentity;
+            iconView.alpha = 1.0;
+        }
+        // 强制重建：先让布局按当前窗口尺寸重算，再重建网格/Dock。
+        self.needsRebuild = NO;
+        [self.view setNeedsLayout];
+        [self.view layoutIfNeeded];
+        [self rebuildGridAndDock];
+        [self.view layoutIfNeeded];
+    } @catch (NSException *exception) {
         self.needsRebuild = YES;
         [self.view setNeedsLayout];
     }
@@ -2028,6 +2071,81 @@ oppositeMultitask:(BOOL)currentlyMultitask;
 }
 
 
+/// 插件「软件源」/「模块」伪应用图标：严格照设置页图上样式——
+/// 软件源青色底白色书架（books.vertical.fill），模块紫色底白色拼图
+/// （puzzlepiece.extension.fill），与设置行同符号同色。
+- (UIImage *)pluginSymbolIconWithName:(NSString *)symbolName
+                                color:(UIColor *)color {
+    CGSize size = CGSizeMake(180.0, 180.0);
+    UIGraphicsImageRendererFormat *format =
+        [UIGraphicsImageRendererFormat defaultFormat];
+    format.scale = 1.0;
+    format.opaque = YES;
+    UIGraphicsImageRenderer *renderer =
+        [[UIGraphicsImageRenderer alloc] initWithSize:size format:format];
+    return [renderer imageWithActions:
+        ^(UIGraphicsImageRendererContext *context) {
+        [color setFill];
+        UIRectFill(CGRectMake(0.0, 0.0, size.width, size.height));
+        UIImageSymbolConfiguration *configuration =
+            [UIImageSymbolConfiguration
+                configurationWithPointSize:96.0
+                                    weight:UIImageSymbolWeightSemibold];
+        UIImage *symbol = [UIImage systemImageNamed:symbolName
+                                  withConfiguration:configuration];
+        symbol = [symbol imageWithTintColor:[UIColor whiteColor]
+                              renderingMode:UIImageRenderingModeAlwaysOriginal];
+        CGSize symbolSize = symbol.size;
+        CGFloat maxSide = 118.0;
+        CGFloat scale = MIN(maxSide / MAX(symbolSize.width, 1.0),
+                            maxSide / MAX(symbolSize.height, 1.0));
+        CGSize drawSize = CGSizeMake(symbolSize.width * scale,
+                                     symbolSize.height * scale);
+        [symbol drawInRect:CGRectMake((size.width - drawSize.width) / 2.0,
+                                      (size.height - drawSize.height) / 2.0,
+                                      drawSize.width, drawSize.height)];
+    }];
+}
+
+/// 插件「软件源」伪应用：点开进软件源管理页；可拖/Dock/文件夹/搜索，
+/// 不可删除。
+- (LCNPAppModel *)pluginSourcesAppModel {
+    static LCNPAppModel *model = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        model = [[LCNPAppModel alloc] init];
+        model.folderName = @"__LCNPSources__.app";
+        model.displayName = @"软件源";
+        model.bundleId = @"com.lcnp.sources";
+        model.versionString = LCNPVersion;
+        model.isPluginSources = YES;
+        model.folderMemberNames = @[];
+        model.customIconImage = [self pluginSymbolIconWithName:
+            @"books.vertical.fill" color:[UIColor systemTealColor]];
+    });
+    return model;
+}
+
+/// 插件「模块」伪应用：点开进模块管理页；可拖/Dock/文件夹/搜索，
+/// 不可删除。
+- (LCNPAppModel *)pluginModulesAppModel {
+    static LCNPAppModel *model = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        model = [[LCNPAppModel alloc] init];
+        model.folderName = @"__LCNPModules__.app";
+        model.displayName = @"模块";
+        model.bundleId = @"com.lcnp.modules";
+        model.versionString = LCNPVersion;
+        model.isPluginModules = YES;
+        model.folderMemberNames = @[];
+        model.customIconImage = [self pluginSymbolIconWithName:
+            @"puzzlepiece.extension.fill" color:[UIColor systemPurpleColor]];
+    });
+    return model;
+}
+
+
 #pragma mark 隐藏应用（照 LC 原生：三击底部应用数量验证后显示在桌面）
 
 - (void)updateAppCountLabel {
@@ -2043,9 +2161,22 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     }
 }
 
+- (NSString *)hiddenAppKey:(LCNPAppModel *)app {
+    return app.folderName.length > 0 ? app.folderName
+                                     : (app.bundleId ?: @"");
+}
+
+- (BOOL)isHiddenAppRevealed:(LCNPAppModel *)app {
+    NSString *key = [self hiddenAppKey:app];
+    return key.length > 0 && [self.revealedHiddenNames containsObject:key];
+}
+
 - (void)handleAppCountTripleTap {
-    if (self.hiddenApps.count == 0 || self.hiddenAppsUnlocked ||
-        self.launching) {
+    BOOL allRevealed = self.hiddenApps.count > 0;
+    for (LCNPAppModel *app in self.hiddenApps ?: @[]) {
+        if (![self isHiddenAppRevealed:app]) allRevealed = NO;
+    }
+    if (self.hiddenApps.count == 0 || allRevealed || self.launching) {
         return;
     }
     [self exitEditMode];
@@ -2054,8 +2185,17 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     [LCNPEnv authenticateHiddenAppsWithCompletion:^(BOOL success) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (!success || strongSelf == nil) return;
-        strongSelf.hiddenAppsUnlocked = YES;
-        // 验证成功：隐藏应用并回桌面列表显示（可正常打开）；
+        // 验证成功：临时显示隐藏应用供挑选要解锁的那个；
+        // 长按「解锁隐藏应用」只解选中的，其余重新藏回。
+        if (strongSelf.revealedHiddenNames == nil) {
+            strongSelf.revealedHiddenNames = [NSMutableSet set];
+        }
+        for (LCNPAppModel *app in strongSelf.hiddenApps ?: @[]) {
+            NSString *key = [strongSelf hiddenAppKey:app];
+            if (key.length > 0) {
+                [strongSelf.revealedHiddenNames addObject:key];
+            }
+        }
         // allApps 原不含隐藏应用，合并后重排。
         NSMutableArray<LCNPAppModel *> *all = [NSMutableArray
             arrayWithArray:strongSelf.allApps ?: @[]];
@@ -2066,16 +2206,27 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     }];
 }
 
+- (void)handleAppRehideRequested:(NSNotification *)notification {
+    // 只摘通知里那一个应用，其他已临时显示的隐藏应用不受影响。
+    NSString *folderName = notification.userInfo[@"folderName"];
+    if (folderName.length == 0 ||
+        ![self.revealedHiddenNames containsObject:folderName]) {
+        return;
+    }
+    [self.revealedHiddenNames removeObject:folderName];
+    [self applyApps:self.allApps ?: @[]];
+}
+
 - (void)hideAppFromDesktop:(LCNPAppModel *)app {
     if (app == nil || app.isPluginPseudoApp) return;
     if (![LCNPEnv hideApp:app]) {
         [self showMessage:@"隐藏应用失败，请回 LC 原生界面重试"];
         return;
     }
-    // 照 LC 原版「隐藏应用」：隐藏即锁定。隐藏后立即重新上锁，
-    // 桌面/Dock/搜索/文件夹都不露；三击应用数量验证后才显示，
-    // 再长按「解锁隐藏应用」取消隐藏。
-    self.hiddenAppsUnlocked = NO;
+    // 照 LC 原版「隐藏应用」：隐藏即锁定。只藏选中的这个：
+    // 把它从临时显示名单摘掉即可，其他已显示的隐藏应用不受影响；
+    // 三击应用数量验证后才再显示，再长按「解锁隐藏应用」取消隐藏。
+    [self.revealedHiddenNames removeObject:[self hiddenAppKey:app]];
     [self exitEditMode];
     if (self.folderOverlayView != nil) {
         [self closeFolderOverlayAnimated:NO];
@@ -2094,6 +2245,9 @@ oppositeMultitask:(BOOL)currentlyMultitask;
         [NSMutableArray arrayWithArray:self.hiddenApps ?: @[]];
     [hidden removeObject:app];
     self.hiddenApps = hidden;
+    // 只解锁选中的这个：它已是普通应用留在桌面；
+    // 其余仍隐藏的应用重新藏回，不跟着一起露。
+    [self.revealedHiddenNames removeAllObjects];
     [self applyApps:self.allApps ?: @[]];
     [[LCNPDesktopManager sharedManager] refreshApps];
 }
@@ -2112,7 +2266,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
         if (candidate.isHidden) {
             inputHasHidden = YES;
             [hiddenApps addObject:candidate];
-            if (self.hiddenAppsUnlocked) {
+            if ([self isHiddenAppRevealed:candidate]) {
                 [visibleApps addObject:candidate];
             }
         } else {
@@ -2127,22 +2281,33 @@ oppositeMultitask:(BOOL)currentlyMultitask;
                 ![hiddenApps containsObject:candidate]) {
                 [hiddenApps addObject:candidate];
             }
-            if (candidate.isHidden && self.hiddenAppsUnlocked &&
+            if (candidate.isHidden &&
+                [self isHiddenAppRevealed:candidate] &&
                 ![visibleApps containsObject:candidate]) {
                 [visibleApps addObject:candidate];
             }
         }
     }
     self.hiddenApps = hiddenApps;
-    // 未解锁时隐藏应用不留在 Dock/文件夹里占位（防文件夹预览泄漏）；
-    // 解锁后可正常拖进 Dock/文件夹，不再清。
-    if (!self.hiddenAppsUnlocked && hiddenApps.count > 0) {
-        NSMutableSet<NSString *> *hiddenNames = [NSMutableSet set];
+    // 临时显示名单只留仍隐藏的应用（已解锁/已删的清掉）。
+    if (self.revealedHiddenNames.count > 0) {
+        NSMutableSet<NSString *> *stillHidden = [NSMutableSet set];
         for (LCNPAppModel *candidate in hiddenApps) {
-            if (candidate.folderName.length > 0) {
-                [hiddenNames addObject:candidate.folderName];
-            }
+            NSString *key = [self hiddenAppKey:candidate];
+            if (key.length > 0) [stillHidden addObject:key];
         }
+        [self.revealedHiddenNames intersectSet:stillHidden];
+    }
+    // 未显示的隐藏应用不留在 Dock/文件夹里占位（防文件夹预览泄漏）；
+    // 已临时显示的那个可正常拖进 Dock/文件夹，不清。
+    NSMutableSet<NSString *> *hiddenNames = [NSMutableSet set];
+    for (LCNPAppModel *candidate in hiddenApps) {
+        if (candidate.folderName.length > 0 &&
+            ![self isHiddenAppRevealed:candidate]) {
+            [hiddenNames addObject:candidate.folderName];
+        }
+    }
+    if (hiddenNames.count > 0) {
         NSMutableArray *dockNames = [NSMutableArray
             arrayWithArray:self.dockOrderNames ?: @[]];
         NSUInteger dockCountBefore = dockNames.count;
@@ -2179,9 +2344,12 @@ oppositeMultitask:(BOOL)currentlyMultitask;
         [NSMutableArray arrayWithArray:visibleApps];
     [withPseudo addObject:[self pluginSettingsAppModel]];
     [withPseudo addObject:[self pluginAppStoreAppModel]];
+    [withPseudo addObject:[self pluginSourcesAppModel]];
+    [withPseudo addObject:[self pluginModulesAppModel]];
     NSArray<LCNPAppModel *> *ordered = LCNPAppsInCustomOrder(withPseudo);
     NSMutableArray<LCNPAppModel *> *pseudoApps = [NSMutableArray arrayWithArray:@[
-        [self pluginSettingsAppModel], [self pluginAppStoreAppModel]]];
+        [self pluginSettingsAppModel], [self pluginAppStoreAppModel],
+        [self pluginSourcesAppModel], [self pluginModulesAppModel]]];
     NSMutableArray<LCNPAppModel *> *unplaced = [NSMutableArray array];
     for (LCNPAppModel *pseudo in pseudoApps) {
         BOOL placed =
@@ -2521,7 +2689,9 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     NSMutableArray<NSDictionary *> *actions = [NSMutableArray array];
     [actions addObject:[self glassMenuActionWithTitle:
         member.isPluginSettings ? @"打开设置"
-            : (member.isPluginAppStore ? @"打开 App 更新" : @"打开")
+            : (member.isPluginAppStore ? @"打开 App 更新"
+            : (member.isPluginSources ? @"打开软件源"
+            : (member.isPluginModules ? @"打开模块" : @"打开")))
         symbol:@"arrow.up.forward.app" destructive:NO handler:^{
         [weakSelf closeFolderOverlayAnimated:NO];
         [weakSelf launchApp:member fromRect:CGRectZero];
@@ -2809,10 +2979,9 @@ oppositeMultitask:(BOOL)currentlyMultitask;
         pitchY = availableHeight / (CGFloat)rows;
         if (pitchY < basePitchY) pitchY = basePitchY;
     } else {
-        // 极简图标照 iOS 原生主屏幕：一排四个占满屏宽。
-        // 图标 64（390 宽）/60（375 宽），左右边距约 27，
-        // 图标间距由屏宽反算（390 宽约 26.7），不按屏宽四等分
-        // 把图标摊稀（旧版边距只有约 19、间距约 37，看着不原生）。
+        // 极简图标一排四个占满屏宽，图标与 Dock 同大小约 72
+        // （390 宽图标 72、左右边距约 18、间距约 22；375 宽
+        // 图标 69），间距由屏宽反算。Dock 本身不动。
         // 格宽=步距（含半个间距），标题/点按区随格走；
         // 原点左移半个间距差，使首尾图标外缘正好落在边距上。
         columns = 4;
@@ -2875,9 +3044,6 @@ oppositeMultitask:(BOOL)currentlyMultitask;
 #endif
         [iconView configureWithApp:app showsLabel:YES];
         iconView.isDockIcon = NO;
-        iconView.onContextMenu = ^UIMenu *(LCNPAppIconView *pressed) {
-            return [weakSelf lcNativeMenuForIconView:pressed];
-        };
         iconView.onTap = ^(LCNPAppIconView *tapped) {
             [weakSelf handleIconTap:tapped];
         };
@@ -3114,9 +3280,6 @@ oppositeMultitask:(BOOL)currentlyMultitask;
             };
             iconView.onMinusTap = ^(LCNPAppIconView *tapped) {
                 [weakSelf handleMinusTapForIconView:tapped];
-            };
-            iconView.onContextMenu = ^UIMenu *(LCNPAppIconView *pressed) {
-                return [weakSelf lcNativeMenuForIconView:pressed];
             };
             [self.dockView.contentView addSubview:iconView];
             // 入层后再设编辑态，抖动动画挂在已上屏的层上；
@@ -3384,23 +3547,6 @@ oppositeMultitask:(BOOL)currentlyMultitask;
         (UIGestureRecognizer *)otherGestureRecognizer {
     // 分页滚动与图标/空白手势不并行：左右滑优先翻页。
     return NO;
-}
-
-- (void)presentActionSheet:(UIAlertController *)sheet
-               sourceView:(UIView *)sourceView
-               sourceRect:(CGRect)sourceRect {
-    if (self.presentedViewController != nil) {
-        return;
-    }
-    UIPopoverPresentationController *popover = sheet.popoverPresentationController;
-    if (popover != nil) {
-        popover.sourceView = sourceView ?: self.view;
-        popover.sourceRect = CGRectIsEmpty(sourceRect)
-            ? CGRectMake(CGRectGetMidX(self.view.bounds),
-                         CGRectGetMidY(self.view.bounds), 1.0, 1.0)
-            : sourceRect;
-    }
-    [self presentViewController:sheet animated:YES completion:nil];
 }
 
 
@@ -3724,6 +3870,18 @@ oppositeMultitask:(BOOL)currentlyMultitask;
             [weakSelf exitEditMode];
             [weakSelf selectTab:4];
         }]];
+    } else if (app.isPluginSources) {
+        [actions addObject:[self glassMenuActionWithTitle:@"打开软件源"
+            symbol:@"books.vertical.fill" destructive:NO handler:^{
+            [weakSelf exitEditMode];
+            [weakSelf selectTab:1];
+        }]];
+    } else if (app.isPluginModules) {
+        [actions addObject:[self glassMenuActionWithTitle:@"打开模块"
+            symbol:@"puzzlepiece.extension.fill" destructive:NO handler:^{
+            [weakSelf exitEditMode];
+            [weakSelf selectTab:2];
+        }]];
     } else {
         if ([self safeIsGuestRunningForApp:app]) {
             [actions addObject:[self glassMenuActionWithTitle:@"关闭应用"
@@ -3810,161 +3968,6 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     [actions addObject:[self glassMenuActionWithTitle:@"取消"
         symbol:@"xmark" destructive:NO handler:^{}]] ;
     [self showGlassMenuForIconView:iconView actions:actions];
-}
-
-/// LC 原生长按菜单复刻（对照 lc-src LCAppBannerViewController.makeContextMenu）：
-/// 容器（多容器时内嵌单选）/ 打开数据文件夹 / 多任务⇄启动 /
-/// 添加到主屏幕（复制启动链接、保存App图标、创建AppClip）/ 设置 / 卸载。
-/// 系统 UIContextMenu 样式与 LC 本体一致；功能走 LC 数据与入口，防御性。
-- (UIMenu *)lcNativeMenuForIconView:(LCNPAppIconView *)iconView {
-    LCNPAppModel *app = iconView.app;
-    if (app == nil || app.isPluginPseudoApp || self.launching ||
-        self.editingDesktop) {
-        return nil;
-    }
-    @try {
-        __weak typeof(self) weakSelf = self;
-        BOOL isShared = !app.isFromPrivateDirectory;
-        NSString *selectedContainer =
-            [LCNPEnv selectedContainerFolderNameForApp:app];
-        NSMutableArray<UIMenuElement *> *children = [NSMutableArray array];
-
-        // 运行中额外给关闭应用（LC 菜单没有，但桌面需要；放最前面单独一组）。
-        if ([self safeIsGuestRunningForApp:app]) {
-            UIAction *close = [UIAction
-                actionWithTitle:@"关闭应用"
-                          image:[UIImage systemImageNamed:@"xmark.circle"]
-                     identifier:nil
-                        handler:^(UIAction *action) {
-                [weakSelf closeRunningApp:app];
-            }];
-            close.attributes = UIMenuElementAttributesDestructive;
-            [children addObject:[UIMenu menuWithTitle:@""
-                                                image:nil
-                                           identifier:nil
-                                              options:UIMenuOptionsDisplayInline
-                                             children:@[close]]];
-        }
-
-        // 1. 容器单选（多容器时）。
-        NSArray<NSDictionary *> *containers = [LCNPEnv containersForApp:app];
-        if (containers.count > 1) {
-            NSMutableArray<UIMenuElement *> *containerActions =
-                [NSMutableArray array];
-            for (NSDictionary *container in containers) {
-                NSString *folder = container[@"folderName"];
-                UIAction *action = [UIAction
-                    actionWithTitle:container[@"name"]
-                              image:nil
-                         identifier:nil
-                            handler:^(UIAction *uiAction) {
-                    [LCNPEnv setSelectedContainerFolderName:folder forApp:app];
-                }];
-                action.state = [folder isEqualToString:selectedContainer]
-                    ? UIMenuElementStateOn : UIMenuElementStateOff;
-                [containerActions addObject:action];
-            }
-            [children addObject:[UIMenu menuWithTitle:@"Containers"
-                                                image:nil
-                                           identifier:nil
-                                              options:UIMenuOptionsDisplayInline
-                                             children:containerActions]];
-        }
-
-        // 2. 主菜单组（标题为应用文件夹名，同 LC relativeBundlePath）。
-        NSMutableArray<UIMenuElement *> *section = [NSMutableArray array];
-        if (!isShared && selectedContainer.length > 0) {
-            [section addObject:[UIAction
-                actionWithTitle:@"打开数据文件夹"
-                          image:[UIImage systemImageNamed:@"folder"]
-                     identifier:nil
-                        handler:^(UIAction *action) {
-                [weakSelf openDataFolderForApp:app
-                                     container:selectedContainer];
-            }]];
-        }
-        BOOL multitask = [self shouldLaunchInMultitaskForApp:app];
-        [section addObject:[UIAction
-            actionWithTitle:multitask ? @"启动" : @"多任务"
-                      image:[UIImage systemImageNamed:
-                                 multitask ? @"play.fill"
-                                           : @"macwindow.badge.plus"]
-                 identifier:nil
-                    handler:^(UIAction *action) {
-            [weakSelf launchApp:app
-                      iconView:iconView
-             oppositeMultitask:multitask];
-        }]];
-        UIMenu *homeScreenMenu = [UIMenu
-            menuWithTitle:@"添加到主屏幕"
-                    image:[UIImage systemImageNamed:@"plus.app"]
-               identifier:nil
-                  options:0
-                 children:@[
-            [UIAction actionWithTitle:@"复制启动链接"
-                                image:[UIImage systemImageNamed:@"link"]
-                           identifier:nil
-                              handler:^(UIAction *action) {
-                [weakSelf copyLaunchURLForApp:app
-                                    container:selectedContainer];
-            }],
-            [UIAction actionWithTitle:@"保存App图标"
-                                image:[UIImage systemImageNamed:
-                                           @"square.and.arrow.down"]
-                           identifier:nil
-                              handler:^(UIAction *action) {
-                [weakSelf saveIconForApp:app iconView:iconView];
-            }],
-            [UIAction actionWithTitle:@"创建AppClip"
-                                image:[UIImage systemImageNamed:@"appclip"]
-                           identifier:nil
-                              handler:^(UIAction *action) {
-                [weakSelf showMessage:
-                    @"创建AppClip 请回 LC 原生界面长按应用操作"];
-            }],
-        ]];
-        [section addObject:homeScreenMenu];
-        // LC 原版隐藏选项：普通应用「隐藏应用」，三击解锁后显示的
-        // 隐藏应用「解锁隐藏应用」（取消隐藏并解锁）。
-        [section addObject:[UIAction
-            actionWithTitle:app.isHidden ? @"解锁隐藏应用" : @"隐藏应用"
-                      image:[UIImage systemImageNamed:
-                                 app.isHidden ? @"eye.fill" : @"eye.slash"]
-                 identifier:nil
-                    handler:^(UIAction *action) {
-            if (app.isHidden) {
-                [weakSelf unhideHiddenApp:app];
-            } else {
-                [weakSelf hideAppFromDesktop:app];
-            }
-        }]];
-        [section addObject:[UIAction
-            actionWithTitle:@"设置"
-                      image:[UIImage systemImageNamed:@"gear"]
-                 identifier:nil
-                    handler:^(UIAction *action) {
-            [weakSelf presentAppSettingsForApp:app];
-        }]];
-        {
-            UIAction *uninstall = [UIAction
-                actionWithTitle:@"删除应用"
-                          image:[UIImage systemImageNamed:@"trash"]
-                     identifier:nil
-                        handler:^(UIAction *action) {
-                [weakSelf confirmUninstallApp:app];
-            }];
-            uninstall.attributes = UIMenuElementAttributesDestructive;
-            [section addObject:uninstall];
-        }
-        [children addObject:[UIMenu menuWithTitle:app.folderName ?: @""
-                                            image:nil
-                                       identifier:nil
-                                          options:UIMenuOptionsDisplayInline
-                                         children:section]];
-        return [UIMenu menuWithTitle:@"" children:children];
-    } @catch (NSException *exception) {
-        return nil;
-    }
 }
 
 - (BOOL)shouldLaunchInMultitaskForApp:(LCNPAppModel *)app {
@@ -4106,10 +4109,6 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     } @catch (NSException *exception) {
         [self showMessage:@"保存图标失败"];
     }
-}
-
-- (void)confirmUninstallApp:(LCNPAppModel *)app {
-    [self confirmDeleteApp:app];
 }
 
 - (void)confirmDeleteFolder:(LCNPAppModel *)folder {
@@ -4337,6 +4336,7 @@ oppositeMultitask:(BOOL)currentlyMultitask {
         [NSMutableArray arrayWithArray:self.hiddenApps ?: @[]];
     [hidden removeObject:app];
     self.hiddenApps = hidden;
+    [self.revealedHiddenNames removeObject:[self hiddenAppKey:app]];
     NSMutableArray<LCNPAppModel *> *all =
         [NSMutableArray arrayWithArray:self.allApps ?: @[]];
     [all removeObject:app];
@@ -4654,6 +4654,14 @@ oppositeMultitask:(BOOL)currentlyMultitask {
             view.layoutMode = showsLabel
                 ? [LCNPSettings desktopLayoutMode]
                 : LCNPDesktopLayoutModeNative;
+            // 图标大小随落点同步：桌面极简格约 72，拖进 Dock
+            // 回到 Dock 固定 60（不动 Dock 几何），反之亦然。
+            view.isNativeDesktopIcon = showsLabel &&
+                view.layoutMode == LCNPDesktopLayoutModeNative;
+            view.nativeIconSide = view.isNativeDesktopIcon
+                ? LCNPNativeIconSideForScreenWidth(
+                      CGRectGetWidth(strongSelf.scrollView.bounds))
+                : 60.0;
             view.isDockIcon = !showsLabel;
             view.showsLabel = showsLabel;
             if (view.superview != targetSuperview) {
@@ -4714,7 +4722,6 @@ oppositeMultitask:(BOOL)currentlyMultitask {
                                        point.y - CGRectGetMidY(cellFrame));
     self.dragStartPoint = point;
     self.dragMovedDistance = 0.0;
-    self.dragSourceWasDock = iconView.isDockIcon;
     self.dragOriginalGridApps = [self.apps copy] ?: @[];
     self.dragOriginalDockApps = [[self dockDisplayApps] copy] ?: @[];
     self.dragPreviewGridApps = self.dragOriginalGridApps;
@@ -4958,7 +4965,6 @@ oppositeMultitask:(BOOL)currentlyMultitask {
             [self clearFolderCandidate];
             self.folderCandidateView = candidate;
             self.folderCandidateCenter = candidateCenter;
-            self.folderCandidateSince = now;
             self.folderArmed = NO;
             __weak typeof(self) weakSelf = self;
             __weak LCNPAppIconView *weakCandidate = candidate;
@@ -5328,6 +5334,14 @@ oppositeMultitask:(BOOL)currentlyMultitask {
             [self selectTab:4];
             return;
         }
+        if (iconView.app.isPluginSources) {
+            [self selectTab:1];
+            return;
+        }
+        if (iconView.app.isPluginModules) {
+            [self selectTab:2];
+            return;
+        }
         CGRect frame = [self frameInWindowForIconView:iconView];
         if (CGRectIsEmpty(frame)) {
             frame = [iconView convertRect:[iconView iconImageFrameInBounds] toView:nil];
@@ -5347,7 +5361,9 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     if (app.isPluginPseudoApp) {
         [self closeFolderOverlayAnimated:NO];
         [self hideSearchOverlay];
-        [self selectTab:app.isPluginAppStore ? 4 : 3];
+        [self selectTab:app.isPluginAppStore ? 4
+            : (app.isPluginSources ? 1
+            : (app.isPluginModules ? 2 : 3))];
         return;
     }
     [self closeFolderOverlayAnimated:NO];
@@ -5962,7 +5978,6 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
 @property (nonatomic, assign) BOOL observingActive;
 @property (nonatomic, assign) BOOL scanning;
 @property (nonatomic, assign) BOOL pendingRefresh;
-@property (nonatomic, assign) BOOL lastGuestVisible;
 /// 单击回首页/设置/逃生回桌面后锁定：轮询即使误判客体仍可见，
 /// 也不能藏掉插件桌面露出 LC 原生列表。插件主动进应用/回原生时解除。
 @property (nonatomic, assign) BOOL homeDesktopPinned;
@@ -6057,6 +6072,14 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
     }
     if ([self consumePendingHomeDesktopIfNeeded]) {
         return;
+    }
+    // 切回 LC：先清变换强制重建网格/Dock，再重扫刷新，
+    // 避免切走期间尺寸变化/动画残留导致桌面错位重叠。
+    if (self.mode == LCNPDesktopModeVisible) {
+        @try {
+            [self.desktopViewController prepareForForegroundReturn];
+        } @catch (NSException *exception) {
+        }
     }
     [self refreshApps];
 }
@@ -6260,30 +6283,6 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
     });
 }
 
-- (void)showSettingsFromFloatingBall {
-    self.homeDesktopPinned = YES;
-    if ([NSThread isMainThread] && self.desktopWindow != nil) {
-        [self forceShowDesktopSelectingTab:3];
-        return;
-    }
-    dispatch_async(dispatch_get_main_queue(), ^{
-        @try {
-            if (self.desktopWindow == nil) {
-                NSUserDefaults *defaults = [LCNPEnv pluginDefaults];
-                [defaults setObject:@3 forKey:[LCNPDefaultsPrefix
-                    stringByAppendingString:@"pendingTab"]];
-                [defaults setBool:YES forKey:[LCNPDefaultsPrefix
-                    stringByAppendingString:@"pendingHomeDesktop"]];
-                [defaults synchronize];
-                [self installDesktop];
-                return;
-            }
-            [self forceShowDesktopSelectingTab:3];
-        } @catch (NSException *exception) {
-        }
-    });
-}
-
 - (NSArray<LCNPAppModel *> *)installedAppsForSwitcherIconLookup {
     @try {
         NSMutableArray<LCNPAppModel *> *result = [NSMutableArray array];
@@ -6323,7 +6322,6 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
 
 - (void)guestVisibilityChanged:(BOOL)guestVisible {
     dispatch_async(dispatch_get_main_queue(), ^{
-        self.lastGuestVisible = guestVisible;
         if (self.homeDesktopPinned &&
             self.mode != LCNPDesktopModeHiddenToNative) {
             // 回首页已锁定插件桌面：minimize 异步隐藏期间/误判客体可见时
