@@ -7,7 +7,7 @@
 #import <QuartzCore/QuartzCore.h>
 #import <LocalAuthentication/LocalAuthentication.h>
 
-NSString *const LCNPVersion = @"1";
+NSString *const LCNPVersion = @"1.1";
 NSString *const LCNPDisplayName = @"LC原生插件（LC-iOSNative）";
 NSString *const LCNPDefaultsPrefix = @"LCNP.";
 
@@ -672,8 +672,35 @@ static NSString *LCNPUpdateDefaultsKey(NSString *suffix) {
 
 NSString *LCNPUpdateKeyForApp(LCNPAppModel *app) {
     if (app == nil) return @"";
-    if (app.bundleId.length > 0) return app.bundleId;
-    return app.folderName ?: @"";
+    // 键带文件夹+名称：同包名多份（抖多/果多共用包名）各记
+    // 各的最近更新/蓝点，旧口径只按包名会互相吞记录、串蓝点。
+    NSString *name = [[app.displayName ?: @""
+        stringByTrimmingCharactersInSet:
+            [NSCharacterSet whitespaceAndNewlineCharacterSet]]
+        lowercaseString];
+    if (app.bundleId.length > 0 || app.folderName.length > 0) {
+        return [NSString stringWithFormat:@"%@|%@|%@",
+            app.bundleId ?: @"", app.folderName ?: @"", name];
+    }
+    return name;
+}
+
+/// 旧版键（只按包名/文件夹）基线迁移：新键没记过时先认旧
+/// 基线，不把存量应用当首次见到重记、漏掉真更新。
+static NSString *LCNPLegacyBaselineValue(NSDictionary *table,
+                                         LCNPAppModel *app,
+                                         NSString *key) {
+    NSString *value = LCNPStringFromObject(table[key]);
+    if (value.length > 0) return value;
+    if (app.bundleId.length > 0) {
+        value = LCNPStringFromObject(table[app.bundleId]);
+        if (value.length > 0) return value;
+    }
+    if (app.folderName.length > 0) {
+        value = LCNPStringFromObject(table[app.folderName]);
+        if (value.length > 0) return value;
+    }
+    return nil;
 }
 
 NSComparisonResult LCNPCompareVersions(NSString *left, NSString *right) {
@@ -835,8 +862,8 @@ void LCNPReconcileInstalledAppsForUpdates(NSArray<LCNPAppModel *> *apps) {
                 LCNPUpdateDefaultsKey(@"blueDotBaselineV3")];
             changed = YES;
         }
-        // 同 bundleId 多份拷贝只按最高版本对账一次，防新旧拷贝
-        // 交替处理把 known 版本来回改、蓝点反复误亮。
+        // 键带文件夹+名称，同包名多份拷贝逐份对账、各记各的
+        // 最近更新与蓝点；同一文件夹重复模型只对账一次。
         NSMutableDictionary<NSString *, LCNPAppModel *> *byKey =
             [NSMutableDictionary dictionary];
         NSMutableDictionary<NSString *, NSMutableArray<LCNPAppModel *> *>
@@ -877,8 +904,18 @@ void LCNPReconcileInstalledAppsForUpdates(NSArray<LCNPAppModel *> *apps) {
                 app.hasUpdatedBlueDot = NO;
                 continue;
             }
-            NSString *knownVersion = LCNPStringFromObject(known[key]);
-            NSString *openedVersion = LCNPStringFromObject(lastOpened[key]);
+            NSString *knownVersion =
+                LCNPLegacyBaselineValue(known, app, key);
+            NSString *openedVersion =
+                LCNPLegacyBaselineValue(lastOpened, app, key);
+            if (known[key] == nil && knownVersion.length > 0) {
+                known[key] = knownVersion;
+                changed = YES;
+            }
+            if (lastOpened[key] == nil && openedVersion.length > 0) {
+                lastOpened[key] = openedVersion;
+                changed = YES;
+            }
             if (knownVersion.length == 0) {
                 // 首次见到：记基线，不让存量应用齐亮蓝点。
                 known[key] = current;
@@ -891,7 +928,15 @@ void LCNPReconcileInstalledAppsForUpdates(NSArray<LCNPAppModel *> *apps) {
                 // 版本变新：记一条最近更新（同 key 同目标版本不重复记）。
                 BOOL exists = NO;
                 for (NSDictionary *record in records) {
-                    if ([LCNPStringFromObject(record[@"key"]) isEqualToString:key] &&
+                    BOOL sameCopy =
+                        [LCNPStringFromObject(record[@"key"])
+                            isEqualToString:key] ||
+                        ([LCNPStringFromObject(record[@"bundleId"])
+                             isEqualToString:app.bundleId ?: @""] &&
+                         [LCNPStringFromObject(record[@"folderName"])
+                             isEqualToString:app.folderName ?: @""] &&
+                         app.folderName.length > 0);
+                    if (sameCopy &&
                         [LCNPStringFromObject(record[@"toVersion"])
                             isEqualToString:current]) {
                         exists = YES;
@@ -899,8 +944,23 @@ void LCNPReconcileInstalledAppsForUpdates(NSArray<LCNPAppModel *> *apps) {
                     }
                 }
                 if (!exists) {
-                    NSDictionary *info = app.bundleId.length > 0
-                        ? sourceInfos[app.bundleId] : nil;
+                    // 源信息先按包名+文件夹认这一份，包名键只在
+                    // 它记的正是这一份/没记文件夹时兜底，防串简介。
+                    NSString *infoKey = [NSString stringWithFormat:
+                        @"%@|%@", app.bundleId ?: @"",
+                        app.folderName ?: @""];
+                    NSDictionary *info = sourceInfos[infoKey];
+                    if (info == nil && app.bundleId.length > 0) {
+                        NSDictionary *byBundle =
+                            sourceInfos[app.bundleId];
+                        NSString *infoFolder =
+                            LCNPStringFromObject(byBundle[@"folderName"]);
+                        if (infoFolder.length == 0 ||
+                            [infoFolder isEqualToString:
+                                app.folderName ?: @""]) {
+                            info = byBundle;
+                        }
+                    }
                     NSString *description = @"";
                     if (info != nil &&
                         LCNPCompareVersions(
@@ -938,7 +998,15 @@ void LCNPReconcileInstalledAppsForUpdates(NSArray<LCNPAppModel *> *apps) {
             // 比当前旧才亮。没记录绝不亮，旧误记清不掉也亮不起来。
             BOOL hasUnopenedRecord = NO;
             for (NSDictionary *record in records) {
-                if ([LCNPStringFromObject(record[@"key"]) isEqualToString:key] &&
+                BOOL sameCopy =
+                    [LCNPStringFromObject(record[@"key"])
+                        isEqualToString:key] ||
+                    (app.folderName.length > 0 &&
+                     [LCNPStringFromObject(record[@"folderName"])
+                         isEqualToString:app.folderName] &&
+                     [LCNPStringFromObject(record[@"bundleId"])
+                         isEqualToString:app.bundleId ?: @""]);
+                if (sameCopy &&
                     [LCNPStringFromObject(record[@"toVersion"])
                         isEqualToString:current] &&
                     ![record[@"opened"] boolValue]) {
@@ -982,20 +1050,38 @@ void LCNPRecordInstalledUpdate(LCNPAppModel *app,
         NSMutableArray *records = LCNPMutableUpdateRecords();
         NSString *from = LCNPStringFromObject(fromVersion);
         if (from.length == 0) {
-            from = LCNPStringFromObject(known[key]) ?: current;
+            from = LCNPLegacyBaselineValue(known, app, key) ?: current;
         }
-        // 同 key 同目标版本只留最新一条并挪到最前：同版本重装也要
-        // 刷新日期进最近更新，不能因旧记录存在就跳过。
+        // 同一份拷贝（包名+文件夹+名称）只留最新一条并挪到
+        // 最前：同版本重装也要刷新日期进最近更新，不能因旧
+        // 记录存在就跳过；同包名别份拷贝的记录不许被吞。
         for (NSInteger i = (NSInteger)records.count - 1; i >= 0; i--) {
             NSDictionary *record = records[i];
-            if ([LCNPStringFromObject(record[@"key"]) isEqualToString:key] &&
-                [LCNPStringFromObject(record[@"toVersion"])
-                    isEqualToString:current]) {
+            BOOL sameCopy =
+                [LCNPStringFromObject(record[@"key"])
+                    isEqualToString:key] ||
+                (app.folderName.length > 0 &&
+                 [LCNPStringFromObject(record[@"folderName"])
+                     isEqualToString:app.folderName] &&
+                 [LCNPStringFromObject(record[@"bundleId"])
+                     isEqualToString:app.bundleId ?: @""]);
+            if (sameCopy) {
                 [records removeObjectAtIndex:(NSUInteger)i];
             }
         }
-        NSDictionary *info = app.bundleId.length > 0
-            ? LCNPStoredSourceAppInfos()[app.bundleId] : nil;
+        NSDictionary *infos = LCNPStoredSourceAppInfos();
+        NSString *infoKey = [NSString stringWithFormat:@"%@|%@",
+            app.bundleId ?: @"", app.folderName ?: @""];
+        NSDictionary *info = infos[infoKey];
+        if (info == nil && app.bundleId.length > 0) {
+            NSDictionary *byBundle = infos[app.bundleId];
+            NSString *infoFolder =
+                LCNPStringFromObject(byBundle[@"folderName"]);
+            if (infoFolder.length == 0 ||
+                [infoFolder isEqualToString:app.folderName ?: @""]) {
+                info = byBundle;
+            }
+        }
         NSString *description = @"";
         if (info != nil &&
             LCNPCompareVersions(LCNPStringFromObject(info[@"version"]),
@@ -1011,7 +1097,9 @@ void LCNPRecordInstalledUpdate(LCNPAppModel *app,
                 @"name": app.displayName ?: @"",
                 @"fromVersion": from,
                 @"toVersion": current,
-                @"date": app.installationDate ?: [NSDate date],
+                // 日期记成功时刻，不用 installationDate（可能是
+                // 旧装日期/签名落盘时刻，最近更新排序会旧）。
+                @"date": [NSDate date],
                 @"description": description,
                 @"opened": @NO,
             }];
@@ -1043,9 +1131,11 @@ void LCNPMarkAppOpenedForUpdates(LCNPAppModel *app) {
     @synchronized ([LCNPEnv class]) {
     @try {
         NSString *current = app.versionString ?: @"";
-        // bundleId 与 folderName 两把键都清：扫描时 bundleId 可能一时
-        // 为空用 folderName 记账，打开时反之，单清一把必漏。
+        // 新键（包名|文件夹|名称）与旧键都清基线；记录只清
+        // 这一份拷贝的，同包名别份未打开记录不许连带清掉。
         NSMutableSet<NSString *> *keys = [NSMutableSet set];
+        NSString *ownKey = LCNPUpdateKeyForApp(app);
+        if (ownKey.length > 0) [keys addObject:ownKey];
         if (app.bundleId.length > 0) [keys addObject:app.bundleId];
         if (app.folderName.length > 0) [keys addObject:app.folderName];
         if (keys.count == 0) return;
@@ -1068,15 +1158,34 @@ void LCNPMarkAppOpenedForUpdates(LCNPAppModel *app) {
         NSMutableArray *records = LCNPMutableUpdateRecords();
         BOOL changed = NO;
         for (NSMutableDictionary *record in records) {
-            BOOL match = [keys containsObject:
-                LCNPStringFromObject(record[@"key"]) ?: @""];
-            if (!match && app.bundleId.length > 0) {
-                match = [LCNPStringFromObject(record[@"bundleId"])
-                    isEqualToString:app.bundleId];
-            }
-            if (!match && app.folderName.length > 0) {
-                match = [LCNPStringFromObject(record[@"folderName"])
-                    isEqualToString:app.folderName];
+            NSString *recordFolder =
+                LCNPStringFromObject(record[@"folderName"]) ?: @"";
+            NSString *recordBundle =
+                LCNPStringFromObject(record[@"bundleId"]) ?: @"";
+            BOOL match = NO;
+            if ([LCNPStringFromObject(record[@"key"])
+                    isEqualToString:ownKey]) {
+                match = YES;
+            } else if (recordFolder.length > 0 &&
+                       app.folderName.length > 0) {
+                // 带文件夹的记录只认文件夹+包名都对上的那份。
+                match = [recordFolder isEqualToString:app.folderName] &&
+                    (recordBundle.length == 0 ||
+                     [recordBundle isEqualToString:app.bundleId ?: @""]);
+            } else if (recordBundle.length > 0 &&
+                       [recordBundle isEqualToString:app.bundleId ?: @""]) {
+                // 旧记录没文件夹：名称对上才清，防同包多份串清。
+                NSString *recordName = [[LCNPStringFromObject(
+                    record[@"name"]) ?: @""
+                    stringByTrimmingCharactersInSet:
+                        [NSCharacterSet whitespaceAndNewlineCharacterSet]]
+                    lowercaseString];
+                NSString *appName = [[app.displayName ?: @""
+                    stringByTrimmingCharactersInSet:
+                        [NSCharacterSet whitespaceAndNewlineCharacterSet]]
+                    lowercaseString];
+                match = recordName.length == 0 ||
+                    [recordName isEqualToString:appName];
             }
             if (match && ![record[@"opened"] boolValue]) {
                 record[@"opened"] = @YES;
@@ -1742,6 +1851,11 @@ void LCNPMarkAppOpenedForUpdates(LCNPAppModel *app) {
         model.folderName = folderName;
         model.displayName = displayName;
         model.bundleId = LCNPStringFromObject(info[@"CFBundleIdentifier"]) ?: @"";
+        // 宿主键名拼写就是 LCOrignalBundleIdentifier（少个 i），
+        // 正确拼写一并兜底读。
+        model.originalBundleId =
+            LCNPStringFromObject(lcInfo[@"LCOrignalBundleIdentifier"]) ?:
+            (LCNPStringFromObject(lcInfo[@"LCOriginalBundleIdentifier"]) ?: @"");
         model.versionString =
             LCNPStringFromObject(info[@"CFBundleShortVersionString"]) ?: @"";
         model.buildVersion =

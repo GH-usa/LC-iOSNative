@@ -682,115 +682,165 @@ static NSData *LCNPSBInflateRaw(NSData *data, NSUInteger expectedSize) {
     return output;
 }
 
-static NSDictionary *LCNPSBInspectIPAData(NSData *zipData) {
-    @try {
-        if (zipData.length < 22) return nil;
-        const unsigned char *bytes = zipData.bytes;
-        NSUInteger searchLength = MIN(zipData.length, (NSUInteger)(65557));
-        NSInteger eocd = -1;
-        for (NSInteger i = (NSInteger)zipData.length - 22;
-             i >= (NSInteger)(zipData.length - searchLength); i--) {
-            if (LCNPSBReadU32(bytes + i) == 0x06054b50) { eocd = i; break; }
-        }
-        if (eocd < 0) return nil;
-        uint32_t centralSize = LCNPSBReadU32(bytes + eocd + 12);
-        uint32_t centralOffset = LCNPSBReadU32(bytes + eocd + 16);
-        if (centralOffset == 0xFFFFFFFF || centralSize == 0xFFFFFFFF ||
-            (uint64_t)centralOffset + centralSize > zipData.length) return nil;
-        NSUInteger cursor = centralOffset;
-        NSDictionary *infoEntry = nil;
-        NSMutableArray<NSDictionary *> *iconEntries = [NSMutableArray array];
-        while (cursor + 46 <= zipData.length &&
-               LCNPSBReadU32(bytes + cursor) == 0x02014b50) {
-            uint16_t method = LCNPSBReadU16(bytes + cursor + 10);
-            uint32_t compressed = LCNPSBReadU32(bytes + cursor + 20);
-            uint32_t uncompressed = LCNPSBReadU32(bytes + cursor + 24);
-            uint16_t nameLength = LCNPSBReadU16(bytes + cursor + 28);
-            uint16_t extraLength = LCNPSBReadU16(bytes + cursor + 30);
-            uint16_t commentLength = LCNPSBReadU16(bytes + cursor + 32);
-            uint32_t localOffset = LCNPSBReadU32(bytes + cursor + 42);
-            if (cursor + 46 + nameLength > zipData.length) break;
-            NSString *name = [[NSString alloc] initWithBytes:bytes + cursor + 46
-                                                      length:nameLength
-                                                    encoding:NSUTF8StringEncoding] ?: @"";
-            NSDictionary *entry = @{
-                @"name": name, @"method": @(method),
-                @"compressed": @(compressed), @"uncompressed": @(uncompressed),
-                @"localOffset": @(localOffset),
-            };
-            NSArray<NSString *> *parts = [name componentsSeparatedByString:@"/"];
-            if (parts.count == 3 && [parts[0] isEqualToString:@"Payload"] &&
-                [parts[1] hasSuffix:@".app"] && [parts[2] isEqualToString:@"Info.plist"]) {
-                infoEntry = entry;
-            } else if (parts.count == 3 && [parts[0] isEqualToString:@"Payload"] &&
-                       [parts[1] hasSuffix:@".app"] &&
-                       [parts[2].lowercaseString containsString:@"appicon"] &&
-                       [parts[2].lowercaseString hasSuffix:@".png"]) {
-                [iconEntries addObject:entry];
-            }
-            cursor += 46 + nameLength + extraLength + commentLength;
-        }
-        if (infoEntry == nil) return nil;
-        NSData *(^extract)(NSDictionary *) = ^NSData *(NSDictionary *entry) {
-            NSUInteger local = [entry[@"localOffset"] unsignedIntegerValue];
-            if (local + 30 > zipData.length ||
-                LCNPSBReadU32(bytes + local) != 0x04034b50) return nil;
-            uint16_t nameLength = LCNPSBReadU16(bytes + local + 26);
-            uint16_t extraLength = LCNPSBReadU16(bytes + local + 28);
-            NSUInteger start = local + 30 + nameLength + extraLength;
-            NSUInteger compressed = [entry[@"compressed"] unsignedIntegerValue];
-            if (start + compressed > zipData.length) return nil;
-            NSData *raw = [zipData subdataWithRange:NSMakeRange(start, compressed)];
-            uint16_t method = [entry[@"method"] unsignedShortValue];
-            if (method == 0) return raw;
-            if (method == 8) {
-                return LCNPSBInflateRaw(raw,
-                    [entry[@"uncompressed"] unsignedIntegerValue]);
-            }
-            return nil;
-        };
-        NSData *plistData = extract(infoEntry);
-        if (plistData.length == 0) return nil;
-        id plist = [NSPropertyListSerialization propertyListWithData:plistData
-                                                               options:0
-                                                                format:NULL error:NULL];
-        if (![plist isKindOfClass:[NSDictionary class]]) return nil;
-        NSMutableDictionary *result = [NSMutableDictionary dictionary];
-        NSString *bundleID = LCNPSBString(plist[@"CFBundleIdentifier"]);
-        NSString *name = LCNPSBString(plist[@"CFBundleDisplayName"]) ?:
-                         LCNPSBString(plist[@"CFBundleName"]);
-        NSString *version = LCNPSBString(plist[@"CFBundleShortVersionString"]);
-        NSString *build = LCNPSBString(plist[@"CFBundleVersion"]);
-        if (bundleID.length > 0) result[@"bundleIdentifier"] = bundleID;
-        if (name.length > 0) result[@"name"] = name;
-        if (version.length > 0) result[@"version"] = version;
-        if (build.length > 0) result[@"build"] = build;
-        [iconEntries sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
-            return [b[@"uncompressed"] compare:a[@"uncompressed"]];
-        }];
-        if (iconEntries.count > 0) {
-            NSData *iconData = extract(iconEntries.firstObject);
-            if (iconData.length > 0 && iconData.length < 4 * 1024 * 1024) {
-                result[@"iconData"] = iconData;
-            }
-        }
-        return result;
-    } @catch (NSException *exception) {
-        return nil;
-    }
-}
-
+/// 流式查 IPA：只读尾部 EOCD、中央目录与主 Info.plist/图标
+/// 条目本身，包再大（>512MB）也不整读内存、不设大小上限
+/// （ZIP32 偏移上限内）。改包回读校验与下载完核包名都走它，
+/// 大包不再必失败。中央目录/单条目设防爆上限防坏包撑内存。
 static NSDictionary *LCNPSBInspectIPAFile(NSURL *fileURL) {
     @try {
-        NSNumber *size = nil;
-        [fileURL getResourceValue:&size forKey:NSURLFileSizeKey error:NULL];
-        if (size.longLongValue <= 0 || size.longLongValue > 2LL * 1024 * 1024 * 1024) return nil;
-        // IPA 检查需要中央目录；大包只读尾部定位后再按条目偏移读，
-        // 这里为简单可靠，超过 512MB 不整读，避免内存峰值。
-        if (size.longLongValue > 512LL * 1024 * 1024) return nil;
-        NSData *data = [NSData dataWithContentsOfURL:fileURL
-                                             options:NSDataReadingMappedIfSafe error:NULL];
-        return LCNPSBInspectIPAData(data);
+        if (fileURL == nil) return nil;
+        NSNumber *sizeNumber = nil;
+        [fileURL getResourceValue:&sizeNumber forKey:NSURLFileSizeKey
+                            error:NULL];
+        unsigned long long fileSize = sizeNumber.unsignedLongLongValue;
+        if (fileSize < 22 || fileSize > 0xFFFFFFFFULL) return nil;
+        NSFileHandle *input =
+            [NSFileHandle fileHandleForReadingFromURL:fileURL error:NULL];
+        if (input == nil) return nil;
+        @try {
+            unsigned long long tailLength = MIN(fileSize, 66000ULL);
+            [input seekToFileOffset:fileSize - tailLength];
+            NSData *tail = [input readDataOfLength:(NSUInteger)tailLength];
+            if (tail.length < 22) return nil;
+            const unsigned char *tailBytes = tail.bytes;
+            NSInteger eocd = -1;
+            for (NSInteger i = (NSInteger)tail.length - 22; i >= 0; i--) {
+                if (LCNPSBReadU32(tailBytes + i) == 0x06054b50 &&
+                    i + 22 + LCNPSBReadU16(tailBytes + i + 20) ==
+                        (NSInteger)tail.length) {
+                    eocd = i;
+                    break;
+                }
+            }
+            if (eocd < 0) return nil;
+            uint32_t centralSize = LCNPSBReadU32(tailBytes + eocd + 12);
+            uint32_t centralOffset = LCNPSBReadU32(tailBytes + eocd + 16);
+            if (centralSize == 0xFFFFFFFF ||
+                centralOffset == 0xFFFFFFFF ||
+                centralSize > 64 * 1024 * 1024 ||
+                (unsigned long long)centralOffset + centralSize > fileSize) {
+                return nil;
+            }
+            [input seekToFileOffset:centralOffset];
+            NSData *central = [input readDataOfLength:centralSize];
+            if (central.length != centralSize) return nil;
+            const unsigned char *bytes = central.bytes;
+            NSDictionary *infoEntry = nil;
+            NSMutableArray<NSDictionary *> *iconEntries =
+                [NSMutableArray array];
+            NSUInteger cursor = 0;
+            while (cursor + 46 <= central.length &&
+                   LCNPSBReadU32(bytes + cursor) == 0x02014b50) {
+                uint16_t nameLength = LCNPSBReadU16(bytes + cursor + 28);
+                uint16_t extraLength = LCNPSBReadU16(bytes + cursor + 30);
+                uint16_t commentLength =
+                    LCNPSBReadU16(bytes + cursor + 32);
+                if (cursor + 46 + nameLength + extraLength +
+                        commentLength > central.length) {
+                    break;
+                }
+                NSString *name = [[NSString alloc]
+                    initWithBytes:bytes + cursor + 46
+                           length:nameLength
+                         encoding:NSUTF8StringEncoding] ?: @"";
+                NSDictionary *entry = @{
+                    @"name": name,
+                    @"method": @(LCNPSBReadU16(bytes + cursor + 10)),
+                    @"compressed": @(LCNPSBReadU32(bytes + cursor + 20)),
+                    @"uncompressed":
+                        @(LCNPSBReadU32(bytes + cursor + 24)),
+                    @"localOffset":
+                        @(LCNPSBReadU32(bytes + cursor + 42)),
+                };
+                NSArray<NSString *> *parts =
+                    [name componentsSeparatedByString:@"/"];
+                if (parts.count == 3 &&
+                    [parts[0] isEqualToString:@"Payload"] &&
+                    [parts[1] hasSuffix:@".app"] &&
+                    [parts[2] isEqualToString:@"Info.plist"]) {
+                    infoEntry = entry;
+                } else if (parts.count == 3 &&
+                           [parts[0] isEqualToString:@"Payload"] &&
+                           [parts[1] hasSuffix:@".app"] &&
+                           [parts[2].lowercaseString
+                               containsString:@"appicon"] &&
+                           [parts[2].lowercaseString
+                               hasSuffix:@".png"]) {
+                    [iconEntries addObject:entry];
+                }
+                cursor += 46 + nameLength + extraLength + commentLength;
+            }
+            if (infoEntry == nil) return nil;
+            NSData *(^extract)(NSDictionary *) =
+                ^NSData *(NSDictionary *entry) {
+                unsigned long long local =
+                    [entry[@"localOffset"] unsignedLongLongValue];
+                unsigned long long compressed =
+                    [entry[@"compressed"] unsignedLongLongValue];
+                NSUInteger uncompressed =
+                    [entry[@"uncompressed"] unsignedIntegerValue];
+                if (local + 30 > fileSize || uncompressed == 0 ||
+                    uncompressed > 16 * 1024 * 1024 ||
+                    compressed > 16 * 1024 * 1024) {
+                    return nil;
+                }
+                [input seekToFileOffset:local];
+                NSData *header = [input readDataOfLength:30];
+                if (header.length != 30 ||
+                    LCNPSBReadU32(header.bytes) != 0x04034b50) {
+                    return nil;
+                }
+                uint16_t nameLength = LCNPSBReadU16(header.bytes + 26);
+                uint16_t extraLength = LCNPSBReadU16(header.bytes + 28);
+                unsigned long long start =
+                    local + 30 + nameLength + extraLength;
+                if (start + compressed > fileSize) return nil;
+                [input seekToFileOffset:start];
+                NSData *raw =
+                    [input readDataOfLength:(NSUInteger)compressed];
+                if (raw.length != compressed) return nil;
+                uint16_t method = [entry[@"method"] unsignedShortValue];
+                if (method == 0) return raw;
+                if (method == 8) {
+                    return LCNPSBInflateRaw(raw, uncompressed);
+                }
+                return nil;
+            };
+            NSData *plistData = extract(infoEntry);
+            if (plistData.length == 0) return nil;
+            id plist = [NSPropertyListSerialization
+                propertyListWithData:plistData options:0
+                              format:NULL error:NULL];
+            if (![plist isKindOfClass:[NSDictionary class]]) return nil;
+            NSMutableDictionary *result = [NSMutableDictionary dictionary];
+            NSString *bundleID =
+                LCNPSBString(plist[@"CFBundleIdentifier"]);
+            NSString *name = LCNPSBString(plist[@"CFBundleDisplayName"]) ?:
+                             LCNPSBString(plist[@"CFBundleName"]);
+            NSString *version =
+                LCNPSBString(plist[@"CFBundleShortVersionString"]);
+            NSString *build = LCNPSBString(plist[@"CFBundleVersion"]);
+            if (bundleID.length > 0) {
+                result[@"bundleIdentifier"] = bundleID;
+            }
+            if (name.length > 0) result[@"name"] = name;
+            if (version.length > 0) result[@"version"] = version;
+            if (build.length > 0) result[@"build"] = build;
+            [iconEntries sortUsingComparator:
+                ^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+                return [b[@"uncompressed"] compare:a[@"uncompressed"]];
+            }];
+            if (iconEntries.count > 0) {
+                NSData *iconData = extract(iconEntries.firstObject);
+                if (iconData.length > 0 &&
+                    iconData.length < 4 * 1024 * 1024) {
+                    result[@"iconData"] = iconData;
+                }
+            }
+            return result;
+        } @finally {
+            [input closeFile];
+        }
     } @catch (NSException *exception) {
         return nil;
     }
@@ -1673,7 +1723,8 @@ static const void *LCNPSBEngineQueueKey = &LCNPSBEngineQueueKey;
             ([state isEqualToString:@"completed"] &&
              ([job[@"dispatchState"] isEqualToString:@"dispatching"] ||
               [job[@"dispatchState"] isEqualToString:@"waitingResult"] ||
-              [job[@"dispatchState"] isEqualToString:@"deferred"]))) {
+              [job[@"dispatchState"] isEqualToString:@"deferred"] ||
+              [job[@"dispatchState"] isEqualToString:@"pausedDispatch"]))) {
             return job;
         }
     }
@@ -1746,7 +1797,23 @@ static const void *LCNPSBEngineQueueKey = &LCNPSBEngineQueueKey;
         }
         if (targetSupplemented) [self saveJobs];
         NSString *state = existing[@"state"];
-        if ([state isEqualToString:@"paused"] ||
+        if ([state isEqualToString:@"completed"]) {
+            if ([existing[@"dispatchState"]
+                    isEqualToString:@"pausedDispatch"] &&
+                LCNPSBBool(jobInfo[@"userInitiated"], NO)) {
+                // 用户明确点更新合并进已暂停派发任务：标记恢复，
+                // queueDispatch 见标记放行（自动回调不擅自续派）。
+                existing[@"dispatchResumeOnQueue"] = @YES;
+                [self saveJobs];
+            }
+            // 已下载完的旧任务被单行更新合并进来：必须触发派发，
+            // 只 pumpQueue（下载队列）会停在 deferred 显示 100%
+            // 没反应、不覆盖、不进最近更新。queueDispatch 自带
+            // waiting/succeeded 守卫，不会重复派发。
+            if (self.onJobCompleted != nil) {
+                self.onJobCompleted([existing copy]);
+            }
+        } else if ([state isEqualToString:@"paused"] ||
             [state isEqualToString:@"failed"]) {
             [self resumeJob:existing];
         } else if ([state isEqualToString:@"queued"]) {
@@ -2550,8 +2617,8 @@ static const void *LCNPSBEngineQueueKey = &LCNPSBEngineQueueKey;
     // 旧代码整包解压查两遍，结论不变、白等一遍。
     NSDictionary *info = nil;
     BOOL infoChecked = NO;
-    if (!LCNPSBBool(job[@"isAPK"], NO) && total <= 0 &&
-        finalSize > 0 && finalSize <= 512LL * 1024 * 1024) {
+    // 流式查包无大小上限，大包也核真实包名。
+    if (!LCNPSBBool(job[@"isAPK"], NO) && total <= 0 && finalSize > 0) {
         info = LCNPSBInspectIPAFile(finalURL);
         infoChecked = YES;
     }
@@ -3284,6 +3351,7 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
 - (void)unbindEntry:(NSDictionary *)entry;
 /// 已装应用全名单（绑定选择列表用，按名称排序）。
 - (NSArray<LCNPAppModel *> *)allInstalledApps;
+- (NSArray<LCNPAppModel *> *)installedCopiesUnsorted;
 - (nullable NSString *)skippedVersionForEntry:(NSDictionary *)entry;
 - (nullable NSDictionary *)enqueueEntry:(NSDictionary *)entry version:(nullable NSDictionary *)version;
 /// 商店 App 更新入口：按已安装真实包名找「更新」页同一可见更新条目，
@@ -3315,6 +3383,7 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
 /// 桌面长按「取消更新」：按 jobID 精确取消下载任务并删文件，
 /// 安装中（已交宿主）不取消。找不到任务静默无动作。
 - (void)cancelUpdateJobID:(nullable NSString *)jobID;
+- (void)toggleUpdateJobID:(nullable NSString *)jobID;
 - (NSInteger)enqueueBatchEntries:(NSArray<NSDictionary *> *)entries;
 /// 更新批量（全部更新）：candidate/installed 认不准就跳过报错，
 /// 绝不生成无 target 任务派发装成第二份。
@@ -3339,6 +3408,8 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
           payloadBundleID:(nullable NSString *)payloadBundleID
          effectiveBundleID:(nullable NSString *)effectiveBundleID;
 - (void)checkPendingDispatches;
+- (void)removeDispatchFileForJob:(NSDictionary *)job;
+- (NSTimeInterval)dispatchLastHostActivityForJob:(NSDictionary *)job;
 - (NSString *)activationKeyForURLString:(NSString *)urlString;
 - (BOOL)applySavedActivationToRecord:(NSMutableDictionary *)record;
 - (void)rememberActivationForRecord:(NSDictionary *)record
@@ -3427,6 +3498,14 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
 - (BOOL)clearDispatchingIfJobID:(NSString *)jobID;
 - (void)clearDispatching;
 - (void)pumpDispatchQueue;
+/// 暂停派发/等待（不打失败）：deferred 移出队列、waiting
+/// 停占用放行后面，状态记 pausedDispatch 可催派发/取消。
+- (void)pauseDispatchForJob:(NSDictionary *)job;
+/// 催派发/恢复等待：pausedDispatch 回队列前排或恢复对账。
+- (void)resumeDispatchForJob:(NSDictionary *)job;
+/// 恢复门：把不在队列/占用中的 deferred 收回派发队列，
+/// 派发位空就泵（有孤儿 waiting 也不堵 deferred）。
+- (void)recoverDeferredDispatches;
 - (void)noteJobDeleted:(NSString *)jobID;
 - (nullable LCNPAppModel *)boundInstalledForEntry:(NSDictionary *)entry
                                            context:(NSDictionary *)context;
@@ -3443,6 +3522,10 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     NSMutableArray *_loadCompletions;
     BOOL _installedScanning;
     NSMutableArray *_installedCompletions;
+    // 已装索引新鲜度：派发前靠它决定是否先重扫，防空/过期
+    // 索引把防降级/baseline/fromVersion 判错。
+    NSTimeInterval _installedScannedAt;
+    NSTimeInterval _installedScanStartedAt;
     NSMutableArray *_rebuildCompletions;
     NSMutableDictionary<NSString *, NSNumber *> *_fetchForce;
     NSDate *_lastAutoRefresh;
@@ -3503,6 +3586,7 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     NSMutableDictionary<NSString *, NSNumber *> *_fetchGenerations;
     NSMutableSet<NSString *> *_fetchOversized;
     NSString *_dispatchingJobID;
+    NSString *_dispatchPreparingJobID;
     NSUInteger _rebuildToken;
     NSMutableArray *_refreshQueue;
     NSInteger _activeRefreshes;
@@ -3600,12 +3684,33 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     NSString *targetBundle =
         LCNPSBString(job[@"targetBundleIdentifier"]);
     NSString *targetFolder = LCNPSBString(job[@"targetFolderName"]);
+    // 名称核对：同包名不同应用（抖多/果多）任务没带文件夹时
+    // 靠名称别名消歧，名称完全对不上不认领防状态串行。
+    // 带文件夹精确对上时文件夹即身份，名称可不同（改名包）。
+    BOOL nameMatches = YES;
+    NSString *jobName = LCNPSBString(job[@"appName"]);
+    if (jobName.length > 0 && targetFolder.length == 0) {
+        NSSet<NSString *> *jobKeys =
+            [NSSet setWithArray:LCNPSBLooseNameAliasKeys(jobName)];
+        NSMutableSet<NSString *> *wantKeys = [NSMutableSet set];
+        [wantKeys addObjectsFromArray:
+            LCNPSBLooseNameAliasKeys(installed.displayName)];
+        for (NSDictionary *member in [self membersForEntry:entry]) {
+            [wantKeys addObjectsFromArray:
+                LCNPSBLooseNameAliasKeys(member[@"app"][@"name"])];
+        }
+        nameMatches = [jobKeys intersectsSet:wantKeys];
+    }
     if (targetBundle.length > 0) {
-        if (![targetBundle isEqualToString:bundleID]) return NO;
+        if (![targetBundle isEqualToString:bundleID] &&
+            ![targetBundle isEqualToString:
+                installed.originalBundleId ?: @""]) {
+            return NO;
+        }
         if (targetFolder.length > 0) {
             return [targetFolder isEqualToString:folderName];
         }
-        return copies <= 1;
+        return copies <= 1 && nameMatches;
     }
     NSString *jobBundle = LCNPSBString(job[@"bundleIdentifier"]);
     NSString *realBundle = LCNPSBString(job[@"realBundleIdentifier"]);
@@ -3630,7 +3735,7 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         return [targetFolder isEqualToString:folderName] &&
             bundleMatches;
     }
-    if (bundleMatches) return copies <= 1;
+    if (bundleMatches) return copies <= 1 && nameMatches;
     // 占位包名旧任务兜底：同名 + 版本正是候选最新版 +
     // 该包名只有一份已装，才认领。
     NSString *wantVersion = candidate[@"latest"][@"version"];
@@ -3677,7 +3782,9 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
                  ([dispatch isEqualToString:@"deferred"] ||
                   [dispatch isEqualToString:@"waitingResult"]))) {
                 active++;
-            } else if ([state isEqualToString:@"paused"]) {
+            } else if ([state isEqualToString:@"paused"] ||
+                       ([state isEqualToString:@"completed"] &&
+                        [dispatch isEqualToString:@"pausedDispatch"])) {
                 paused++;
             }
         }
@@ -3770,7 +3877,8 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
                 NSDictionary *current = [engine jobWithID:jobID];
                 NSString *state = current[@"state"];
                 NSString *dispatch = current[@"dispatchState"];
-                if ([state isEqualToString:@"paused"]) {
+                if ([state isEqualToString:@"paused"] ||
+                    [dispatch isEqualToString:@"pausedDispatch"]) {
                     // 期间已被单行暂停：结果已是暂停，计数。
                     pausedDispatch++;
                     continue;
@@ -3781,27 +3889,11 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
                     skippedDispatch++;
                     continue;
                 }
-                BOOL waiting =
-                    [dispatch isEqualToString:@"waitingResult"];
-                // 待发送：从派发队列移除并标待重试（failed +
-                // 说明），不再自动发送；等待确认：与单行暂停
-                // 同语义，停止等待对账、清队列放行后面更新，
-                // 行变重试可重新发送。宿主已接住的安装停不了，
-                // 这里停的只是等待与后续派发。
-                [mainSelf->_dispatchPayloads removeObjectForKey:jobID];
-                [mainSelf->_dispatchQueue removeObject:jobID];
-                [engine updateJob:current values:@{
-                    @"dispatchState": @"failed",
-                    @"dispatchMessage": waiting
-                        ? @"已暂停等待安装，点重试可重新发送安装"
-                        : @"已暂停发送安装，点重试可重新发送安装",
-                    @"dispatchStartedAt": [NSNull null],
-                    @"dispatchQueuedAt": [NSNull null],
-                }];
-                if ([mainSelf->_dispatchingJobID
-                        isEqualToString:jobID]) {
-                    [mainSelf clearDispatching];
-                }
+                // 暂停不打失败：记 pausedDispatch，待发送移出
+                // 队列、等待确认停占用放行后面更新；点按可催
+                // 派发/恢复等待，再点取消。宿主已接住的安装
+                // 停不了，这里停的只是等待与后续派发。
+                [mainSelf pauseDispatchForJob:current];
                 pausedDispatch++;
             }
             if (pausedDispatch > 0) {
@@ -5949,9 +6041,19 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
 }
 
 - (void)refreshInstalledWithCompletion:(void (^)(void))completion {
-    if (completion != nil) [_installedCompletions addObject:[completion copy]];
+    // completion 带请求时刻：扫描进行中才请求的，当前这轮
+    // 可能已读过目录、看不到请求之后的变化，扫完必须再扫
+    // 一轮才回调，派发前等新鲜名单才靠得住。
+    if (completion != nil) {
+        [_installedCompletions addObject:@{
+            @"block": [completion copy],
+            @"requestedAt": @([NSDate date].timeIntervalSince1970),
+        }];
+    }
     if (_installedScanning) return;
     _installedScanning = YES;
+    _installedScanStartedAt = [NSDate date].timeIntervalSince1970;
+    NSTimeInterval scanStartedAt = _installedScanStartedAt;
     NSURL *privateURL = [LCNPEnv privateApplicationsURL];
     NSURL *sharedURL = [LCNPEnv sharedApplicationsURL];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -5973,6 +6075,17 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
                     byBundle[app.bundleId] = copies;
                 }
                 [copies addObject:app];
+            }
+            // 签名改包名的拷贝按原包名再挂一份索引：更新候选/
+            // 派发按原包名查得到它，不当没装/第二份。
+            if (app.originalBundleId.length > 0 &&
+                ![app.originalBundleId isEqualToString:app.bundleId]) {
+                NSMutableArray *copies = byBundle[app.originalBundleId];
+                if (copies == nil) {
+                    copies = [NSMutableArray array];
+                    byBundle[app.originalBundleId] = copies;
+                }
+                if (![copies containsObject:app]) [copies addObject:app];
             }
             NSString *key = LCNPSBNormalizedName(app.displayName);
             if (key.length > 0) {
@@ -6015,6 +6128,8 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         }
         dispatch_async(dispatch_get_main_queue(), ^{
             self->_installedScanning = NO;
+            self->_installedScannedAt =
+                [NSDate date].timeIntervalSince1970;
             self->_installedByBundleID = byBundle;
             self->_installedByNameKey = byName;
             self->_installedByLooseNameKey = byLooseName;
@@ -6027,9 +6142,23 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
                                             completion:nil];
             [self checkPendingDispatches];
             LCNPSBPostChanged();
-            NSArray *completions = [self->_installedCompletions copy];
+            NSArray *pending = [self->_installedCompletions copy];
             [self->_installedCompletions removeAllObjects];
-            for (void (^done)(void) in completions) done();
+            NSMutableArray *rescan = [NSMutableArray array];
+            for (NSDictionary *item in pending) {
+                if (![item isKindOfClass:[NSDictionary class]]) continue;
+                if ([item[@"requestedAt"] doubleValue] > scanStartedAt) {
+                    [rescan addObject:item];
+                } else {
+                    void (^done)(void) = item[@"block"];
+                    if (done != nil) done();
+                }
+            }
+            if (rescan.count > 0) {
+                // 请求晚于本轮扫描开始：再扫一轮，回调等新名单。
+                [self->_installedCompletions addObjectsFromArray:rescan];
+                [self refreshInstalledWithCompletion:nil];
+            }
         });
     });
 }
@@ -6917,23 +7046,32 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         NSString *dispatch = job[@"dispatchState"];
         BOOL waiting = [state isEqualToString:@"completed"] &&
             [dispatch isEqualToString:@"waitingResult"];
-        // 更新候选下版本不比已装新的任务（已装上更新版后
-        // 的旧暂停/旧失败/旧待发送）不再认领，行回更新判定
-        // 显示更新；等待确认中的除外，装完对账自会收尾。
-        if (candidate != nil && targetInstalled != nil && !waiting) {
+        // 更新候选下旧任务不再认领，行回更新判定显示更新；
+        // 但任务版本已达候选最新版（含同版本/build-only 真
+        // 更新）必须认领，待发送 100% 点按才能催派发、不另
+        // 开重复任务。等待确认/已暂停派发始终认领收尾。
+        if (candidate != nil && targetInstalled != nil && !waiting &&
+            ![dispatch isEqualToString:@"pausedDispatch"]) {
             NSDictionary *jobVersion = @{
                 @"version": LCNPSBString(job[@"version"]) ?: @"",
                 @"buildVersion": LCNPSBString(job[@"build"]) ?: @"",
             };
-            if (![self version:jobVersion
-                isNewerThanInstalled:targetInstalled]) {
+            NSString *latestVersion =
+                LCNPSBString(candidate[@"latest"][@"version"]);
+            BOOL reachesLatest = latestVersion.length > 0 &&
+                LCNPCompareVersions(job[@"version"], latestVersion) !=
+                    NSOrderedAscending;
+            if (!reachesLatest &&
+                ![self version:jobVersion
+                    isNewerThanInstalled:targetInstalled]) {
                 continue;
             }
         }
         NSInteger rank = -1;
         if (waiting ||
             ([state isEqualToString:@"completed"] &&
-             [dispatch isEqualToString:@"deferred"])) {
+             ([dispatch isEqualToString:@"deferred"] ||
+              [dispatch isEqualToString:@"pausedDispatch"]))) {
             rank = 0;
         } else if ([state isEqualToString:@"downloading"] ||
                    [state isEqualToString:@"preparing"]) {
@@ -6972,11 +7110,16 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         NSString *state = job[@"state"];
         NSString *dispatch = job[@"dispatchState"];
         if ([state isEqualToString:@"completed"] &&
-            [dispatch isEqualToString:@"deferred"]) {
-            // 待发送不套安装中百分比：下载已完成、还没交
-            // 宿主，显示等待安装（dispatchStartedAt 已清）。
+            ([dispatch isEqualToString:@"deferred"] ||
+             [dispatch isEqualToString:@"pausedDispatch"])) {
+            // 待发送/已暂停派发不套安装中百分比：下载已完成、
+            // 还没交宿主（或已暂停等待），显示 100% 等待安装；
+            // dispatchState 带出去，点按分催派发/暂停口径。
             return @{@"kind": @"installing",
-                     @"message": @"等待安装",
+                     @"message": [dispatch
+                         isEqualToString:@"pausedDispatch"]
+                         ? @"已暂停安装" : @"等待安装",
+                     @"dispatchState": dispatch ?: @"",
                      @"progress": @1.0, @"job": job};
         }
         if ([state isEqualToString:@"completed"]) {
@@ -6985,6 +7128,7 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
             NSTimeInterval elapsed =
                 MAX(0, [NSDate date].timeIntervalSince1970 - since);
             return @{@"kind": @"installing", @"since": @(since),
+                     @"dispatchState": dispatch ?: @"",
                      @"progress": @(MIN(0.92, 0.25 + elapsed / 180.0)),
                      @"job": job};
         }
@@ -7279,12 +7423,29 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
                                     completion:nil];
     LCNPSBPostChanged();
 }
-- (NSArray<LCNPAppModel *> *)allInstalledApps {
+- (NSArray<LCNPAppModel *> *)installedCopiesUnsorted {
+    // 派发/对账在主线程查已装拷贝：只遍历内存索引去重，
+    // 不扫目录、不排序。
     NSMutableArray<LCNPAppModel *> *apps = [NSMutableArray array];
+    NSMutableSet<NSString *> *seenFolders = [NSMutableSet set];
     for (NSArray<LCNPAppModel *> *copies in
              _installedByBundleID.allValues) {
-        [apps addObjectsFromArray:copies];
+        for (LCNPAppModel *copy in copies) {
+            NSString *folder = copy.folderName ?: @"";
+            if (folder.length > 0 &&
+                [seenFolders containsObject:folder]) {
+                continue;
+            }
+            if (folder.length > 0) [seenFolders addObject:folder];
+            [apps addObject:copy];
+        }
     }
+    return apps;
+}
+
+- (NSArray<LCNPAppModel *> *)allInstalledApps {
+    NSMutableArray<LCNPAppModel *> *apps =
+        [[self installedCopiesUnsorted] mutableCopy];
     [apps sortUsingComparator:^NSComparisonResult(LCNPAppModel *a,
                                                   LCNPAppModel *b) {
         return [(a.displayName ?: @"")
@@ -9527,6 +9688,9 @@ didCompleteWithError:(NSError *)error {
         return nil;
     }
     NSMutableDictionary *result = [@{@"kind": kind} mutableCopy];
+    if (state[@"dispatchState"] != nil) {
+        result[@"dispatchState"] = state[@"dispatchState"];
+    }
     if (state[@"progress"] != nil) result[@"progress"] = state[@"progress"];
     if (state[@"speed"] != nil) result[@"speed"] = state[@"speed"];
     if (state[@"message"] != nil) result[@"message"] = state[@"message"];
@@ -9575,7 +9739,8 @@ didCompleteWithError:(NSError *)error {
         } else if ([state isEqualToString:@"completed"] &&
                    ([dispatch isEqualToString:@"dispatching"] ||
                     [dispatch isEqualToString:@"waitingResult"] ||
-                    [dispatch isEqualToString:@"deferred"])) {
+                    [dispatch isEqualToString:@"deferred"] ||
+                    [dispatch isEqualToString:@"pausedDispatch"])) {
             kind = @"installing";
         }
         if (kind == nil) continue;
@@ -9583,7 +9748,8 @@ didCompleteWithError:(NSError *)error {
         // 估算 25% 起爬封顶 92%，下载/暂停真实进度。
         double progress = 0.0;
         if ([kind isEqualToString:@"installing"]) {
-            if ([dispatch isEqualToString:@"deferred"]) {
+            if ([dispatch isEqualToString:@"deferred"] ||
+                [dispatch isEqualToString:@"pausedDispatch"]) {
                 progress = 1.0;
             } else {
                 NSTimeInterval since =
@@ -9600,6 +9766,7 @@ didCompleteWithError:(NSError *)error {
         NSMutableDictionary *item = [@{
             @"jobID": LCNPSBString(job[@"id"]) ?: @"",
             @"kind": kind,
+            @"dispatchState": dispatch,
             @"progress": @(progress),
             @"folderName":
                 LCNPSBString(job[@"targetFolderName"]) ?: @"",
@@ -9653,17 +9820,164 @@ didCompleteWithError:(NSError *)error {
     for (NSDictionary *job in [engine jobsSnapshot]) {
         if (![LCNPSBString(job[@"id"]) isEqualToString:jobID]) continue;
         NSString *state = LCNPSBString(job[@"state"]) ?: @"";
-        // 只取消还没交安装的：排队/准备/下载/暂停。
-        // completed+派发中已交宿主，强停会留残包/第二份，不动。
-        if (![state isEqualToString:@"queued"] &&
-            ![state isEqualToString:@"preparing"] &&
-            ![state isEqualToString:@"downloading"] &&
-            ![state isEqualToString:@"paused"]) {
-            return;
+        NSString *dispatch =
+            LCNPSBString(job[@"dispatchState"]) ?: @"";
+        // 只取消还没交安装的：排队/准备/下载/暂停/待发送/
+        // 已暂停派发。等待确认已交宿主，强停会留残包/第二份，
+        // 不动（先点按暂停等待，再点取消）。
+        BOOL cancellable = [state isEqualToString:@"queued"] ||
+            [state isEqualToString:@"preparing"] ||
+            [state isEqualToString:@"downloading"] ||
+            [state isEqualToString:@"paused"] ||
+            ([state isEqualToString:@"completed"] &&
+             ([dispatch isEqualToString:@"deferred"] ||
+              [dispatch isEqualToString:@"pausedDispatch"]));
+        if (!cancellable) return;
+        [_dispatchPayloads removeObjectForKey:jobID];
+        [_dispatchQueue removeObject:jobID];
+        if ([_dispatchingJobID isEqualToString:jobID]) {
+            [self clearDispatching];
         }
+        [self removeDispatchFileForJob:job];
         [engine cancelJob:job deleteFiles:YES];
         [self noteJobDeleted:jobID];
         LCNPSBPostChanged();
+        [self pumpDispatchQueue];
+        return;
+    }
+}
+
+/// 暂停派发/等待，不打失败：待发送移出派发队列；等待确认
+/// 停占用放行后面更新（宿主可能还在装，对账仍会认成功记
+/// 最近更新）。状态 pausedDispatch，点按催派发/恢复等待，
+/// 桌面再点取消。改包文件终局前不删，恢复时还能用。
+- (void)pauseDispatchForJob:(NSDictionary *)job {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self pauseDispatchForJob:job];
+        });
+        return;
+    }
+    NSString *jobID = LCNPSBString(job[@"id"]) ?: @"";
+    if (jobID.length == 0) return;
+    NSDictionary *current =
+        [[LCNPSBDownloadEngine sharedEngine] jobWithID:jobID] ?: job;
+    NSString *dispatch =
+        LCNPSBString(current[@"dispatchState"]) ?: @"";
+    if (![current[@"state"] isEqualToString:@"completed"] ||
+        (![dispatch isEqualToString:@"deferred"] &&
+         ![dispatch isEqualToString:@"waitingResult"])) {
+        return;
+    }
+    [_dispatchQueue removeObject:jobID];
+    // 改包/核包阶段还没交宿主：暂停后恢复要重新走派发准备，
+    // 不能当已交宿主恢复等待（会拿未改包重发装成第二份）。
+    BOOL wasWaiting = [dispatch isEqualToString:@"waitingResult"] &&
+        !LCNPSBBool(current[@"dispatchRewriting"], NO);
+    [[LCNPSBDownloadEngine sharedEngine] updateJob:current values:@{
+        @"dispatchState": @"pausedDispatch",
+        @"dispatchWasWaiting": @(wasWaiting),
+        @"dispatchMessage": @"已暂停安装，点按可继续安装",
+        @"dispatchQueuedAt": [NSNull null],
+    }];
+    if ([_dispatchingJobID isEqualToString:jobID]) {
+        [self clearDispatching];
+    }
+    LCNPSBPostChanged();
+    [self pumpDispatchQueue];
+    [self checkPendingDispatches];
+}
+
+/// 催派发/恢复等待：曾等待确认的先恢复对账（不立刻重发，
+/// 防宿主还在装时重复派发装成第二份；无活动看门狗会重发），
+/// 待发送的排到派发队列最前，派发位空就立刻泵。
+- (void)resumeDispatchForJob:(NSDictionary *)job {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self resumeDispatchForJob:job];
+        });
+        return;
+    }
+    NSString *jobID = LCNPSBString(job[@"id"]) ?: @"";
+    if (jobID.length == 0) return;
+    LCNPSBDownloadEngine *engine = [LCNPSBDownloadEngine sharedEngine];
+    NSDictionary *current = [engine jobWithID:jobID] ?: job;
+    NSString *dispatch =
+        LCNPSBString(current[@"dispatchState"]) ?: @"";
+    if ([dispatch isEqualToString:@"deferred"]) {
+        // 催派发：移到队列最前，派发位空立刻泵，不打失败。
+        [_dispatchQueue removeObject:jobID];
+        [_dispatchQueue insertObject:jobID atIndex:0];
+        [self pumpDispatchQueue];
+        LCNPSBPostChanged();
+        return;
+    }
+    if (![dispatch isEqualToString:@"pausedDispatch"]) return;
+    if (LCNPSBBool(current[@"dispatchWasWaiting"], NO)) {
+        [engine updateJob:current values:@{
+            @"dispatchState": @"waitingResult",
+            @"dispatchWasWaiting": @NO,
+            // 保留原派发时刻：暂停期间宿主装完的
+            // installationDate 证据恢复后仍能认成功。
+            @"dispatchStartedAt":
+                [current[@"dispatchStartedAt"] doubleValue] > 0
+                    ? current[@"dispatchStartedAt"]
+                    : @([NSDate date].timeIntervalSince1970),
+            @"dispatchRevealed": @NO,
+            @"dispatchMessage": [NSNull null],
+        }];
+        if (!_dispatching) {
+            _dispatching = YES;
+            _dispatchingJobID = jobID;
+        }
+        LCNPSBPostChanged();
+        [self checkPendingDispatches];
+        return;
+    }
+    [engine updateJob:current values:@{
+        @"dispatchState": @"deferred",
+        @"dispatchMessage": [NSNull null],
+    }];
+    NSDictionary *refreshed = [engine jobWithID:jobID] ?: current;
+    [self queueDispatchForJob:refreshed
+                       manual:LCNPSBBool(
+                           refreshed[@"dispatchManual"], NO)];
+    // queueDispatch 追加队尾，催派发要排最前。
+    [_dispatchQueue removeObject:jobID];
+    if (![_dispatchingJobID isEqualToString:jobID]) {
+        [_dispatchQueue insertObject:jobID atIndex:0];
+    }
+    [self pumpDispatchQueue];
+    LCNPSBPostChanged();
+}
+
+/// 桌面点按统一按 jobID 直达，不经条目查找（条目认不到时
+/// 点按像没反应）：下载类点按暂停、已暂停再点取消更新；
+/// 待发送/等待确认点按暂停派发（不打失败），已暂停派发
+/// 再点取消更新。
+- (void)toggleUpdateJobID:(NSString *)jobID {
+    if (jobID.length == 0) return;
+    LCNPSBDownloadEngine *engine = [LCNPSBDownloadEngine sharedEngine];
+    for (NSDictionary *job in [engine jobsSnapshot]) {
+        if (![LCNPSBString(job[@"id"]) isEqualToString:jobID]) continue;
+        NSString *state = LCNPSBString(job[@"state"]) ?: @"";
+        NSString *dispatch = LCNPSBString(job[@"dispatchState"]) ?: @"";
+        if ([state isEqualToString:@"queued"] ||
+            [state isEqualToString:@"preparing"] ||
+            [state isEqualToString:@"downloading"]) {
+            [engine pauseJob:job];
+        } else if ([state isEqualToString:@"paused"]) {
+            // 大哥口径：桌面点按暂停，再点取消更新。
+            [self cancelUpdateJobID:jobID];
+        } else if ([state isEqualToString:@"completed"] &&
+                   ([dispatch isEqualToString:@"deferred"] ||
+                    [dispatch isEqualToString:@"waitingResult"])) {
+            [self pauseDispatchForJob:job];
+        } else if ([state isEqualToString:@"completed"] &&
+                   [dispatch isEqualToString:@"pausedDispatch"]) {
+            // 大哥口径：点按暂停，再点取消更新。
+            [self cancelUpdateJobID:jobID];
+        }
         return;
     }
 }
@@ -9695,21 +10009,19 @@ didCompleteWithError:(NSError *)error {
     } else if ([kind isEqualToString:@"installFailed"]) {
         [self queueDispatchForJob:job manual:YES];
     } else if ([kind isEqualToString:@"installing"]) {
-        // 商店圈内暂停图标点按：宿主安装停不了，但停止等待对账、
-        // 清派发队列放行后面更新，行变重试可重新发送；不然一个
-        // 卡住的安装堵住全部更新、个个卡 90% 多。
-        [_dispatchPayloads removeObjectForKey:job[@"id"] ?: @""];
-        [_dispatchQueue removeObject:job[@"id"] ?: @""];
-        [engine updateJob:job values:@{
-            @"dispatchState": @"failed",
-            @"dispatchMessage": @"已暂停等待安装，点重试可重新发送安装",
-            @"dispatchStartedAt": [NSNull null],
-            @"dispatchQueuedAt": [NSNull null],
-        }];
-        if ([_dispatchingJobID isEqualToString:job[@"id"]]) {
-            [self clearDispatching];
+        // 商店/更新页与桌面同一口径：待发送 100% 点按催派发
+        // （排最前、位空立刻派，不打失败）；已暂停派发点按
+        // 恢复；等待确认点按暂停等待（不打失败、放行后面
+        // 更新），宿主已接住的安装本身停不了。
+        NSString *dispatch =
+            LCNPSBString(state[@"dispatchState"]) ?:
+            (LCNPSBString(job[@"dispatchState"]) ?: @"");
+        if ([dispatch isEqualToString:@"deferred"] ||
+            [dispatch isEqualToString:@"pausedDispatch"]) {
+            [self resumeDispatchForJob:job];
+        } else {
+            [self pauseDispatchForJob:job];
         }
-        [self pumpDispatchQueue];
     } else if ([kind isEqualToString:@"locked"]) {
         errorMessage = @"这个应用需要解锁后才能下载";
     } else if ([kind isEqualToString:@"installed"]) {
@@ -9848,11 +10160,13 @@ didCompleteWithError:(NSError *)error {
             // 已有任务按 candidate target 认（同包多份不串），
             // 按状态处置，不再一律跳过或另建新任务：
             // 排队/准备/下载/等待确认=已在进行跳过；
-            // paused/下载 failed=resume 旧任务断点续传；
-            // completed+派发 failed/deferred=重新 queueDispatch
-            // （manual=NO，防降级判定照常生效）；
+            // paused/下载 failed=resume 旧任务断点续传
+            // （paused-only 全部更新靠这条续传，不另开任务）；
+            // completed+派发 failed/deferred/pausedDispatch=
+            // 重新派发/恢复（manual=NO，防降级照常生效）；
             // completed+succeeded 且版本已达最新=跳过。
-            // 版本不比已装新的旧任务不处置，往下入队最新版。
+            // 任务版本已达候选最新版（含同版本/build-only）
+            // 就处置旧任务；比最新版旧才往下入队最新版。
             NSDictionary *bestJob = nil;
             NSInteger bestRank = NSIntegerMax;
             for (NSDictionary *job in [engine jobsSnapshot]) {
@@ -9871,12 +10185,17 @@ didCompleteWithError:(NSError *)error {
                 BOOL newerThanInstalled =
                     [self version:jobVersion
                         isNewerThanInstalled:targetInstalled];
+                BOOL reachesLatest =
+                    LCNPSBString(latest[@"version"]).length > 0 &&
+                    LCNPCompareVersions(job[@"version"],
+                                        latest[@"version"]) !=
+                        NSOrderedAscending;
                 NSInteger rank = -1;
                 if ([state isEqualToString:@"queued"] ||
                     [state isEqualToString:@"preparing"] ||
                     [state isEqualToString:@"downloading"] || waiting) {
                     rank = 0;
-                } else if (!newerThanInstalled) {
+                } else if (!newerThanInstalled && !reachesLatest) {
                     continue;
                 } else if ([state isEqualToString:@"paused"]) {
                     rank = 1;
@@ -9885,6 +10204,7 @@ didCompleteWithError:(NSError *)error {
                 } else if ([state isEqualToString:@"completed"] &&
                            ([dispatch isEqualToString:@"failed"] ||
                             [dispatch isEqualToString:@"deferred"] ||
+                            [dispatch isEqualToString:@"pausedDispatch"] ||
                             [dispatch isEqualToString:@"notDispatched"])) {
                     rank = 3;
                 } else if ([state isEqualToString:@"completed"] &&
@@ -9911,7 +10231,14 @@ didCompleteWithError:(NSError *)error {
                     [engine resumeJob:bestJob];
                     queued++;
                 } else if (bestRank == 3) {
-                    [self queueDispatchForJob:bestJob manual:NO];
+                    if ([bestJob[@"dispatchState"]
+                            isEqualToString:@"pausedDispatch"] ||
+                        [bestJob[@"dispatchState"]
+                            isEqualToString:@"deferred"]) {
+                        [self resumeDispatchForJob:bestJob];
+                    } else {
+                        [self queueDispatchForJob:bestJob manual:NO];
+                    }
                     queued++;
                 } else {
                     noteSkip(@"已安装完成");
@@ -10130,6 +10457,7 @@ didCompleteWithError:(NSError *)error {
 - (void)clearDispatching {
     _dispatching = NO;
     _dispatchingJobID = nil;
+    _dispatchPreparingJobID = nil;
 }
 
 /// 只清自己那份派发占用：对账成功/改包失败的任务若不是
@@ -10185,8 +10513,19 @@ didCompleteWithError:(NSError *)error {
     // 已交宿主等待确认的不能打回 deferred 重发：宿主可能
     // 正在装，重发会重复派发/装成第二份。已装完成功的
     // 也不重发（resume 已完成任务的回调会走到这里）。
-    if ([dispatch isEqualToString:@"waitingResult"] ||
-        [dispatch isEqualToString:@"succeeded"]) {
+    if ([dispatch isEqualToString:@"waitingResult"]) {
+        // 已交宿主不重发，但看门狗定时器可能已停（改包阶段/
+        // 重启残留）：立刻对账一次并确保定时器在跑，不干等。
+        [self checkPendingDispatches];
+        return;
+    }
+    if ([dispatch isEqualToString:@"succeeded"]) {
+        return;
+    }
+    if ([dispatch isEqualToString:@"pausedDispatch"] && !manual &&
+        !LCNPSBBool(current[@"dispatchResumeOnQueue"], NO)) {
+        // 用户已暂停派发：自动恢复/下载完成回调不许擅自续派，
+        // 点按催派发/全部更新/明确点更新才恢复。
         return;
     }
     if ([_dispatchQueue containsObject:jobID] ||
@@ -10207,22 +10546,123 @@ didCompleteWithError:(NSError *)error {
         values:@{@"dispatchState": @"deferred",
                  @"dispatchQueuedAt": @([NSDate date].timeIntervalSince1970),
                  @"dispatchManual": @(manual),
+                 @"dispatchResumeOnQueue": @NO,
+                 @"dispatchWasWaiting": @NO,
                  @"dispatchStartedAt": [NSNull null],
                  @"dispatchMessage": [NSNull null]}];
     [self pumpDispatchQueue];
 }
 
+- (void)recoverDeferredDispatches {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self recoverDeferredDispatches];
+        });
+        return;
+    }
+    NSMutableArray<NSDictionary *> *deferred = [NSMutableArray array];
+    for (NSDictionary *job in
+             [[LCNPSBDownloadEngine sharedEngine] jobsSnapshot]) {
+        NSString *jobID = LCNPSBString(job[@"id"]) ?: @"";
+        if (jobID.length == 0) continue;
+        if (![job[@"state"] isEqualToString:@"completed"]) continue;
+        NSString *dispatch = LCNPSBString(job[@"dispatchState"]);
+        if (![dispatch isEqualToString:@"deferred"] &&
+            ![dispatch isEqualToString:@"notDispatched"] &&
+            dispatch != nil) {
+            continue;
+        }
+        if ([_dispatchQueue containsObject:jobID] ||
+            [_dispatchingJobID isEqualToString:jobID]) {
+            continue;
+        }
+        [deferred addObject:job];
+    }
+    [deferred sortUsingComparator:
+        ^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        return [a[@"dispatchQueuedAt"] compare:b[@"dispatchQueuedAt"]];
+    }];
+    for (NSDictionary *job in deferred) {
+        [_dispatchQueue addObject:job[@"id"]];
+    }
+}
+
 - (void)pumpDispatchQueue {
-    if (_dispatching || _dispatchQueue.count == 0) return;
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self pumpDispatchQueue];
+        });
+        return;
+    }
+    if (_dispatching) {
+        // 派发占用中新任务只能 deferred 100% 等：确保对账
+        // 看门狗在跑，占用卡死/装完能自愈放行，不永久堵。
+        if (_dispatchTimer == nil) {
+            _dispatchTimer = [NSTimer scheduledTimerWithTimeInterval:2.0
+                                                              target:self
+                                                            selector:@selector(checkPendingDispatches)
+                                                            userInfo:nil repeats:YES];
+        }
+        return;
+    }
+    if (_dispatchQueue.count == 0) {
+        // 队列丢了（重启/孤儿 waiting 占着对账）也把 deferred
+        // 收回来：派发位空就泵，不等 waiting 全部收尾。
+        [self recoverDeferredDispatches];
+        if (_dispatchQueue.count == 0) return;
+    }
     NSString *jobID = _dispatchQueue.firstObject;
     [_dispatchQueue removeObjectAtIndex:0];
     NSDictionary *job = [[LCNPSBDownloadEngine sharedEngine] jobWithID:jobID];
-    if (job == nil) {
+    if (job == nil ||
+        ![job[@"state"] isEqualToString:@"completed"] ||
+        [job[@"dispatchState"] isEqualToString:@"pausedDispatch"] ||
+        [job[@"dispatchState"] isEqualToString:@"succeeded"]) {
         [self pumpDispatchQueue];
         return;
     }
     _dispatching = YES;
     _dispatchingJobID = jobID;
+    // 派发前已装索引必须新鲜：空/过期/正在扫描就等一轮新
+    // 扫描再派，防降级/baseline/fromVersion 全用新鲜名单，
+    // 不拿旧名单把新版当旧版覆盖或认错目标。扫描在后台，
+    // 主线程不扫目录；占用先占住防并发派发。
+    NSTimeInterval now = [NSDate date].timeIntervalSince1970;
+    if (_installedGeneration == 0 || _installedScanning ||
+        now - _installedScannedAt > 4.0) {
+        _dispatchPreparingJobID = jobID;
+        if (_dispatchTimer == nil) {
+            _dispatchTimer = [NSTimer scheduledTimerWithTimeInterval:2.0
+                                                              target:self
+                                                            selector:@selector(checkPendingDispatches)
+                                                            userInfo:nil repeats:YES];
+        }
+        __weak typeof(self) weakSelf = self;
+        [self refreshInstalledWithCompletion:^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (strongSelf == nil) return;
+            if ([strongSelf->_dispatchPreparingJobID
+                    isEqualToString:jobID]) {
+                strongSelf->_dispatchPreparingJobID = nil;
+            }
+            if (![strongSelf->_dispatchingJobID isEqualToString:jobID]) {
+                [strongSelf pumpDispatchQueue];
+                return;
+            }
+            NSDictionary *fresh =
+                [[LCNPSBDownloadEngine sharedEngine] jobWithID:jobID];
+            if (fresh == nil ||
+                ![fresh[@"state"] isEqualToString:@"completed"] ||
+                [fresh[@"dispatchState"]
+                    isEqualToString:@"pausedDispatch"]) {
+                [strongSelf clearDispatching];
+                [strongSelf pumpDispatchQueue];
+                return;
+            }
+            [strongSelf dispatchJob:fresh];
+        }];
+        return;
+    }
     [self dispatchJob:job];
 }
 
@@ -10324,49 +10764,51 @@ didCompleteWithError:(NSError *)error {
         }
     }
     BOOL alreadyInstalled = existing != nil;
-    // 自动派发的旧包不许覆盖已装新版：批量更新里旧任务排在
-    // 后面、前面已把新版装好时（如 iPadn 2.3.5 排在 2.5.4 后），
-    // 轮到它直接跳过报错，不降级。手动点「发送安装」是用户
-    // 明确重装，不拦。
+    // 防降级只拦真降级：已装版本更高、或同版本已装 build
+    // 更高（两边 build 都可比）才跳过报错。同版本/同 build
+    // 按大哥口径真派发覆盖同包名直接更新，不假成功记最近
+    // 更新。手动点「发送安装」是用户明确重装，不拦。
     if (!LCNPSBBool(job[@"dispatchManual"], NO) && existing != nil &&
         LCNPSBString(job[@"version"]).length > 0 &&
-        existing.versionString.length > 0 &&
-        LCNPCompareVersions(existing.versionString, job[@"version"]) !=
-            NSOrderedAscending &&
-        // 同版本高 build 是真更新，不跳过。
-        !(LCNPCompareVersions(existing.versionString, job[@"version"]) ==
-              NSOrderedSame &&
-          LCNPSBString(job[@"build"]).length > 0 &&
-          LCNPVersionIsNewer(job[@"build"],
-                             existing.buildVersion ?: @""))) {
-        BOOL newer = LCNPVersionIsNewer(existing.versionString,
-                                        job[@"version"]);
-        [engine updateJob:job values:@{
-            @"dispatchState": newer ? @"failed" : @"succeeded",
-            @"dispatchMessage": newer
-                ? [NSString stringWithFormat:
-                      @"已有更新版本 %@，已跳过旧安装包 %@",
-                      existing.versionString, job[@"version"]]
-                : [NSNull null],
-        }];
-        [self clearDispatching];
-        LCNPSBPostChanged();
-        [self pumpDispatchQueue];
-        return;
+        existing.versionString.length > 0) {
+        NSComparisonResult byVersion = LCNPCompareVersions(
+            existing.versionString, job[@"version"]);
+        BOOL downgrade = byVersion == NSOrderedDescending;
+        if (!downgrade && byVersion == NSOrderedSame &&
+            [self isNumericBuild:existing.buildVersion] &&
+            [self isNumericBuild:LCNPSBString(job[@"build"])] &&
+            LCNPCompareVersions(existing.buildVersion,
+                                job[@"build"]) == NSOrderedDescending) {
+            downgrade = YES;
+        }
+        if (downgrade) {
+            [engine updateJob:job values:@{
+                @"dispatchState": @"failed",
+                @"dispatchMessage": [NSString stringWithFormat:
+                    @"已有更新版本 %@，已跳过旧安装包 %@",
+                    existing.versionString, job[@"version"]],
+            }];
+            [self clearDispatching];
+            LCNPSBPostChanged();
+            [self pumpDispatchQueue];
+            return;
+        }
     }
     // 覆盖目标：入队带的目标原包名优先（已装名单旧/没认出时也按
     // 它改包派发，不装出第二个）；其次确证/商店同名认出的已装包名；
     // 下载页重发旧 job 上次已判更新的按其包名。
     NSString *overwriteBundleID = targetBundleID;
+    if (overwriteBundleID.length == 0 &&
+        existing.originalBundleId.length > 0) {
+        overwriteBundleID = existing.originalBundleId;
+    }
     if (overwriteBundleID.length == 0 && existing.bundleId.length > 0) {
         overwriteBundleID = existing.bundleId;
     }
-    // 有 overwrite 目标一律走改包函数核 IPA 真实包名：一致返回
-    // 原文件、不一致改回原包名、解析不了返回 nil 报错重试不
-    // 派发。不能只在源/记录包名不一致时才核——源包名与目标
-    // 一致但 IPA 内真实包名带后缀时，旧口径直接派原包，宿主
-    // 就装成桌面第二份。
-    BOOL needsRewrite = overwriteBundleID.length > 0;
+    // 无论有没有 overwrite 目标都后台核 IPA 真实包名：有目标
+    // 改回原包名；无目标也核，真实包名对上已装拷贝就认那份
+    // 覆盖，防无 target 任务装成第二份。解析不了报错不派发。
+    BOOL needsRewrite = YES;
     // 软件源/商店派发一律 autoReplace=YES（照三合一源页口径）：
     // 已装同包直接静默覆盖，不弹同包选择框；没旧包时宿主正常新装。
     // 旧口径身份没确证就 NO，宿主弹框等确认，商店卡 90% 多不动。
@@ -10377,16 +10819,50 @@ didCompleteWithError:(NSError *)error {
     // 包名对上目标=替换完成（文件夹变了也算成功，不卡 92%），
     // 包名对不上=装成第二份立刻判失败。
     NSMutableArray<NSString *> *baselineFolders = [NSMutableArray array];
-    for (LCNPAppModel *copy in [self allInstalledApps]) {
-        BOOL sameBundle = copy.bundleId.length > 0 &&
-            ([copy.bundleId isEqualToString:targetBundleID ?: @""] ||
-             [copy.bundleId isEqualToString:effectiveBundleID ?: @""] ||
-             [copy.bundleId isEqualToString:sourceBundleID ?: @""]);
+    NSString *baselineVersion = existing.versionString ?: @"";
+    for (LCNPAppModel *copy in [self installedCopiesUnsorted]) {
+        BOOL sameBundle =
+            (copy.bundleId.length > 0 &&
+             ([copy.bundleId isEqualToString:targetBundleID ?: @""] ||
+              [copy.bundleId isEqualToString:effectiveBundleID ?: @""] ||
+              [copy.bundleId isEqualToString:sourceBundleID ?: @""] ||
+              [copy.bundleId isEqualToString:overwriteBundleID ?: @""])) ||
+            (copy.originalBundleId.length > 0 &&
+             ([copy.originalBundleId
+                  isEqualToString:targetBundleID ?: @""] ||
+              [copy.originalBundleId
+                  isEqualToString:effectiveBundleID ?: @""] ||
+              [copy.originalBundleId
+                  isEqualToString:overwriteBundleID ?: @""]));
         BOOL sameName = [LCNPSBLooseNameKey(copy.displayName)
             isEqualToString:LCNPSBLooseNameKey(job[@"appName"])];
         if ((sameBundle || sameName) && copy.folderName.length > 0 &&
             ![baselineFolders containsObject:copy.folderName]) {
             [baselineFolders addObject:copy.folderName];
+            if (baselineVersion.length == 0 &&
+                copy.versionString.length > 0) {
+                baselineVersion = copy.versionString;
+            }
+        }
+    }
+    // 原地覆盖文件证据基线：目标目录/LCAppInfo 修改时刻与
+    // installationDate，装完同版本靠它们变化+静默期判成功。
+    NSTimeInterval targetMtime = 0;
+    if (existing.appURL.path.length > 0) {
+        NSFileManager *fm = [NSFileManager defaultManager];
+        for (NSString *path in @[
+                 existing.appURL.path,
+                 [existing.appURL.path
+                     stringByAppendingPathComponent:@"LCAppInfo.plist"],
+                 [existing.appURL.path
+                     stringByAppendingPathComponent:@"Info.plist"]]) {
+            NSDate *modified = [fm attributesOfItemAtPath:path
+                                                    error:NULL]
+                [NSFileModificationDate];
+            if (modified != nil) {
+                targetMtime = MAX(targetMtime,
+                                  modified.timeIntervalSince1970);
+            }
         }
     }
     [engine updateJob:job values:@{
@@ -10394,22 +10870,89 @@ didCompleteWithError:(NSError *)error {
         @"dispatchState": @"waitingResult",
         @"dispatchStartedAt": @([NSDate date].timeIntervalSince1970),
         @"dispatchMessage": [NSNull null],
-        @"dispatchWasUpdate": @(alreadyInstalled || targetBundleID.length > 0),
-        @"dispatchFromVersion": existing.versionString ?: @"",
+        // 无 target 但基线里已有同名/同包拷贝也是实际更新，
+        // 装完要记最近更新。
+        @"dispatchWasUpdate": @(alreadyInstalled ||
+                                targetBundleID.length > 0 ||
+                                baselineFolders.count > 0),
+        @"dispatchFromVersion": baselineVersion,
+        @"dispatchFromBuild": existing.buildVersion ?: @"",
+        @"dispatchBaselineTargetMtime": @(targetMtime),
+        @"dispatchBaselineInstallDate":
+            @(existing.installationDate.timeIntervalSince1970),
         @"dispatchRevealed": @NO,
+        @"dispatchResentCount": @0,
         @"dispatchHostActive": @NO,
+        @"dispatchLastHostActivityAt": @0,
+        @"dispatchNewFolderSeenAt": @0,
+        @"dispatchNewFolderName": [NSNull null],
+        @"dispatchDuplicateSeenAt": @0,
+        @"dispatchDuplicateFolder": [NSNull null],
         @"dispatchTargetAppPath": existing.appURL.path ?: @"",
         @"dispatchAutoReplace": @(autoReplace),
+        @"dispatchRewriting": @(needsRewrite),
+        @"dispatchWasWaiting": @NO,
     }];
-    if (needsRewrite) {
-        // 包名对不上宿主就装成第二个：后台把 IPA 包名改回原包名
-        // 再派发，改失败宁可报错重试，绝不拿原包装出第二个。
-        // 改包是文件活不占主线程，商店页保持显示静默装。
+    {
+        // 后台核包/改包：有目标改回原包名；无目标先流式核
+        // IPA 真实包名，真实包名对上已装拷贝就认那份覆盖
+        // （补 target/from/baseline），同名已装包名不同也改
+        // 回那份原包名，绝不拿原包装出第二个。核/改失败宁可
+        // 报错重试。文件活不占主线程，商店页保持静默装。
         NSString *jobID = job[@"id"];
+        NSDictionary *byBundleSnapshot = _installedByBundleID ?: @{};
+        NSDictionary *byNameSnapshot = _installedByNameKey ?: @{};
+        NSString *jobName = LCNPSBString(job[@"appName"]) ?: @"";
+        [_dispatchTimer invalidate];
+        _dispatchTimer = [NSTimer scheduledTimerWithTimeInterval:2.0
+                                                          target:self
+                                                        selector:@selector(checkPendingDispatches)
+                                                        userInfo:nil repeats:YES];
         __weak typeof(self) weakSelf = self;
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            NSURL *installURL = LCNPSBRewriteIPABundleID(fileURL,
-                                                         overwriteBundleID);
+            NSDictionary *info = LCNPSBInspectIPAFile(fileURL);
+            NSString *ipaBundleID =
+                LCNPSBString(info[@"bundleIdentifier"]);
+            NSString *resolvedOverwrite = overwriteBundleID;
+            LCNPAppModel *resolvedExisting = nil;
+            NSURL *installURL = nil;
+            if (ipaBundleID.length > 0) {
+                if (resolvedOverwrite.length == 0) {
+                    // 无目标：真实包名已装拷贝优先，其次同名
+                    // 已装（包名带后缀的改版包覆盖原应用）。
+                    NSArray<LCNPAppModel *> *copies =
+                        byBundleSnapshot[ipaBundleID] ?: @[];
+                    for (LCNPAppModel *copy in copies) {
+                        if (resolvedExisting == nil ||
+                            LCNPVersionIsNewer(copy.versionString,
+                                               resolvedExisting.versionString)) {
+                            resolvedExisting = copy;
+                        }
+                    }
+                    if (resolvedExisting == nil) {
+                        NSArray<LCNPAppModel *> *sameName =
+                            byNameSnapshot[LCNPSBNormalizedName(jobName)]
+                                ?: @[];
+                        if (sameName.count == 1) {
+                            resolvedExisting = sameName.firstObject;
+                        }
+                    }
+                    if (resolvedExisting != nil) {
+                        resolvedOverwrite =
+                            resolvedExisting.originalBundleId.length > 0
+                                ? resolvedExisting.originalBundleId
+                                : resolvedExisting.bundleId;
+                    }
+                }
+                if (resolvedOverwrite.length > 0) {
+                    installURL = LCNPSBRewriteIPABundleID(
+                        fileURL, resolvedOverwrite);
+                } else {
+                    // 真新装：真实包名无已装拷贝，原文件派发。
+                    installURL = fileURL;
+                    resolvedOverwrite = ipaBundleID;
+                }
+            }
             dispatch_async(dispatch_get_main_queue(), ^{
                 __strong typeof(weakSelf) strongSelf = weakSelf;
                 if (strongSelf == nil) return;
@@ -10418,14 +10961,20 @@ didCompleteWithError:(NSError *)error {
                 if (current == nil ||
                     ![current[@"dispatchState"]
                         isEqualToString:@"waitingResult"]) {
-                    // 任务已被删/状态已变：复位派发队列，不卡死后续安装。
+                    // 任务已被删：改包是孤儿文件直接删；暂停：
+                    // 不派发，改包留给恢复（终局前不删）。
+                    if (current == nil && installURL != nil &&
+                        ![installURL.path isEqualToString:fileURL.path]) {
+                        [[NSFileManager defaultManager]
+                            removeItemAtURL:installURL error:NULL];
+                    }
                     if ([strongSelf->_dispatchingJobID isEqualToString:jobID]) {
                         [strongSelf clearDispatching];
                         [strongSelf pumpDispatchQueue];
                     }
                     return;
                 }
-                if (installURL == nil) {
+                if (installURL == nil || ipaBundleID.length == 0) {
                     [[LCNPSBDownloadEngine sharedEngine] updateJob:current
                         values:@{
                             @"dispatchState": @"failed",
@@ -10433,21 +10982,77 @@ didCompleteWithError:(NSError *)error {
                                 @"安装包包名解析/改包失败，已停止安装防装成第二份，点重试可重新发送安装",
                         }];
                     [strongSelf clearDispatchingIfJobID:jobID];
+                    LCNPSBPostChanged();
                     [strongSelf pumpDispatchQueue];
                     return;
                 }
-                [strongSelf postDispatchForJob:current
+                // 无目标时核包认出的已装拷贝补进 job：对账/
+                // 最近更新/防降级都认准这份。
+                NSMutableDictionary *values =
+                    [NSMutableDictionary dictionary];
+                values[@"realBundleIdentifier"] = ipaBundleID;
+                if (resolvedExisting != nil &&
+                    LCNPSBString(current[@"targetBundleIdentifier"])
+                        .length == 0) {
+                    values[@"targetBundleIdentifier"] =
+                        resolvedOverwrite;
+                    if (resolvedExisting.folderName.length > 0) {
+                        values[@"targetFolderName"] =
+                            resolvedExisting.folderName;
+                    }
+                    values[@"dispatchWasUpdate"] = @YES;
+                    if (LCNPSBString(current[@"dispatchFromVersion"])
+                            .length == 0) {
+                        values[@"dispatchFromVersion"] =
+                            resolvedExisting.versionString ?: @"";
+                    }
+                    values[@"dispatchTargetAppPath"] =
+                        resolvedExisting.appURL.path ?: @"";
+                    NSMutableArray *baseline =
+                        [[current[@"dispatchBaselineFolders"]
+                            isKindOfClass:[NSArray class]]
+                            ? current[@"dispatchBaselineFolders"] : @[]
+                            mutableCopy];
+                    if (resolvedExisting.folderName.length > 0 &&
+                        ![baseline containsObject:
+                            resolvedExisting.folderName]) {
+                        [baseline addObject:resolvedExisting.folderName];
+                        values[@"dispatchBaselineFolders"] = baseline;
+                    }
+                    // 核包后防降级复核：认出的已装比包新就不派。
+                    if (!LCNPSBBool(current[@"dispatchManual"], NO) &&
+                        LCNPSBString(current[@"version"]).length > 0 &&
+                        LCNPVersionIsNewer(
+                            resolvedExisting.versionString,
+                            current[@"version"])) {
+                        [[LCNPSBDownloadEngine sharedEngine]
+                            updateJob:current values:@{
+                                @"dispatchState": @"failed",
+                                @"dispatchMessage": [NSString
+                                    stringWithFormat:
+                                        @"已有更新版本 %@，已跳过旧安装包 %@",
+                                        resolvedExisting.versionString,
+                                        current[@"version"]],
+                            }];
+                        [strongSelf clearDispatchingIfJobID:jobID];
+                        LCNPSBPostChanged();
+                        [strongSelf pumpDispatchQueue];
+                        return;
+                    }
+                }
+                [[LCNPSBDownloadEngine sharedEngine] updateJob:current
+                                                        values:values];
+                NSDictionary *refreshed =
+                    [[LCNPSBDownloadEngine sharedEngine] jobWithID:jobID]
+                        ?: current;
+                [strongSelf postDispatchForJob:refreshed
                                    installURL:installURL
-                              payloadBundleID:overwriteBundleID
-                             effectiveBundleID:effectiveBundleID];
+                              payloadBundleID:resolvedOverwrite
+                             effectiveBundleID:ipaBundleID];
             });
         });
         return;
     }
-    [self postDispatchForJob:job
-                 installURL:fileURL
-            payloadBundleID:overwriteBundleID
-           effectiveBundleID:effectiveBundleID];
 }
 
 - (void)postDispatchForJob:(NSDictionary *)job
@@ -10459,6 +11064,11 @@ didCompleteWithError:(NSError *)error {
     [engine updateJob:job values:@{
         @"dispatchStartedAt": @([NSDate date].timeIntervalSince1970),
         @"dispatchFilePath": installURL.path ?: @"",
+        @"dispatchRewriting": @NO,
+        @"dispatchRevealed": @NO,
+        @"dispatchResentCount": @0,
+        @"dispatchHostActive": @NO,
+        @"dispatchLastHostActivityAt": @0,
     }];
     // autoReplace 只在身份确证/带目标原包名时带：同名误认不覆盖
     // 错应用，真新装走宿主正常新装流程。
@@ -10499,37 +11109,53 @@ didCompleteWithError:(NSError *)error {
                                                     userInfo:nil repeats:YES];
 }
 
-/// 宿主是否已接住派发：接住后几秒内必有活动——导入拷贝进
-/// Documents/Downloads、解压到临时 Payload、替换目标应用目录。
-/// 有活动就锁存，解压签名再久也不露原生页（旧看门狗 12 秒没
-/// 装完就露，大包必然跳 LC 原版）。无活动才说明通知没被接住。
+/// 宿主活动只认与本任务相关的文件：目标应用目录及其
+/// Info/LCAppInfo、临时 Payload、基线外新出现的同包/同名
+/// 拷贝目录。不看 Applications/Downloads 等无关目录 mtime，
+/// 别的应用安装/下载刷新目录不会把本任务活动时间刷活、
+/// 拖住超时放行。主线程只 stat 几个路径，不扫目录
+/// （新拷贝从已装索引查表）。
 - (NSTimeInterval)dispatchLastHostActivityForJob:(NSDictionary *)job {
-    NSTimeInterval latest = 0;
+    NSTimeInterval latest =
+        [job[@"dispatchLastHostActivityAt"] doubleValue];
     NSFileManager *fm = [NSFileManager defaultManager];
     NSMutableArray<NSString *> *paths = [NSMutableArray array];
     NSString *targetPath = LCNPSBString(job[@"dispatchTargetAppPath"]);
     if (targetPath.length > 0) {
         [paths addObject:targetPath];
-        [paths addObject:targetPath.stringByDeletingLastPathComponent];
         [paths addObject:[targetPath
             stringByAppendingPathComponent:@"LCAppInfo.plist"]];
+        [paths addObject:[targetPath
+            stringByAppendingPathComponent:@"Info.plist"]];
     }
     [paths addObject:[NSTemporaryDirectory()
         stringByAppendingPathComponent:@"Payload"]];
-    // 官方 LC 直接解压/替换到 Applications 目录，不经 Downloads：
-    // 不看这里会误判宿主没接住，看门狗重复派发。
-    NSURL *privateApps = [LCNPEnv privateApplicationsURL];
-    if (privateApps.path.length > 0) [paths addObject:privateApps.path];
-    NSURL *sharedApps = [LCNPEnv sharedApplicationsURL];
-    if (sharedApps.path.length > 0) [paths addObject:sharedApps.path];
-    NSString *documents = NSSearchPathForDirectoriesInDomains(
-        NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
-    if (documents.length > 0) {
-        NSString *downloads =
-            [documents stringByAppendingPathComponent:@"Downloads"];
-        [paths addObject:downloads];
-        [paths addObject:[downloads
-            stringByAppendingPathComponent:@"index.json"]];
+    // 基线外新拷贝（替换落位/第二份）目录 mtime 是宿主接住
+    // 的直接证据；基线内旧拷贝不算活动。
+    NSArray *baseline = [job[@"dispatchBaselineFolders"]
+        isKindOfClass:[NSArray class]]
+        ? job[@"dispatchBaselineFolders"] : @[];
+    NSString *targetBundleID =
+        LCNPSBString(job[@"targetBundleIdentifier"]);
+    NSString *realBundleID = LCNPSBString(job[@"realBundleIdentifier"]);
+    for (LCNPAppModel *copy in [self installedCopiesUnsorted]) {
+        if (copy.folderName.length == 0 ||
+            [baseline containsObject:copy.folderName]) {
+            continue;
+        }
+        BOOL related =
+            (targetBundleID.length > 0 &&
+             ([copy.bundleId isEqualToString:targetBundleID] ||
+              [copy.originalBundleId isEqualToString:targetBundleID])) ||
+            (realBundleID.length > 0 &&
+             [copy.bundleId isEqualToString:realBundleID]) ||
+            [LCNPSBLooseNameKey(copy.displayName)
+                isEqualToString:LCNPSBLooseNameKey(job[@"appName"])];
+        if (related && copy.appURL.path.length > 0) {
+            [paths addObject:copy.appURL.path];
+            [paths addObject:[copy.appURL.path
+                stringByAppendingPathComponent:@"LCAppInfo.plist"]];
+        }
     }
     for (NSString *path in paths) {
         NSDictionary *attrs = [fm attributesOfItemAtPath:path error:NULL];
@@ -10539,18 +11165,6 @@ didCompleteWithError:(NSError *)error {
         }
     }
     return latest;
-}
-
-- (BOOL)dispatchHostActiveForJob:(NSDictionary *)job
-                         started:(NSTimeInterval)started {
-    if (LCNPSBBool(job[@"dispatchHostActive"], NO)) return YES;
-    if (started <= 0) return NO;
-    if ([self dispatchLastHostActivityForJob:job] > started - 2.0) {
-        [[LCNPSBDownloadEngine sharedEngine] updateJob:job
-            values:@{@"dispatchHostActive": @YES}];
-        return YES;
-    }
-    return NO;
 }
 
 /// 改包文件用完即删（原下载包保留，下载页还能重发）。
@@ -10572,115 +11186,233 @@ didCompleteWithError:(NSError *)error {
         return;
     }
     LCNPSBDownloadEngine *engine = [LCNPSBDownloadEngine sharedEngine];
-    // 派发占用卡死自愈：_dispatching 指向的任务已不存在或
-    // 不在 waitingResult（已失败/暂停/被删），占用不释放会
-    // 堵住后面所有 deferred，商店 100% 永远不覆盖。清掉泵队列。
+    // 派发占用卡死自愈：占用指向的任务已不存在/不在等待确认
+    // （已失败/暂停/被删），清占用放行 deferred，不永久堵。
     if (_dispatching) {
         NSDictionary *occupying = _dispatchingJobID.length > 0
             ? [engine jobWithID:_dispatchingJobID] : nil;
-        if (occupying == nil ||
-            ![occupying[@"dispatchState"] isEqualToString:@"waitingResult"]) {
+        BOOL preparing = _dispatchPreparingJobID.length > 0 &&
+            [_dispatchPreparingJobID isEqualToString:_dispatchingJobID] &&
+            occupying != nil &&
+            [occupying[@"state"] isEqualToString:@"completed"] &&
+            ![occupying[@"dispatchState"]
+                isEqualToString:@"pausedDispatch"];
+        if (!preparing && (occupying == nil ||
+            ![occupying[@"dispatchState"]
+                isEqualToString:@"waitingResult"])) {
             [self clearDispatching];
         }
     }
     BOOL anyWaiting = NO;
+    NSTimeInterval now = [NSDate date].timeIntervalSince1970;
     for (NSDictionary *job in [engine jobsSnapshot]) {
-        if (![job[@"dispatchState"] isEqualToString:@"waitingResult"]) continue;
+        NSString *dispatch = LCNPSBString(job[@"dispatchState"]) ?: @"";
+        BOOL pausedWaiting =
+            [dispatch isEqualToString:@"pausedDispatch"] &&
+            LCNPSBBool(job[@"dispatchWasWaiting"], NO);
+        if (![dispatch isEqualToString:@"waitingResult"] &&
+            !pausedWaiting) {
+            continue;
+        }
         anyWaiting = YES;
+        NSString *jobID = LCNPSBString(job[@"id"]) ?: @"";
         NSString *bundleID = LCNPSBString(job[@"targetBundleIdentifier"]) ?:
             (LCNPSBString(job[@"realBundleIdentifier"]) ?:
              LCNPSBString(job[@"bundleIdentifier"]));
-        NSString *targetVersion = LCNPSBString(job[@"version"]);
-        NSString *fromVersion = LCNPSBString(job[@"dispatchFromVersion"]);
-        NSTimeInterval started = [job[@"dispatchStartedAt"] doubleValue];
-        if (started <= 0) {
-            // 起算时刻丢了（旧版本残留/字段被清）：补记现在
-            // 起算，本轮不判成功/超时。否则 started=0 时
-            // 新鲜度检查被绕过误判装完，看门狗与超时也永远
-            // 不触发，任务永久卡等待确认。
-            [engine updateJob:job values:@{
-                @"dispatchStartedAt":
-                    @([NSDate date].timeIntervalSince1970),
-            }];
-            continue;
-        }
-        LCNPAppModel *installed = nil;
-        // 包名/名称两路并集：LC 签名可能改 Info.plist 包名
-        // （doUseLCBundleId 时原包名只存 LCAppInfo），只按包名
-        // 查不到、按名称查到又被包名核对挡掉，对账永远不成功。
-        NSMutableArray *copies = [NSMutableArray array];
-        for (LCNPAppModel *copy in _installedByBundleID[bundleID] ?: @[]) {
-            if (![copies containsObject:copy]) [copies addObject:copy];
-        }
-        for (LCNPAppModel *copy in
-             _installedByNameKey[LCNPSBNormalizedName(job[@"appName"])] ?: @[]) {
-            if (![copies containsObject:copy]) [copies addObject:copy];
-        }
         NSString *targetBundleID =
             LCNPSBString(job[@"targetBundleIdentifier"]);
         NSString *targetFolderName =
             LCNPSBString(job[@"targetFolderName"]);
-        for (LCNPAppModel *copy in copies ?: @[]) {
-            // 更新只认原包名那份装完，同名第二个副本装完不算数；
-            // 带 targetFolderName 再按文件夹精确认那份拷贝。
-            NSArray *baseline = [job[@"dispatchBaselineFolders"]
-                isKindOfClass:[NSArray class]]
-                ? job[@"dispatchBaselineFolders"] : @[];
-            BOOL sameFolder = copy.folderName.length > 0 &&
-                ([copy.folderName isEqualToString:targetFolderName] ||
-                 [baseline containsObject:copy.folderName]);
-            BOOL sameLooseName = [LCNPSBLooseNameKey(copy.displayName)
-                isEqualToString:LCNPSBLooseNameKey(job[@"appName"])];
-            if (targetBundleID.length > 0 &&
-                ![copy.bundleId isEqualToString:targetBundleID] &&
-                // 文件夹是派发前那份且同名：签名改了包名也认这份
-                // 覆盖完成，不拿包名一刀切挡掉。
-                !(sameFolder && sameLooseName)) {
+        NSString *targetVersion = LCNPSBString(job[@"version"]);
+        NSString *fromVersion = LCNPSBString(job[@"dispatchFromVersion"]);
+        NSTimeInterval started = [job[@"dispatchStartedAt"] doubleValue];
+        if (started <= 0) {
+            [engine updateJob:job values:@{
+                @"dispatchStartedAt": @(now),
+            }];
+            continue;
+        }
+        NSTimeInterval elapsed = now - started;
+        BOOL rewriting = LCNPSBBool(job[@"dispatchRewriting"], NO);
+        NSTimeInterval lastActivity =
+            rewriting ? 0 : [self dispatchLastHostActivityForJob:job];
+        BOOL hostActive = !rewriting && lastActivity > started - 2.0;
+        NSTimeInterval idle = now - MAX(lastActivity, started);
+        if (hostActive &&
+            lastActivity >
+                [job[@"dispatchLastHostActivityAt"] doubleValue] + 1.0) {
+            [engine updateJob:job values:@{
+                @"dispatchHostActive": @YES,
+                @"dispatchLastHostActivityAt": @(lastActivity),
+            }];
+        }
+        NSArray *baseline = [job[@"dispatchBaselineFolders"]
+            isKindOfClass:[NSArray class]]
+            ? job[@"dispatchBaselineFolders"] : @[];
+        BOOL hasBaseline =
+            [job[@"dispatchBaselineFolders"] isKindOfClass:[NSArray class]];
+        // 候选拷贝并集：目标/真实包名索引 + 同名索引。签名改
+        // 包名时原包名存 LCOrignalBundleIdentifier，索引已按
+        // 原包名挂一份，这里再逐份核 original。
+        NSMutableArray<LCNPAppModel *> *copies = [NSMutableArray array];
+        NSMutableSet<NSString *> *seenFolders = [NSMutableSet set];
+        NSMutableArray<NSString *> *bundleKeys = [NSMutableArray array];
+        for (NSString *key in @[targetBundleID ?: @"", bundleID ?: @"",
+                                LCNPSBString(job[@"realBundleIdentifier"])
+                                    ?: @""]) {
+            if (key.length > 0 && ![bundleKeys containsObject:key]) {
+                [bundleKeys addObject:key];
+            }
+        }
+        for (NSString *key in bundleKeys) {
+            for (LCNPAppModel *copy in _installedByBundleID[key] ?: @[]) {
+                if (copy.folderName.length > 0 &&
+                    [seenFolders containsObject:copy.folderName]) {
+                    continue;
+                }
+                if (copy.folderName.length > 0) {
+                    [seenFolders addObject:copy.folderName];
+                }
+                [copies addObject:copy];
+            }
+        }
+        for (LCNPAppModel *copy in
+             _installedByNameKey[LCNPSBNormalizedName(job[@"appName"])]
+                 ?: @[]) {
+            if (copy.folderName.length > 0 &&
+                [seenFolders containsObject:copy.folderName]) {
                 continue;
             }
-            BOOL isNewFolderCopy = copy.folderName.length > 0 &&
+            if (copy.folderName.length > 0) {
+                [seenFolders addObject:copy.folderName];
+            }
+            [copies addObject:copy];
+        }
+        LCNPAppModel *installed = nil;
+        for (LCNPAppModel *copy in copies) {
+            BOOL sameFolder = targetFolderName.length > 0 &&
+                [copy.folderName isEqualToString:targetFolderName];
+            BOOL isNewFolder = copy.folderName.length > 0 &&
                 ![baseline containsObject:copy.folderName] &&
                 ![copy.folderName isEqualToString:targetFolderName];
-            if (targetFolderName.length > 0 &&
-                ![copy.folderName isEqualToString:targetFolderName] &&
-                // 宿主替换把新包落到新文件夹、旧的随后删：包名已
-                // 改回目标且不在派发基线里，就是替换完成那份，
-                // 文件夹对不上也认成功，否则永远等不到原文件夹
-                // 变新版，商店估算进度卡 92% 不动。
-                !(isNewFolderCopy && targetBundleID.length > 0 &&
-                  [copy.bundleId isEqualToString:targetBundleID])) {
-                continue;
-            }
+            BOOL bundleMatchesTarget =
+                (targetBundleID.length > 0 &&
+                 ([copy.bundleId isEqualToString:targetBundleID] ||
+                  [copy.originalBundleId
+                      isEqualToString:targetBundleID])) ||
+                (targetBundleID.length == 0 && bundleID.length > 0 &&
+                 ([copy.bundleId isEqualToString:bundleID] ||
+                  [copy.originalBundleId isEqualToString:bundleID]));
+            BOOL sameLooseName = [LCNPSBLooseNameKey(copy.displayName)
+                isEqualToString:LCNPSBLooseNameKey(job[@"appName"])];
+            // 只认原文件夹那份或基线外新落位那份；基线内别份
+            // 同包拷贝装没装都不算本任务成功。
+            BOOL accepted = (sameFolder &&
+                             (bundleMatchesTarget || sameLooseName)) ||
+                (isNewFolder && bundleMatchesTarget) ||
+                (targetBundleID.length == 0 && isNewFolder &&
+                 sameLooseName);
+            if (!accepted) continue;
             BOOL versionOK = targetVersion.length == 0 ||
                 LCNPCompareVersions(copy.versionString, targetVersion) !=
                     NSOrderedAscending;
+            if (versionOK &&
+                LCNPCompareVersions(copy.versionString, targetVersion) ==
+                    NSOrderedSame &&
+                [self isNumericBuild:LCNPSBString(job[@"build"])] &&
+                [self isNumericBuild:copy.buildVersion] &&
+                LCNPCompareVersions(copy.buildVersion, job[@"build"]) ==
+                    NSOrderedAscending) {
+                versionOK = NO;
+            }
             if (!versionOK) continue;
-            // 只看版本号会提前成功：同版本重装时旧包本就满足目标
-            // 版本，派发后第一次检查就误判装完，LC 真装完时没人
-            // 记最近更新。LC 签名后才写 installationDate，须比派发
-            // 时刻新才算真装完；取不到该日期时只认版本真变新。
-            BOOL freshlyInstalled = copy.installationDate != nil &&
-                started > 0 &&
-                copy.installationDate.timeIntervalSince1970 > started - 2.0;
-            // 基线外新文件夹 + 包名对上目标 + 版本达标：新文件夹
-            // 本身就是替换落位证据，不等 installationDate（签名
-            // 后才写），否则商店估算进度卡 92% 干等。
-            if (isNewFolderCopy &&
-                [job[@"dispatchBaselineFolders"] isKindOfClass:[NSArray class]]) {
-                freshlyInstalled = YES;
+            NSTimeInterval installEpoch =
+                copy.installationDate.timeIntervalSince1970;
+            NSTimeInterval baselineInstallEpoch =
+                [job[@"dispatchBaselineInstallDate"] doubleValue];
+            BOOL freshInstall = installEpoch > started - 2.0 &&
+                (baselineInstallEpoch <= 0 ||
+                 fabs(installEpoch - baselineInstallEpoch) > 1.0);
+            BOOL versionNewer = fromVersion.length > 0 &&
+                LCNPVersionIsNewer(copy.versionString, fromVersion);
+            NSString *fromBuild =
+                LCNPSBString(job[@"dispatchFromBuild"]);
+            BOOL buildNewer =
+                LCNPCompareVersions(copy.versionString, fromVersion) ==
+                    NSOrderedSame &&
+                [self isNumericBuild:copy.buildVersion] &&
+                [self isNumericBuild:fromBuild] &&
+                LCNPCompareVersions(copy.buildVersion, fromBuild) ==
+                    NSOrderedDescending;
+            // 新文件夹只作宿主接住证据：先记首次见到时刻，
+            // 成功还要 installationDate 新鲜，或版本变新+
+            // 宽限，或宽限+静默，不抢跑删改包放行下一包。
+            NSTimeInterval newFolderSeenAt =
+                [job[@"dispatchNewFolderSeenAt"] doubleValue];
+            if (isNewFolder && bundleMatchesTarget) {
+                if (newFolderSeenAt <= 0 ||
+                    ![LCNPSBString(job[@"dispatchNewFolderName"])
+                        isEqualToString:copy.folderName]) {
+                    newFolderSeenAt = now;
+                    if (!pausedWaiting) {
+                        [engine updateJob:job values:@{
+                            @"dispatchNewFolderSeenAt": @(now),
+                            @"dispatchNewFolderName":
+                                copy.folderName ?: @"",
+                            @"dispatchHostActive": @YES,
+                            @"dispatchLastHostActivityAt":
+                                @(MAX(lastActivity, now)),
+                        }];
+                    }
+                }
             }
-            // 新文件夹在签名完成前就已落位、版本号先变新，不能
-            // 据此提前成功（圈停了其实还在签名）；只有宿主不写
-            // installationDate 时，等足 90 秒才拿版本变新兜底。
-            // 版本已真变新且等足 60 秒：宿主没更新 installationDate
-            // （或日期格式读不到）也判装完，不卡 92% 干等超时。
-            BOOL upgradeVisible = fromVersion.length > 0 &&
-                LCNPVersionIsNewer(copy.versionString, fromVersion) &&
-                started > 0 &&
-                [NSDate date].timeIntervalSince1970 - started > 60.0;
-            if (!freshlyInstalled && !upgradeVisible && started > 0) {
-                continue;
+            NSTimeInterval grace = newFolderSeenAt > 0
+                ? now - newFolderSeenAt : 0;
+            // 原地覆盖文件变化证据：目标目录/Info 修改时刻
+            // 比派发基线新。
+            BOOL fileChanged = NO;
+            if (sameFolder && copy.appURL.path.length > 0) {
+                NSFileManager *fm = [NSFileManager defaultManager];
+                NSTimeInterval baselineMtime =
+                    [job[@"dispatchBaselineTargetMtime"] doubleValue];
+                for (NSString *path in @[
+                         copy.appURL.path,
+                         [copy.appURL.path stringByAppendingPathComponent:
+                             @"LCAppInfo.plist"],
+                         [copy.appURL.path stringByAppendingPathComponent:
+                             @"Info.plist"]]) {
+                    NSDate *modified =
+                        [fm attributesOfItemAtPath:path error:NULL]
+                            [NSFileModificationDate];
+                    if (modified != nil &&
+                        modified.timeIntervalSince1970 > started - 2.0 &&
+                        modified.timeIntervalSince1970 >
+                            baselineMtime + 1.0) {
+                        fileChanged = YES;
+                        break;
+                    }
+                }
             }
+            BOOL success = NO;
+            if (freshInstall) {
+                success = YES;
+            } else if ((versionNewer || buildNewer) &&
+                       ((isNewFolder && grace >= 10.0 && idle >= 6.0) ||
+                        (!isNewFolder && (idle >= 8.0 || elapsed >= 45.0)))) {
+                success = YES;
+            } else if (isNewFolder && bundleMatchesTarget &&
+                       grace >= 15.0 && idle >= 10.0) {
+                // 同版本新文件夹落位：宽限+静默后认成功。
+                success = YES;
+            } else if (sameFolder && fileChanged && idle >= 12.0) {
+                success = YES;
+            } else if (sameFolder && hostActive && idle >= 25.0 &&
+                       elapsed >= 40.0) {
+                // 原地同版本/build-only：宿主活动后静默期兜底，
+                // 不再永远卡 92% 等不到版本/installationDate 变。
+                success = YES;
+            }
+            if (!success) continue;
             if (installed == nil ||
                 [copy.installationDate compare:
                     installed.installationDate ?: [NSDate distantPast]] ==
@@ -10689,45 +11421,50 @@ didCompleteWithError:(NSError *)error {
             }
         }
         if (installed != nil) {
-            // 更新装完直接记最近更新（同版本重装也记），不等对账。
+            // 终局才删改包、放行下一包。实际更新（含无 target
+            // 但基线已有同名/同包）记最近更新，日期成功时刻
+            // 由 Common 记 now。
             if (LCNPSBBool(job[@"dispatchWasUpdate"], NO) ||
-                fromVersion.length > 0) {
+                fromVersion.length > 0 || baseline.count > 0 ||
+                targetBundleID.length > 0) {
                 LCNPRecordInstalledUpdate(installed, fromVersion,
                                           job[@"sourceName"]);
             }
-            [_dispatchPayloads removeObjectForKey:job[@"id"] ?: @""];
-            [_dispatchQueue removeObject:job[@"id"] ?: @""];
+            [_dispatchPayloads removeObjectForKey:jobID];
+            [_dispatchQueue removeObject:jobID];
             [self removeDispatchFileForJob:job];
-            [engine updateJob:job values:@{
+            NSMutableDictionary *values = [@{
                 @"dispatchState": @"succeeded",
                 @"dispatchMessage": [NSNull null],
-            }];
-            // 只清自己那份派发占用：成功的是孤儿等待任务时
-            // 不清正在派发的另一份，pump 也不会并发放行。
-            [self clearDispatchingIfJobID:job[@"id"]];
+                @"dispatchWasWaiting": @NO,
+            } mutableCopy];
+            if (installed.folderName.length > 0) {
+                values[@"targetFolderName"] = installed.folderName;
+            }
+            [engine updateJob:job values:values];
+            [self clearDispatchingIfJobID:jobID];
             [self refreshInstalled];
             [[LCNPDesktopManager sharedManager]
                 showAppUpdatesPageAfterInstall];
+            LCNPSBPostChanged();
             [self pumpDispatchQueue];
             continue;
         }
-        // 装成第二份立即判失败，不等 15 分钟超时转圈：同名、
-        // 已达目标版本、派发后新装、但包名不是 target 的副本
-        // 出现，说明宿主没覆盖原应用而是新装了一份。清派发
-        // 队列/ payload、刷新已装名单，商店行变「重试」。
+        if (pausedWaiting) {
+            // 已暂停等待：只认成功收尾，不重发/不判失败/不判
+            // 第二份，用户恢复后看门狗再接管。
+            continue;
+        }
+        // 第二份判定加宽限：新文件夹同名但包名/原包名都不是
+        // target，先记首次见到，宽限内目标成功优先；宽限后
+        // 仍只有第二份才判失败。终局前不删改包。
+        LCNPAppModel *duplicate = nil;
         if (targetBundleID.length > 0 && targetVersion.length > 0 &&
-            started > 0) {
-            LCNPAppModel *duplicate = nil;
-            NSArray *baseline = [job[@"dispatchBaselineFolders"]
-                isKindOfClass:[NSArray class]]
-                ? job[@"dispatchBaselineFolders"] : @[];
-            // 宽松同名 + 不在派发基线 = 这次新装出的第二份。
-            // 旧口径要求规范名全等、版本达标、installationDate
-            // 新鲜三条全中：源名带「独立版/测试版」后缀、包内
-            // 版本不带 beta、签名未完没写 installationDate 时
-            // 一条都对不上，对账永远不判，92% 冻住。
-            for (LCNPAppModel *copy in [self allInstalledApps]) {
-                if ([copy.bundleId isEqualToString:targetBundleID]) {
+            !rewriting) {
+            for (LCNPAppModel *copy in [self installedCopiesUnsorted]) {
+                if ([copy.bundleId isEqualToString:targetBundleID] ||
+                    [copy.originalBundleId
+                        isEqualToString:targetBundleID]) {
                     continue;
                 }
                 if (copy.folderName.length == 0 ||
@@ -10735,11 +11472,7 @@ didCompleteWithError:(NSError *)error {
                     [copy.folderName isEqualToString:targetFolderName]) {
                     continue;
                 }
-                // 无基线的旧任务（升级前已在等待）不能拿「不在
-                // 基线」当新拷贝证据，退回 installationDate 新鲜
-                // 口径防误判已有第二份。
-                if (![job[@"dispatchBaselineFolders"]
-                        isKindOfClass:[NSArray class]] &&
+                if (!hasBaseline &&
                     (copy.installationDate == nil ||
                      copy.installationDate.timeIntervalSince1970 <=
                          started - 2.0)) {
@@ -10750,8 +11483,6 @@ didCompleteWithError:(NSError *)error {
                             LCNPSBLooseNameKey(job[@"appName"])]) {
                     continue;
                 }
-                // 基线外新拷贝但版本明显更旧：多半无关旧包刚被
-                // 扫到，不误判；版本接近/达标才算第二份。
                 if (copy.versionString.length > 0 &&
                     LCNPCompareVersions(copy.versionString,
                                         targetVersion) ==
@@ -10763,143 +11494,164 @@ didCompleteWithError:(NSError *)error {
                 duplicate = copy;
                 break;
             }
-            if (duplicate != nil) {
-                [_dispatchPayloads removeObjectForKey:job[@"id"] ?: @""];
-                [_dispatchQueue removeObject:job[@"id"] ?: @""];
+        }
+        if (duplicate != nil) {
+            NSTimeInterval duplicateSeenAt =
+                [job[@"dispatchDuplicateSeenAt"] doubleValue];
+            if (duplicateSeenAt <= 0 ||
+                ![LCNPSBString(job[@"dispatchDuplicateFolder"])
+                    isEqualToString:duplicate.folderName]) {
+                [engine updateJob:job values:@{
+                    @"dispatchDuplicateSeenAt": @(now),
+                    @"dispatchDuplicateFolder":
+                        duplicate.folderName ?: @"",
+                    @"dispatchHostActive": @YES,
+                }];
+                continue;
+            }
+            BOOL duplicateFresh =
+                duplicate.installationDate != nil &&
+                duplicate.installationDate.timeIntervalSince1970 >
+                    started - 2.0;
+            BOOL duplicateVersionOK =
+                LCNPCompareVersions(duplicate.versionString,
+                                    targetVersion) !=
+                    NSOrderedAscending;
+            if (now - duplicateSeenAt >= 20.0 && idle >= 8.0 &&
+                (duplicateFresh || duplicateVersionOK)) {
+                [_dispatchPayloads removeObjectForKey:jobID];
+                [_dispatchQueue removeObject:jobID];
                 [self removeDispatchFileForJob:job];
                 [engine updateJob:job values:@{
                     @"dispatchState": @"failed",
                     @"dispatchMessage":
                         @"更新装成了第二份（包名不一致没覆盖原应用），已停止等待；请删除桌面多余副本后点重试",
                 }];
-                if ([_dispatchingJobID isEqualToString:job[@"id"]]) {
-                    [self clearDispatching];
-                }
+                [self clearDispatchingIfJobID:jobID];
                 [self refreshInstalled];
                 LCNPSBPostChanged();
                 [self pumpDispatchQueue];
                 continue;
             }
-        }
-        // 看门狗：静默派发后宿主有活动就当前页等装完；20 秒毫无
-        // 活动才判定通知没被接住，原地静默重发一次，绝不藏桌面
-        // 跳 LC 原生界面。
-        if (started > 0 &&
-            [[NSDate date] timeIntervalSince1970] - started > 20.0 &&
-            !LCNPSBBool(job[@"dispatchRevealed"], NO) &&
-            ![self dispatchHostActiveForJob:job started:started]) {
-            [engine updateJob:job values:@{@"dispatchRevealed": @YES}];
-            NSDictionary *payload = _dispatchPayloads[job[@"id"] ?: @""];
-            if (payload == nil) {
-                // 重启后内存 payload 没了：按 job 重拼同一份重发，
-                // 文件用改包后的派发文件，不拿原包重发装出第二个。
-                NSString *dispatchPath =
-                    LCNPSBString(job[@"dispatchFilePath"]);
-                NSURL *fileURL = dispatchPath.length > 0
-                    ? [NSURL fileURLWithPath:dispatchPath]
-                    : [engine finalFileURLForJob:job];
-                if ([[NSFileManager defaultManager]
-                        fileExistsAtPath:fileURL.path]) {
-                    NSMutableDictionary *rebuilt = [@{
-                        @"url": fileURL,
-                        @"autoReplace": @YES,
-                    } mutableCopy];
-                    if (LCNPSBString(job[@"appName"]).length > 0) {
-                        rebuilt[@"name"] = job[@"appName"];
-                    }
-                    NSString *bid = LCNPSBString(job[@"targetBundleIdentifier"]) ?:
-                        (LCNPSBString(job[@"realBundleIdentifier"]) ?:
-                         LCNPSBString(job[@"bundleIdentifier"]));
-                    if (bid.length > 0 && ![bid hasPrefix:@"sb."]) {
-                        rebuilt[@"bundleID"] = bid;
-                    }
-                    if (LCNPSBString(job[@"version"]).length > 0) {
-                        rebuilt[@"version"] = job[@"version"];
-                    }
-                    payload = rebuilt;
-                }
-            }
-            if (payload != nil) {
-                [[NSNotificationCenter defaultCenter]
-                    postNotificationName:@"InstallAppNotification"
-                                  object:payload];
-            }
+            // 宽限内继续等目标成功/签名落盘，不抢跑。
             continue;
+        } else if ([job[@"dispatchDuplicateSeenAt"] doubleValue] > 0) {
+            // 第二份消失（宿主清理/替换完成）：清标记。
+            [engine updateJob:job values:@{
+                @"dispatchDuplicateSeenAt": @0,
+                @"dispatchDuplicateFolder": [NSNull null],
+            }];
         }
-        // 超时对账清队列不堵后面：宿主接住后 2 分钟无任何文件
-        // 活动且总等待超 5 分钟（如 5MB 包等 10 分钟）判卡死，
-        // 不再干等 15 分钟；宿主仍在活动（大包解压签名）放宽
-        // 到 15 分钟硬上限。判失败后立刻泵下一个待发送。
-        NSTimeInterval now = [NSDate date].timeIntervalSince1970;
-        NSTimeInterval lastActivity =
-            [self dispatchLastHostActivityForJob:job];
-        NSTimeInterval idleSince = now - MAX(lastActivity, started);
-        if (started > 0 && now - started > 5 * 60 &&
-            (now - started > 15 * 60 || idleSince > 120.0)) {
-            [_dispatchPayloads removeObjectForKey:job[@"id"] ?: @""];
-            [_dispatchQueue removeObject:job[@"id"] ?: @""];
+        // 看门狗/超时收紧：无宿主活动 20 秒重发、55 秒再重发、
+        // 90 秒判失败放行；有活动后静默 90 秒判失败；改包
+        // 180 秒判失败；总等待硬上限 10 分钟。不再等 5-15 分
+        // 堵住全部 deferred。
+        BOOL shouldFail = NO;
+        NSString *failMessage = nil;
+        if (rewriting) {
+            if (elapsed > 180.0) {
+                shouldFail = YES;
+                failMessage =
+                    @"安装包解析/改包超时，已停止安装防装成第二份，点重试可重新发送安装";
+            }
+        } else if (!hostActive) {
+            NSInteger resent =
+                [job[@"dispatchResentCount"] integerValue];
+            BOOL shouldResend =
+                (resent == 0 && elapsed > 20.0) ||
+                (resent == 1 && elapsed > 55.0);
+            if (shouldResend) {
+                [engine updateJob:job values:@{
+                    @"dispatchRevealed": @YES,
+                    @"dispatchResentCount": @(resent + 1),
+                }];
+                NSDictionary *payload = _dispatchPayloads[jobID];
+                if (payload == nil) {
+                    NSString *dispatchPath =
+                        LCNPSBString(job[@"dispatchFilePath"]);
+                    NSURL *fileURL = dispatchPath.length > 0
+                        ? [NSURL fileURLWithPath:dispatchPath]
+                        : [engine finalFileURLForJob:job];
+                    if ([[NSFileManager defaultManager]
+                            fileExistsAtPath:fileURL.path]) {
+                        NSMutableDictionary *rebuilt = [@{
+                            @"url": fileURL,
+                            @"autoReplace": @YES,
+                        } mutableCopy];
+                        if (LCNPSBString(job[@"appName"]).length > 0) {
+                            rebuilt[@"name"] = job[@"appName"];
+                        }
+                        if (bundleID.length > 0 &&
+                            ![bundleID hasPrefix:@"sb."]) {
+                            rebuilt[@"bundleID"] = bundleID;
+                        }
+                        if (targetVersion.length > 0) {
+                            rebuilt[@"version"] = targetVersion;
+                        }
+                        payload = rebuilt;
+                        _dispatchPayloads[jobID] = [payload copy];
+                    }
+                }
+                if (payload != nil) {
+                    [[NSNotificationCenter defaultCenter]
+                        postNotificationName:@"InstallAppNotification"
+                                      object:payload];
+                }
+                continue;
+            }
+            if (elapsed > 90.0) {
+                shouldFail = YES;
+                failMessage =
+                    @"等待 LC 安装确认超时，已停止等待不堵后面的安装，点重试可重新发送";
+            }
+        } else if ((idle > 90.0 && elapsed > 90.0) ||
+                   elapsed > 600.0 ||
+                   (elapsed > 360.0 && idle > 30.0)) {
+            shouldFail = YES;
+            failMessage =
+                @"等待 LC 安装确认超时，已停止等待不堵后面的安装，点重试可重新发送";
+        }
+        if (shouldFail) {
+            [_dispatchPayloads removeObjectForKey:jobID];
+            [_dispatchQueue removeObject:jobID];
             [self removeDispatchFileForJob:job];
             [engine updateJob:job values:@{
                 @"dispatchState": @"failed",
-                @"dispatchMessage": @"等待 LC 安装确认超时，已停止等待不堵后面的安装，点重试可重新发送",
+                @"dispatchMessage": failMessage,
             }];
-            if ([_dispatchingJobID isEqualToString:job[@"id"]]) {
-                [self clearDispatching];
-            }
+            [self clearDispatchingIfJobID:jobID];
             [self refreshInstalled];
             LCNPSBPostChanged();
             [self pumpDispatchQueue];
         }
     }
-    if (anyWaiting && _dispatchTimer == nil) {
-        _dispatchTimer = [NSTimer scheduledTimerWithTimeInterval:2.0
-                                                          target:self
-                                                        selector:@selector(checkPendingDispatches)
-                                                        userInfo:nil repeats:YES];
-    }
     if (anyWaiting) {
-        // 等安装结果期间定时重扫已安装名单（节流 4 秒）：只读旧名单
-        // 永远等不到新版本，圈转完装完也收不了尾、回不了商店页。
-        NSTimeInterval now = [NSDate date].timeIntervalSince1970;
+        if (_dispatchTimer == nil) {
+            _dispatchTimer = [NSTimer scheduledTimerWithTimeInterval:2.0
+                                                              target:self
+                                                            selector:@selector(checkPendingDispatches)
+                                                            userInfo:nil repeats:YES];
+        }
+        // 等结果期间定时重扫已装名单（节流 4 秒）。
         if (now - _lastDispatchInstalledRefreshAt > 4.0) {
             _lastDispatchInstalledRefreshAt = now;
             [self refreshInstalled];
         }
     }
-    if (!anyWaiting) {
+    // 恢复门：不管有没有 waiting（含孤儿 waiting），deferred
+    // 都收回队列；派发位空就泵，位被占就排队等看门狗放行。
+    [self recoverDeferredDispatches];
+    if (!_dispatching && _dispatchQueue.count > 0) {
+        [self pumpDispatchQueue];
+    }
+    if (!anyWaiting && _dispatchQueue.count == 0 && !_dispatching) {
         [_dispatchTimer invalidate];
         _dispatchTimer = nil;
-        // 派发队列只在内存：重启/队列丢失后本轮真排队
-        // （带 dispatchQueuedAt）的 deferred 恢复续派；
-        // 无 queuedAt 的旧残留不自动发，下载页提示手动。
-        {
-            // completed+deferred 一律恢复自动派发（含无 queuedAt
-            // 的合并暂停残留）：dispatchJob 有防降级，旧包不会
-            // 覆盖已装新版。旧口径只认带 queuedAt 且 !_dispatching，
-            // 100% 待安装永远停暂停态不覆盖。
-            NSMutableArray<NSDictionary *> *deferred = [NSMutableArray array];
-            for (NSDictionary *job in [engine jobsSnapshot]) {
-                if ([job[@"state"] isEqualToString:@"completed"] &&
-                    ([job[@"dispatchState"] isEqualToString:@"deferred"] ||
-                     [job[@"dispatchState"] isEqualToString:@"notDispatched"] ||
-                     job[@"dispatchState"] == nil) &&
-                    ![_dispatchQueue containsObject:job[@"id"] ?: @""] &&
-                    ![_dispatchingJobID isEqualToString:job[@"id"] ?: @""]) {
-                    [deferred addObject:job];
-                }
-            }
-            [deferred sortUsingComparator:
-                ^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
-                return [a[@"dispatchQueuedAt"] compare:b[@"dispatchQueuedAt"]];
-            }];
-            for (NSDictionary *job in deferred) {
-                [_dispatchQueue addObject:job[@"id"]];
-            }
-        }
-        if (_dispatchQueue.count > 0) {
-            [self clearDispatching];
-            [self pumpDispatchQueue];
-        }
+    } else if (_dispatchTimer == nil) {
+        _dispatchTimer = [NSTimer scheduledTimerWithTimeInterval:2.0
+                                                          target:self
+                                                        selector:@selector(checkPendingDispatches)
+                                                        userInfo:nil repeats:YES];
     }
 }
 
@@ -11186,7 +11938,12 @@ static void LCNPSBStyleCard(UIView *card) {
     } else if ([kind isEqualToString:@"queued"]) {
         title = @"等待中"; color = [UIColor systemGrayColor];
     } else if ([kind isEqualToString:@"installing"]) {
-        if ([job[@"dispatchState"] isEqualToString:@"deferred"] ||
+        if ([job[@"dispatchState"] isEqualToString:@"pausedDispatch"] ||
+            [state[@"dispatchState"] isEqualToString:@"pausedDispatch"] ||
+            [state[@"message"] isEqualToString:@"已暂停安装"]) {
+            title = @"已暂停安装"; color = [UIColor systemGrayColor];
+            fraction = 1.0;
+        } else if ([job[@"dispatchState"] isEqualToString:@"deferred"] ||
             [state[@"message"] isEqualToString:@"等待安装"]) {
             // 待发送还没交宿主：等待安装，不套安装中百分比。
             title = @"等待安装"; color = [UIColor systemGrayColor];
@@ -11861,6 +12618,11 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
     [_store cancelUpdateJobID:jobID];
 }
 
+- (void)toggleUpdateJobID:(NSString *)jobID {
+    if (_store == nil) _store = [LCNPSBStore sharedStore];
+    [_store toggleUpdateJobID:jobID];
+}
+
 #pragma mark 页面骨架
 
 - (UIButton *)glassCircleButton:(NSString *)symbol action:(SEL)action {
@@ -12450,9 +13212,16 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
                 downloadableUpdates++;
             }
         }
-        if (downloadableUpdates > 0) {
+        // paused-only（全锁定但有暂停任务）也显示全部更新
+        // 续传，与商店同一作用域；计数不重复算已在可下载
+        // 候选里的暂停任务。
+        NSInteger pausedUpdates =
+            [[_store visibleUpdateActivitySummary][@"paused"]
+                integerValue];
+        if (downloadableUpdates > 0 || pausedUpdates > 0) {
             [updateRows addObject:@{@"kind": @"allUpdate",
-                                    @"count": @(downloadableUpdates)}];
+                @"count": @(MAX(downloadableUpdates,
+                                 pausedUpdates))}];
         }
         [updateRows addObjectsFromArray:[self groupedRows:updates kind:@"update" page:2]];
     }
@@ -13573,7 +14342,19 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
         [self showToast:@"已优先下载"];
         [self reloadAll];
     } else if ([kind isEqualToString:@"installing"]) {
-        [self showToast:@"正在安装"];
+        // 与商店同一口径：待发送点按催派发、已暂停点按恢复、
+        // 等待确认点按暂停等待（不打失败）。
+        NSString *dispatch = LCNPSBString(state[@"dispatchState"]) ?:
+            (LCNPSBString(job[@"dispatchState"]) ?: @"");
+        if ([dispatch isEqualToString:@"deferred"] ||
+            [dispatch isEqualToString:@"pausedDispatch"]) {
+            [_store resumeDispatchForJob:job];
+            [self showToast:@"正在发送安装"];
+        } else {
+            [_store pauseDispatchForJob:job];
+            [self showToast:@"已暂停等待安装"];
+        }
+        [self reloadAll];
     } else if ([kind isEqualToString:@"installed"]) {
         [self openInstalledForEntry:entry];
     } else if ([kind isEqualToString:@"locked"]) {
@@ -13968,6 +14749,9 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
         return [NSString stringWithFormat:@"等待 LC 安装确认 %@",
             LCNPSBElapsed(elapsed)];
     }
+    if ([dispatch isEqualToString:@"pausedDispatch"]) {
+        return @"已暂停安装 · 点发送安装继续";
+    }
     if ([dispatch isEqualToString:@"succeeded"]) return @"已安装";
     if ([dispatch isEqualToString:@"failed"]) {
         return LCNPSBString(job[@"dispatchMessage"]) ?: @"安装失败";
@@ -14124,7 +14908,13 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
                     [dispatch isEqualToString:@"failed"] ? @"重新发送" : @"发送安装", nil);
                 [send addAction:[UIAction actionWithHandler:
                     ^(__kindof UIAction *action) {
-                        [weakSelf.store queueDispatchForJob:job manual:YES];
+                        if ([dispatch isEqualToString:@"deferred"] ||
+                            [dispatch isEqualToString:@"pausedDispatch"]) {
+                            [weakSelf.store resumeDispatchForJob:job];
+                        } else {
+                            [weakSelf.store queueDispatchForJob:job
+                                                         manual:YES];
+                        }
                     }] forControlEvents:UIControlEventTouchUpInside];
                 [buttons addObject:send];
             }

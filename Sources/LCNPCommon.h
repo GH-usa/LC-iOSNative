@@ -29,6 +29,10 @@ extern NSString *const LCNPDefaultsPrefix;
 @property (nonatomic, copy) NSString *displayName;
 /// CFBundleIdentifier，取不到为空串。
 @property (nonatomic, copy) NSString *bundleId;
+/// LCAppInfo 里的 LCOrignalBundleIdentifier（宿主拼写如此）：
+/// 签名改了 Info.plist 包名时原包名存这里，更新对账认它
+/// 判断新文件夹是覆盖落位还是装成第二份。取不到为空串。
+@property (nonatomic, copy) NSString *originalBundleId;
 /// CFBundleShortVersionString，取不到为空串。
 @property (nonatomic, copy) NSString *versionString;
 /// CFBundleVersion（build 号），取不到为空串。同版本新 build 更新判定用。
@@ -195,7 +199,8 @@ NSArray<NSDictionary *> *LCNPUpdateRecords(void);
 /// （同包同源比对），App 更新页只认带标记的。存入时回填说明。
 void LCNPStoreSourceAppInfos(NSDictionary<NSString *, NSDictionary *> *infos);
 NSDictionary<NSString *, NSDictionary *> *LCNPStoredSourceAppInfos(void);
-/// 应用在更新记录里的稳定键（bundleId 优先，folderName 兜底）。
+/// 应用在更新记录里的稳定键：bundleId|folderName|名称，
+/// 同包名多份拷贝各记各的，不互相吞记录。
 NSString *LCNPUpdateKeyForApp(LCNPAppModel *_Nullable app);
 
 #pragma mark - 液态玻璃材质（全插件统一）

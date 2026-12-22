@@ -21,6 +21,7 @@
                                 NSString *_Nullable errorMessage))completion;
 /// 长按菜单「取消更新」：按桌面快照 jobID 精确取消该任务。
 - (void)cancelUpdateJobID:(nullable NSString *)jobID;
+- (void)toggleUpdateJobID:(nullable NSString *)jobID;
 @end
 
 /// 进应用窗口克隆标记：属性被覆盖/动画被打断时也能按标记扫净残留。
@@ -1008,6 +1009,28 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     if (!self.blueDotView.hidden) {
         CGFloat dotSide = 7.0;
         CGFloat dotGap = 4.0;
+        // 点心对齐字形视觉中心，不对齐行高中心：行高含升部/降部
+        // 留白，拉丁字形（iPadn 等无降部）视觉中心比行高中心高
+        // 约 (lineHeight-capHeight)/2，按行高算蓝点就偏下贴着
+        // 文字下沿。中文名 glyph 占满字身，偏移小得多，按
+        // (lineHeight-pointSize)/2 算，免得点跑到中文上方。
+        // 三套布局（极简/网格居中、二次元居中、列表左对齐）共用。
+        UIFont *dotFont = self.nameLabel.font;
+        BOOL nameHasCJK = NO;
+        NSString *dotName = self.nameLabel.text ?: @"";
+        for (NSUInteger i = 0; i < dotName.length; i++) {
+            unichar ch = [dotName characterAtIndex:i];
+            if ((ch >= 0x4E00 && ch <= 0x9FFF) ||
+                (ch >= 0x3400 && ch <= 0x4DBF) ||
+                (ch >= 0x3040 && ch <= 0x30FF) ||
+                (ch >= 0xAC00 && ch <= 0xD7AF)) {
+                nameHasCJK = YES;
+                break;
+            }
+        }
+        CGFloat dotCenterYOffset = nameHasCJK
+            ? MAX(0.0, (dotFont.lineHeight - dotFont.pointSize) / 2.0)
+            : MAX(0.0, (dotFont.lineHeight - dotFont.capHeight) / 2.0);
         if (self.cardStyle &&
             !(self.layoutMode == LCNPDesktopLayoutModeAnimeCard)) {
             // 左对齐卡片：蓝点占标题原左端，标题右移点宽+间距，
@@ -1021,7 +1044,8 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
                 ? MIN(textRect.size.height, self.nameLabel.font.lineHeight)
                 : self.nameLabel.font.lineHeight;
             CGFloat dotCenterY = CGRectGetMinY(nameFrame) +
-                textRect.origin.y + firstLineHeight / 2.0;
+                textRect.origin.y + firstLineHeight / 2.0 -
+                dotCenterYOffset;
             self.blueDotView.frame = CGRectMake(
                 CGRectGetMinX(nameFrame) - textRect.origin.x,
                 dotCenterY - dotSide / 2.0,
@@ -1062,7 +1086,8 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
                 ? MIN(textRect.size.height, self.nameLabel.font.lineHeight)
                 : self.nameLabel.font.lineHeight;
             CGFloat dotCenterY = CGRectGetMinY(nameFrame) +
-                textRect.origin.y + firstLineHeight / 2.0;
+                textRect.origin.y + firstLineHeight / 2.0 -
+                dotCenterYOffset;
             self.blueDotView.frame = CGRectMake(
                 groupX, dotCenterY - dotSide / 2.0, dotSide, dotSide);
         }
@@ -1388,6 +1413,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
 - (NSDictionary *)installStateForIconView:(LCNPAppIconView *)iconView;
 - (void)applyInstallStateToIconView:(LCNPAppIconView *)iconView;
 - (void)handleInstallStateTap:(NSDictionary *)state;
+
 - (void)cancelInstallState:(NSDictionary *)state;
 - (void)showInstallStateMenuForIconView:(LCNPAppIconView *)iconView;
 @end
@@ -2925,7 +2951,33 @@ oppositeMultitask:(BOOL)currentlyMultitask;
         LCNPAppModel *target = nil;
         NSString *folderName = state[@"folderName"] ?: @"";
         if (folderName.length > 0) {
-            target = byFolder[folderName];
+            LCNPAppModel *folderCopy = byFolder[folderName];
+            if (folderCopy != nil) {
+                // 文件夹会被复用：包名对不上且名称也对不上时
+                // 不是这份任务的应用，不认领防进度压到别格；
+                // 签名改包名时名称对上仍认（原文件夹那份）。
+                BOOL bundleMatches = folderCopy.bundleId.length > 0 &&
+                    ([folderCopy.bundleId isEqualToString:
+                         state[@"bundleId"] ?: @""] ||
+                     [folderCopy.bundleId isEqualToString:
+                         state[@"realBundleId"] ?: @""] ||
+                     [folderCopy.bundleId isEqualToString:
+                         state[@"sourceBundleId"] ?: @""]);
+                NSString *stateName = [state[@"appName"] ?: @""
+                    stringByTrimmingCharactersInSet:
+                        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                BOOL nameMatches = stateName.length > 0 &&
+                    [folderCopy.displayName
+                        caseInsensitiveCompare:stateName] ==
+                        NSOrderedSame;
+                BOOL noIdentity = [state[@"bundleId"] length] == 0 &&
+                    [state[@"realBundleId"] length] == 0 &&
+                    [state[@"sourceBundleId"] length] == 0 &&
+                    stateName.length == 0;
+                if (bundleMatches || nameMatches || noIdentity) {
+                    target = folderCopy;
+                }
+            }
         } else {
             NSMutableArray<LCNPAppModel *> *candidates =
                 [NSMutableArray array];
@@ -4705,7 +4757,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
 
     UIScrollView *scroll = [[UIScrollView alloc]
         initWithFrame:CGRectMake(0.0, 6.0, panelWidth, panelHeight - 12.0)];
-    scroll.showsVerticalScrollIndicator = NO;
+    scroll.showsVerticalScrollIndicator = rowHeight * actions.count > panelHeight;
     scroll.alwaysBounceVertical = rowHeight * actions.count > panelHeight;
     scroll.contentSize = CGSizeMake(panelWidth, rowHeight * actions.count);
     [panel.contentView addSubview:scroll];
@@ -4986,6 +5038,10 @@ oppositeMultitask:(BOOL)currentlyMultitask;
             symbol:@"trash" destructive:YES handler:^{
             [weakSelf confirmDeleteApp:app];
         }]];
+        [actions addObject:[self glassMenuActionWithTitle:@"应用设置"
+            symbol:@"gear" destructive:NO handler:^{
+            [weakSelf presentAppSettingsForApp:app];
+        }]];
         // LC 原生菜单原有选项一并保留（容器/数据/多任务/主屏幕/设置）。
         NSString *selectedContainer =
             [LCNPEnv selectedContainerFolderNameForApp:app];
@@ -5049,10 +5105,6 @@ oppositeMultitask:(BOOL)currentlyMultitask;
                 [weakSelf hideAppFromDesktop:app];
             }]];
         }
-        [actions addObject:[self glassMenuActionWithTitle:@"应用设置"
-            symbol:@"gear" destructive:NO handler:^{
-            [weakSelf presentAppSettingsForApp:app];
-        }]];
     }
     [actions addObject:[self glassMenuActionWithTitle:@"编辑主屏幕"
         symbol:@"apps.iphone" destructive:NO handler:^{
@@ -6606,36 +6658,35 @@ oppositeMultitask:(BOOL)currentlyMultitask {
 
 #pragma mark 进应用放大动画
 
-/// 桌面更新中点按照原生：无任何提示，下载/准备/排队中
-/// 点按暂停、已暂停点按续传（带文件夹精确定位，同包名
-/// 多份不串任务）；安装中点按无动作，不打开旧版。
-/// 取消更新走长按菜单，不靠再点防误触。
+/// 桌面更新中点按统一按 jobID 直达任务（不经包名/版本/文件夹
+/// 反查条目，同包名多份不串任务）：下载/排队/准备点按暂停、
+/// 已暂停再点取消更新；待发送/等待确认点按暂停派发等待
+/// （不打失败），已暂停派发再点取消。取消更新也可走长按菜单。
 - (void)handleInstallStateTap:(NSDictionary *)state {
     NSString *kind = state[@"kind"] ?: @"";
     if (![kind isEqualToString:@"downloading"] &&
         ![kind isEqualToString:@"preparing"] &&
         ![kind isEqualToString:@"queued"] &&
-        ![kind isEqualToString:@"paused"]) {
+        ![kind isEqualToString:@"paused"] &&
+        ![kind isEqualToString:@"installing"]) {
         return;
     }
-    NSString *bundleID = [state[@"bundleId"] length] > 0
-        ? state[@"bundleId"]
-        : ([state[@"realBundleId"] length] > 0
-               ? state[@"realBundleId"]
-               : (state[@"sourceBundleId"] ?: @""));
+    NSString *jobID = state[@"jobID"];
+    if (jobID.length == 0) return;
     LCNPSourcesViewController *sources =
         [self ensureSourcesViewController];
     (void)sources.view;
+    [sources toggleUpdateJobID:jobID];
+    [self refreshDesktopInstallStates];
     __weak typeof(self) weakSelf = self;
-    [sources performUpdateActionForBundleID:bundleID
-                                    version:state[@"version"]
-                                  updateKey:nil
-                                 folderName:state[@"folderName"]
-                                 completion:^(
-                                     NSDictionary *newState,
-                                     NSString *errorMessage) {
-        [weakSelf refreshDesktopInstallStates];
-    }];
+    for (NSNumber *delay in @[@0.4, @1.2]) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                     (int64_t)([delay doubleValue] *
+                                               NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            [weakSelf refreshDesktopInstallStates];
+        });
+    }
 }
 
 - (void)cancelInstallState:(NSDictionary *)state {
@@ -6649,8 +6700,9 @@ oppositeMultitask:(BOOL)currentlyMultitask {
 }
 
 /// 更新中长按菜单照原生：只有「取消更新」+「取消」，
-/// 不给删除/编辑/拖动。安装中已交宿主安装，不给取消
-/// （菜单只剩取消，避免装一半强停装成残包/第二份）。
+/// 不给删除/编辑/拖动。等待确认已交宿主安装，不给取消
+/// （菜单只剩取消，避免装一半强停装成残包/第二份）；
+/// 待发送还没交宿主、已暂停派发可取消。
 - (void)showInstallStateMenuForIconView:(LCNPAppIconView *)iconView {
     NSDictionary *state = iconView.installState;
     if (state == nil) return;
@@ -6658,7 +6710,11 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     BOOL cancellable = [kind isEqualToString:@"downloading"] ||
         [kind isEqualToString:@"preparing"] ||
         [kind isEqualToString:@"queued"] ||
-        [kind isEqualToString:@"paused"];
+        [kind isEqualToString:@"paused"] ||
+        ([kind isEqualToString:@"installing"] &&
+         ([state[@"dispatchState"] isEqualToString:@"deferred"] ||
+          [state[@"dispatchState"]
+              isEqualToString:@"pausedDispatch"]));
     NSMutableArray<NSDictionary *> *actions = [NSMutableArray array];
     __weak typeof(self) weakSelf = self;
     if (cancellable) {
