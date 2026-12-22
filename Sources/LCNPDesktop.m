@@ -9,6 +9,20 @@
 #import <QuartzCore/QuartzCore.h>
 #import <objc/message.h>
 
+/// 商店单行转交桥（实现在 LCNPSourceBox.m）：桌面点按暂停/续传
+/// 带文件夹精确定位，同包名多份不串任务。
+@interface LCNPSourcesViewController (LCNPDesktopInstallTap)
+- (void)performUpdateActionForBundleID:(NSString *)bundleID
+                               version:(nullable NSString *)version
+                             updateKey:(nullable NSString *)updateKey
+                            folderName:(nullable NSString *)folderName
+                            completion:(nullable void (^)(
+                                NSDictionary *_Nullable state,
+                                NSString *_Nullable errorMessage))completion;
+/// 长按菜单「取消更新」：按桌面快照 jobID 精确取消该任务。
+- (void)cancelUpdateJobID:(nullable NSString *)jobID;
+@end
+
 /// 进应用窗口克隆标记：属性被覆盖/动画被打断时也能按标记扫净残留。
 static const NSInteger LCNPLaunchCloneTag = 9102;
 
@@ -1366,6 +1380,9 @@ oppositeMultitask:(BOOL)currentlyMultitask;
 - (NSDictionary *)installStateForApp:(LCNPAppModel *)app;
 - (NSDictionary *)installStateForIconView:(LCNPAppIconView *)iconView;
 - (void)applyInstallStateToIconView:(LCNPAppIconView *)iconView;
+- (void)handleInstallStateTap:(NSDictionary *)state;
+- (void)cancelInstallState:(NSDictionary *)state;
+- (void)showInstallStateMenuForIconView:(LCNPAppIconView *)iconView;
 @end
 
 @implementation LCNPDesktopViewController
@@ -3563,8 +3580,11 @@ oppositeMultitask:(BOOL)currentlyMultitask;
                          recognizer:(UIGestureRecognizer *)recognizer
                              folder:(LCNPAppModel *)folder {
     if (recognizer.state != UIGestureRecognizerStateBegan ||
-        iconView.app == nil || self.presentedViewController != nil ||
-        iconView.installState != nil) {
+        iconView.app == nil || self.presentedViewController != nil) {
+        return;
+    }
+    if (iconView.installState != nil) {
+        [self showInstallStateMenuForIconView:iconView];
         return;
     }
     LCNPAppModel *member = iconView.app;
@@ -3765,11 +3785,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
         [self applyInstallStateToIconView:memberView];
         memberView.onTap = ^(LCNPAppIconView *tapped) {
             if (tapped.installState != nil) {
-                [weakSelf showMessage:
-                    [tapped.installState[@"kind"]
-                        isEqualToString:@"installing"]
-                        ? @"正在安装，装完就能打开"
-                        : @"正在下载，装完就能打开"];
+                [weakSelf handleInstallStateTap:tapped.installState];
                 return;
             }
             [weakSelf closeFolderOverlayAnimated:NO];
@@ -4776,8 +4792,17 @@ oppositeMultitask:(BOOL)currentlyMultitask;
             self.folderOverlayView != nil) {
             return;
         }
-        // 下载/安装中不弹菜单、不进拖动：防装一半删应用/挪位。
-        if (iconView.installState != nil) return;
+        // 下载/安装中不进拖动、不能删应用/挪位；长按只出
+        // 取消更新菜单（照原生），安装中不给取消防装一半。
+        if (iconView.installState != nil) {
+            if (recognizer.state == UIGestureRecognizerStateBegan &&
+                !self.editingDesktop) {
+                self.longPressMenuStartPoint =
+                    [recognizer locationInView:self.view];
+                [self showInstallStateMenuForIconView:iconView];
+            }
+            return;
+        }
         CGPoint point = [recognizer locationInView:self.view];
         if (recognizer.state == UIGestureRecognizerStateBegan) {
             if (self.editingDesktop) {
@@ -6544,6 +6569,73 @@ oppositeMultitask:(BOOL)currentlyMultitask {
 
 #pragma mark 进应用放大动画
 
+/// 桌面更新中点按照原生：无任何提示，下载/准备/排队中
+/// 点按暂停、已暂停点按续传（带文件夹精确定位，同包名
+/// 多份不串任务）；安装中点按无动作，不打开旧版。
+/// 取消更新走长按菜单，不靠再点防误触。
+- (void)handleInstallStateTap:(NSDictionary *)state {
+    NSString *kind = state[@"kind"] ?: @"";
+    if (![kind isEqualToString:@"downloading"] &&
+        ![kind isEqualToString:@"preparing"] &&
+        ![kind isEqualToString:@"queued"] &&
+        ![kind isEqualToString:@"paused"]) {
+        return;
+    }
+    NSString *bundleID = [state[@"bundleId"] length] > 0
+        ? state[@"bundleId"]
+        : ([state[@"realBundleId"] length] > 0
+               ? state[@"realBundleId"]
+               : (state[@"sourceBundleId"] ?: @""));
+    LCNPSourcesViewController *sources =
+        [self ensureSourcesViewController];
+    (void)sources.view;
+    __weak typeof(self) weakSelf = self;
+    [sources performUpdateActionForBundleID:bundleID
+                                    version:state[@"version"]
+                                  updateKey:nil
+                                 folderName:state[@"folderName"]
+                                 completion:^(
+                                     NSDictionary *newState,
+                                     NSString *errorMessage) {
+        [weakSelf refreshDesktopInstallStates];
+    }];
+}
+
+- (void)cancelInstallState:(NSDictionary *)state {
+    NSString *jobID = state[@"jobID"];
+    if (jobID.length == 0) return;
+    LCNPSourcesViewController *sources =
+        [self ensureSourcesViewController];
+    (void)sources.view;
+    [sources cancelUpdateJobID:jobID];
+    [self refreshDesktopInstallStates];
+}
+
+/// 更新中长按菜单照原生：只有「取消更新」+「取消」，
+/// 不给删除/编辑/拖动。安装中已交宿主安装，不给取消
+/// （菜单只剩取消，避免装一半强停装成残包/第二份）。
+- (void)showInstallStateMenuForIconView:(LCNPAppIconView *)iconView {
+    NSDictionary *state = iconView.installState;
+    if (state == nil) return;
+    NSString *kind = state[@"kind"] ?: @"";
+    BOOL cancellable = [kind isEqualToString:@"downloading"] ||
+        [kind isEqualToString:@"preparing"] ||
+        [kind isEqualToString:@"queued"] ||
+        [kind isEqualToString:@"paused"];
+    NSMutableArray<NSDictionary *> *actions = [NSMutableArray array];
+    __weak typeof(self) weakSelf = self;
+    if (cancellable) {
+        [actions addObject:[self glassMenuActionWithTitle:@"取消更新"
+            symbol:@"xmark.circle" destructive:YES handler:^{
+            [weakSelf closeFolderOverlayAnimated:NO];
+            [weakSelf cancelInstallState:state];
+        }]];
+    }
+    [actions addObject:[self glassMenuActionWithTitle:@"取消"
+        symbol:@"xmark" destructive:NO handler:^{}]] ;
+    [self showGlassMenuForIconView:iconView actions:actions];
+}
+
 - (void)handleIconTap:(LCNPAppIconView *)iconView {
     @try {
         if (iconView.app == nil || self.editingDesktop) {
@@ -6554,19 +6646,7 @@ oppositeMultitask:(BOOL)currentlyMultitask {
             return;
         }
         if (iconView.installState != nil) {
-            NSString *kind = iconView.installState[@"kind"] ?: @"";
-            if ([kind isEqualToString:@"installing"]) {
-                [self showMessage:@"正在安装，装完就能打开"];
-            } else if ([kind isEqualToString:@"paused"]) {
-                [self showMessage:@"下载已暂停，去软件源继续"];
-            } else if ([kind isEqualToString:@"queued"]) {
-                [self showMessage:@"排队等待下载，装完就能打开"];
-            } else {
-                [self showMessage:[NSString stringWithFormat:
-                    @"正在下载 %ld%%，装完就能打开",
-                    (long)llround([iconView.installState[@"progress"]
-                        doubleValue] * 100.0)]];
-            }
+            [self handleInstallStateTap:iconView.installState];
             return;
         }
         if (iconView.app.isPluginSettings) {
@@ -7147,8 +7227,9 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
         return;
     }
     LCNPAppModel *app = self.searchResults[indexPath.row];
-    if ([self installStateForApp:app] != nil) {
-        [self showMessage:@"正在下载/安装，装完就能打开"];
+    NSDictionary *installState = [self installStateForApp:app];
+    if (installState != nil) {
+        [self handleInstallStateTap:installState];
         return;
     }
     CGRect iconFrame = [self iconFrameForApp:app];
