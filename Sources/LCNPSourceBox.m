@@ -1153,7 +1153,7 @@ static NSURL *LCNPSBRewriteIPABundleID(NSURL *fileURL,
         }
         // 回读校验主包名已是原包名才许派发。
         NSDictionary *verify = LCNPSBInspectIPAFile(outputURL);
-        if (verify != nil &&
+        if (verify == nil ||
             ![verify[@"bundleIdentifier"] isEqualToString:targetBundleID]) {
             [fm removeItemAtURL:outputURL error:NULL];
             return nil;
@@ -1698,7 +1698,19 @@ static const void *LCNPSBEngineQueueKey = &LCNPSBEngineQueueKey;
     NSString *bundleID = LCNPSBString(jobInfo[@"bundleIdentifier"]) ?: @"";
     NSString *version = LCNPSBString(jobInfo[@"version"]) ?: @"";
     NSDictionary *active = [self activeJobForBundleID:bundleID version:version];
-    if (active != nil) {
+    // 同源包名+版本但覆盖目标不同（同包名多份不同文件夹）是
+    // 两份更新，不能合并进同一任务，否则后一份 target 被吞、
+    // 派发覆盖错拷贝或装成第二份。目标都带且不一致就另建任务。
+    BOOL targetConflict = active != nil &&
+        ((LCNPSBString(active[@"targetBundleIdentifier"]).length > 0 &&
+          LCNPSBString(jobInfo[@"targetBundleIdentifier"]).length > 0 &&
+          ![active[@"targetBundleIdentifier"]
+              isEqualToString:jobInfo[@"targetBundleIdentifier"]]) ||
+         (LCNPSBString(active[@"targetFolderName"]).length > 0 &&
+          LCNPSBString(jobInfo[@"targetFolderName"]).length > 0 &&
+          ![active[@"targetFolderName"]
+              isEqualToString:jobInfo[@"targetFolderName"]]));
+    if (active != nil && !targetConflict) {
         // 已有同应用任务不能直接返回了事：已暂停/失败要点安装就续传，
         // 排队中要优先并重新泵队列，否则点了像没反应。
         NSMutableDictionary *existing = (NSMutableDictionary *)active;
@@ -1712,12 +1724,19 @@ static const void *LCNPSBEngineQueueKey = &LCNPSBEngineQueueKey;
             [existing removeObjectForKey:@"pauseAfterMerge"];
             [self saveJobs];
         }
-        // 旧任务没带原包名时补上，派发仍直接覆盖不弹选择。
+        // 旧任务没带原包名/文件夹时补上，派发仍直接覆盖不弹
+        // 选择，派发/对账按文件夹精确选那份拷贝。
+        BOOL targetSupplemented = NO;
         if (LCNPSBString(jobInfo[@"targetBundleIdentifier"]).length > 0) {
             existing[@"targetBundleIdentifier"] =
                 jobInfo[@"targetBundleIdentifier"];
-            [self saveJobs];
+            targetSupplemented = YES;
         }
+        if (LCNPSBString(jobInfo[@"targetFolderName"]).length > 0) {
+            existing[@"targetFolderName"] = jobInfo[@"targetFolderName"];
+            targetSupplemented = YES;
+        }
+        if (targetSupplemented) [self saveJobs];
         NSString *state = existing[@"state"];
         if ([state isEqualToString:@"paused"] ||
             [state isEqualToString:@"failed"]) {
@@ -3185,11 +3204,9 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
                                                        updateKey:(nullable NSString *)updateKey
                                                       folderName:(nullable NSString *)folderName;
 - (NSInteger)enqueueBatchEntries:(NSArray<NSDictionary *> *)entries;
-/// 商店全部更新：visibleUpdates 一次批量入队（跳锁定、已有
-/// 任务去重），在源管理串行队列跑不卡主线程，completion 回主线程。
-- (void)enqueueAllVisibleUpdatesWithCompletion:
-    (nullable void (^)(NSInteger queued,
-                       NSString *_Nullable errorMessage))completion;
+/// 更新批量（全部更新）：candidate/installed 认不准就跳过报错，
+/// 绝不生成无 target 任务派发装成第二份。
+- (NSInteger)enqueueUpdateBatchEntries:(NSArray<NSDictionary *> *)entries;
 /// 商店全部更新批量入队：visibleUpdates 一次进
 /// enqueueBatchEntries（跳锁定、已有任务去重），不再逐行
 /// 连点单行切换动作（逐行会把排队/下载中的行点成优先/
@@ -3214,7 +3231,7 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         NSArray<NSDictionary *> *updates = [strongSelf visibleUpdates];
         dispatch_async(strongSelf->_workQueue, ^{
             NSInteger queued =
-                [strongSelf enqueueBatchEntries:updates];
+                [strongSelf enqueueUpdateBatchEntries:updates];
             LCNPSBPostChanged();
             finish(queued, nil);
         });
@@ -6350,6 +6367,15 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
                 [LCNPSBNormalizedName(job[@"appName"])
                     isEqualToString:entry[@"nameKey"]];
             if (!sameTarget && !sameName) continue;
+            // 同包名多份：任务 targetFolder 与本行候选那份文件夹
+            // 都带且不一致时不认领，免得别份的转圈/重试串到本行。
+            NSString *candidateFolder =
+                ((LCNPAppModel *)candidate[@"installed"]).folderName;
+            NSString *jobFolder = LCNPSBString(job[@"targetFolderName"]);
+            if (candidateFolder.length > 0 && jobFolder.length > 0 &&
+                ![candidateFolder isEqualToString:jobFolder]) {
+                continue;
+            }
             if (wantVersion.length > 0 &&
                 ![job[@"version"] isEqualToString:wantVersion]) continue;
             NSString *state = job[@"state"];
@@ -9021,9 +9047,14 @@ didCompleteWithError:(NSError *)error {
     }];
 }
 
-- (NSInteger)enqueueBatchEntries:(NSArray<NSDictionary *> *)entries {
+- (NSInteger)enqueueBatchEntries:(NSArray<NSDictionary *> *)entries
+                   requireTarget:(BOOL)requireTarget {
     NSString *batchID = [NSUUID UUID].UUIDString;
     NSInteger queued = 0;
+    NSInteger skippedNoTarget = 0;
+    // 同一批内按覆盖目标去重（快照发布有延迟时也不重复入队）：
+    // targetBundle|targetFolder|version，同包名不同文件夹各一份。
+    NSMutableSet<NSString *> *seenTargets = [NSMutableSet set];
     for (NSDictionary *entry in entries) {
         // 派生刚算完直接复用赢家候选，不逐条现算；输入已变
         // 后台重算中才现算，不拿旧候选入队。
@@ -9035,6 +9066,17 @@ didCompleteWithError:(NSError *)error {
         if (candidate == nil) {
             candidate = [self updateCandidateForEntry:entry];
         }
+        // 更新批量必须认准已装那份：candidate/installed 为 nil
+        // 就跳过报错，绝不退回 bestEntry 拼无 target 任务——
+        // 无 target 派发时包名对不上就装成桌面第二份，商店行
+        // 还一直转圈等对账。普通批量安装（新装）不受此限。
+        LCNPAppModel *candidateInstalled = candidate[@"installed"];
+        if (requireTarget &&
+            (candidate == nil || candidateInstalled == nil ||
+             candidateInstalled.bundleId.length == 0)) {
+            skippedNoTarget++;
+            continue;
+        }
         // 锁定候选不进批量入队（需解锁行只展示）。
         if ([candidate[@"locked"] boolValue]) continue;
         NSDictionary *best = candidate[@"member"] ?:
@@ -9044,14 +9086,33 @@ didCompleteWithError:(NSError *)error {
             [self downloadableVersionForApp:app] ?:
             [self latestVersionForApp:app];
         if (latest == nil || ![self isValidDownloadURL:latest[@"downloadURL"]]) continue;
-        if ([[LCNPSBDownloadEngine sharedEngine]
-                activeJobForBundleID:app[@"bundleIdentifier"]
-                             version:latest[@"version"]] != nil) continue;
-        // 已有任务去重再按覆盖目标认一遍：同包名不同文件夹
-        // 的任务已在跑/排队/暂停时不重复入队顶掉原任务。
-        LCNPAppModel *installedTarget = candidate[@"installed"];
+        // 覆盖目标先定下来再去重：更新批量只认 candidate 那份，
+        // 普通批量才退回已装查找。
+        LCNPAppModel *targetInstalled = candidateInstalled;
+        if (targetInstalled == nil && !requireTarget) {
+            targetInstalled = [self installedAppForEntry:entry
+                                                 context:[self candidateContext]
+                                               candidate:candidate
+                                       candidateComputed:YES];
+        }
+        if (requireTarget && targetInstalled.bundleId.length == 0) {
+            skippedNoTarget++;
+            continue;
+        }
+        NSString *targetKey = nil;
+        if (targetInstalled.bundleId.length > 0) {
+            targetKey = [NSString stringWithFormat:@"%@|%@|%@",
+                targetInstalled.bundleId,
+                targetInstalled.folderName ?: @"",
+                latest[@"version"] ?: @""];
+            if ([seenTargets containsObject:targetKey]) continue;
+        }
+        // 已有任务去重按 targetBundle+targetFolder+版本认：
+        // 同源包名不同文件夹是两份更新，不能被源包名去重吞掉；
+        // 旧任务没带 target 时不跳过，让 enqueueJob 合并补上
+        // targetBundle/targetFolder 后继续原任务。
         BOOL alreadyQueued = NO;
-        if (installedTarget.bundleId.length > 0) {
+        if (targetInstalled.bundleId.length > 0) {
             for (NSDictionary *job in
                  [LCNPSBDownloadEngine sharedEngine].jobsSnapshot) {
                 NSString *state = job[@"state"];
@@ -9061,16 +9122,21 @@ didCompleteWithError:(NSError *)error {
                     [state isEqualToString:@"paused"] ||
                     [state isEqualToString:@"completed"];
                 if (!active) continue;
-                if (![job[@"targetBundleIdentifier"]
-                        isEqualToString:installedTarget.bundleId]) continue;
-                if (installedTarget.folderName.length > 0 &&
-                    ![job[@"targetFolderName"]
-                        isEqualToString:installedTarget.folderName]) continue;
                 if (![job[@"version"]
                         isEqualToString:latest[@"version"]]) continue;
+                if (![job[@"targetBundleIdentifier"]
+                        isEqualToString:targetInstalled.bundleId]) continue;
+                if (targetInstalled.folderName.length > 0 &&
+                    ![job[@"targetFolderName"]
+                        isEqualToString:targetInstalled.folderName]) continue;
                 alreadyQueued = YES;
                 break;
             }
+        } else if ([[LCNPSBDownloadEngine sharedEngine]
+                activeJobForBundleID:app[@"bundleIdentifier"]
+                             version:latest[@"version"]] != nil) {
+            // 无覆盖目标（普通批量新装）才按源包名+版本去重。
+            alreadyQueued = YES;
         }
         if (alreadyQueued) continue;
         NSURL *url = [NSURL URLWithString:latest[@"downloadURL"]];
@@ -9091,11 +9157,6 @@ didCompleteWithError:(NSError *)error {
             @"isStoreApp": @(LCNPSBBool(app[@"isStoreApp"], NO)),
             @"batchID": batchID,
         } mutableCopy];
-        LCNPAppModel *targetInstalled = candidate[@"installed"] ?:
-            [self installedAppForEntry:entry
-                               context:[self candidateContext]
-                             candidate:candidate
-                     candidateComputed:YES];
         if (targetInstalled.bundleId.length > 0) {
             jobInfo[@"targetBundleIdentifier"] = targetInstalled.bundleId;
         }
@@ -9103,9 +9164,24 @@ didCompleteWithError:(NSError *)error {
             jobInfo[@"targetFolderName"] = targetInstalled.folderName;
         }
         [[LCNPSBDownloadEngine sharedEngine] enqueueJob:jobInfo];
+        if (targetKey.length > 0) [seenTargets addObject:targetKey];
         queued++;
     }
+    if (skippedNoTarget > 0) {
+        _globalError = [NSString stringWithFormat:
+            @"有 %ld 个更新没认准已装应用，已跳过防装成第二份，请下拉刷新后重试",
+            (long)skippedNoTarget];
+        LCNPSBPostChanged();
+    }
     return queued;
+}
+
+- (NSInteger)enqueueBatchEntries:(NSArray<NSDictionary *> *)entries {
+    return [self enqueueBatchEntries:entries requireTarget:NO];
+}
+
+- (NSInteger)enqueueUpdateBatchEntries:(NSArray<NSDictionary *> *)entries {
+    return [self enqueueBatchEntries:entries requireTarget:YES];
 }
 
 - (void)enqueueLinkURL:(NSURL *)url
@@ -9332,6 +9408,7 @@ static BOOL LCNPSBHostSupportsAutoReplaceInstall(void) {
     // 别名 > 同名。源/IPA 包名带后缀与已装原包名对不上时，靠目标
     // 包名认回原应用直接覆盖，不弹新装/覆盖选择。
     NSString *targetBundleID = LCNPSBString(job[@"targetBundleIdentifier"]);
+    NSString *targetFolderName = LCNPSBString(job[@"targetFolderName"]);
     // 身份确证：目标包名/IPA 真实包名/源包名别名同包精确匹配才算
     // 已装；同名匹配只许商店占位包名且同版本系（与更新候选同口径），
     // 同名不同包的应用绝不被当覆盖目标。
@@ -9350,13 +9427,22 @@ static BOOL LCNPSBHostSupportsAutoReplaceInstall(void) {
     }
     LCNPAppModel *existing = nil;
     for (LCNPAppModel *copy in exactCopies ?: @[]) {
+        // 带 targetFolderName 就按文件夹精确选那份拷贝：同包名
+        // 多份时不拿最高版那份当覆盖目标，dispatchTargetAppPath/
+        // 更新前版本/对账都认准这一份。文件夹对不上宁可 existing
+        // 为 nil（overwrite 仍按 targetBundle 改包派发），也不
+        // 认错另一份。
+        if (targetFolderName.length > 0 &&
+            ![copy.folderName isEqualToString:targetFolderName]) {
+            continue;
+        }
         if (existing == nil ||
             LCNPVersionIsNewer(copy.versionString, existing.versionString)) {
             existing = copy;
         }
     }
     BOOL exactIdentity = existing != nil;
-    if (existing == nil &&
+    if (existing == nil && targetFolderName.length == 0 &&
         (LCNPSBBool(job[@"isStoreApp"], NO) ||
          [sourceBundleID hasPrefix:@"sb.store."])) {
         NSInteger entryMajor = [self majorVersionOf:job[@"version"]];
@@ -9384,8 +9470,12 @@ static BOOL LCNPSBHostSupportsAutoReplaceInstall(void) {
     if (overwriteBundleID.length == 0 && existing.bundleId.length > 0) {
         overwriteBundleID = existing.bundleId;
     }
-    BOOL needsRewrite = overwriteBundleID.length > 0 &&
-        ![effectiveBundleID isEqualToString:overwriteBundleID];
+    // 有 overwrite 目标一律走改包函数核 IPA 真实包名：一致返回
+    // 原文件、不一致改回原包名、解析不了返回 nil 报错重试不
+    // 派发。不能只在源/记录包名不一致时才核——源包名与目标
+    // 一致但 IPA 内真实包名带后缀时，旧口径直接派原包，宿主
+    // 就装成桌面第二份。
+    BOOL needsRewrite = overwriteBundleID.length > 0;
     BOOL autoReplace = overwriteBundleID.length > 0 &&
         (exactIdentity || alreadyInstalled || targetBundleID.length > 0);
     [engine updateJob:job values:@{
@@ -9428,7 +9518,7 @@ static BOOL LCNPSBHostSupportsAutoReplaceInstall(void) {
                         values:@{
                             @"dispatchState": @"failed",
                             @"dispatchMessage":
-                                @"安装包包名与已装应用不一致且改包失败，点重试可重新发送安装",
+                                @"安装包包名解析/改包失败，已停止安装防装成第二份，点重试可重新发送安装",
                         }];
                     [strongSelf clearDispatching];
                     [strongSelf pumpDispatchQueue];
@@ -9586,10 +9676,17 @@ static BOOL LCNPSBHostSupportsAutoReplaceInstall(void) {
         }
         NSString *targetBundleID =
             LCNPSBString(job[@"targetBundleIdentifier"]);
+        NSString *targetFolderName =
+            LCNPSBString(job[@"targetFolderName"]);
         for (LCNPAppModel *copy in copies ?: @[]) {
-            // 更新只认原包名那份装完，同名第二个副本装完不算数。
+            // 更新只认原包名那份装完，同名第二个副本装完不算数；
+            // 带 targetFolderName 再按文件夹精确认那份拷贝。
             if (targetBundleID.length > 0 &&
                 ![copy.bundleId isEqualToString:targetBundleID]) {
+                continue;
+            }
+            if (targetFolderName.length > 0 &&
+                ![copy.folderName isEqualToString:targetFolderName]) {
                 continue;
             }
             BOOL versionOK = targetVersion.length == 0 ||
@@ -9640,6 +9737,54 @@ static BOOL LCNPSBHostSupportsAutoReplaceInstall(void) {
                 showAppUpdatesPageAfterInstall];
             [self pumpDispatchQueue];
             continue;
+        }
+        // 装成第二份立即判失败，不等 15 分钟超时转圈：同名、
+        // 已达目标版本、派发后新装、但包名不是 target 的副本
+        // 出现，说明宿主没覆盖原应用而是新装了一份。清派发
+        // 队列/ payload、刷新已装名单，商店行变「重试」。
+        if (targetBundleID.length > 0 && targetVersion.length > 0 &&
+            started > 0) {
+            LCNPAppModel *duplicate = nil;
+            for (LCNPAppModel *copy in
+                 _installedByNameKey[LCNPSBNormalizedName(job[@"appName"])]
+                     ?: @[]) {
+                if ([copy.bundleId isEqualToString:targetBundleID]) {
+                    continue;
+                }
+                if (targetFolderName.length > 0 &&
+                    [copy.folderName isEqualToString:targetFolderName]) {
+                    continue;
+                }
+                if (LCNPCompareVersions(copy.versionString,
+                                        targetVersion) ==
+                        NSOrderedAscending) {
+                    continue;
+                }
+                if (copy.installationDate == nil ||
+                    copy.installationDate.timeIntervalSince1970 <=
+                        started - 2.0) {
+                    continue;
+                }
+                duplicate = copy;
+                break;
+            }
+            if (duplicate != nil) {
+                [_dispatchPayloads removeObjectForKey:job[@"id"] ?: @""];
+                [_dispatchQueue removeObject:job[@"id"] ?: @""];
+                [self removeDispatchFileForJob:job];
+                [engine updateJob:job values:@{
+                    @"dispatchState": @"failed",
+                    @"dispatchMessage":
+                        @"更新装成了第二份（包名不一致没覆盖原应用），已停止等待；请删除桌面多余副本后点重试",
+                }];
+                if ([_dispatchingJobID isEqualToString:job[@"id"]]) {
+                    [self clearDispatching];
+                }
+                [self refreshInstalled];
+                LCNPSBPostChanged();
+                [self pumpDispatchQueue];
+                continue;
+            }
         }
         // 看门狗：静默派发后宿主有活动（导入/解压/替换）就一直
         // 当前页等装完，绝不露原生；20 秒毫无活动才判定通知没
@@ -12884,7 +13029,7 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
 }
 
 - (void)updateAll {
-    NSInteger queued = [_store enqueueBatchEntries:[_store visibleUpdates]];
+    NSInteger queued = [_store enqueueUpdateBatchEntries:[_store visibleUpdates]];
     [self showToast:[NSString stringWithFormat:@"已加入 %ld 个更新", (long)queued]];
 }
 
