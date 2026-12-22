@@ -3645,6 +3645,7 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
             statusTitle = @"排队";
             accessibility = @"排队中";
         }
+    }
     self.progressView.hidden = !active;
     self.actionButton.backgroundColor = active
         ? [UIColor clearColor] : [UIColor tertiarySystemFillColor];
