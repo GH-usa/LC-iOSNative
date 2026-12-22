@@ -2664,7 +2664,7 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
             @"signFilesWithZSignWithURLs:completionHandler:");
     }
     if (!LCNPClassMethodSignatureMatches(utilsClass, signSelector,
-                                         "@@:@@|v@:@@")) {
+                                         "@@:@@?|@@:@@|v@:@@?|v@:@@")) {
         finishInstall(NO);
         return;
     }
@@ -6334,8 +6334,15 @@ static dispatch_queue_t LCNPModuleSyncQueue(void) {
     Class utilsClass = NSClassFromString(@"LCUtils");
     SEL signSelector =
         NSSelectorFromString(@"signFilesWithURLs:completionHandler:");
+    if (utilsClass == Nil ||
+        ![utilsClass respondsToSelector:signSelector]) {
+        // 旧宿主签名入口兜底（照自更新路径）。
+        signSelector = NSSelectorFromString(
+            @"signFilesWithZSignWithURLs:completionHandler:");
+    }
+    // block 参数类型编码是 @?，漏写 ? 会把存在的入口误判没有。
     if (!LCNPClassMethodSignatureMatches(utilsClass, signSelector,
-                                         "@@:@@|v@:@@")) {
+                                         "@@:@@?|@@:@@|v@:@@?|v@:@@")) {
         finish(NO, @"当前 LC 没有签名入口，请回 LC 原生模块页点签名图标。");
         return;
     }
@@ -9144,7 +9151,7 @@ titleForFooterInSection:(NSInteger)section {
             @"patchExecAndSignIfNeedWithCompletionHandler:progressHandler:forceSign:");
         if (!LCNPInstanceMethodSignatureMatches(cls, initSel, "@@:@") ||
             !LCNPInstanceMethodSignatureMatches(cls, signSel,
-                                                 "v@:@@B|v@:@@c")) {
+                                                 "v@:@?@?B|v@:@?@?c|v@:@@B|v@:@@c")) {
             LCNPShowAlert(weakSelf, @"签不了",
                           @"宿主里找不到签名入口，请回 LC 原生界面操作。");
             return;

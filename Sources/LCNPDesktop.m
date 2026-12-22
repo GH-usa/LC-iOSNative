@@ -6431,12 +6431,47 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     return nil;
 }
 
-/// 文件夹候选认目标图标的实际（让位后）位置，不认原始槽位：
-/// 未武装时让位预览会把目标挤走一格，用户对准的是挤走后的图标，
-/// 按原始中心判定永远对不上，叠上去也建不了文件夹（真机已现）。
+/// 目标图标拖动前的原始槽位图标中心（网格/Dock 分开认）。
+/// 让位预览会把目标挤走一格、被拖应用占进它原位：只认实际
+/// （挤走后）中心时，用户叠在目标原位置停住，判定圈里没有
+/// 任何目标，停再久也不武装、只能换位（真机已现：拖红果叠
+/// BattLab 停住建不了文件夹）。只认原始中心也不行：用户追着
+/// 挤走后的图标停住同样对不上。故候选双锚点取近者。
+- (CGPoint)originalIconCenterForView:(LCNPAppIconView *)view
+                               found:(BOOL *)found {
+    if (found != NULL) *found = NO;
+    CGRect iconFrame = [view iconImageFrameInBounds];
+    CGFloat offsetX = CGRectGetMidX(iconFrame) -
+        CGRectGetWidth(view.bounds) / 2.0;
+    NSInteger gridIndex = [self indexOfApp:view.app
+                                   inArray:self.dragOriginalGridApps ?: @[]];
+    if (gridIndex != NSNotFound) {
+        CGRect cell = [self cellFrameInScrollForIndex:gridIndex];
+        CGRect cellInView = [self.scrollView convertRect:cell
+                                                  toView:self.view];
+        if (found != NULL) *found = YES;
+        return CGPointMake(CGRectGetMidX(cellInView) + offsetX,
+                           CGRectGetMinY(cellInView) +
+                               CGRectGetMidY(iconFrame));
+    }
+    NSInteger dockIndex = [self indexOfApp:view.app
+                                   inArray:self.dragOriginalDockApps ?: @[]];
+    if (dockIndex != NSNotFound) {
+        CGRect slot = [self dockSlotFrameInDockForIndex:dockIndex];
+        CGRect slotInView = [self.dockView.contentView convertRect:slot
+                                                             toView:self.view];
+        if (found != NULL) *found = YES;
+        return CGPointMake(CGRectGetMidX(slotInView) + offsetX,
+                           CGRectGetMinY(slotInView) +
+                               CGRectGetMidY(iconFrame));
+    }
+    return CGPointZero;
+}
+
+/// 文件夹候选双锚点：目标原始槽位中心与实际（让位后）中心
+/// 取近者（见 originalIconCenterForView 说明）。
 /// 候选只记不停留不冻结：拖动换位照常让位，移动超过 18pt 重置
-/// 停留计时；叠准实际中心近乎停住 0.45 秒才武装，武装后冻结
-/// 当前预览（目标不再被挤走）等松手成文件夹。快速划过不武装。
+/// 停留计时；叠准任一锚点近乎停住 0.45 秒才武装。快速划过不武装。
 - (LCNPAppIconView *)folderCandidateAtPoint:(CGPoint)point
                                      center:(CGPoint *)outCenter {
     CGRect dockFrame = [self.dockView convertRect:self.dockView.bounds
@@ -6459,23 +6494,35 @@ oppositeMultitask:(BOOL)currentlyMultitask {
                 isEqualToString:self.draggingApp.folderName]) {
             continue;
         }
+        // 双锚点：实际中心（让位后，须与拖点同区）与原始槽位
+        // 中心（让位前，用户叠原位置停住认这个），取近者。
+        CGPoint anchors[2];
+        NSInteger anchorCount = 0;
         BOOL inDock = view.superview == self.dockView.contentView;
-        if (inDock != overDock) continue;
-        CGRect iconFrame = [view convertRect:[view iconImageFrameInBounds]
-                                      toView:self.view];
-        CGPoint center = CGPointMake(CGRectGetMidX(iconFrame),
-                                     CGRectGetMidY(iconFrame));
-        if (!overDock &&
-            !CGRectContainsPoint(CGRectInset(self.scrollView.frame, -2.0, -2.0),
-                                 center)) {
-            continue;
+        if (inDock == overDock) {
+            CGRect iconFrame = [view convertRect:[view iconImageFrameInBounds]
+                                          toView:self.view];
+            CGPoint center = CGPointMake(CGRectGetMidX(iconFrame),
+                                         CGRectGetMidY(iconFrame));
+            if (overDock ||
+                CGRectContainsPoint(
+                    CGRectInset(self.scrollView.frame, -2.0, -2.0), center)) {
+                anchors[anchorCount++] = center;
+            }
         }
-        CGFloat distance = hypot((point.x - center.x) / radiusX,
-                                 (point.y - center.y) / radiusY);
-        if (distance < bestDistance) {
-            bestDistance = distance;
-            candidate = view;
-            candidateCenter = center;
+        BOOL hasOriginal = NO;
+        CGPoint originalCenter = [self originalIconCenterForView:view
+                                                           found:&hasOriginal];
+        if (hasOriginal) anchors[anchorCount++] = originalCenter;
+        for (NSInteger i = 0; i < anchorCount; i++) {
+            CGPoint center = anchors[i];
+            CGFloat distance = hypot((point.x - center.x) / radiusX,
+                                     (point.y - center.y) / radiusY);
+            if (distance < bestDistance) {
+                bestDistance = distance;
+                candidate = view;
+                candidateCenter = center;
+            }
         }
     }
     if (candidate != nil) {
@@ -6520,8 +6567,29 @@ oppositeMultitask:(BOOL)currentlyMultitask {
                   (last.y - ctr.y) / ry) > 1.0) return;
         // 停留计时已在 updateDrag 里随移动重置；能走到这里说明
         // 已在目标中心附近停满 0.45 秒，直接武装，不再二次等待。
-        // 武装只冻结当前预览，不回原始布局，目标不跳位。
         strongSelf.folderArmed = YES;
+        // 停在目标原始槽位上武装时，让位预览已把目标挤走一格：
+        // 回原始布局让目标滑回克隆正下方对齐（原生手感），候选
+        // 中心同步回原始锚点，松手判定才对得上。停在挤走后的
+        // 实际位置武装则不回布局，目标本就在克隆下方。
+        BOOL hasOriginal = NO;
+        CGPoint originalCenter =
+            [strongSelf originalIconCenterForView:c found:&hasOriginal];
+        if (hasOriginal &&
+            hypot((last.x - originalCenter.x) / rx,
+                  (last.y - originalCenter.y) / ry) <= 1.0) {
+            strongSelf.folderCandidateCenter = originalCenter;
+            if ([strongSelf dragPreviewChangedToGrid:
+                        strongSelf.dragOriginalGridApps
+                                                 dock:
+                        strongSelf.dragOriginalDockApps]) {
+                strongSelf.dragPreviewGridApps =
+                    strongSelf.dragOriginalGridApps;
+                strongSelf.dragPreviewDockApps =
+                    strongSelf.dragOriginalDockApps;
+                [strongSelf layoutDragPreviewAnimated];
+            }
+        }
         c.alpha = 0.78;
         c.transform = CGAffineTransformMakeScale(1.18, 1.18);
         [[[UIImpactFeedbackGenerator alloc]
@@ -6568,7 +6636,7 @@ oppositeMultitask:(BOOL)currentlyMultitask {
         }
     }
 
-    // 原生拖叠：叠准目标实际中心并近乎停住 0.45 秒才武装；
+    // 原生拖叠：叠准目标原始/实际任一锚点并近乎停住 0.45 秒才武装；
     // 未武装时让位布局照常，拖动换位优先，划出或松手按换位走。
     CGPoint dragPoint = [self dragIconCenter];
     self.lastDragPoint = dragPoint;
@@ -6584,7 +6652,7 @@ oppositeMultitask:(BOOL)currentlyMultitask {
             self.folderArmed = NO;
             [self scheduleFolderArmForCandidate:candidate];
         } else if (!self.folderArmed) {
-            // 目标让位后中心会变，候选中心跟实际位置走。
+            // 候选中心跟双锚点近者走（原位或让位后位置）。
             self.folderCandidateCenter = candidateCenter;
             if (hypot(dragPoint.x - self.folderCandidateStartPoint.x,
                       dragPoint.y - self.folderCandidateStartPoint.y) > 18.0) {
