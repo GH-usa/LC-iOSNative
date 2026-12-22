@@ -1557,6 +1557,8 @@ static void LCNPVideoSignalCallback(CFNotificationCenterRef center,
 @property (nonatomic, assign) CGFloat switcherPanBaseScale;
 @property (nonatomic, assign) CGFloat switcherPanBaseAlpha;
 @property (nonatomic, assign) CGFloat switcherPanBaseTranslationY;
+@property (nonatomic, assign) CGFloat switcherPanStartOffsetX;
+@property (nonatomic, weak) LCNPGuestState *switcherInPlaceClosingState;
 @property (nonatomic, strong) NSMutableSet<UIWindow *> *transitionWindows;
 @property (nonatomic, strong) NSTimer *pollTimer;
 @property (nonatomic, assign) BOOL monitoring;
@@ -2779,10 +2781,16 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
     window.rootViewController = root;
     UIView *clone = [self transitionCloneForState:state frame:fromFrame];
     clone.layer.cornerRadius = cornerRadius;
-    clone.layer.shadowColor = [UIColor blackColor].CGColor;
-    clone.layer.shadowOpacity = 0.22;
-    clone.layer.shadowRadius = 18.0;
-    clone.layer.shadowOffset = CGSizeMake(0.0, 8.0);
+    BOOL opening = CGRectGetWidth(toFrame) >= 120.0;
+    if (opening) {
+        // 打开纯展开到全屏，不挂阴影、不做多余效果。
+        toFrame = scene.coordinateSpace.bounds;
+    } else {
+        clone.layer.shadowColor = [UIColor blackColor].CGColor;
+        clone.layer.shadowOpacity = 0.22;
+        clone.layer.shadowRadius = 18.0;
+        clone.layer.shadowOffset = CGSizeMake(0.0, 8.0);
+    }
     // 显式 shadowPath：无 path 时阴影逐帧离屏重算，是展开掉帧主因；
     // 给定 path 后只插值路径，渲染服务器直接合成。
     clone.layer.shadowPath = [UIBezierPath
@@ -2806,10 +2814,8 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                                  (int64_t)(0.6 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), finish);
-    // 打开照视频丝滑手感：整页快照随窗口从图标处等比长大
-    // （不中心裁切揭示、不全屏淡入），约 0.30 秒带初速快速收尾，
-    // 图标盖在上面早段淡出。关闭收回保持原参数不动。
-    BOOL opening = CGRectGetWidth(toFrame) >= 120.0;
+    // 打开只做展开扩大：整页内容贴满窗口，从图标位置一气
+    // 扩大到全屏。关闭收回保持原参数不动。
     UIView *snapshotView = [clone viewWithTag:3001];
     UIView *iconView = [clone viewWithTag:3002];
     if (opening) {
@@ -2821,8 +2827,8 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
                 UIViewAutoresizingFlexibleWidth |
                 UIViewAutoresizingFlexibleHeight;
             snapshotView.alpha = 1.0;
-            iconView.frame = clone.bounds;
-            iconView.alpha = 1.0;
+            // 有真画面就只展开画面，图标层不盖、不淡出。
+            iconView.alpha = 0.0;
         } else {
             // 无快照：去玻璃海报与名称，图标铺满原位展开淡出，
             // 底色取图标平均色，不整屏白雾。
@@ -2831,12 +2837,14 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
             clone.backgroundColor = LCNPAverageColorForImage(
                 [(UIImageView *)iconView image]);
             iconView.frame = clone.bounds;
-            iconView.layer.cornerRadius =
-                CGRectGetWidth(fromFrame) * 0.225;
+            iconView.autoresizingMask =
+                UIViewAutoresizingFlexibleWidth |
+                UIViewAutoresizingFlexibleHeight;
+            iconView.alpha = 1.0;
         }
     }
-    {
-        CGFloat endRadius = CGRectGetWidth(toFrame) < 120.0 ? 13.2 : 0.0;
+    if (!opening) {
+        CGFloat endRadius = 13.2;
         CABasicAnimation *shadowAnim =
             [CABasicAnimation animationWithKeyPath:@"shadowPath"];
         shadowAnim.fromValue = (__bridge id)clone.layer.shadowPath;
@@ -2844,36 +2852,46 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
             bezierPathWithRoundedRect:CGRectMake(0, 0,
                 CGRectGetWidth(toFrame), CGRectGetHeight(toFrame))
                          cornerRadius:endRadius].CGPath;
-        shadowAnim.duration = opening ? 0.30 : 0.34;
+        shadowAnim.duration = 0.34;
         shadowAnim.timingFunction = [CAMediaTimingFunction
             functionWithName:kCAMediaTimingFunctionEaseOut];
         clone.layer.shadowPath = (__bridge CGPathRef)shadowAnim.toValue;
         [clone.layer addAnimation:shadowAnim forKey:@"lcnpShadowPath"];
     }
-    [UIView animateWithDuration:opening ? 0.30 : 0.34 delay:0.0
-         usingSpringWithDamping:opening ? 0.92 : 0.86
-          initialSpringVelocity:opening ? 0.55 : 0.08
-                        options:UIViewAnimationOptionBeginFromCurrentState |
-                                UIViewAnimationOptionAllowUserInteraction
-                     animations:^{
-        clone.frame = toFrame;
-        clone.layer.cornerRadius =
-            CGRectGetWidth(toFrame) < 120.0 ? 13.2 : 0.0;
-        if (!opening) {
-            clone.alpha = 0.0;
-        }
-    } completion:^(BOOL finished) {
-        finish();
-    }];
-    if (opening && iconView != nil) {
-        [UIView animateWithDuration:0.20
-                              delay:0.04
+    if (opening) {
+        // 纯展开：0.35 秒 EaseOut 到全屏，圆角同程收平，无弹簧。
+        CABasicAnimation *radiusAnim =
+            [CABasicAnimation animationWithKeyPath:@"cornerRadius"];
+        radiusAnim.fromValue = @(clone.layer.cornerRadius);
+        radiusAnim.toValue = @0.0;
+        radiusAnim.duration = 0.35;
+        radiusAnim.timingFunction = [CAMediaTimingFunction
+            functionWithName:kCAMediaTimingFunctionEaseOut];
+        clone.layer.cornerRadius = 0.0;
+        [clone.layer addAnimation:radiusAnim
+                           forKey:@"lcnpLaunchCornerRadius"];
+        [UIView animateWithDuration:0.35 delay:0.0
                             options:UIViewAnimationOptionCurveEaseOut |
-                                    UIViewAnimationOptionBeginFromCurrentState
+                                    UIViewAnimationOptionBeginFromCurrentState |
+                                    UIViewAnimationOptionAllowUserInteraction
                          animations:^{
-            iconView.transform = CGAffineTransformMakeScale(1.30, 1.30);
-            iconView.alpha = 0.0;
-        } completion:nil];
+            clone.frame = toFrame;
+        } completion:^(BOOL finished) {
+            finish();
+        }];
+    } else {
+        [UIView animateWithDuration:0.34 delay:0.0
+             usingSpringWithDamping:0.86
+              initialSpringVelocity:0.08
+                            options:UIViewAnimationOptionBeginFromCurrentState |
+                                    UIViewAnimationOptionAllowUserInteraction
+                         animations:^{
+            clone.frame = toFrame;
+            clone.layer.cornerRadius = 13.2;
+            clone.alpha = 0.0;
+        } completion:^(BOOL finished) {
+            finish();
+        }];
     }
 }
 
@@ -3311,12 +3329,28 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
     [[LCNPFloatingBallManager sharedManager]
         syncHostGuestVisible:[self hasVisibleGuestWindow]];
     if (!self.switcherPresented) return;
+    // 上滑关卡走原地飞走+邻卡滑入，关闭回调期间不整屏重建，
+    // 否则飞走动画被打断、剩余卡闪一下重排。
+    if (self.switcherInPlaceClosingState != nil) return;
     LCNPGuestState *selectedState = nil;
     if (self.switcherSelectedIndex >= 0 &&
         self.switcherSelectedIndex < (NSInteger)self.switcherStates.count) {
         selectedState = self.switcherStates[self.switcherSelectedIndex];
     }
     NSArray<LCNPGuestState *> *states = [self orderedSwitcherStates];
+    // 已与当前卡完全一致（原地关卡后迟到的刷新回调）直接返回，
+    // 不再重建整屏造成跳动。
+    if (states.count == self.switcherStates.count &&
+        states.count > 0) {
+        BOOL identical = YES;
+        for (NSUInteger i = 0; i < states.count; i++) {
+            if (states[i] != self.switcherStates[i]) {
+                identical = NO;
+                break;
+            }
+        }
+        if (identical) return;
+    }
     if (states.count == 0) {
         [self dismissAppSwitcher];
         [[LCNPDesktopManager sharedManager] showDesktopFromFloatingBall];
@@ -3487,12 +3521,12 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
         CGFloat near = MIN(distance, 1.0);
         CGFloat smooth = near * near * (3.0 - 2.0 * near);
         CGFloat far = MAX(0.0, MIN(distance - 1.0, 1.0));
-        CGFloat scale = 1.0 - 0.055 * smooth - 0.018 * far;
-        card.alpha = 1.0 - 0.22 * smooth - 0.10 * far;
+        CGFloat scale = 1.0 - 0.035 * smooth - 0.012 * far;
+        card.alpha = 1.0 - 0.10 * smooth - 0.06 * far;
         card.transform = CGAffineTransformConcat(
             CGAffineTransformMakeScale(scale, scale),
             CGAffineTransformMakeTranslation(
-                0.0, 12.0 * smooth + 8.0 * far));
+                0.0, 6.0 * smooth + 4.0 * far));
         card.layer.zPosition = 100.0 - MIN(distance, 3.0) * 10.0;
     }
 }
@@ -3730,7 +3764,9 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
     // 免得第一次上滑被滚动视图吞掉只回弹、第二次才关。
     scroll.alwaysBounceVertical = NO;
     scroll.directionalLockEnabled = YES;
-    scroll.decelerationRate = UIScrollViewDecelerationRateFast;
+    // 照原生切换卡滑行：比 Fast 档滑得远、停得顺，松手后
+    // 减速段逐帧驱动卡片连续插值，不一松手就急停吸附。
+    scroll.decelerationRate = 0.994;
     scroll.backgroundColor = [UIColor clearColor];
     scroll.contentSize = CGSizeMake(
         width + stride * MAX((NSInteger)0, (NSInteger)count - 1), height);
@@ -3841,6 +3877,10 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
     preview.layer.shadowOpacity = 0.38;
     preview.layer.shadowRadius = 30.0;
     preview.layer.shadowOffset = CGSizeMake(0.0, 14.0);
+    // 显式 shadowPath：横滑逐帧变换时不再离屏重算大半径阴影。
+    preview.layer.shadowPath = [UIBezierPath
+        bezierPathWithRoundedRect:preview.bounds
+                     cornerRadius:preview.layer.cornerRadius].CGPath;
     [card addSubview:preview];
 
     UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc]
@@ -3851,6 +3891,7 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
     UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc]
         initWithTarget:self action:@selector(handleSwitcherCardPan:)];
     pan.delegate = self;
+    pan.name = @"LCNPSwitcherCardPan";
     [card addGestureRecognizer:pan];
     [scroll addSubview:card];
     return card;
@@ -4000,8 +4041,8 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
     [self activateSwitcherStateAtIndex:gesture.view.tag];
 }
 
-- (void)closeSwitcherState:(LCNPGuestState *)state {
-    if (state == nil) return;
+- (BOOL)closeSwitcherState:(LCNPGuestState *)state {
+    if (state == nil) return NO;
     __weak typeof(self) weakSelf = self;
     void (^refresh)(void) = ^{
         __strong typeof(weakSelf) strongSelf = weakSelf;
@@ -4016,11 +4057,12 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
                     iconFrame:CGRectZero
          notifyHiddenFallback:YES
                    completion:refresh]) {
-        return;
+        return YES;
     }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                                  (int64_t)(0.35 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), refresh);
+    return NO;
 }
 
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
@@ -4059,10 +4101,26 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
     }
     // 拖动和松手减速吸附全程逐帧连续插值（只算变换），
     // 选中下标跟最近中心走，不等停稳才跳变。
+    // 竖滑关卡期间锁住横向 offset：卡只直上直下，邻卡不被
+    // 手指横向分量拖着乱滑（原地关卡的邻卡滑入动画除外，
+    // 那时 panningCard 已摘到根视图、不在此列）。
+    if (self.switcherPanningCard != nil &&
+        self.switcherPanningCard.superview == scrollView &&
+        fabs(scrollView.contentOffset.x -
+             self.switcherPanStartOffsetX) > 0.5) {
+        scrollView.contentOffset = CGPointMake(
+            self.switcherPanStartOffsetX, 0.0);
+        return;
+    }
     NSInteger index = [self nearestSwitcherIndexForOffset:
         scrollView.contentOffset.x];
     if (index != self.switcherSelectedIndex) {
         self.switcherSelectedIndex = index;
+        if (scrollView.isDragging) {
+            UISelectionFeedbackGenerator *feedback =
+                [[UISelectionFeedbackGenerator alloc] init];
+            [feedback selectionChanged];
+        }
     }
     [self layoutSwitcherCards];
 }
@@ -4071,13 +4129,24 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
                      withVelocity:(CGPoint)velocity
               targetContentOffset:(inout CGPoint *)targetContentOffset {
     if (scrollView != self.switcherScrollView) return;
-    (void)velocity;
-    // 横滑吸附到最近卡片居中（步距吸附，不是整页 paging）。
-    // targetContentOffset 已是系统按松手速度投影的停点，
-    // 旧版再叠 velocity*120 等于把速度算两遍、轻甩就跳卡；
-    // 现在只吸附到投影点最近的卡，减速段由 DidScroll 跟手。
+    // 横滑吸附到卡片居中（步距吸附，不是整页 paging）。
+    // targetContentOffset 是系统按松手速度投影的停点：轻甩
+    // 至少滑过一张（照原生手感），慢拖停在哪吸附哪，快速
+    // 连甩可滑过数张后顺势停在投影点最近的卡。
     NSInteger index = [self nearestSwitcherIndexForOffset:
         targetContentOffset->x];
+    if (fabs(velocity.x) > 0.55 && self.switcherCardStride > 0) {
+        NSInteger current = [self nearestSwitcherIndexForOffset:
+            scrollView.contentOffset.x];
+        NSInteger direction = velocity.x > 0 ? 1 : -1;
+        NSInteger atLeast = current + direction;
+        if ((direction > 0 && index < atLeast) ||
+            (direction < 0 && index > atLeast)) {
+            index = atLeast;
+        }
+        index = MAX(0, MIN(index,
+            (NSInteger)self.switcherStates.count - 1));
+    }
     targetContentOffset->x = index * self.switcherCardStride;
     self.switcherSelectedIndex = index;
     [self layoutSwitcherCards];
@@ -4097,94 +4166,204 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
     [self scrollViewDidEndDecelerating:scrollView];
 }
 
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer
+    shouldRecognizeSimultaneouslyWithGestureRecognizer:
+        (UIGestureRecognizer *)otherGestureRecognizer {
+    // 卡片竖滑与滚动横滑同时识别、按方向分工：竖滑时横向
+    // offset 在 DidScroll 里锁住，横滑时卡片 pan 在
+    // ShouldBegin 里按方向判失败。互等对方失败会让起手
+    // 迟滞一下才跟手，不丝滑。
+    BOOL cardPan = [gestureRecognizer.name
+        isEqualToString:@"LCNPSwitcherCardPan"];
+    BOOL otherCardPan = [otherGestureRecognizer.name
+        isEqualToString:@"LCNPSwitcherCardPan"];
+    BOOL scrollPan = otherGestureRecognizer.view ==
+        self.switcherScrollView;
+    BOOL otherScrollPan = gestureRecognizer.view ==
+        self.switcherScrollView;
+    return (cardPan && scrollPan) || (otherCardPan && otherScrollPan);
+}
+
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gestureRecognizer {
     if ([gestureRecognizer isKindOfClass:[UIPanGestureRecognizer class]]) {
         CGPoint velocity = [(UIPanGestureRecognizer *)gestureRecognizer
             velocityInView:gestureRecognizer.view];
-        // 只接竖直上滑关卡，横滑留给切换器滚动。起手慢滑
-        // 速度小也不能判失败吞掉整次上滑，阈值放宽。
-        return velocity.y < -20.0 &&
-               fabs(velocity.y) > fabs(velocity.x) * 0.7;
+        // 只接竖直滑动（上滑关卡、下拖跟手回弹），横滑留给
+        // 切换器滚动。慢起手速度小也不能判失败吞掉整次滑动，
+        // 只按方向判，不设速度门槛。
+        return fabs(velocity.y) >= fabs(velocity.x) * 0.55;
     }
     return YES;
 }
 
 - (void)handleSwitcherCardPan:(UIPanGestureRecognizer *)gesture {
-    // 上滑关闭一次生效与方向锁定阈值不变，只让跟手保留卡
-    // 当时的连续插值基态：邻卡上滑不再跳回 scale 1/alpha 1。
+    // 照视频 14-18 秒原生手感：上滑卡 1:1 跟手直上、不提前
+    // 变淡缩小；松手够距/够快就顺势飞出屏外，邻卡同时滑入
+    // 居中，不整屏重建；不够就弹簧回位。下拖橡皮筋跟手。
     if (self.switcherDismissing) return;
     UIView *card = gesture.view;
+    UIScrollView *scroll = self.switcherScrollView;
     CGPoint translation = [gesture translationInView:card.superview];
-    if (gesture.state == UIGestureRecognizerStateBegan) {
+    if (gesture.state == UIGestureRecognizerStateBegan ||
+        (gesture.state == UIGestureRecognizerStateChanged &&
+         self.switcherPanningCard != card)) {
         self.switcherPanningCard = card;
         self.switcherPanBaseScale = card.transform.a > 0
             ? card.transform.a : 1.0;
         self.switcherPanBaseAlpha = card.alpha;
         self.switcherPanBaseTranslationY = card.transform.ty;
-    } else if (gesture.state == UIGestureRecognizerStateChanged) {
-        if (self.switcherPanningCard != card) {
-            self.switcherPanningCard = card;
-            self.switcherPanBaseScale = card.transform.a > 0
-                ? card.transform.a : 1.0;
-            self.switcherPanBaseAlpha = card.alpha;
-            self.switcherPanBaseTranslationY = card.transform.ty;
-        }
-        CGFloat y = MIN(0.0, translation.y);
+        self.switcherPanStartOffsetX = scroll.contentOffset.x;
+        if (gesture.state == UIGestureRecognizerStateBegan) return;
+    }
+    if (gesture.state == UIGestureRecognizerStateChanged) {
+        CGFloat y = translation.y < 0
+            ? translation.y
+            : MIN(72.0, translation.y * 0.35);
         CGFloat scale = self.switcherPanBaseScale *
-            MAX(0.94, 1.0 + y / 1600.0);
+            MAX(0.95, 1.0 + MIN(0.0, y) / 6000.0);
         card.transform = CGAffineTransformConcat(
             CGAffineTransformMakeScale(scale, scale),
             CGAffineTransformMakeTranslation(
                 0.0, self.switcherPanBaseTranslationY + y));
-        card.alpha = self.switcherPanBaseAlpha *
-            MAX(0.25, 1.0 + y / 320.0);
-    } else if (gesture.state == UIGestureRecognizerStateEnded ||
-               gesture.state == UIGestureRecognizerStateCancelled ||
-               gesture.state == UIGestureRecognizerStateFailed) {
-        CGPoint velocity = [gesture velocityInView:card.superview];
-        CGFloat projected = translation.y + velocity.y * 0.18;
-        BOOL shouldClose = translation.y < -90.0 || projected < -180.0;
-        if (shouldClose &&
-            gesture.state == UIGestureRecognizerStateEnded) {
-            // 按原客体对象关，不按下标：飞走动画期间列表刷新/
-            // 下标平移不会关错或关到已消失的下标被吞。
-            NSInteger index = card.tag;
-            LCNPGuestState *state =
-                (index >= 0 && index < (NSInteger)self.switcherStates.count)
-                    ? self.switcherStates[index] : nil;
-            card.userInteractionEnabled = NO;
-            CGFloat flyScale = (self.switcherPanBaseScale > 0
-                ? self.switcherPanBaseScale : 1.0) * 0.96;
-            CGFloat flyY = self.switcherPanBaseTranslationY -
-                CGRectGetHeight(card.bounds);
-            [UIView animateWithDuration:0.24 delay:0
-                                options:UIViewAnimationOptionCurveEaseIn |
-                                        UIViewAnimationOptionBeginFromCurrentState
-                             animations:^{
-                card.transform = CGAffineTransformConcat(
-                    CGAffineTransformMakeScale(flyScale, flyScale),
-                    CGAffineTransformMakeTranslation(0.0, flyY));
-                card.alpha = 0.0;
-            } completion:^(BOOL finished) {
-                if (self.switcherPanningCard == card) {
-                    self.switcherPanningCard = nil;
-                }
-                [self closeSwitcherState:state];
-            }];
-        } else {
-            // 弹簧回连续插值的当前值（邻卡回 0.945/0.78 下沉，
-            // 不是 identity），动画块里摆正由系统插值过去。
-            if (self.switcherPanningCard == card) {
-                self.switcherPanningCard = nil;
-            }
-            [UIView animateWithDuration:0.32 delay:0
-                 usingSpringWithDamping:0.84 initialSpringVelocity:0.3
-                                options:UIViewAnimationOptionBeginFromCurrentState
-                             animations:^{
-                [self layoutSwitcherCards];
-            } completion:nil];
-        }
+        // 拖出大半才开始变淡，近距离跟手不发虚。
+        CGFloat fade = MAX(0.0, MIN(1.0, (-y - 180.0) / 240.0));
+        card.alpha = self.switcherPanBaseAlpha * (1.0 - 0.65 * fade);
+        return;
     }
+    if (gesture.state != UIGestureRecognizerStateEnded &&
+        gesture.state != UIGestureRecognizerStateCancelled &&
+        gesture.state != UIGestureRecognizerStateFailed) {
+        return;
+    }
+    CGPoint velocity = [gesture velocityInView:card.superview];
+    CGFloat projected = translation.y + velocity.y * 0.22;
+    BOOL shouldClose = gesture.state == UIGestureRecognizerStateEnded &&
+        (translation.y < -70.0 || projected < -150.0);
+    if (!shouldClose) {
+        if (self.switcherPanningCard == card) {
+            self.switcherPanningCard = nil;
+        }
+        [UIView animateWithDuration:0.38 delay:0
+             usingSpringWithDamping:0.82 initialSpringVelocity:0.25
+                            options:UIViewAnimationOptionBeginFromCurrentState |
+                                    UIViewAnimationOptionAllowUserInteraction
+                         animations:^{
+            [self layoutSwitcherCards];
+        } completion:nil];
+        return;
+    }
+    // 关卡：先把卡摘到根视图（坐标不变），飞走时不被横向
+    // 滚动带偏；邻卡靠 contentOffset 动画同时滑入居中。
+    NSInteger index = card.tag;
+    NSInteger count = (NSInteger)self.switcherStates.count;
+    LCNPGuestState *state =
+        (index >= 0 && index < count) ? self.switcherStates[index] : nil;
+    UIView *rootView = self.switcherRootViewController.view;
+    if (state == nil || scroll == nil || rootView == nil) {
+        [self closeSwitcherState:state];
+        return;
+    }
+    UIImpactFeedbackGenerator *feedback = [[UIImpactFeedbackGenerator alloc]
+        initWithStyle:UIImpactFeedbackStyleLight];
+    [feedback impactOccurred];
+    CGFloat stride = self.switcherCardStride;
+    CGFloat targetOffsetX = scroll.contentOffset.x;
+    if (count > 1 && stride > 0) {
+        targetOffsetX = (index < count - 1 ? index + 1 : index - 1) * stride;
+    }
+    CGPoint centerInRoot = [scroll convertPoint:card.center toView:rootView];
+    [card removeFromSuperview];
+    card.center = centerInRoot;
+    card.userInteractionEnabled = NO;
+    [rootView addSubview:card];
+    if (self.switcherPanningCard == card) self.switcherPanningCard = nil;
+    scroll.userInteractionEnabled = NO;
+    self.switcherInPlaceClosingState = state;
+    BOOL closeStarted = [self closeSwitcherState:state];
+    CGFloat flyScale = (self.switcherPanBaseScale > 0
+        ? self.switcherPanBaseScale : 1.0) * 0.97;
+    CGFloat flyY = self.switcherPanBaseTranslationY -
+        (card.center.y + CGRectGetHeight(card.bounds) / 2.0 + 48.0);
+    CGFloat distance = fabs(flyY - (self.switcherPanBaseTranslationY +
+                                    MIN(0.0, translation.y)));
+    CGFloat duration = MAX(0.18, MIN(0.34,
+        distance / MAX(900.0, fabs(velocity.y))));
+    __weak typeof(self) weakSelf = self;
+    [UIView animateKeyframesWithDuration:duration delay:0
+        options:UIViewKeyframeAnimationOptionBeginFromCurrentState
+        animations:^{
+        [UIView addKeyframeWithRelativeStartTime:0.0 relativeDuration:1.0
+            animations:^{
+            card.transform = CGAffineTransformConcat(
+                CGAffineTransformMakeScale(flyScale, flyScale),
+                CGAffineTransformMakeTranslation(0.0, flyY));
+            scroll.contentOffset = CGPointMake(targetOffsetX, 0.0);
+        }];
+        [UIView addKeyframeWithRelativeStartTime:0.65 relativeDuration:0.35
+            animations:^{
+            card.alpha = 0.0;
+        }];
+    } completion:^(BOOL finished) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        [card removeFromSuperview];
+        if (strongSelf == nil) return;
+        strongSelf.switcherInPlaceClosingState = nil;
+        scroll.userInteractionEnabled = YES;
+        if (!strongSelf.switcherPresented ||
+            strongSelf.switcherScrollView != scroll) {
+            return;
+        }
+        if (!closeStarted) {
+            // 没关掉如实把卡刷回来，不假装已划掉。
+            [strongSelf refreshSwitcherAfterExternalClose];
+            return;
+        }
+        // 原地收尾：状态表删掉该应用，后面的卡整体左移一格、
+        // offset 同步左移一格，屏幕位置不变，不跳不闪。
+        NSMutableArray<LCNPGuestState *> *states =
+            [strongSelf.switcherStates mutableCopy];
+        [states removeObject:state];
+        strongSelf.switcherStates = states;
+        if (states.count == 0) {
+            [strongSelf dismissAppSwitcher];
+            [[LCNPDesktopManager sharedManager]
+                showDesktopFromFloatingBall];
+            return;
+        }
+        NSMutableArray<UIView *> *cards = [NSMutableArray array];
+        for (UIView *subview in scroll.subviews) {
+            if ([subview.layer.name isEqualToString:@"LCNPSwitcherCard"]) {
+                [cards addObject:subview];
+            }
+        }
+        [cards sortUsingComparator:^NSComparisonResult(UIView *a, UIView *b) {
+            return a.center.x < b.center.x
+                ? NSOrderedAscending : NSOrderedDescending;
+        }];
+        for (NSUInteger i = 0; i < cards.count; i++) {
+            UIView *remaining = cards[i];
+            if ((NSInteger)i >= index && index < count - 1 && stride > 0) {
+                // 卡带连续插值 transform，只挪 center 不碰 frame。
+                CGPoint center = remaining.center;
+                center.x -= stride;
+                remaining.center = center;
+            }
+            remaining.tag = (NSInteger)i;
+        }
+        if (index < count - 1 && stride > 0) {
+            scroll.contentOffset = CGPointMake(
+                MAX(0.0, scroll.contentOffset.x - stride), 0.0);
+        }
+        CGSize contentSize = scroll.contentSize;
+        contentSize.width = MAX(CGRectGetWidth(scroll.bounds),
+                                contentSize.width - stride);
+        scroll.contentSize = contentSize;
+        strongSelf.switcherSelectedIndex =
+            MAX(0, MIN(index, (NSInteger)states.count - 1));
+        [strongSelf layoutSwitcherCards];
+        [[LCNPFloatingBallManager sharedManager]
+            syncHostGuestVisible:[strongSelf hasVisibleGuestWindow]];
+    }];
 }
 
 #pragma mark 匹配、关闭与恢复

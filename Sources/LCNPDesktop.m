@@ -7359,9 +7359,8 @@ oppositeMultitask:(BOOL)currentlyMultitask {
             [[LCNPDesktopManager sharedManager] isDesktopVisible]];
     });
 
-    // 原生 iOS 打开：所点图标原位、原尺寸直接长成全屏窗口，
-    // 图标图形居中适度放大并淡出，底色取图标平均色过渡到客体。
-    // 不缩成小方框、不把图标拉伸成全屏、不弹跳。
+    // 打开只做一件事：点图标，窗口从图标位置展开扩大到全屏。
+    // 内容贴满窗口随展开一起放大，桌面不动、无淡出无弹簧。
     [self.launchCloneView removeFromSuperview];
     UIView *clone = [[UIView alloc] initWithFrame:iconFrame];
     clone.backgroundColor = LCNPAverageColorForImage([app iconImage]);
@@ -7376,13 +7375,9 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     cloneIcon.image = [app iconImage];
     cloneIcon.contentMode = UIViewContentModeScaleAspectFill;
     cloneIcon.clipsToBounds = YES;
-    cloneIcon.layer.cornerRadius = CGRectGetWidth(iconFrame) * 0.225;
-    cloneIcon.layer.cornerCurve = kCACornerCurveContinuous;
-    // 图标保持原尺寸居中（只随窗口中心移动），绝不随窗口拉伸。
-    cloneIcon.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin |
-                                 UIViewAutoresizingFlexibleRightMargin |
-                                 UIViewAutoresizingFlexibleTopMargin |
-                                 UIViewAutoresizingFlexibleBottomMargin;
+    // 图标贴满克隆窗口，窗口展开多大它就扩大多大。
+    cloneIcon.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                                 UIViewAutoresizingFlexibleHeight;
     cloneIcon.tag = 2001;
     [clone addSubview:cloneIcon];
     [window addSubview:clone];
@@ -7425,30 +7420,27 @@ oppositeMultitask:(BOOL)currentlyMultitask {
             }
         });
     }
-    // 视频丝滑手感：约 0.30 秒带初速快速收尾不弹跳，桌面只轻微
-    // 放大淡出，图标早段淡出，圆角同程收平；客体出来直接接内容。
-    LCNPAnimateLaunchCornerRadius(clone, 0.0, 0.30, 0.92);
-    [UIView animateWithDuration:0.30
+    // 纯展开：0.35 秒 EaseOut，图标窗口一气扩大到全屏，
+    // 圆角同程收平；桌面/壁纸不缩放不淡出，图标不单独动画。
+    {
+        CABasicAnimation *radiusAnim =
+            [CABasicAnimation animationWithKeyPath:@"cornerRadius"];
+        radiusAnim.fromValue = @(clone.layer.cornerRadius);
+        radiusAnim.toValue = @0.0;
+        radiusAnim.duration = 0.35;
+        radiusAnim.timingFunction = [CAMediaTimingFunction
+            functionWithName:kCAMediaTimingFunctionEaseOut];
+        clone.layer.cornerRadius = 0.0;
+        [clone.layer addAnimation:radiusAnim
+                           forKey:@"lcnpLaunchCornerRadius"];
+    }
+    [UIView animateWithDuration:0.35
                           delay:0.0
-         usingSpringWithDamping:0.92
-          initialSpringVelocity:0.55
-                        options:UIViewAnimationOptionBeginFromCurrentState |
+                        options:UIViewAnimationOptionCurveEaseOut |
+                                UIViewAnimationOptionBeginFromCurrentState |
                                 UIViewAnimationOptionAllowUserInteraction
                      animations:^{
         clone.frame = window.bounds;
-        weakSelf.contentView.transform =
-            CGAffineTransformMakeScale(1.04, 1.04);
-        weakSelf.contentView.alpha = 0.0;
-        weakSelf.wallpaperView.transform =
-            CGAffineTransformMakeScale(1.05, 1.05);
-    } completion:nil];
-    [UIView animateWithDuration:0.20
-                          delay:0.04
-                        options:UIViewAnimationOptionCurveEaseOut |
-                                UIViewAnimationOptionBeginFromCurrentState
-                     animations:^{
-        cloneIcon.transform = CGAffineTransformMakeScale(1.30, 1.30);
-        cloneIcon.alpha = 0.0;
     } completion:nil];
 }
 
