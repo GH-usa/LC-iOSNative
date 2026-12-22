@@ -2946,6 +2946,8 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSMutableArray<LCNPAppModel *> *> *installedByNameKey;
 /// 宽松名称键索引（显示层已装识别专用，不进更新/派发判定）。
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSMutableArray<LCNPAppModel *> *> *installedByLooseNameKey;
+/// 包名前缀索引：短包名（点段前缀）→ 更长包名的已装拷贝。
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSMutableArray<LCNPAppModel *> *> *installedByBundlePrefix;
 @property (nonatomic, copy, nullable) NSString *globalError;
 + (instancetype)sharedStore;
 - (void)loadIfNeeded;
@@ -2999,6 +3001,9 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
 /// 商店占位包名只按同名同版本系匹配，不跨源张冠李戴。
 - (nullable NSDictionary *)updateCandidateForEntry:(NSDictionary *)entry;
 - (NSDictionary *)installStateForEntry:(NSDictionary *)entry;
+/// 卡片状态快照（best/latest/state/installed/memberCount）：
+/// 按派生/已装/任务快照版本缓存，应用页每格只读字段。
+- (NSDictionary *)cardStateForEntry:(NSDictionary *)entry;
 - (NSArray<NSDictionary *> *)visibleUpdates;
 - (NSArray<NSDictionary *> *)upToDateEntries;
 - (NSArray<NSDictionary *> *)ignoredEntries;
@@ -3049,6 +3054,9 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
 - (NSArray<NSString *> *)sortModeNames;
 - (UIMenu *)sortMenu;
 - (NSArray<NSDictionary *> *)catalogEntries;
+/// 目录修订令牌（排序缓存指针）：异步排序算完换新数组，
+/// 界面据此判断要整页重建还是只刷可见格。
+- (id)catalogRevisionToken;
 - (NSArray<NSDictionary *> *)entriesForRecord:(NSDictionary *)record;
 - (void)queueDispatchForJob:(NSDictionary *)job;
 - (void)setShowFilteredEntries:(BOOL)show;
@@ -3098,6 +3106,17 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     /// 同图标跨条目佐证时才进，更新候选可认、派发覆盖认准
     /// 这份已装；后台派生计算建好整体替换，主线程只查表。
     NSDictionary *_confirmedInstalledByGroupKey;
+    /// 后台派生算好的候选/显示已装索引（groupKey → 值），
+    /// 与 _derivedCatalog 对应时主线程每格只查表不重算。
+    NSDictionary *_candidateByGroupKey;
+    NSDictionary *_displayInstalledByGroupKey;
+    NSArray *_derivedCatalog;
+    NSUInteger _installedGeneration;
+    NSMutableDictionary *_cardStateCache;
+    NSString *_cardStateCacheVersion;
+    NSString *_sortedCatalogComputingKey;
+    void (^_bulkRefreshEarlyFinish)(void);
+    NSUInteger _bulkRefreshGeneration;
     NSUInteger _derivedGeneration;
     BOOL _derivedDirty;
     BOOL _derivedRunning;
@@ -3154,6 +3173,8 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         _installedByBundleID = [NSMutableDictionary dictionary];
         _installedByNameKey = [NSMutableDictionary dictionary];
         _installedByLooseNameKey = [NSMutableDictionary dictionary];
+        _installedByBundlePrefix = [NSMutableDictionary dictionary];
+        _cardStateCache = [NSMutableDictionary dictionary];
         _fetchData = [NSMutableDictionary dictionary];
         _fetchCandidates = [NSMutableDictionary dictionary];
         _fetchCompletions = [NSMutableDictionary dictionary];
@@ -3838,9 +3859,12 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         @"sourceName": sourceName,
         @"sourceRank": @(sourceRank),
         @"flatIndex": @(flatIndex),
-        @"searchText": [[NSString stringWithFormat:@"%@ %@ %@ %@",
+        @"searchText": [[NSString stringWithFormat:@"%@ %@ %@ %@ %@",
             app[@"name"] ?: @"", app[@"bundleIdentifier"] ?: @"",
-            app[@"developerName"] ?: @"", app[@"subtitle"] ?: @""] lowercaseString],
+            app[@"developerName"] ?: @"", app[@"subtitle"] ?: @"",
+            [LCNPSBLooseNameAliasKeys(app[@"name"])
+                componentsJoinedByString:@" "]]
+            lowercaseString],
         @"nameKey": LCNPSBNormalizedName(app[@"name"]),
         @"alternates": @[],
     } mutableCopy];
@@ -4007,12 +4031,24 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
                 if (byName != NSOrderedSame) return byName;
                 return [a[@"id"] compare:b[@"id"]];
             }];
+        // 应用页排序同轮后台预计算：点进应用页只读缓存。
+        NSInteger sortMode = [self sortMode];
+        BOOL sortAscending = [self sortAscending];
+        BOOL showFiltered = [self showFilteredEntries];
+        NSArray<NSDictionary *> *sortedCatalog =
+            [self visibleSortedCatalog:catalog
+                              sortMode:sortMode
+                             ascending:sortAscending
+                          showFiltered:showFiltered];
+        NSString *sortedKey = [NSString stringWithFormat:@"%p|%ld|%d|%d",
+            catalog, (long)sortMode, sortAscending, showFiltered];
         dispatch_async(dispatch_get_main_queue(), ^{
             self->_catalog = catalog;
             self->_catalogNewest = newest;
             self->_sourceEntries = bySource;
             self->_recordCountsCache = counts;
-            self->_sortedCatalogCache = nil;
+            self->_sortedCatalogCache = sortedCatalog;
+            self->_sortedCatalogKey = sortedKey;
             LCNPSBPostChanged();
             // 更新汇总+源信息发布去 _workQueue 算，主线程只
             // 赋值+发通知；重建 completion 等派生结果落定
@@ -4092,6 +4128,11 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         [NSMutableDictionary dictionary];
     NSMutableDictionary *aliasUniqueByGroupKey =
         [NSMutableDictionary dictionary];
+    // 别名印证索引：已装身份 → {sources, groupKeys, majors}。
+    // 多源同别名同主版本互相印证即可确证，不再强制同图标
+    // （各源 iconURL 主机/文件名常不同，果多真机就卡在这）。
+    NSMutableDictionary *aliasEvidenceByIdentity =
+        [NSMutableDictionary dictionary];
     NSMutableDictionary *seedByIconKey = [NSMutableDictionary dictionary];
     NSMutableSet *ambiguousIconKeys = [NSMutableSet set];
     for (NSDictionary *entry in catalog) {
@@ -4136,8 +4177,36 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
                 recognizedByGroupKey[entry[@"groupKey"]] = installed;
             }
             if (aliasCopies.count == 1) {
-                aliasUniqueByGroupKey[entry[@"groupKey"]] =
+                LCNPAppModel *aliasInstalled =
                     aliasCopies.allValues.firstObject;
+                aliasUniqueByGroupKey[entry[@"groupKey"]] = aliasInstalled;
+                NSString *aliasIdentity = [NSString stringWithFormat:
+                    @"%@|%@", aliasInstalled.bundleId ?: @"",
+                    aliasInstalled.folderName ?: @""];
+                NSMutableDictionary *evidence =
+                    aliasEvidenceByIdentity[aliasIdentity];
+                if (evidence == nil) {
+                    evidence = [@{@"sources": [NSMutableSet set],
+                                  @"groupKeys": [NSMutableSet set],
+                                  @"majors": [NSMutableSet set]}
+                                mutableCopy];
+                    aliasEvidenceByIdentity[aliasIdentity] = evidence;
+                }
+                [evidence[@"groupKeys"] addObject:entry[@"groupKey"]];
+                for (NSDictionary *member in
+                         [self membersForEntry:entry]) {
+                    if (member[@"sourceID"] != nil) {
+                        [evidence[@"sources"] addObject:member[@"sourceID"]];
+                    }
+                    NSDictionary *memberLatest =
+                        [self downloadableVersionForApp:member[@"app"]] ?:
+                        [self latestVersionForApp:member[@"app"]];
+                    NSInteger memberMajor =
+                        [self majorVersionOf:memberLatest[@"version"]];
+                    if (memberMajor >= 0) {
+                        [evidence[@"majors"] addObject:@(memberMajor)];
+                    }
+                }
             }
         }
         if (installed == nil) continue;
@@ -4220,8 +4289,39 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
                 break;
             }
         }
+        if (!corroborated) {
+            // 通用放宽：别名唯一命中已装 + 至少两个不同源
+            // 同别名条目互相印证 + 本条目有可下载版确实高于
+            // 已装 + 主版本跳变不超过 2（如已装 1.3、源上
+            // 多源 2.0）即可确证。单源单条目只有名字像仍
+            // 不报；别名对应多份已装在 aliasUnique 已挡掉。
+            NSDictionary *evidence = aliasEvidenceByIdentity[identity];
+            NSInteger installedMajor =
+                [self majorVersionOf:aliasInstalled.versionString];
+            if ([evidence[@"sources"] count] >= 2) {
+                for (NSDictionary *member in
+                         [self membersForEntry:entry]) {
+                    NSDictionary *downloadable =
+                        [self downloadableVersionForApp:member[@"app"]];
+                    if (downloadable == nil) continue;
+                    NSInteger memberMajor =
+                        [self majorVersionOf:downloadable[@"version"]];
+                    if (memberMajor < 0 || installedMajor < 0) continue;
+                    if (memberMajor - installedMajor < 0 ||
+                        memberMajor - installedMajor > 2) continue;
+                    if (![evidence[@"majors"]
+                            containsObject:@(memberMajor)]) continue;
+                    if (![self version:downloadable
+                            isNewerThanInstalled:aliasInstalled]) continue;
+                    corroborated = YES;
+                    break;
+                }
+            }
+        }
         if (corroborated) confirmedByGroupKey[groupKey] = aliasInstalled;
     }
+    NSMutableDictionary *candidateByGroupKey =
+        [NSMutableDictionary dictionary];
     NSMutableDictionary *effectiveContext = [context mutableCopy];
     effectiveContext[@"confirmedByGroupKey"] =
         [confirmedByGroupKey copy];
@@ -4230,6 +4330,9 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         if (![self entryMayMatchInstalled:entry context:context]) continue;
         NSDictionary *candidate = [self updateCandidateForEntry:entry
                                                         context:context];
+        if (candidate != nil && entry[@"groupKey"] != nil) {
+            candidateByGroupKey[entry[@"groupKey"]] = candidate;
+        }
         LCNPAppModel *installed = candidate[@"installed"] ?:
             [self installedAppForEntry:entry context:context
                              candidate:candidate candidateComputed:YES];
@@ -4408,8 +4511,14 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         }
         if (hit != nil) propagated[entry[@"groupKey"]] = hit;
     }
+    NSMutableDictionary *displayInstalled =
+        [recognizedByGroupKey mutableCopy];
+    [displayInstalled addEntriesFromDictionary:propagated];
     return @{@"summary": summary,
              @"candidatesByKey": [candidatesByUpdateKey copy],
+             @"candidateByGroupKey": [candidateByGroupKey copy],
+             @"displayInstalled": [displayInstalled copy],
+             @"catalog": catalog ?: @[],
              @"propagated": [propagated copy],
              @"confirmed": [confirmedByGroupKey copy],
              @"infos": [infos copy]};
@@ -4489,6 +4598,11 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
                     result[@"propagated"] ?: @{};
                 self->_confirmedInstalledByGroupKey =
                     result[@"confirmed"] ?: @{};
+                self->_candidateByGroupKey =
+                    result[@"candidateByGroupKey"] ?: @{};
+                self->_displayInstalledByGroupKey =
+                    result[@"displayInstalled"] ?: @{};
+                self->_derivedCatalog = result[@"catalog"];
             } else if (self->_updateSummaryCache == nil) {
                 self->_updateSummaryCache = @{@"updates": @[],
                                               @"upToDate": @[],
@@ -4580,8 +4694,13 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
 }
 
 - (NSArray<NSDictionary *> *)sortedEntries:(NSArray<NSDictionary *> *)entries {
-    NSInteger mode = [self sortMode];
-    BOOL ascending = [self sortAscending];
+    return [self sortedEntries:entries
+                      sortMode:[self sortMode]
+                     ascending:[self sortAscending]];
+}
+- (NSArray<NSDictionary *> *)sortedEntries:(NSArray<NSDictionary *> *)entries
+                                  sortMode:(NSInteger)mode
+                                 ascending:(BOOL)ascending {
     if (mode == 0 && ascending) return entries;
     // 每条先算好最佳成员（多源合并取可下载/版本最高那份），
     // 比较器里不重复算。
@@ -4661,6 +4780,7 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         NSMutableDictionary *byBundle = [NSMutableDictionary dictionary];
         NSMutableDictionary *byName = [NSMutableDictionary dictionary];
         NSMutableDictionary *byLooseName = [NSMutableDictionary dictionary];
+        NSMutableDictionary *byBundlePrefix = [NSMutableDictionary dictionary];
         for (LCNPAppModel *app in apps) {
             if (app.isPluginPseudoApp) continue;
             if (app.bundleId.length > 0) {
@@ -4680,6 +4800,23 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
                 }
                 [copies addObject:app];
             }
+            // 包名前缀索引：每个点段前缀（至少 2 段）挂上这份
+            // 拷贝，显示层前缀匹配查表 O(1)，不再逐格遍历全部
+            // 已装包名。
+            if (app.bundleId.length > 0) {
+                NSArray<NSString *> *parts =
+                    [app.bundleId componentsSeparatedByString:@"."];
+                for (NSUInteger cut = 2; cut < parts.count; cut++) {
+                    NSString *prefix = [[parts subarrayWithRange:
+                        NSMakeRange(0, cut)] componentsJoinedByString:@"."];
+                    NSMutableArray *copies = byBundlePrefix[prefix];
+                    if (copies == nil) {
+                        copies = [NSMutableArray array];
+                        byBundlePrefix[prefix] = copies;
+                    }
+                    [copies addObject:app];
+                }
+            }
             // 宽松名索引带拼音/英文别名键：桌面中文名与源
             // 英文名（果多/GuoDuo）靠别名在同一桶里互认。
             for (NSString *looseKey in
@@ -4698,6 +4835,8 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
             self->_installedByBundleID = byBundle;
             self->_installedByNameKey = byName;
             self->_installedByLooseNameKey = byLooseName;
+            self->_installedByBundlePrefix = byBundlePrefix;
+            self->_installedGeneration++;
             // 已安装名单变了，统一更新候选跟着重发，商店页同步；
             // 目录还没建时只更新汇总，不清商店旧信息。
             [self scheduleDerivedRecomputePublishInfos:
@@ -4740,6 +4879,7 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     return @{@"byBundle": _installedByBundleID ?: @{},
              @"byName": _installedByNameKey ?: @{},
              @"byLooseName": _installedByLooseNameKey ?: @{},
+             @"byBundlePrefix": _installedByBundlePrefix ?: @{},
              @"confirmedByGroupKey":
                  _confirmedInstalledByGroupKey ?: @{},
              @"aliases": [self aliasesSnapshot]};
@@ -4924,9 +5064,60 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
 }
 
 - (NSDictionary *)updateCandidateForEntry:(NSDictionary *)entry {
+    // 派生结果与当前目录对应时只查表：应用页每格旧实现现算
+    // 候选（成员版本遍历+已装匹配），通知重刷时整表重复算。
+    // 指定成员（源筛选）时口径不同，仍现算那一份。
+    if (entry[@"preferredMemberID"] == nil &&
+        entry[@"groupKey"] != nil &&
+        _derivedCatalog == _catalog &&
+        _candidateByGroupKey != nil) {
+        return _candidateByGroupKey[entry[@"groupKey"]];
+    }
     return [self updateCandidateForEntry:entry
                                  context:[self candidateContext]];
 }
+/// 版本跳变合理性防线：源主版本比已装高出 5 个以上（如已装
+/// WQ Files 0.9.80、某源标 13.7.1）多半是重名应用或源把版本
+/// 标错，纯按数字段比较会误报更新。单源不报；至少两个不同源
+/// 同包名（别名归一后）同可下载版本互相印证才放行。跳变
+/// 不超过 4 个主版本的正常更新不受影响；主版本解析不出
+/// （非数字开头）不拦，保持原判定。
+- (BOOL)suspiciousVersionJumpForMember:(NSDictionary *)member
+                                latest:(NSDictionary *)latest
+                             installed:(LCNPAppModel *)installed
+                                 entry:(NSDictionary *)entry
+                               context:(NSDictionary *)context {
+    NSInteger sourceMajor = [self majorVersionOf:latest[@"version"]];
+    NSInteger installedMajor =
+        [self majorVersionOf:installed.versionString];
+    if (sourceMajor < 0 || installedMajor < 0 ||
+        sourceMajor - installedMajor < 5) {
+        return NO;
+    }
+    NSString *bundleID = [self realBundleIDForSourceBundleID:
+        member[@"app"][@"bundleIdentifier"] ?: @""
+        aliases:context[@"aliases"]].lowercaseString;
+    if (bundleID.length == 0) return YES;
+    NSMutableSet<NSString *> *sources = [NSMutableSet set];
+    for (NSDictionary *other in [self membersForEntry:entry]) {
+        NSString *otherBundle = [self realBundleIDForSourceBundleID:
+            other[@"app"][@"bundleIdentifier"] ?: @""
+            aliases:context[@"aliases"]].lowercaseString;
+        if (![otherBundle isEqualToString:bundleID]) continue;
+        NSDictionary *otherLatest =
+            [self downloadableVersionForApp:other[@"app"]];
+        if (otherLatest == nil ||
+            LCNPCompareVersions(otherLatest[@"version"],
+                                latest[@"version"]) != NSOrderedSame) {
+            continue;
+        }
+        NSString *sourceID = LCNPSBString(other[@"sourceID"]);
+        if (sourceID.length == 0) sourceID = LCNPSBString(other[@"id"]);
+        if (sourceID.length > 0) [sources addObject:sourceID];
+    }
+    return sources.count < 2;
+}
+
 - (NSDictionary *)updateCandidateForEntry:(NSDictionary *)entry
                                   context:(NSDictionary *)context {
     NSDictionary *best = nil;
@@ -4956,6 +5147,17 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         }
         if (installed == nil ||
             ![self version:latest isNewerThanInstalled:installed]) {
+            continue;
+        }
+        // 可疑大跳变单源不报（见 suspiciousVersionJump）：
+        // 只跳过这个成员，同组其它正常版本成员仍可成候选。
+        // 候选没了，应用页按钮回落「打开/安装」，更新页与
+        // 商店共用同一候选汇总，同步不报。
+        if ([self suspiciousVersionJumpForMember:member
+                                          latest:latest
+                                       installed:installed
+                                           entry:entry
+                                         context:context]) {
             continue;
         }
         NSDictionary *candidate = @{
@@ -5036,45 +5238,45 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     NSString *real = [self realBundleIDForSourceBundleID:bundleID
                                                  aliases:context[@"aliases"]];
     NSArray<NSString *> *aliasKeys = LCNPSBLooseNameAliasKeys(app[@"name"]);
+    NSArray<NSString *> *realParts =
+        [real componentsSeparatedByString:@"."];
+    if (realParts.count < 2) return nil;
+    // 查表不遍历：已装更长（real 是前缀）查前缀索引；已装更短
+    // （已装包名是 real 的点段前缀）逐段查 byBundle。候选集
+    // 只有真正前缀相关的几份，逐格 O(段数+命中数)。
+    NSMutableArray<LCNPAppModel *> *candidates = [NSMutableArray array];
+    [candidates addObjectsFromArray:
+        context[@"byBundlePrefix"][real] ?: @[]];
+    for (NSUInteger cut = 2; cut < realParts.count; cut++) {
+        NSString *prefix = [[realParts subarrayWithRange:
+            NSMakeRange(0, cut)] componentsJoinedByString:@"."];
+        [candidates addObjectsFromArray:
+            context[@"byBundle"][prefix] ?: @[]];
+    }
     LCNPAppModel *best = nil;
     NSInteger bestExtra = NSIntegerMax;
-    for (NSString *installedID in context[@"byBundle"]) {
-        NSString *shorter = nil, *longer = nil;
-        // 前缀+点段检查不拼字符串：全目录后台传播逐条调，
-        // 旧写法每对包名都分配两个新字符串。
-        if (installedID.length > real.length &&
-            [installedID hasPrefix:real] &&
-            [installedID characterAtIndex:real.length] == '.') {
-            shorter = real; longer = installedID;
-        } else if (real.length > installedID.length &&
-                   [real hasPrefix:installedID] &&
-                   [real characterAtIndex:installedID.length] == '.') {
-            shorter = installedID; longer = real;
-        } else {
-            continue;
-        }
-        if ([shorter componentsSeparatedByString:@"."].count < 2) continue;
-        NSInteger extra = [longer componentsSeparatedByString:@"."].count -
-            [shorter componentsSeparatedByString:@"."].count;
-        for (LCNPAppModel *copy in context[@"byBundle"][installedID]) {
-            if (extra >= 2) {
-                BOOL aliasHit = NO;
-                for (NSString *key in
-                         LCNPSBLooseNameAliasKeys(copy.displayName)) {
-                    if ([aliasKeys containsObject:key]) {
-                        aliasHit = YES;
-                        break;
-                    }
+    for (LCNPAppModel *copy in candidates) {
+        NSString *installedID = copy.bundleId ?: @"";
+        NSInteger installedParts =
+            (NSInteger)[installedID componentsSeparatedByString:@"."].count;
+        NSInteger extra = labs(installedParts - (NSInteger)realParts.count);
+        if (extra == 0) continue;
+        if (extra >= 2) {
+            BOOL aliasHit = NO;
+            for (NSString *key in
+                     LCNPSBLooseNameAliasKeys(copy.displayName)) {
+                if ([aliasKeys containsObject:key]) {
+                    aliasHit = YES;
+                    break;
                 }
-                if (!aliasHit) continue;
             }
-            if (best == nil || extra < bestExtra ||
-                (extra == bestExtra &&
-                 LCNPVersionIsNewer(copy.versionString,
-                                    best.versionString))) {
-                best = copy;
-                bestExtra = extra;
-            }
+            if (!aliasHit) continue;
+        }
+        if (best == nil || extra < bestExtra ||
+            (extra == bestExtra &&
+             LCNPVersionIsNewer(copy.versionString, best.versionString))) {
+            best = copy;
+            bestExtra = extra;
         }
     }
     return best;
@@ -5175,6 +5377,16 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
                             candidateComputed:(BOOL)candidateComputed
                                       context:(NSDictionary *)context
                            includePropagated:(BOOL)includePropagated {
+    if (includePropagated && entry[@"groupKey"] != nil &&
+        _derivedCatalog == _catalog &&
+        _displayInstalledByGroupKey != nil) {
+        LCNPAppModel *hit =
+            _displayInstalledByGroupKey[entry[@"groupKey"]];
+        if (hit != nil) return hit;
+        // 派生第一遍已对全目录算过严格+宽松识别，没命中即
+        // 未装，不再逐格重跑前缀/别名匹配。
+        if (candidateComputed && candidate == nil) return nil;
+    }
     LCNPAppModel *strict = [self installedAppForEntry:entry
                                               context:context
                                             candidate:candidate
@@ -5195,6 +5407,42 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         return _displayPropagatedInstalled[entry[@"groupKey"]];
     }
     return nil;
+}
+
+- (NSDictionary *)cardStateForEntry:(NSDictionary *)entry {
+    // 版本串任一输入变了整表失效：派生代次、已装名单代次、
+    // 任务快照指针（进度发布换新快照）、目录指针。
+    NSString *version = [NSString stringWithFormat:@"%lu|%lu|%p|%p",
+        (unsigned long)_derivedGeneration,
+        (unsigned long)_installedGeneration,
+        [LCNPSBDownloadEngine sharedEngine].jobsSnapshot,
+        _catalog];
+    if (![_cardStateCacheVersion isEqualToString:version]) {
+        [_cardStateCache removeAllObjects];
+        _cardStateCacheVersion = version;
+    }
+    NSString *key = [NSString stringWithFormat:@"%@|%@",
+        entry[@"groupKey"] ?: entry[@"id"] ?: @"",
+        entry[@"preferredMemberID"] ?: @""];
+    NSDictionary *cached = _cardStateCache[key];
+    if (cached != nil) return cached;
+    NSDictionary *best = [self bestEntryForEntry:entry];
+    NSDictionary *latest =
+        [self downloadableVersionForApp:best[@"app"]] ?:
+        [self latestVersionForApp:best[@"app"]];
+    NSDictionary *state = [self installStateForEntry:entry];
+    LCNPAppModel *installed = [self displayInstalledAppForEntry:entry
+        candidate:nil candidateComputed:YES];
+    NSMutableDictionary *snapshot = [@{
+        @"best": best ?: entry,
+        @"state": state ?: @{},
+        @"memberCount": @([self membersForEntry:entry].count),
+    } mutableCopy];
+    if (latest != nil) snapshot[@"latest"] = latest;
+    if (installed != nil) snapshot[@"installed"] = installed;
+    NSDictionary *result = [snapshot copy];
+    if (_cardStateCache.count < 4096) _cardStateCache[key] = result;
+    return result;
 }
 
 - (NSDictionary *)installStateForEntry:(NSDictionary *)entry {
@@ -5864,9 +6112,40 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     }
     // 只合并强制轮（下拉刷新）：自动轮不占标记，自动刷新
     // 进行中下拉仍能开强制轮，在飞请求在 refreshRecord 去重。
+    NSUInteger bulkGeneration = 0;
     if (force) {
         _bulkRefreshInFlight = YES;
         _bulkRefreshForce = YES;
+        bulkGeneration = ++_bulkRefreshGeneration;
+        // 转圈截止从下拉那一刻算（最长约 2.8 秒）：旧实现
+        // 2.5 秒计时在缓存加载完才开始，且首批回调还要等
+        // 目录重建+派生计算整轮算完才交，慢源/大目录时
+        // 商店转圈实际挂十几秒。截止到点直接交首批结果，
+        // 重建/派生在后台继续，算完发通知自动补齐列表。
+        __weak typeof(self) deadlineWeak = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                     (int64_t)(2.8 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            __strong typeof(deadlineWeak) strong = deadlineWeak;
+            if (strong == nil || !strong->_bulkRefreshInFlight ||
+                strong->_bulkRefreshGeneration != bulkGeneration) return;
+            if (strong->_bulkRefreshEarlyFinish != nil) {
+                strong->_bulkRefreshEarlyFinish();
+            } else {
+                // 缓存加载还没回来就到截止：直接交部分结果收
+                // 转圈，后台轮次继续跑、回来发通知补齐。
+                NSArray *waiters = [strong->_bulkRefreshWaiters copy];
+                [strong->_bulkRefreshWaiters removeAllObjects];
+                strong->_bulkRefreshInFlight = NO;
+                strong->_bulkRefreshForce = NO;
+                if (completion != nil) {
+                    completion(YES, @"部分源后台刷新中");
+                }
+                for (void (^waiter)(BOOL, NSString *) in waiters) {
+                    waiter(YES, @"部分源后台刷新中");
+                }
+            }
+        });
     }
     // 真刷新：等缓存加载完再拉源（免得 304 回来目录还是空的），
     // 已安装扫描与拉源并行。首批结果（半数源回来或 2.5 秒）
@@ -5907,44 +6186,49 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
             if (completed) return;
             completed = YES;
             if (strongSelf->_bulkRefreshDepth > 0) strongSelf->_bulkRefreshDepth--;
-            [strongSelf rebuildCatalogWithCompletion:^{
-                NSInteger total = 0, failed = 0;
-                NSString *firstError = nil;
-                for (NSDictionary *record in records) {
-                    if (LCNPSBBool(record[@"isLocalFile"], NO)) continue;
-                    total++;
-                    NSString *error = LCNPSBString(record[@"lastError"]);
-                    if (error.length > 0) {
-                        failed++;
-                        if (firstError == nil) firstError = error;
-                    }
+            NSInteger total = 0, failed = 0;
+            NSString *firstError = nil;
+            for (NSDictionary *record in records) {
+                if (LCNPSBBool(record[@"isLocalFile"], NO)) continue;
+                total++;
+                NSString *error = LCNPSBString(record[@"lastError"]);
+                if (error.length > 0) {
+                    failed++;
+                    if (firstError == nil) firstError = error;
                 }
-                BOOL success = YES;
-                NSString *message = nil;
-                if (partial) {
-                    message = @"部分源后台刷新中";
-                } else if (total > 0 && failed == total) {
-                    success = NO;
-                    message = firstError ?: @"刷新失败，检查网络后重试";
-                } else if (failed > 0) {
-                    message = [NSString stringWithFormat:
-                        @"%ld 个源刷新失败", (long)failed];
-                }
-                // 本轮结束：先清合并标记再回调，回调里再下拉
-                // 能立刻开新轮；挂等的同轮请求一起交首批结果。
-                NSArray *waiters = @[];
-                if (isForceRound) {
-                    waiters = [strongSelf->_bulkRefreshWaiters copy];
-                    [strongSelf->_bulkRefreshWaiters removeAllObjects];
-                    strongSelf->_bulkRefreshInFlight = NO;
-                    strongSelf->_bulkRefreshForce = NO;
-                }
-                if (completion != nil) completion(success, message);
-                for (void (^waiter)(BOOL, NSString *) in waiters) {
-                    waiter(success, message);
-                }
-            }];
+            }
+            BOOL success = YES;
+            NSString *message = nil;
+            if (partial) {
+                message = @"部分源后台刷新中";
+            } else if (total > 0 && failed == total) {
+                success = NO;
+                message = firstError ?: @"刷新失败，检查网络后重试";
+            } else if (failed > 0) {
+                message = [NSString stringWithFormat:
+                    @"%ld 个源刷新失败", (long)failed];
+            }
+            NSArray *waiters = @[];
+            if (isForceRound) {
+                waiters = [strongSelf->_bulkRefreshWaiters copy];
+                [strongSelf->_bulkRefreshWaiters removeAllObjects];
+                strongSelf->_bulkRefreshInFlight = NO;
+                strongSelf->_bulkRefreshForce = NO;
+                strongSelf->_bulkRefreshEarlyFinish = nil;
+            }
+            // 先回调收转圈，再后台重建发布：旧实现回调排在
+            // rebuildCatalog+派生计算之后，首批到了转圈还挂着。
+            if (completion != nil) completion(success, message);
+            for (void (^waiter)(BOOL, NSString *) in waiters) {
+                waiter(success, message);
+            }
+            [strongSelf rebuildCatalog];
         };
+        if (isForceRound) {
+            strongSelf->_bulkRefreshEarlyFinish = ^{
+                finishWithPartial(YES);
+            };
+        }
         void (^finishOne)(void) = ^{
             if (--pending > 0) return;
             if (completed) {
@@ -5954,16 +6238,8 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
             }
             finishWithPartial(NO);
         };
-        if (force) {
-            // 首批截止 2.5 秒：有源先回来就先发布收转圈；
-            // 一个都没回来（全慢/没网）也别让转圈挂满旧 7 秒，
-            // 先用缓存结果回调，慢源回来增量补齐。
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                         (int64_t)(2.5 * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{
-                if (pending > 0) finishWithPartial(YES);
-            });
-        }
+        // 首批截止由下拉时刻的 2.8 秒定时器兜底（见上），
+        // 半数源先回来则在下面提前交首批。
         [strongSelf refreshInstalledWithCompletion:finishOne];
         if (records.count == 0) {
             finishOne();
@@ -7632,18 +7908,12 @@ static BOOL LCNPSBHostSupportsAutoReplaceInstall(void) {
     return [NSString stringWithFormat:@"%@ %@",
         name, [self sortAscending] ? @"↑" : @"↓"];
 }
-- (NSArray<NSDictionary *> *)catalogEntries {
-    // 应用页入口：垃圾组（全部成员都被过滤）默认不显示；
-    // 目录本身保留它们给更新汇总用，已装更新不被挡。
-    BOOL showFiltered = [self showFilteredEntries];
-    NSString *key = [NSString stringWithFormat:@"%p|%ld|%d|%d",
-        _catalog, (long)[self sortMode], [self sortAscending],
-        showFiltered];
-    if (_sortedCatalogCache != nil && [_sortedCatalogKey isEqualToString:key]) {
-        return _sortedCatalogCache;
-    }
+- (NSArray<NSDictionary *> *)visibleSortedCatalog:(NSArray<NSDictionary *> *)catalog
+                                          sortMode:(NSInteger)mode
+                                         ascending:(BOOL)ascending
+                                      showFiltered:(BOOL)showFiltered {
     NSMutableArray *visible = [NSMutableArray array];
-    for (NSDictionary *entry in _catalog ?: @[]) {
+    for (NSDictionary *entry in catalog ?: @[]) {
         if (!showFiltered && entry[@"junkReason"] != nil) {
             BOOL hasCleanMember = NO;
             for (NSDictionary *member in [self membersForEntry:entry]) {
@@ -7656,9 +7926,49 @@ static BOOL LCNPSBHostSupportsAutoReplaceInstall(void) {
         }
         [visible addObject:entry];
     }
-    _sortedCatalogCache = [self sortedEntries:visible];
-    _sortedCatalogKey = key;
-    return _sortedCatalogCache;
+    return [self sortedEntries:visible sortMode:mode ascending:ascending];
+}
+- (NSArray<NSDictionary *> *)catalogEntries {
+    // 应用页入口：垃圾组默认不显示。排序在目录重建的后台
+    // 队列预计算好（见 rebuildCatalogNow），主线程只读缓存；
+    // 排序/过滤开关刚变时先返回上一份列表、后台算完发通知
+    // 自动刷新，绝不在点进应用页那一刻主线程全目录排序
+    // （几千条逐条算 bestEntry+本地化比较，通知重刷时反复
+    // 叠加就是点应用页卡住的主因）。
+    BOOL showFiltered = [self showFilteredEntries];
+    NSInteger mode = [self sortMode];
+    BOOL ascending = [self sortAscending];
+    NSString *key = [NSString stringWithFormat:@"%p|%ld|%d|%d",
+        _catalog, (long)mode, ascending, showFiltered];
+    if (_sortedCatalogCache != nil &&
+        [_sortedCatalogKey isEqualToString:key]) {
+        return _sortedCatalogCache;
+    }
+    if (![_sortedCatalogComputingKey isEqualToString:key]) {
+        _sortedCatalogComputingKey = key;
+        NSArray<NSDictionary *> *catalog = _catalog;
+        dispatch_async(_workQueue, ^{
+            NSArray<NSDictionary *> *sorted =
+                [self visibleSortedCatalog:catalog
+                                  sortMode:mode
+                                 ascending:ascending
+                              showFiltered:showFiltered];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if ([self->_sortedCatalogComputingKey isEqualToString:key]) {
+                    self->_sortedCatalogComputingKey = nil;
+                }
+                if (self->_catalog != catalog) return;
+                self->_sortedCatalogCache = sorted;
+                self->_sortedCatalogKey = key;
+                LCNPSBPostChanged();
+            });
+        });
+    }
+    // 首帧先给上一份（或空）：页面立刻能滑，新顺序随后刷新。
+    return _sortedCatalogCache ?: @[];
+}
+- (id)catalogRevisionToken {
+    return _sortedCatalogCache ?: _catalog;
 }
 - (NSArray<NSDictionary *> *)entriesForRecord:(NSDictionary *)record {
     return [self entriesForRecord:record newest:NO];
@@ -8090,6 +8400,12 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
 @property (nonatomic, strong) NSMutableArray<UIButton *> *sortButtons;
 @property (nonatomic, strong) NSMutableArray<UIButton *> *layoutButtons;
 @property (nonatomic, strong) NSTimer *reloadTimer;
+@property (nonatomic, strong) NSArray<NSDictionary *> *visibleCache;
+@property (nonatomic, copy) NSString *visibleCacheKey;
+@property (nonatomic, copy) NSString *chipsSignature;
+@property (nonatomic, copy) NSString *headerSignature;
+@property (nonatomic, copy) NSString *lastReloadSignature;
+@property (nonatomic, strong) NSTimer *searchTimer;
 - (LCNPSBCardView *)appCard:(NSDictionary *)entry
                       width:(CGFloat)width height:(CGFloat)height
                     compact:(BOOL)compact update:(BOOL)isUpdate;
@@ -8098,6 +8414,8 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
 - (void)showCopyToast:(NSString *)text;
 - (void)finishSourceDragInTable:(UITableView *)table cancelled:(BOOL)cancelled;
 - (void)updateSourceDragInTable:(UITableView *)table point:(CGPoint)point;
+- (void)buildRow:(NSDictionary *)row inView:(UIView *)view
+           width:(CGFloat)width height:(CGFloat)height;
 - (BOOL)beginSourceDragInTable:(UITableView *)table point:(CGPoint)point;
 - (void)sourceDragScrollTick;
 @end
@@ -8620,15 +8938,49 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
 
 - (void)storeChanged {
     if (_reloadTimer != nil) return;
-    _reloadTimer = [NSTimer scheduledTimerWithTimeInterval:0.25
+    _reloadTimer = [NSTimer scheduledTimerWithTimeInterval:0.35
                                                     target:self
                                                   selector:@selector(reloadTimerFired)
                                                   userInfo:nil repeats:NO];
 }
 
+- (NSString *)reloadSignature {
+    // 目录/源/刷新状态没变时，通知多半只是下载进度：只刷
+    // 可见格，不整页重建（旧实现每 0.35 秒全目录遍历+整表
+    // reloadData，应用页永远在重建中点不动）。
+    return [NSString stringWithFormat:@"%p|%p|%lu|%lu|%ld|%@|%@|%ld|%d",
+        _store.catalog, [_store catalogRevisionToken],
+        (unsigned long)_store.records.count,
+        (unsigned long)_store.refreshing.count, (long)_page,
+        _searchText ?: @"", _sourceFilterID ?: @"",
+        (long)_revealLimit, _selecting];
+}
+- (void)refreshVisibleCells {
+    if (_page < 0 || _page >= (NSInteger)_tables.count) return;
+    UITableView *table = _tables[_page];
+    for (UITableViewCell *cell in [table visibleCells]) {
+        NSIndexPath *indexPath = [table indexPathForCell:cell];
+        if (indexPath == nil ||
+            indexPath.row >= (NSInteger)_rowsByPage[_page].count) continue;
+        for (UIView *subview in [cell.contentView.subviews copy]) {
+            [subview removeFromSuperview];
+        }
+        NSDictionary *row = _rowsByPage[_page][indexPath.row];
+        CGFloat height =
+            [self tableView:table heightForRowAtIndexPath:indexPath];
+        [self buildRow:row inView:cell.contentView
+                 width:table.bounds.size.width height:height];
+    }
+    [self refreshDock];
+}
 - (void)reloadTimerFired {
     _reloadTimer = nil;
     if (_sourceDragActive) return; // 拖动结束时统一刷新，避免打断换位
+    if (_page > 0 &&
+        [_lastReloadSignature isEqualToString:[self reloadSignature]]) {
+        [self refreshVisibleCells];
+        return;
+    }
     [self reloadAll];
 }
 
@@ -8752,7 +9104,8 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
     }
     _rowsByPage[2] = updateRows;
     }
-    // 下载页
+    // 下载页（只建当前页：旧实现每轮通知都拼下载行+查剪贴板）
+    if (_page == 3) {
     NSMutableArray *downloadRows = [NSMutableArray array];
     if (!_clipboardDismissed && [self clipboardHasProbableLink]) {
         [downloadRows addObject:@{@"kind": @"clipboard"}];
@@ -8788,16 +9141,24 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
         }
     }
     _rowsByPage[3] = downloadRows;
+    UIButton *clearButton = [_pageViews[3] viewWithTag:9008];
+    clearButton.hidden = completed.count == 0;
+    }
     if (_page >= 0 && _page < (NSInteger)_tables.count) [_tables[_page] reloadData];
     [self refreshHeaderState];
     [self refreshDock];
     [self rebuildChips];
-    UIButton *clearButton = [_pageViews[3] viewWithTag:9008];
-    clearButton.hidden = completed.count == 0;
     [self layoutPages];
+    _lastReloadSignature = [self reloadSignature];
 }
 
 - (void)refreshHeaderState {
+    NSString *signature = [NSString stringWithFormat:@"%d|%ld|%d|%ld|%d|%lu",
+        _editingSources, (long)[_store sortMode], [_store sortAscending],
+        (long)[_store layoutMode], _selecting,
+        (unsigned long)_selectedKeys.count];
+    if ([_headerSignature isEqualToString:signature]) return;
+    _headerSignature = signature;
     [_editButton setTitle:_editingSources ? @"完成" : @"编辑"
                  forState:UIControlStateNormal];
     NSString *sortTitle = [_store sortTitle];
@@ -8822,8 +9183,35 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
 
 - (NSArray<NSDictionary *> *)visibleAppEntries {
     NSArray<NSDictionary *> *catalog = [_store catalogEntries];
+    if (_searchText.length == 0 && _sourceFilterID.length == 0) {
+        return catalog;
+    }
+    NSString *cacheKey = [NSString stringWithFormat:@"%p|%@|%@",
+        catalog, _searchText ?: @"", _sourceFilterID ?: @""];
+    if ([_visibleCacheKey isEqualToString:cacheKey] &&
+        _visibleCache != nil) {
+        return _visibleCache;
+    }
     NSMutableArray *visible = [NSMutableArray array];
     NSString *query = [_searchText lowercaseString];
+    // 搜索变体：原文 + 规范化 + 拼音。搜「果」拼音 guo 能
+    // 命中 GuoDuo 条目，搜 guoduo 靠 searchText 里的别名键
+    // 命中果多；单字中文不被规范化剥掉。
+    NSMutableArray<NSString *> *variants = [NSMutableArray array];
+    if (query.length > 0) [variants addObject:query];
+    NSString *normalized = LCNPSBNormalizedName(_searchText);
+    if (normalized.length > 0 && ![variants containsObject:normalized]) {
+        [variants addObject:normalized];
+    }
+    NSMutableString *pinyin = [(_searchText ?: @"") mutableCopy];
+    CFStringTransform((CFMutableStringRef)pinyin, NULL,
+                      kCFStringTransformMandarinLatin, NO);
+    CFStringTransform((CFMutableStringRef)pinyin, NULL,
+                      kCFStringTransformStripDiacritics, NO);
+    NSString *pinyinKey = LCNPSBNormalizedName(pinyin);
+    if (pinyinKey.length >= 2 && ![variants containsObject:pinyinKey]) {
+        [variants addObject:pinyinKey];
+    }
     for (NSDictionary *entry in catalog) {
         NSDictionary *visibleEntry = entry;
         if (_sourceFilterID.length > 0) {
@@ -8844,24 +9232,45 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
         if (query.length > 0) {
             // 合并条目按全部成员搜索（目录 searchText 已合并，
             // 这里再逐成员兜底，旧目录/单源条目同样能找到）。
-            BOOL matches = [entry[@"searchText"] containsString:query];
+            BOOL matches = NO;
+            for (NSString *variant in variants) {
+                if ([entry[@"searchText"] containsString:variant]) {
+                    matches = YES;
+                    break;
+                }
+            }
             if (!matches) {
                 for (NSDictionary *member in [_store membersForEntry:entry]) {
-                    if ([member[@"searchText"] containsString:query]) {
-                        matches = YES;
-                        break;
+                    for (NSString *variant in variants) {
+                        if ([member[@"searchText"] containsString:variant]) {
+                            matches = YES;
+                            break;
+                        }
                     }
+                    if (matches) break;
                 }
             }
             if (!matches) continue;
         }
         [visible addObject:visibleEntry];
     }
-    return visible;
+    _visibleCache = [visible copy];
+    _visibleCacheKey = cacheKey;
+    return _visibleCache;
 }
 
 - (void)rebuildChips {
     if (_chipsScroll == nil) return;
+    NSMutableString *signature =
+        [NSMutableString stringWithString:_sourceFilterID ?: @""];
+    for (NSDictionary *record in _store.records) {
+        [signature appendFormat:@"|%@:%d:%@",
+            record[@"id"], LCNPSBBool(record[@"enabled"], YES),
+            [_store sourceNameForRecord:record] ?: @""];
+    }
+    if ([_chipsSignature isEqualToString:signature] &&
+        _chipsScroll.subviews.count > 0) return;
+    _chipsSignature = [signature copy];
     for (UIView *subview in [_chipsScroll.subviews copy]) {
         [subview removeFromSuperview];
     }
@@ -9665,16 +10074,16 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
 - (LCNPSBCardView *)appCard:(NSDictionary *)entry
                       width:(CGFloat)width height:(CGFloat)height
                     compact:(BOOL)compact update:(BOOL)isUpdate {
-    NSDictionary *best = [_store bestEntryForEntry:entry];
+    NSDictionary *snapshot = [_store cardStateForEntry:entry];
+    NSDictionary *best = snapshot[@"best"];
     NSDictionary *app = best[@"app"];
-    NSDictionary *latest = [_store downloadableVersionForApp:app] ?:
-        [_store latestVersionForApp:app];
-    NSDictionary *state = [_store installStateForEntry:entry];
-    LCNPAppModel *installed = [_store displayInstalledAppForEntry:entry];
-    NSArray *members = [_store membersForEntry:entry];
-    NSString *sourceText = members.count > 1
+    NSDictionary *latest = snapshot[@"latest"];
+    NSDictionary *state = snapshot[@"state"];
+    LCNPAppModel *installed = snapshot[@"installed"];
+    NSUInteger memberCount = [snapshot[@"memberCount"] unsignedIntegerValue];
+    NSString *sourceText = memberCount > 1
         ? [NSString stringWithFormat:@"%@ · %lu 个源",
-            best[@"sourceName"], (unsigned long)members.count]
+            best[@"sourceName"], (unsigned long)memberCount]
         : best[@"sourceName"];
     UIColor *tint = LCNPSBColorFromHex(app[@"tintColor"] ?: best[@"sourceTint"]);
     NSString *versionText = nil;
@@ -10265,7 +10674,18 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
 - (void)searchChanged {
     _searchText = _searchField.text ?: @"";
     _revealLimit = 120;
-    [self storeChanged];
+    // 搜索必须整页重建行数据：走 storeChanged 会被增量
+    // 可见格刷新吞掉（签名/目录异步排序竞态时搜「果」
+    // 结果不出来）。0.2 秒防抖合并连续输入，过滤结果有
+    // visibleCache 缓存，输入不卡。
+    [_searchTimer invalidate];
+    _searchTimer = [NSTimer scheduledTimerWithTimeInterval:0.2
+        target:self selector:@selector(searchTimerFired)
+        userInfo:nil repeats:NO];
+}
+- (void)searchTimerFired {
+    _searchTimer = nil;
+    [self reloadAll];
 }
 
 - (BOOL)textFieldShouldReturn:(UITextField *)textField {
