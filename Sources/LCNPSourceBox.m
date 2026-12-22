@@ -5008,6 +5008,7 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     // 统一口径：商店 App 更新只认更新页同一批可见更新候选。
     // 商店源占位包名也按已安装应用的真实包名发布，商店页才检测得到；
     // 被忽略/跳过或版本系对不上的不标候选，商店页不会误报。
+    NSInteger candidateOrder = 0;
     for (NSString *key in order) {
         NSDictionary *candidate = candidateByKey[key];
         LCNPAppModel *installed = candidate[@"installed"];
@@ -5028,13 +5029,25 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
             @"installedVersion": installed.versionString ?: @"",
             @"installedBuildVersion": installed.buildVersion ?: @"",
             @"folderName": installed.folderName ?: @"",
+            @"bundleId": bundleID,
+            @"updateKey": key,
+            @"order": @(candidateOrder++),
         } mutableCopy];
         if (app[@"iconURL"] != nil) info[@"iconURL"] = app[@"iconURL"];
         NSString *description = latest[@"localizedDescription"] ?:
             app[@"localizedDescription"] ?: app[@"subtitle"];
         if (description.length > 0) info[@"description"] = description;
         if (latest[@"date"] != nil) info[@"date"] = latest[@"date"];
-        infos[bundleID] = info;
+        // 候选按「包名+文件夹」发布：抖多/果多/有个果这类
+        // 改版应用共用同一包名、装在不同文件夹，更新页去重
+        // 已改包名+文件夹各一行，商店信息若仍只按包名存，
+        // 后写的候选把先写的覆盖掉，商店只剩一个（run #80
+        // 更新页 5 个、商店不同步）。包名键只留第一份兼容
+        // 旧读取方（简介回填），商店组行认 updateKey 键。
+        infos[key] = info;
+        if (![infos[bundleID][@"isUpdateCandidate"] boolValue]) {
+            infos[bundleID] = info;
+        }
     }
     // 图标身份已装传播（显示层）：种子/认领已在第一遍建好，
     // 这里只把身份传给未认领的同图标条目。防误认口径同前：
@@ -10225,10 +10238,10 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
     CGFloat height = self.view.bounds.size.height;
     CGFloat dockWidth = MIN(width - 24.0, 420.0);
     CGFloat bottom = self.view.safeAreaInsets.bottom;
-    // 底部栏收紧：距底 24→8（安全区外再留 8），栏高
+    // 底部栏收紧：距底 24→8→2（安全区外再留 2），栏高
     // 64→56，栏内按钮上下内边距 6→4、左右 4→3。
     _dockView.frame = CGRectMake((width - dockWidth) / 2.0,
-                                 height - bottom - 8.0 - 56.0, dockWidth, 56.0);
+                                 height - bottom - 2.0 - 56.0, dockWidth, 56.0);
     CGFloat itemWidth = dockWidth / 4.0;
     for (NSInteger i = 0; i < (NSInteger)_dockButtons.count; i++) {
         _dockButtons[i].frame = CGRectMake(i * itemWidth + 3.0, 4.0,
@@ -10243,7 +10256,7 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
                                  width - 32.0, 52.0);
     [_dockView bringSubviewToFront:_dockBadge];
     // 四页列表滑到底时最后一行不被悬浮底部栏压住：底部
-    // 内边距按栏实际占用（栏高 56 + 栏下间距 8 + 安全区，
+    // 内边距按栏实际占用（栏高 56 + 栏下间距 2 + 安全区，
     // 批量栏可见时再加 62）+ 16 间距动态算。旧写死 120
     // 小于旧栏占用（安全区 34 时为 122），最后一行胶囊按钮
     // 滑到底仍被栏遮住。contentInsetAdjustmentBehavior
@@ -11330,7 +11343,11 @@ heightForRowAtIndexPath:(NSIndexPath *)indexPath {
     BOOL grid = [_store layoutModeForPage:tableView.tag] == 1;
     if ([kind isEqualToString:@"source"]) return 106.0;
     if ([kind isEqualToString:@"app"]) return grid ? 112.0 : 88.0;
-    if ([kind isEqualToString:@"update"]) return grid ? 126.0 : 104.0;
+    // 网格更新卡与普通应用卡同高（112）：紧凑卡不显示更新
+    // 说明，旧 126 高 14，状态环/胶囊贴卡底后与上方图标、
+    // 来源行的间距比下方已是最新卡大一截。列表布局要放
+    // 更新说明，仍 104。
+    if ([kind isEqualToString:@"update"]) return grid ? 112.0 : 104.0;
     if ([kind isEqualToString:@"ignored"]) return grid ? 112.0 : 88.0;
     if ([kind isEqualToString:@"download"]) return grid ? 150.0 : 118.0;
     if ([kind isEqualToString:@"empty"]) return 240.0;

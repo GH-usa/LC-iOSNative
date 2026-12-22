@@ -4062,26 +4062,77 @@ static dispatch_queue_t LCNPAppUpdatesRefreshQueue(void) {
         // 同版本新 build 按版本+build 判定，不二次误滤。
         NSMutableDictionary<NSString *, NSMutableArray<LCNPAppModel *> *>
             *copiesByBundle = [NSMutableDictionary dictionary];
-        NSMutableArray<NSString *> *bundleOrder = [NSMutableArray array];
+        NSMutableSet<NSString *> *seenFolders = [NSMutableSet set];
         for (LCNPAppModel *app in installedApps) {
-            if (app.isPluginPseudoApp || app.folderMemberNames.count > 1 ||
-                app.bundleId.length == 0) continue;
+            // 文件夹代表也是真实已装应用，不因 folderMemberNames
+            // 排除，否则候选指定的那份在文件夹里就被商店漏掉；
+            // 同一文件夹只收一份防代表/成员重复。
+            if (app.isPluginPseudoApp || app.bundleId.length == 0) continue;
+            NSString *folderKey = [NSString stringWithFormat:@"%@|%@",
+                app.bundleId, app.folderName ?: @""];
+            if ([seenFolders containsObject:folderKey]) continue;
+            [seenFolders addObject:folderKey];
             if (copiesByBundle[app.bundleId] == nil) {
                 copiesByBundle[app.bundleId] = [NSMutableArray array];
-                [bundleOrder addObject:app.bundleId];
             }
             [copiesByBundle[app.bundleId] addObject:app];
         }
+        // 候选按 updateKey（包名+文件夹）逐份取：同包名多份
+        // 已装各有候选，旧口径按包名遍历 infos 只剩最后一份，
+        // 更新页 5 个商店只出被覆盖后剩下的。旧发布数据没有
+        // updateKey 时按包名键兜底一份。按发布 order 排序，
+        // 与更新页行序一致。
+        NSMutableArray<NSDictionary *> *candidateInfos =
+            [NSMutableArray array];
+        NSMutableSet<NSString *> *seenCandidates = [NSMutableSet set];
+        for (NSString *infoKey in infos) {
+            NSDictionary *info = infos[infoKey];
+            if (![info isKindOfClass:[NSDictionary class]] ||
+                ![info[@"isUpdateCandidate"] boolValue]) continue;
+            NSString *updateKey =
+                LCNPStringFromObject(info[@"updateKey"]) ?: @"";
+            // 包名兼容键与 updateKey 键是同一份候选，只认
+            // updateKey 键那份，防一行出两次。
+            if (updateKey.length > 0 &&
+                ![infoKey isEqualToString:updateKey]) continue;
+            NSString *dedupeKey = updateKey.length > 0 ? updateKey
+                : [NSString stringWithFormat:@"%@|%@",
+                      LCNPStringFromObject(info[@"bundleId"]) ?: infoKey,
+                      LCNPStringFromObject(info[@"folderName"]) ?: @""];
+            if ([seenCandidates containsObject:dedupeKey]) continue;
+            [seenCandidates addObject:dedupeKey];
+            [candidateInfos addObject:info];
+        }
+        [candidateInfos sortUsingComparator:
+            ^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+            NSInteger orderA = [a[@"order"] integerValue];
+            NSInteger orderB = [b[@"order"] integerValue];
+            if (orderA != orderB) return orderA < orderB
+                ? NSOrderedAscending : NSOrderedDescending;
+            return [LCNPStringFromObject(a[@"name"]) ?: @""
+                localizedCompare:LCNPStringFromObject(b[@"name"]) ?: @""];
+        }];
         NSMutableArray *available = [NSMutableArray array];
-        for (NSString *bundleId in bundleOrder) {
-            NSDictionary *info = infos[bundleId];
-            if (![info[@"isUpdateCandidate"] boolValue]) continue;
+        for (NSDictionary *info in candidateInfos) {
+            NSString *bundleId =
+                LCNPStringFromObject(info[@"bundleId"]) ?: @"";
+            if (bundleId.length == 0) {
+                // 旧发布数据没带 bundleId：updateKey 前段即包名。
+                NSString *updateKey =
+                    LCNPStringFromObject(info[@"updateKey"]) ?: @"";
+                NSRange sep = [updateKey rangeOfString:@"|"];
+                bundleId = sep.location != NSNotFound
+                    ? [updateKey substringToIndex:sep.location] : updateKey;
+            }
+            if (bundleId.length == 0) continue;
             NSString *sourceVersion =
                 LCNPStringFromObject(info[@"version"]);
             NSString *sourceBuild =
                 LCNPStringFromObject(info[@"buildVersion"]) ?: @"";
             NSString *candidateFolder =
                 LCNPStringFromObject(info[@"folderName"]) ?: @"";
+            NSString *installedVersion =
+                LCNPStringFromObject(info[@"installedVersion"]) ?: @"";
             LCNPAppModel *app = nil;
             for (LCNPAppModel *copy in copiesByBundle[bundleId]) {
                 if (candidateFolder.length > 0 &&
@@ -4090,40 +4141,28 @@ static dispatch_queue_t LCNPAppUpdatesRefreshQueue(void) {
                     break;
                 }
             }
-            if (app == nil) {
-                // 候选没带/对不上文件夹：挑确实有更新的那份
-                // （版本或 build 落后），多份都落后挑版本最低的。
+            if (app == nil && installedVersion.length > 0) {
+                // 文件夹对不上时认发布时候选指定的已装版本那份，
+                // 不按最高版本拷贝二次判定。
                 for (LCNPAppModel *copy in copiesByBundle[bundleId]) {
-                    NSComparisonResult byVersion = LCNPCompareVersions(
-                        sourceVersion, copy.versionString);
-                    BOOL outdated = byVersion == NSOrderedDescending;
-                    if (!outdated && byVersion == NSOrderedSame &&
-                        sourceBuild.length > 0 &&
-                        copy.buildVersion.length > 0) {
-                        outdated = LCNPCompareVersions(
-                            sourceBuild, copy.buildVersion) ==
-                            NSOrderedDescending;
-                    }
-                    if (!outdated) continue;
-                    if (app == nil ||
-                        LCNPCompareVersions(copy.versionString,
-                                            app.versionString) ==
-                            NSOrderedAscending) {
+                    if (LCNPCompareVersions(copy.versionString,
+                                            installedVersion) ==
+                        NSOrderedSame) {
                         app = copy;
+                        break;
                     }
                 }
             }
+            if (app == nil) {
+                app = copiesByBundle[bundleId].firstObject;
+            }
             if (app == nil) continue;
+            // 不再二次比版本过滤：候选发布时已判定更新，商店
+            // 重比会把 beta 后缀（有个果 0.2.3→0.2.3-beta，
+            // 后缀判旧）等候选滤掉，与更新页分叉。版本/来源
+            // 直接用候选发布值，与更新页同一份。
             NSComparisonResult byVersion = LCNPCompareVersions(
                 sourceVersion, app.versionString);
-            BOOL isNewer = byVersion == NSOrderedDescending;
-            if (!isNewer && byVersion == NSOrderedSame &&
-                sourceBuild.length > 0 && app.buildVersion.length > 0) {
-                isNewer = LCNPCompareVersions(sourceBuild,
-                                              app.buildVersion) ==
-                    NSOrderedDescending;
-            }
-            if (!isNewer) continue;
             NSString *sourceName =
                 LCNPStringFromObject(info[@"sourceName"]);
             NSDate *date = LCNPParseSourceDate(
@@ -4147,18 +4186,24 @@ static dispatch_queue_t LCNPAppUpdatesRefreshQueue(void) {
             NSString *description = notes.length > 0
                 ? [NSString stringWithFormat:@"%@\n%@", headline, notes]
                 : headline;
+            NSString *rowName =
+                LCNPStringFromObject(info[@"name"]) ?: @"";
             [available addObject:@{
                 @"app": app,
-                @"name": app.displayName ?: @"应用",
+                @"name": rowName.length > 0 ? rowName
+                    : (app.displayName ?: @"应用"),
                 @"date": date != nil ? LCNPUpdateDateText(date)
                     : (sourceName.length > 0 ? sourceName : headline),
                 @"description": description,
-                @"action": @"更新",
+                @"action": [info[@"locked"] boolValue]
+                    ? @"需解锁" : @"更新",
                 @"bundleID": bundleId ?: @"",
                 @"version": sourceVersion ?: @"",
                 @"info": info ?: @{},
                 @"key": [NSString stringWithFormat:@"available-%@",
-                    LCNPUpdateKeyForApp(app)],
+                    LCNPStringFromObject(info[@"updateKey"]).length > 0
+                        ? LCNPStringFromObject(info[@"updateKey"])
+                        : LCNPUpdateKeyForApp(app)],
             }];
         }
         result[@"available"] = available;
@@ -4346,10 +4391,12 @@ heightForRowAtIndexPath:(NSIndexPath *)indexPath {
     if (section != 0) return nil;
     NSString *bundleID = LCNPStringFromObject(row[@"bundleID"]);
     if (bundleID.length == 0) return nil;
-    if ([self.pendingUpdateBundleIDs containsObject:bundleID]) {
+    // 同包名多行（抖多/果多）转圈/失败按行记，不串行。
+    NSString *rowKey = LCNPStringFromObject(row[@"key"]) ?: bundleID;
+    if ([self.pendingUpdateBundleIDs containsObject:rowKey]) {
         return @{@"kind": @"preparing", @"progress": @0};
     }
-    if ([self.failedUpdateBundleIDs containsObject:bundleID]) {
+    if ([self.failedUpdateBundleIDs containsObject:rowKey]) {
         return @{@"kind": @"downloadFailed"};
     }
     if (self.onQuerySourceUpdateState == nil) return nil;
@@ -4382,14 +4429,15 @@ heightForRowAtIndexPath:(NSIndexPath *)indexPath {
 - (void)startUpdateRow:(NSDictionary *)row {
     NSString *bundleID = LCNPStringFromObject(row[@"bundleID"]);
     if (bundleID.length == 0) return;
-    if ([self.pendingUpdateBundleIDs containsObject:bundleID]) return;
+    NSString *rowKey = LCNPStringFromObject(row[@"key"]) ?: bundleID;
+    if ([self.pendingUpdateBundleIDs containsObject:rowKey]) return;
     if (self.onPerformSourceUpdate == nil) {
-        [self.failedUpdateBundleIDs addObject:bundleID];
+        [self.failedUpdateBundleIDs addObject:rowKey];
         [self refreshVisibleProgressCells];
         return;
     }
-    [self.failedUpdateBundleIDs removeObject:bundleID];
-    [self.pendingUpdateBundleIDs addObject:bundleID];
+    [self.failedUpdateBundleIDs removeObject:rowKey];
+    [self.pendingUpdateBundleIDs addObject:rowKey];
     [self refreshVisibleProgressCells];
     __weak typeof(self) weakSelf = self;
     self.onPerformSourceUpdate(bundleID,
@@ -4398,13 +4446,13 @@ heightForRowAtIndexPath:(NSIndexPath *)indexPath {
         dispatch_async(dispatch_get_main_queue(), ^{
             __strong typeof(weakSelf) strongSelf = weakSelf;
             if (strongSelf == nil) return;
-            [strongSelf.pendingUpdateBundleIDs removeObject:bundleID];
+            [strongSelf.pendingUpdateBundleIDs removeObject:rowKey];
             if (errorMessage.length > 0) {
                 if ([errorMessage isEqualToString:@"已是最新"]) {
                     [strongSelf lcnp_refreshPage];
                     return;
                 }
-                [strongSelf.failedUpdateBundleIDs addObject:bundleID];
+                [strongSelf.failedUpdateBundleIDs addObject:rowKey];
             }
             [strongSelf refreshVisibleProgressCells];
         });
