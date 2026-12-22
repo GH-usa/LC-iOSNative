@@ -2256,7 +2256,8 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
             SEL launcher =
                 NSSelectorFromString(@"launchToGuestAppWithClassicMode:");
             BOOL accepted = NO;
-            if (shared != Nil && [shared respondsToSelector:launcher]) {
+            if (LCNPClassMethodSignatureMatches(shared, launcher,
+                                                "B@:Q|c@:Q")) {
                 NSUserDefaults *defaults =
                     [NSUserDefaults standardUserDefaults];
                 [defaults setObject:@"ui" forKey:@"selected"];
@@ -2662,8 +2663,8 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
         signSelector = NSSelectorFromString(
             @"signFilesWithZSignWithURLs:completionHandler:");
     }
-    if (utilsClass == Nil ||
-        ![utilsClass respondsToSelector:signSelector]) {
+    if (!LCNPClassMethodSignatureMatches(utilsClass, signSelector,
+                                         "@@:@@|v@:@@")) {
         finishInstall(NO);
         return;
     }
@@ -3010,9 +3011,6 @@ didFinishPickingMediaWithInfo:(NSDictionary *)info {
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 5; }
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
     return @[@"开关与手势", @"大小与透明度", @"贴边吸附", @"闲置淡化", @"红点"][section];
-}
-- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
-    return nil;
 }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     return [@[@6, @2, @2, @3, @1][section] integerValue];
@@ -5351,7 +5349,25 @@ heightForRowAtIndexPath:(NSIndexPath *)indexPath {
                 [strongSelf.pendingUpdateTokens removeObjectForKey:rowKey];
                 [strongSelf.optimisticStates removeObjectForKey:rowKey];
                 [strongSelf clearFailedForRowKey:rowKey];
-                [strongSelf lcnp_refreshPage];
+                // 立刻移行给反馈：派生重算发布前商店 infos 还是
+                // 旧轮，此刻 lcnp_refreshPage 会把行又组回来，
+                // 看着像点了没反应。先本地移行+更新角标，派生
+                // 发布通知到时再整页重组确认。
+                NSMutableArray *kept = [NSMutableArray array];
+                for (NSDictionary *item in strongSelf.availableRows) {
+                    if (![LCNPStringFromObject(item[@"key"])
+                            isEqualToString:rowKey]) {
+                        [kept addObject:item];
+                    }
+                }
+                strongSelf.availableRows = [kept copy];
+                [strongSelf.tableView reloadData];
+                UILabel *badge = (UILabel *)[strongSelf.topBarView
+                    viewWithTag:4];
+                NSInteger count = [strongSelf availableUpdateCount];
+                badge.hidden = count <= 0;
+                badge.text = count > 99 ? @"99"
+                    : [NSString stringWithFormat:@"%ld", (long)count];
                 [strongSelf updateAllUpdatesButtonTitle];
             });
         };
@@ -5876,7 +5892,10 @@ static UIImage *LCNPSideStoreIconImage(void) {
             // 原版 generateIconForBundleURL:style:hasBorder: 生成图标。
             SEL genSel = NSSelectorFromString(
                 @"generateIconForBundleURL:style:hasBorder:");
-            if ([UIImage respondsToSelector:genSel]) {
+            Method genMethod = class_getClassMethod([UIImage class], genSel);
+            if (genMethod != NULL &&
+                LCNPTypeEncodingMatches(method_getTypeEncoding(genMethod),
+                                        "@@:@qB|@@:@qc")) {
                 cached = ((UIImage *(*)(id, SEL, NSURL *, NSInteger, BOOL))
                     objc_msgSend)((id)UIImage.class, genSel, frameworkURL,
                                   dark ? 1 : 0, YES);
@@ -6290,15 +6309,15 @@ static dispatch_queue_t LCNPModuleSyncQueue(void) {
     @try {
         Class sharedClass = NSClassFromString(@"LCSharedUtils");
         SEL passwordSelector = NSSelectorFromString(@"certificatePassword");
-        if (sharedClass != Nil &&
-            [sharedClass respondsToSelector:passwordSelector]) {
+        if (LCNPClassMethodSignatureMatches(sharedClass, passwordSelector,
+                                            "@@:")) {
             password = ((id (*)(id, SEL))objc_msgSend)(
                 (id)sharedClass, passwordSelector);
         }
         Class utilsClass = NSClassFromString(@"LCUtils");
         SEL dataSelector = NSSelectorFromString(@"certificateData");
-        if (utilsClass != Nil &&
-            [utilsClass respondsToSelector:dataSelector]) {
+        if (LCNPClassMethodSignatureMatches(utilsClass, dataSelector,
+                                            "@@:")) {
             certificateData = ((id (*)(id, SEL))objc_msgSend)(
                 (id)utilsClass, dataSelector);
         }
@@ -6315,7 +6334,8 @@ static dispatch_queue_t LCNPModuleSyncQueue(void) {
     Class utilsClass = NSClassFromString(@"LCUtils");
     SEL signSelector =
         NSSelectorFromString(@"signFilesWithURLs:completionHandler:");
-    if (utilsClass == Nil || ![utilsClass respondsToSelector:signSelector]) {
+    if (!LCNPClassMethodSignatureMatches(utilsClass, signSelector,
+                                         "@@:@@|v@:@@")) {
         finish(NO, @"当前 LC 没有签名入口，请回 LC 原生模块页点签名图标。");
         return;
     }
@@ -7222,9 +7242,6 @@ static dispatch_queue_t LCNPModuleSyncQueue(void) {
     [self.tableView reloadData];
 }
 
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
-    return 1;
-}
 
 - (NSString *)tableView:(UITableView *)tableView
 titleForHeaderInSection:(NSInteger)section {
@@ -7625,7 +7642,7 @@ static NSString *LCNPContainerInUseScheme(NSString *folderName) {
     @try {
         Class cls = NSClassFromString(@"LCSharedUtils");
         SEL sel = NSSelectorFromString(@"getContainerUsingLCSchemeWithFolderName:");
-        if (cls == Nil || ![cls respondsToSelector:sel]) return nil;
+        if (!LCNPClassMethodSignatureMatches(cls, sel, "@@:@")) return nil;
         id result = ((id (*)(id, SEL, id))objc_msgSend)(cls, sel, folderName);
         return LCNPStringFromObject(result);
     } @catch (NSException *exception) {
@@ -8360,8 +8377,13 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
         }
     } else if ([kind isEqualToString:@"openData"]) {
         NSURL *root = LCNPAppDataRootURL(_app);
+        NSString *fullPath = [root.path stringByAppendingPathComponent:
+            [self folderName]];
+        NSString *encodedPath = [fullPath
+            stringByAddingPercentEncodingWithAllowedCharacters:
+                [NSCharacterSet URLPathAllowedCharacterSet]];
         NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:
-            @"shareddocuments://%@/%@", root.path, [self folderName]]];
+            @"shareddocuments://%@", encodedPath]];
         if (url != nil) {
             [[UIApplication sharedApplication] openURL:url options:@{}
                 completionHandler:nil];
@@ -9120,8 +9142,9 @@ titleForFooterInSection:(NSInteger)section {
         SEL initSel = NSSelectorFromString(@"initWithBundlePath:");
         SEL signSel = NSSelectorFromString(
             @"patchExecAndSignIfNeedWithCompletionHandler:progressHandler:forceSign:");
-        if (cls == Nil || ![cls instancesRespondToSelector:initSel] ||
-            ![cls instancesRespondToSelector:signSel]) {
+        if (!LCNPInstanceMethodSignatureMatches(cls, initSel, "@@:@") ||
+            !LCNPInstanceMethodSignatureMatches(cls, signSel,
+                                                 "v@:@@B|v@:@@c")) {
             LCNPShowAlert(weakSelf, @"签不了",
                           @"宿主里找不到签名入口，请回 LC 原生界面操作。");
             return;

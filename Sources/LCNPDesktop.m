@@ -1415,7 +1415,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 @property (nonatomic, strong) NSMutableSet<NSString *> *revealedHiddenNames;
 @property (nonatomic, weak) LCNPAppIconView *folderCandidateView;
 @property (nonatomic, assign) CGPoint folderCandidateCenter;
-/// 候选判定半径（x/y 分开，按格步距算，须盖过让位翻格的半步距）。
+/// 候选判定半径（x/y 分开，按格步距算，认目标实际位置）。
 @property (nonatomic, assign) CGPoint folderCandidateRadii;
 @property (nonatomic, assign) BOOL folderArmed;
 @property (nonatomic, assign) CGPoint folderCandidateStartPoint;
@@ -1677,10 +1677,6 @@ oppositeMultitask:(BOOL)currentlyMultitask;
 
 - (UIStatusBarStyle)preferredStatusBarStyle {
     return UIStatusBarStyleLightContent;
-}
-
-- (BOOL)prefersHomeIndicatorAutoHidden {
-    return NO;
 }
 
 - (void)viewDidLoad {
@@ -5469,8 +5465,10 @@ oppositeMultitask:(BOOL)currentlyMultitask;
             NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
         NSString *path = [documents stringByAppendingPathComponent:
             [NSString stringWithFormat:@"Data/Application/%@", containerFolder]];
+        NSString *encodedPath = [path stringByAddingPercentEncodingWithAllowedCharacters:
+            [NSCharacterSet URLPathAllowedCharacterSet]];
         NSURL *url = [NSURL URLWithString:
-            [NSString stringWithFormat:@"shareddocuments://%@", path]];
+            [NSString stringWithFormat:@"shareddocuments://%@", encodedPath]];
         if (url == nil) {
             [self showMessage:@"数据文件夹未创建"];
             return;
@@ -5518,10 +5516,15 @@ oppositeMultitask:(BOOL)currentlyMultitask {
 - (void)copyLaunchURLForApp:(LCNPAppModel *)app
                   container:(NSString *)containerFolder {
     NSString *scheme = [LCNPEnv currentAppURLScheme] ?: @"livecontainer";
+    NSCharacterSet *querySafe = [NSCharacterSet
+        characterSetWithCharactersInString:
+            @"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"];
     NSMutableString *url = [NSMutableString stringWithFormat:
-        @"%@://livecontainer-launch?bundle-name=%@", scheme, app.folderName];
+        @"%@://livecontainer-launch?bundle-name=%@", scheme,
+        [app.folderName stringByAddingPercentEncodingWithAllowedCharacters:querySafe]];
     if (containerFolder.length > 0) {
-        [url appendFormat:@"&container-folder-name=%@", containerFolder];
+        [url appendFormat:@"&container-folder-name=%@",
+            [containerFolder stringByAddingPercentEncodingWithAllowedCharacters:querySafe]];
     }
     [UIPasteboard generalPasteboard].string = url;
     [self showMessage:@"启动链接已复制"];
@@ -5823,8 +5826,8 @@ oppositeMultitask:(BOOL)currentlyMultitask {
             Class utilsClass = NSClassFromString(@"LCUtils");
             SEL keychainSelector =
                 NSSelectorFromString(@"removeAppKeychainWithDataUUID:");
-            if (utilsClass != Nil &&
-                [utilsClass respondsToSelector:keychainSelector]) {
+            if (LCNPClassMethodSignatureMatches(utilsClass, keychainSelector,
+                                                "v@:@")) {
                 ((void (*)(id, SEL, id))objc_msgSend)(
                     (id)utilsClass, keychainSelector, folderName);
             }
@@ -6428,81 +6431,40 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     return nil;
 }
 
-/// 目标在拖动开始时原始槽位的图标中心。绝不能用当前预览位置判定：
-/// 预览让位先把目标挤走，再按挤走后的位置找候选永远追不上（真机已现）。
-- (CGPoint)originalIconCenterForApp:(LCNPAppModel *)app isDock:(BOOL)isDock {
-    if (isDock) {
-        NSInteger index = [self indexOfApp:app
-                                   inArray:self.dragOriginalDockApps ?: @[]];
-        if (index == NSNotFound) return CGPointMake(-1000.0, -1000.0);
-        CGRect slot = [self dockSlotFrameInDockForIndex:index];
-        CGRect frame = [self.dockView.contentView convertRect:slot
-                                                       toView:self.view];
-        return CGPointMake(CGRectGetMidX(frame), CGRectGetMidY(frame));
-    }
-    NSInteger index = [self indexOfApp:app
-                               inArray:self.dragOriginalGridApps ?: @[]];
-    if (index == NSNotFound) return CGPointMake(-1000.0, -1000.0);
-    CGRect cell = [self cellFrameInScrollForIndex:index];
-    CGRect frame = [self.scrollView convertRect:cell toView:self.view];
-    LCNPDesktopLayoutMode layoutMode = [LCNPSettings desktopLayoutMode];
-    if (layoutMode == LCNPDesktopLayoutModeAnimeCard) {
-        return CGPointMake(CGRectGetMidX(frame), CGRectGetMinY(frame) + 52.0);
-    }
-    if (layoutMode != LCNPDesktopLayoutModeNative) {
-        // 卡片图标在左侧居中，x 按各布局图标边长。
-        CGFloat inset = layoutMode == LCNPDesktopLayoutModeNativeList ? 40.0 : 43.0;
-        return CGPointMake(CGRectGetMinX(frame) + inset, CGRectGetMidY(frame));
-    }
-    // 原生网格图标+标题整组在格内垂直居中，中心随图标边长算。
-    CGFloat pageWidth = CGRectGetWidth(self.scrollView.bounds);
-    CGFloat iconSide = LCNPNativeIconSideForScreenWidth(pageWidth);
-    CGFloat iconTop = MAX(2.0,
-        (CGRectGetHeight(frame) - iconSide - 19.0) / 2.0);
-    return CGPointMake(CGRectGetMidX(frame),
-                       CGRectGetMinY(frame) + iconTop + iconSide / 2.0);
-}
-
-/// 靠近目标原始中心记为文件夹候选。半径必须盖过让位翻格的半步距：
-/// 旧版半径 30pt 小于半步距（约 47pt），拖近时让位预览先把目标挤走一格，
-/// 用户追着挤走的图标停，永远进不了候选区，停留建不了文件夹。
-/// 半径按步距 0.52 倍（椭圆判定），进入候选后冻结让位布局（见 updateDrag），
-/// 停留 0.35 秒武装成文件夹；快速划过/松手仍按换位预览走，不挡换位。
+/// 文件夹候选认目标图标的实际（让位后）位置，不认原始槽位：
+/// 未武装时让位预览会把目标挤走一格，用户对准的是挤走后的图标，
+/// 按原始中心判定永远对不上，叠上去也建不了文件夹（真机已现）。
+/// 候选只记不停留不冻结：拖动换位照常让位，移动超过 18pt 重置
+/// 停留计时；叠准实际中心近乎停住 0.45 秒才武装，武装后冻结
+/// 当前预览（目标不再被挤走）等松手成文件夹。快速划过不武装。
 - (LCNPAppIconView *)folderCandidateAtPoint:(CGPoint)point
                                      center:(CGPoint *)outCenter {
-    if (self.folderCandidateView != nil) {
-        CGFloat rx = MAX(1.0, self.folderCandidateRadii.x + 2.0);
-        CGFloat ry = MAX(1.0, self.folderCandidateRadii.y + 2.0);
-        CGFloat nd = hypot((point.x - self.folderCandidateCenter.x) / rx,
-                           (point.y - self.folderCandidateCenter.y) / ry);
-        if (nd <= 1.0) {
-            if (outCenter != NULL) *outCenter = self.folderCandidateCenter;
-            return self.folderCandidateView;
-        }
-    }
     CGRect dockFrame = [self.dockView convertRect:self.dockView.bounds
                                            toView:self.view];
     BOOL overDock = [LCNPSettings dockEnabled] && !self.dockView.hidden &&
         CGRectContainsPoint(CGRectInset(dockFrame, -6.0, -12.0), point);
-    NSArray<LCNPAppModel *> *apps = overDock
-        ? (self.dragOriginalDockApps ?: @[])
-        : (self.dragOriginalGridApps ?: @[]);
-    // 候选区只取目标图标中心一小圈：旧半径 0.52 步距盖满相邻格，
-    // 拖动换位路过/稍停就被判文件夹。0.34 步距须基本叠准中心才算。
     CGFloat radiusX = overDock
-        ? MAX(26.0, CGRectGetWidth(dockFrame) / 4.0 * 0.34)
-        : MAX(26.0, self.gridCellWidth * 0.34);
+        ? MAX(30.0, CGRectGetWidth(dockFrame) / 4.0 * 0.42)
+        : MAX(30.0, self.gridCellWidth * 0.42);
     CGFloat radiusY = overDock
-        ? MAX(26.0, CGRectGetHeight(dockFrame) * 0.34)
-        : MAX(26.0, self.gridCellHeight * 0.34);
+        ? MAX(30.0, CGRectGetHeight(dockFrame) * 0.38)
+        : MAX(30.0, self.gridCellHeight * 0.38);
     LCNPAppIconView *candidate = nil;
     CGPoint candidateCenter = CGPointZero;
     CGFloat bestDistance = 1.0;
-    for (LCNPAppModel *app in apps) {
-        if ([app.folderName isEqualToString:self.draggingApp.folderName]) {
+    for (LCNPAppIconView *view in [self allDragIconViews]) {
+        if (view == self.dragSourceIconView || view.app == nil ||
+            view.alpha < 0.05 ||
+            [view.app.folderName
+                isEqualToString:self.draggingApp.folderName]) {
             continue;
         }
-        CGPoint center = [self originalIconCenterForApp:app isDock:overDock];
+        BOOL inDock = view.superview == self.dockView.contentView;
+        if (inDock != overDock) continue;
+        CGRect iconFrame = [view convertRect:[view iconImageFrameInBounds]
+                                      toView:self.view];
+        CGPoint center = CGPointMake(CGRectGetMidX(iconFrame),
+                                     CGRectGetMidY(iconFrame));
         if (!overDock &&
             !CGRectContainsPoint(CGRectInset(self.scrollView.frame, -2.0, -2.0),
                                  center)) {
@@ -6511,8 +6473,6 @@ oppositeMultitask:(BOOL)currentlyMultitask {
         CGFloat distance = hypot((point.x - center.x) / radiusX,
                                  (point.y - center.y) / radiusY);
         if (distance < bestDistance) {
-            LCNPAppIconView *view = [self dragIconViewForApp:app];
-            if (view == nil) continue;
             bestDistance = distance;
             candidate = view;
             candidateCenter = center;
@@ -6540,7 +6500,7 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     __weak typeof(self) weakSelf = self;
     __weak LCNPAppIconView *weakCandidate = candidate;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                 (int64_t)(0.6 * NSEC_PER_SEC)),
+                                 (int64_t)(0.45 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         __strong typeof(weakSelf) strongSelf = weakSelf;
         LCNPAppIconView *c = weakCandidate;
@@ -6554,26 +6514,14 @@ oppositeMultitask:(BOOL)currentlyMultitask {
         }
         CGPoint ctr = strongSelf.folderCandidateCenter;
         CGPoint last = strongSelf.lastDragPoint;
-        CGFloat rx = MAX(1.0, strongSelf.folderCandidateRadii.x + 2.0);
-        CGFloat ry = MAX(1.0, strongSelf.folderCandidateRadii.y + 2.0);
+        CGFloat rx = MAX(1.0, strongSelf.folderCandidateRadii.x + 6.0);
+        CGFloat ry = MAX(1.0, strongSelf.folderCandidateRadii.y + 6.0);
         if (hypot((last.x - ctr.x) / rx,
                   (last.y - ctr.y) / ry) > 1.0) return;
-        if (hypot(last.x - strongSelf.folderCandidateStartPoint.x,
-                  last.y - strongSelf.folderCandidateStartPoint.y) > 14.0) {
-            strongSelf.folderCandidateStartPoint = last;
-            [strongSelf scheduleFolderArmForCandidate:c];
-            return;
-        }
+        // 停留计时已在 updateDrag 里随移动重置；能走到这里说明
+        // 已在目标中心附近停满 0.45 秒，直接武装，不再二次等待。
+        // 武装只冻结当前预览，不回原始布局，目标不跳位。
         strongSelf.folderArmed = YES;
-        if ([strongSelf dragPreviewChangedToGrid:
-                strongSelf.dragOriginalGridApps
-                dock:strongSelf.dragOriginalDockApps]) {
-            strongSelf.dragPreviewGridApps =
-                strongSelf.dragOriginalGridApps;
-            strongSelf.dragPreviewDockApps =
-                strongSelf.dragOriginalDockApps;
-            [strongSelf layoutDragPreviewAnimated];
-        }
         c.alpha = 0.78;
         c.transform = CGAffineTransformMakeScale(1.18, 1.18);
         [[[UIImpactFeedbackGenerator alloc]
@@ -6620,7 +6568,7 @@ oppositeMultitask:(BOOL)currentlyMultitask {
         }
     }
 
-    // 原生拖叠：叠准目标中心并近乎停住 0.6 秒才武装成文件夹；
+    // 原生拖叠：叠准目标实际中心并近乎停住 0.45 秒才武装；
     // 未武装时让位布局照常，拖动换位优先，划出或松手按换位走。
     CGPoint dragPoint = [self dragIconCenter];
     self.lastDragPoint = dragPoint;
@@ -6635,22 +6583,19 @@ oppositeMultitask:(BOOL)currentlyMultitask {
             self.folderCandidateStartPoint = dragPoint;
             self.folderArmed = NO;
             [self scheduleFolderArmForCandidate:candidate];
-        } else if (!self.folderArmed &&
-                   hypot(dragPoint.x - self.folderCandidateStartPoint.x,
-                         dragPoint.y - self.folderCandidateStartPoint.y) > 14.0) {
-            // 还在移动（换位途中）不算停留：重置停留计时，
-            // 须在目标中心附近近乎停住 0.6 秒才武装文件夹。
-            self.folderCandidateStartPoint = dragPoint;
-            [self scheduleFolderArmForCandidate:candidate];
+        } else if (!self.folderArmed) {
+            // 目标让位后中心会变，候选中心跟实际位置走。
+            self.folderCandidateCenter = candidateCenter;
+            if (hypot(dragPoint.x - self.folderCandidateStartPoint.x,
+                      dragPoint.y - self.folderCandidateStartPoint.y) > 18.0) {
+                // 还在移动（换位途中）不算停留：重置停留计时，
+                // 须叠准目标近乎停住 0.45 秒才武装文件夹。
+                self.folderCandidateStartPoint = dragPoint;
+                [self scheduleFolderArmForCandidate:candidate];
+            }
         }
         if (self.folderArmed) {
-            // 已武装：冻结在原始布局，目标稳定不动等松手成文件夹。
-            if ([self dragPreviewChangedToGrid:self.dragOriginalGridApps
-                                          dock:self.dragOriginalDockApps]) {
-                self.dragPreviewGridApps = self.dragOriginalGridApps;
-                self.dragPreviewDockApps = self.dragOriginalDockApps;
-                [self layoutDragPreviewAnimated];
-            }
+            // 已武装：冻结当前预览，目标稳定不动等松手成文件夹。
             return;
         }
         // 未武装不冻结让位：图标照常移位换位，停准中心才转文件夹。
@@ -6810,8 +6755,8 @@ oppositeMultitask:(BOOL)currentlyMultitask {
         self.folderCandidateView != nil) {
         CGPoint iconCenter = [self dragIconCenter];
         CGPoint ctr = self.folderCandidateCenter;
-        CGFloat rx = MAX(1.0, self.folderCandidateRadii.x + 2.0);
-        CGFloat ry = MAX(1.0, self.folderCandidateRadii.y + 2.0);
+        CGFloat rx = MAX(1.0, self.folderCandidateRadii.x + 6.0);
+        CGFloat ry = MAX(1.0, self.folderCandidateRadii.y + 6.0);
         armedInRange = hypot((iconCenter.x - ctr.x) / rx,
                              (iconCenter.y - ctr.y) / ry) <= 1.0;
     }
@@ -7844,8 +7789,30 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
                 return;
             }
             UIWindowScene *scene = [LCNPEnv foregroundWindowScene];
-            if (scene == nil) {
+            if (scene == nil ||
+                scene.activationState != UISceneActivationStateForegroundActive) {
                 // 等 UIApplicationDidBecomeActiveNotification 再试。
+                return;
+            }
+            // LC 主窗口还没建好时绝不抢先建桌面 key window：
+            // 官方多任务坞按 connectedScenes.first.windows.first
+            // 取窗并强解包 rootViewController，桌面抢成第一窗口
+            // 会让客体窗口挂错层级甚至带崩宿主（新系统场景时序不同）。
+            BOOL hostWindowReady = NO;
+            for (UIWindow *candidate in scene.windows) {
+                if (candidate.rootViewController != nil &&
+                    candidate.rootViewController.view != nil &&
+                    candidate.windowLevel == UIWindowLevelNormal) {
+                    hostWindowReady = YES;
+                    break;
+                }
+            }
+            if (!hostWindowReady) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                             (int64_t)(0.5 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{
+                    if (self.desktopWindow == nil) [self installDesktop];
+                });
                 return;
             }
             LCNPDesktopViewController *viewController =

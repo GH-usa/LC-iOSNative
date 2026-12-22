@@ -427,6 +427,7 @@ static void LCNPInstallScreenTouchHook(BOOL observeGuestTouch) {
         Method hooked = class_getInstanceMethod(
             [UIApplication class], @selector(lcnp_floatingButtonSendEvent:));
         if (original != NULL && hooked != NULL &&
+            LCNPMethodSignaturesMatch(original, hooked) &&
             method_getImplementation(original) !=
                 method_getImplementation(hooked)) {
             LCNPFloatingBallOriginalSendEventIMP =

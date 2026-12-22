@@ -66,7 +66,6 @@ static BOOL LCNPSuppressingNativeChrome = NO;
 /// 单击回应用页也用它在插件桌面上播放收回图标动画。
 @property (nonatomic, strong) UIImage *snapshotImage;
 @property (nonatomic, strong) UIView *snapshotView;
-@property (nonatomic, assign) NSTimeInterval lastSnapshotAt;
 /// 下一次允许把快照渲染成图的时间。轮询不再截图；只在
 /// 最小化/打开切换器/关闭等显式入口截，成功后 2 秒内用
 /// 稍旧图、失败/空白后 3 秒内不重复全屏渲染，防连点堵
@@ -484,6 +483,7 @@ static void LCNPMPVStopRechecks(void) {
     }
 }
 
+static void LCNPMPVRebindAllImages(void);
 static void LCNPMPVScheduleRechecks(void) {
     if (!LCNPVideoHomePaused) return;
     NSUInteger generation = 0;
@@ -506,6 +506,8 @@ static void LCNPMPVScheduleRechecks(void) {
                 current = LCNPMPVRecheckGeneration;
             }
             if (current != generation || !LCNPVideoHomePaused) return;
+            // 懒绑定槽位起播后才解析成真地址，复查时补绑一次再暂停。
+            LCNPMPVRebindAllImages();
             LCNPMPVPausePlayingMarked(NO);
         });
     }
@@ -895,14 +897,26 @@ static void LCNPMPVRebindImage(const struct mach_header *header,
     if (header == NULL || header->magic != MH_MAGIC_64) return;
     const struct mach_header_64 *header64 =
         (const struct mach_header_64 *)header;
-    uintptr_t cursor = (uintptr_t)(header64 + 1);
+    if (header64->ncmds == 0 || header64->ncmds > 512 ||
+        header64->sizeofcmds == 0 || header64->sizeofcmds > (1u << 24)) {
+        return;
+    }
+    uintptr_t commandsStart = (uintptr_t)(header64 + 1);
+    uintptr_t commandsEnd = commandsStart + header64->sizeofcmds;
+    uintptr_t cursor = commandsStart;
     const struct segment_command_64 *linkedit = NULL;
     const struct symtab_command *symtab = NULL;
     const struct dysymtab_command *dysymtab = NULL;
     for (uint32_t i = 0; i < header64->ncmds; i++) {
+        if (cursor + sizeof(struct load_command) > commandsEnd) return;
         const struct load_command *command =
             (const struct load_command *)cursor;
-        if (command->cmd == LC_SEGMENT_64) {
+        if (command->cmdsize < sizeof(struct load_command) ||
+            cursor + command->cmdsize > commandsEnd) {
+            return;
+        }
+        if (command->cmd == LC_SEGMENT_64 &&
+            command->cmdsize >= sizeof(struct segment_command_64)) {
             const struct segment_command_64 *segment =
                 (const struct segment_command_64 *)cursor;
             if (strcmp(segment->segname, "__LINKEDIT") == 0) {
@@ -916,7 +930,23 @@ static void LCNPMPVRebindImage(const struct mach_header *header,
         cursor += command->cmdsize;
     }
     if (linkedit == NULL || symtab == NULL || dysymtab == NULL ||
-        dysymtab->indirectsymoff == 0) {
+        dysymtab->indirectsymoff == 0 || dysymtab->nindirectsyms == 0) {
+        return;
+    }
+    // 符号表/字符串/间接表必须落在 __LINKEDIT 文件范围内，
+    // 新系统 chained fixups 等布局变化时宁可跳过也不越界读带崩客体。
+    uint64_t linkeditEnd = linkedit->fileoff + linkedit->filesize;
+    if (linkeditEnd < linkedit->fileoff ||
+        symtab->symoff < linkedit->fileoff ||
+        (uint64_t)symtab->symoff +
+                (uint64_t)symtab->nsyms * sizeof(struct nlist_64) >
+            linkeditEnd ||
+        symtab->stroff < linkedit->fileoff ||
+        (uint64_t)symtab->stroff + symtab->strsize > linkeditEnd ||
+        dysymtab->indirectsymoff < linkedit->fileoff ||
+        (uint64_t)dysymtab->indirectsymoff +
+                (uint64_t)dysymtab->nindirectsyms * sizeof(uint32_t) >
+            linkeditEnd) {
         return;
     }
     uintptr_t linkeditBase =
@@ -930,13 +960,20 @@ static void LCNPMPVRebindImage(const struct mach_header *header,
     long pageSize = sysconf(_SC_PAGESIZE);
     if (pageSize <= 0) pageSize = 16384;
 
-    cursor = (uintptr_t)(header64 + 1);
+    cursor = commandsStart;
     for (uint32_t i = 0; i < header64->ncmds; i++) {
         const struct load_command *command =
             (const struct load_command *)cursor;
-        if (command->cmd == LC_SEGMENT_64) {
+        if (command->cmd == LC_SEGMENT_64 &&
+            command->cmdsize >= sizeof(struct segment_command_64)) {
             const struct segment_command_64 *segment =
                 (const struct segment_command_64 *)cursor;
+            if (command->cmdsize <
+                sizeof(struct segment_command_64) +
+                    (size_t)segment->nsects * sizeof(struct section_64)) {
+                cursor += command->cmdsize;
+                continue;
+            }
             const struct section_64 *sections =
                 (const struct section_64 *)(segment + 1);
             for (uint32_t s = 0; s < segment->nsects; s++) {
@@ -947,6 +984,10 @@ static void LCNPMPVRebindImage(const struct mach_header *header,
                     continue;
                 }
                 size_t count = (size_t)(section->size / sizeof(void *));
+                if ((uint64_t)section->reserved1 + count >
+                    dysymtab->nindirectsyms) {
+                    continue;
+                }
                 for (size_t slot = 0; slot < count; slot++) {
                     uint32_t symbolIndex =
                         indirect[section->reserved1 + slot];
@@ -974,9 +1015,13 @@ static void LCNPMPVRebindImage(const struct mach_header *header,
                         if (current == LCNPMPVRebinds[r].replacement) {
                             break;
                         }
-                        if (LCNPMPVRebinds[r].original != NULL &&
-                            *LCNPMPVRebinds[r].original == NULL) {
-                            *LCNPMPVRebinds[r].original = current;
+                        // 只改已解析成真原函数的槽位：懒绑定 stub、
+                        // chained fixup 编码值、PAC 签名指针都不等于
+                        // dlsym 原地址，硬写会带崩客体；跳过等复查补绑。
+                        if (LCNPMPVRebinds[r].original == NULL ||
+                            *LCNPMPVRebinds[r].original == NULL ||
+                            current != *LCNPMPVRebinds[r].original) {
+                            break;
                         }
                         uintptr_t page =
                             (uintptr_t)slotAddress &
@@ -1007,7 +1052,27 @@ static void LCNPMPVRebindImage(const struct mach_header *header,
     }
 }
 
+static void LCNPMPVRefreshOriginals(void) {
+    for (size_t r = 0;
+         r < sizeof(LCNPMPVRebinds) / sizeof(LCNPMPVRebinds[0]); r++) {
+        if (LCNPMPVRebinds[r].original == NULL ||
+            *LCNPMPVRebinds[r].original != NULL) {
+            continue;
+        }
+        void *symbol = dlsym(RTLD_DEFAULT, LCNPMPVRebinds[r].name);
+        if (symbol != NULL && symbol != LCNPMPVRebinds[r].replacement) {
+            *LCNPMPVRebinds[r].original = symbol;
+        }
+    }
+    if (LCNPMPVOriginalFree == NULL) {
+        LCNPMPVOriginalFree =
+            (LCNPMPVFreeIMP)dlsym(RTLD_DEFAULT, "mpv_free");
+    }
+}
 static void LCNPMPVRebindAllImages(void) {
+    // libmpv 晚加载时原函数起初拿不到，每轮重绑前先补取，
+    // 否则槽位因 current≠original 永远跳过、mpv 暂停整路失效。
+    LCNPMPVRefreshOriginals();
     uint32_t count = _dyld_image_count();
     for (uint32_t i = 0; i < count; i++) {
         const char *path = _dyld_get_image_name(i);
@@ -1276,7 +1341,7 @@ static id LCNPPiPInitSourceHook(AVPictureInPictureController *self,
 
 // 只换目标类自己的实现并保存原 IMP 直调，不与超类交换。
 static void LCNPInstallVideoHook(Class cls, SEL selector, IMP hook,
-                                 IMP *original) {
+                                 IMP *original, const char *expected) {
     if (cls == Nil || hook == NULL || original == NULL) return;
     // 只换目标类自己直接实现的方法：继承来的方法改了等于改超类
     // （如 AVPlayer 的 init 实为 NSObject 的，绝不能碰）。
@@ -1291,6 +1356,11 @@ static void LCNPInstallVideoHook(Class cls, SEL selector, IMP hook,
     }
     if (methods != NULL) free(methods);
     if (method == NULL) return;
+    // 系统版本改了 AVPlayer/PiP 方法签名就跳过该钩子，绝不硬钩。
+    if (!LCNPTypeEncodingMatches(method_getTypeEncoding(method), expected)) {
+        return;
+    }
+    if (method_getImplementation(method) == hook) return;
     *original = method_getImplementation(method);
     method_setImplementation(method, hook);
 }
@@ -1365,34 +1435,34 @@ static void LCNPVideoSignalCallback(CFNotificationCenterRef center,
     @try {
         LCNPInstallVideoHook(AVPlayer.class, @selector(play),
                              (IMP)LCNPPlayHook,
-                             (IMP *)&LCNPOriginalPlay);
+                             (IMP *)&LCNPOriginalPlay, "v@:");
         LCNPInstallVideoHook(AVPlayer.class, @selector(pause),
                              (IMP)LCNPPauseHook,
-                             (IMP *)&LCNPOriginalPause);
+                             (IMP *)&LCNPOriginalPause, "v@:");
         LCNPInstallVideoHook(AVPlayer.class, @selector(setRate:),
                              (IMP)LCNPSetRateHook,
-                             (IMP *)&LCNPOriginalSetRate);
+                             (IMP *)&LCNPOriginalSetRate, "v@:f");
         LCNPInstallVideoHook(AVPlayer.class,
                              @selector(playImmediatelyAtRate:),
                              (IMP)LCNPPlayImmediatelyHook,
-                             (IMP *)&LCNPOriginalPlayImmediately);
+                             (IMP *)&LCNPOriginalPlayImmediately, "v@:f");
         LCNPInstallVideoHook(AVPlayer.class,
                              @selector(initWithPlayerItem:),
                              (IMP)LCNPPlayerInitItemHook,
-                             (IMP *)&LCNPOriginalPlayerInitItem);
+                             (IMP *)&LCNPOriginalPlayerInitItem, "@@:@");
         LCNPInstallVideoHook(AVPlayer.class, @selector(initWithURL:),
                              (IMP)LCNPPlayerInitURLHook,
-                             (IMP *)&LCNPOriginalPlayerInitURL);
+                             (IMP *)&LCNPOriginalPlayerInitURL, "@@:@");
         Class pipClass = NSClassFromString(
             @"AVPictureInPictureController");
         LCNPInstallVideoHook(pipClass,
                              @selector(initWithPlayerLayer:),
                              (IMP)LCNPPiPInitLayerHook,
-                             (IMP *)&LCNPOriginalPiPInitLayer);
+                             (IMP *)&LCNPOriginalPiPInitLayer, "@@:@");
         LCNPInstallVideoHook(pipClass,
                              @selector(initWithContentSource:),
                              (IMP)LCNPPiPInitSourceHook,
-                             (IMP *)&LCNPOriginalPiPInitSource);
+                             (IMP *)&LCNPOriginalPiPInitSource, "@@:@");
         // mpv 内核（LiLite 默认）同批接管；没装 mpv 的应用
         // dlsym/GOT 都找不到符号，整段自然空转。
         LCNPInstallMPVHooks();
@@ -1679,7 +1749,11 @@ static void LCNPVideoSignalCallback(CFNotificationCenterRef center,
     @try {
         id manager = LCNPCallObjectClassMethod(@"PiPManager", @"shared");
         SEL active = NSSelectorFromString(@"isPiP");
-        if (manager != nil && [manager respondsToSelector:active]) {
+        Method method = manager != nil
+            ? class_getInstanceMethod([manager class], active) : NULL;
+        if (method != NULL &&
+            LCNPTypeEncodingMatches(method_getTypeEncoding(method),
+                                    "B@:|c@:")) {
             return ((BOOL (*)(id, SEL))objc_msgSend)(manager, active);
         }
     } @catch (NSException *exception) {
@@ -1818,11 +1892,14 @@ static Method LCNPDirectInstanceMethod(Class cls, SEL selector) {
     return found;
 }
 
-static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
+static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
                                   IMP *originalIMPOut) {
-    if (cls == Nil || selector == NULL || hookIMP == NULL) return NO;
+    if (cls == Nil || selector == NULL || hookedMethod == NULL) return NO;
+    IMP hookIMP = method_getImplementation(hookedMethod);
     Method method = LCNPDirectInstanceMethod(cls, selector);
     if (method == NULL) return NO;
+    // LC 版本改了私有方法签名就跳过钩子走轮询兜底，绝不按旧签名硬钩。
+    if (!LCNPMethodSignaturesMatch(method, hookedMethod)) return NO;
     IMP current = method_getImplementation(method);
     if (current == hookIMP) return YES; // 已装，绝不重复装/存钩子当原始
     if (originalIMPOut != NULL) {
@@ -1841,7 +1918,13 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
     // isCollapsed 是 @objc 属性才设；isDockHidden 非 @objc，
     // KVC 必抛未知键，绝不碰。
     SEL setCollapsed = NSSelectorFromString(@"setIsCollapsed:");
-    if (![dockManager respondsToSelector:setCollapsed]) return;
+    Method method = class_getInstanceMethod([dockManager class],
+                                            setCollapsed);
+    if (method == NULL ||
+        !LCNPTypeEncodingMatches(method_getTypeEncoding(method),
+                                 "v@:B|v@:c")) {
+        return;
+    }
     @try {
         void (*setter)(id, SEL, BOOL) =
             (void (*)(id, SEL, BOOL))objc_msgSend;
@@ -1935,7 +2018,7 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
                 if (hooked == NULL) continue;
                 LCNPNativeChromeHooksInstalled[i] = LCNPInstallNativeHook(
                     decoratedClass, pairs[i].original,
-                    method_getImplementation(hooked), pairs[i].originalIMP);
+                    hooked, pairs[i].originalIMP);
             }
             // 首帧拦截：创建与约束更新。只钩 Decorated 直接实现的方法，
             // 旧版缺任一方法时该钩子跳过，轮询兜底照常。
@@ -1948,7 +2031,7 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
                         LCNPInstallNativeHook(
                             decoratedClass,
                             NSSelectorFromString(@"updateVerticalConstraints"),
-                            method_getImplementation(hooked),
+                            hooked,
                             (IMP *)&LCNPNativeUpdateConstraintsIMP);
                 }
             }
@@ -1962,7 +2045,7 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
                             decoratedClass,
                             NSSelectorFromString(
                                 @"initWindowName:bundleId:dataUUID:rootVC:"),
-                            method_getImplementation(hooked),
+                            hooked,
                             (IMP *)&LCNPNativeDecoratedInitIMP);
                 }
             }
@@ -1979,7 +2062,7 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
                 // showDock 钩子不调原始实现，无需保存原始 IMP。
                 LCNPNativeDockHookInstalled = LCNPInstallNativeHook(
                     dockClass, NSSelectorFromString(@"showDock"),
-                    method_getImplementation(hooked), NULL);
+                    hooked, NULL);
             }
         }
     } @catch (NSException *exception) {
@@ -2553,7 +2636,6 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
         }
         if (image != nil && !imageBlank) {
             state.snapshotImage = image;
-            state.lastSnapshotAt = attemptAt;
             state.nextSnapshotAt = attemptAt + 2.0;
         }
     } @catch (NSException *exception) {

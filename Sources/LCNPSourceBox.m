@@ -24,6 +24,11 @@ static NSString *const LCNPSBRecordsKey = @"sourceBox.records.v1";
 static NSString *const LCNPSBMetadataKey = @"sourceBox.metadata.v1";
 static NSString *const LCNPSBIgnoredKey = @"sourceBox.ignoredApps.v1";
 static NSString *const LCNPSBSkippedKey = @"sourceBox.skippedVersions.v1";
+// 忽略/跳过与手动绑定的先后：绑定后用户又明确忽略/跳过，
+// 忽略必须生效；先忽略后绑定，绑定是用户确证要认，旧忽略
+// 不吞。两边都记时间戳比先后，旧记录无时间戳按 0。
+static NSString *const LCNPSBIgnoredAtKey = @"sourceBox.ignoredAt.v1";
+static NSString *const LCNPSBSkippedAtKey = @"sourceBox.skippedAt.v1";
 // 手动绑定：groupKey → {bundleId, folderName, name}。用户长按
 // 条目自己确证「这条源条目就是我已装的这个应用」，假包名/
 // 改名条目绑一次永不认错，优先级高于一切自动匹配。
@@ -500,8 +505,6 @@ static UIImage *LCNPSBSymbol(NSString *name, CGFloat size, UIColor *color) {
                             renderingMode:UIImageRenderingModeAlwaysOriginal];
     }
     return image;
-
-    return nil;
 }
 
 static UILabel *LCNPSBLabel(NSString *text, CGFloat size, UIFontWeight weight, UIColor *color) {
@@ -1264,9 +1267,6 @@ static NSURL *LCNPSBRewriteIPABundleID(NSURL *fileURL,
 - (nullable NSMutableDictionary *)jobWithID:(NSString *)jobID;
 - (nullable NSDictionary *)activeJobForBundleID:(NSString *)bundleID
                                         version:(nullable NSString *)version;
-- (nullable NSDictionary *)failedJobForBundleID:(NSString *)bundleID
-                                        version:(nullable NSString *)version
-                                   installPhase:(BOOL)installPhase;
 - (long long)downloadedBytesForJob:(NSDictionary *)job;
 - (double)progressForJob:(NSDictionary *)job;
 - (double)speedForJob:(NSDictionary *)job;
@@ -1311,7 +1311,6 @@ static const void *LCNPSBEngineQueueKey = &LCNPSBEngineQueueKey;
     NSUInteger _publishedMergingCount;
     NSTimeInterval _lastSnapshotPublishAt;
     UIBackgroundTaskIdentifier _backgroundTask;
-    NSTimer *_notifyTimer;
     BOOL _notifyPending;
 }
 
@@ -1748,18 +1747,6 @@ static const void *LCNPSBEngineQueueKey = &LCNPSBEngineQueueKey;
     return nil;
 }
 
-- (NSDictionary *)failedJobForBundleID:(NSString *)bundleID
-                               version:(NSString *)version
-                          installPhase:(BOOL)installPhase {
-    NSArray *jobs = [self isOnEngineQueue] ? _jobs : [self publishedJobs];
-    for (NSDictionary *job in jobs) {
-        if (![job[@"bundleIdentifier"] isEqualToString:bundleID]) continue;
-        if (version.length > 0 && ![job[@"version"] isEqualToString:version]) continue;
-        if (installPhase && [job[@"dispatchState"] isEqualToString:@"failed"]) return job;
-        if (!installPhase && [job[@"state"] isEqualToString:@"failed"]) return job;
-    }
-    return nil;
-}
 
 - (NSMutableDictionary *)enqueueJob:(NSDictionary *)jobInfo {
     if (dispatch_get_specific(LCNPSBEngineQueueKey) == NULL) {
@@ -3294,7 +3281,6 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *> *refreshProgress;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSDate *> *refreshFinishedAt;
 @property (nonatomic, strong) NSArray<NSDictionary *> *catalog;
-@property (nonatomic, strong) NSArray<NSDictionary *> *catalogNewest;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSArray<NSDictionary *> *> *sourceEntries;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSMutableArray<LCNPAppModel *> *> *installedByBundleID;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSMutableArray<LCNPAppModel *> *> *installedByNameKey;
@@ -3322,15 +3308,12 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
 - (void)deleteRecord:(NSDictionary *)record;
 - (void)setRecord:(NSDictionary *)record enabled:(BOOL)enabled;
 - (void)applyRecordOrder:(NSArray<NSString *> *)recordIDs;
-- (void)updateRecord:(NSDictionary *)record customName:(NSString *)customName
-           urlString:(NSString *)urlString;
 - (NSString *)sourceNameForRecord:(NSDictionary *)record;
 - (nullable NSNumber *)appCountForRecord:(NSDictionary *)record;
 - (NSInteger)filteredCountForRecord:(NSDictionary *)record;
 - (NSInteger)lockedCountForRecord:(NSDictionary *)record;
 - (NSInteger)downloadableCountForRecord:(NSDictionary *)record;
 - (BOOL)isStoreRecord:(NSDictionary *)record;
-- (NSArray<NSDictionary *> *)entriesForRecord:(NSDictionary *)record newest:(BOOL)newest;
 - (NSDictionary *)bestEntryForEntry:(NSDictionary *)entry;
 - (NSArray<NSDictionary *> *)membersForEntry:(NSDictionary *)entry;
 /// 版本列表不保证排序：按版本号+build+日期取真正最新版，
@@ -3365,10 +3348,9 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
 - (NSArray<NSDictionary *> *)upToDateEntries;
 - (NSArray<NSDictionary *> *)ignoredEntries;
 - (NSInteger)badgeUpdateCount;
-- (void)ignoreEntry:(NSDictionary *)entry;
-- (void)skipVersionForEntry:(NSDictionary *)entry;
+- (BOOL)ignoreEntry:(NSDictionary *)entry;
+- (BOOL)skipVersionForEntry:(NSDictionary *)entry;
 - (void)unignoreEntry:(NSDictionary *)entry;
-- (BOOL)isIgnoredEntry:(NSDictionary *)entry;
 /// 手动绑定（用户确证，优先于包名/别名一切自动匹配）：
 /// 绑定那份已装解析不到（被删）时回退自动匹配，不崩不误报。
 - (nullable LCNPAppModel *)boundInstalledForEntry:(NSDictionary *)entry;
@@ -3378,7 +3360,6 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
 /// 已装应用全名单（绑定选择列表用，按名称排序）。
 - (NSArray<LCNPAppModel *> *)allInstalledApps;
 - (NSArray<LCNPAppModel *> *)installedCopiesUnsorted;
-- (nullable NSString *)skippedVersionForEntry:(NSDictionary *)entry;
 - (nullable NSDictionary *)enqueueEntry:(NSDictionary *)entry version:(nullable NSDictionary *)version;
 /// 商店 App 更新入口：按已安装真实包名找「更新」页同一可见更新条目，
 /// 动作与源内更新胶囊完全一致（入队/暂停/续传/优先/重发安装），
@@ -3413,7 +3394,6 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
 - (NSInteger)enqueueBatchEntries:(NSArray<NSDictionary *> *)entries;
 /// 更新批量（全部更新）：candidate/installed 认不准就跳过报错，
 /// 绝不生成无 target 任务派发装成第二份。
-- (NSInteger)enqueueUpdateBatchEntries:(NSArray<NSDictionary *> *)entries;
 - (void)enqueueAllVisibleUpdatesWithCompletion:
     (nullable void (^)(NSInteger queued,
                        NSString *_Nullable errorMessage))completion;
@@ -3504,6 +3484,8 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     bypassStoreThrottle:(BOOL)bypassStoreThrottle;
 - (NSSet<NSString *> *)ignoredKeys;
 - (NSDictionary *)skippedVersions;
+- (NSDictionary *)ignoredAt;
+- (NSDictionary *)skippedAt;
 - (nullable NSDictionary *)updateCandidateForEntry:(NSDictionary *)entry
                                            context:(NSDictionary *)context;
 - (nullable LCNPAppModel *)installedAppForEntry:(NSDictionary *)entry
@@ -3631,6 +3613,8 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     NSString *_sortedCatalogKey;
     NSSet *_ignoredKeysCache;
     NSDictionary *_skippedCache;
+    NSDictionary *_ignoredAtCache;
+    NSDictionary *_skippedAtCache;
     NSDictionary *_bindingsCache;
     NSDictionary *_aliasesCache;
     NSString *_udidCache;
@@ -4037,7 +4021,6 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         _refreshProgress = [NSMutableDictionary dictionary];
         _refreshFinishedAt = [NSMutableDictionary dictionary];
         _catalog = @[];
-        _catalogNewest = @[];
         _sourceEntries = [NSMutableDictionary dictionary];
         _installedByBundleID = [NSMutableDictionary dictionary];
         _installedByNameKey = [NSMutableDictionary dictionary];
@@ -4159,6 +4142,15 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
 }
 
 - (void)writeHostSourceURLs {
+    // 新版 LC 若把源列表改成 Data/JSON 等未知类型，只读不写，
+    // 免把原生界面加的源冲掉。
+    for (NSUserDefaults *store in [self hostSourceStores]) {
+        id value = [store objectForKey:@"LCAltStoreSourceURLs"];
+        if (value != nil && ![value isKindOfClass:[NSArray class]] &&
+            ![value isKindOfClass:[NSString class]]) {
+            return;
+        }
+    }
     // 增量同步，不全量覆盖：只把插件新加的源加进宿主列表、插件删掉
     // 的源从宿主列表移除；LC 原生界面里加/删的源不被插件覆盖/复活。
     // 停用只是插件内状态，宿主列表保留该源。读写同一组 defaults 域，
@@ -5000,15 +4992,6 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
             }
             [catalog addObject:primary];
         }
-        NSArray<NSDictionary *> *newest = [catalog sortedArrayUsingComparator:
-            ^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
-                NSTimeInterval da = [a[@"latestDate"] doubleValue];
-                NSTimeInterval db = [b[@"latestDate"] doubleValue];
-                if (da != db) return da > db ? NSOrderedAscending : NSOrderedDescending;
-                NSComparisonResult byName = [a[@"nameKey"] compare:b[@"nameKey"]];
-                if (byName != NSOrderedSame) return byName;
-                return [a[@"id"] compare:b[@"id"]];
-            }];
         // 应用页排序同轮后台预计算：点进应用页只读缓存。
         NSInteger sortMode = [self sortMode];
         BOOL sortAscending = [self sortAscending];
@@ -5022,7 +5005,6 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
             catalog, (long)sortMode, sortAscending, showFiltered];
         dispatch_async(dispatch_get_main_queue(), ^{
             self->_catalog = catalog;
-            self->_catalogNewest = newest;
             self->_sourceEntries = bySource;
             self->_recordCountsCache = counts;
             self->_sortedCatalogCache = sortedCatalog;
@@ -5087,7 +5069,9 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
 - (NSDictionary *)computeDerivedWithCatalog:(NSArray<NSDictionary *> *)catalog
                                     context:(NSDictionary *)context
                                     ignored:(NSSet *)ignored
-                                    skipped:(NSDictionary *)skipped {
+                                    skipped:(NSDictionary *)skipped
+                                  ignoredAt:(NSDictionary *)ignoredAt
+                                  skippedAt:(NSDictionary *)skippedAt {
     NSMutableDictionary *byKey = [NSMutableDictionary dictionary];
     NSMutableDictionary *candidateByKey = [NSMutableDictionary dictionary];
     NSMutableArray *order = [NSMutableArray array];
@@ -5628,7 +5612,18 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
             [skipped[identityKey] isEqualToString:latest[@"version"]] ||
             [skipped[entry[@"groupKey"]]
                 isEqualToString:latest[@"version"]];
-        BOOL isIgnored = ![candidate[@"manualBinding"] boolValue] &&
+        // 手动绑定只豁免绑定之前的旧忽略/跳过（用户绑了就是
+        // 要认这条更新）；绑定之后用户又长按忽略/跳过是最新
+        // 明确指令，必须生效，旧口径一律豁免导致点了没反应、
+        // 行一直留在可用更新（红果真机）。
+        double boundAt = [candidate[@"boundAt"] doubleValue];
+        double ignoreAt = MAX([ignoredAt[identityKey] doubleValue],
+            [ignoredAt[entry[@"groupKey"]] doubleValue]);
+        double skipAt = MAX([skippedAt[identityKey] doubleValue],
+            [skippedAt[entry[@"groupKey"]] doubleValue]);
+        BOOL manualExempts = [candidate[@"manualBinding"] boolValue] &&
+            boundAt > MAX(ignoreAt, skipAt);
+        BOOL isIgnored = !manualExempts &&
             (ignoredByIdentity || skippedByIdentity);
         if (isIgnored) {
             preferred[@"ignoreReason"] = ignoredByIdentity
@@ -5715,6 +5710,41 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
             }
             NSString *key = [NSString stringWithFormat:@"%@|%@",
                 installed.bundleId, installed.folderName ?: @""];
+            // 绑定硬保证不许把绑定后明确忽略/跳过的行又加回
+            // 可用更新：主循环已判忽略的在这里直接跳过（已进
+            // 已忽略列表），没进列表的补进，保证恢复入口在。
+            NSString *identityKey =
+                [@"update:" stringByAppendingString:key];
+            NSDictionary *latest = candidate[@"latest"];
+            BOOL ignoredHit = [ignored containsObject:identityKey] ||
+                [ignored containsObject:entry[@"groupKey"]];
+            BOOL skippedHit =
+                [skipped[identityKey] isEqualToString:latest[@"version"]] ||
+                [skipped[entry[@"groupKey"]]
+                    isEqualToString:latest[@"version"]];
+            double boundAt = [candidate[@"boundAt"] doubleValue];
+            double recordAt = MAX(
+                MAX([ignoredAt[identityKey] doubleValue],
+                    [ignoredAt[entry[@"groupKey"]] doubleValue]),
+                MAX([skippedAt[identityKey] doubleValue],
+                    [skippedAt[entry[@"groupKey"]] doubleValue]));
+            if ((ignoredHit || skippedHit) && boundAt <= recordAt) {
+                if (![ignoredKeysSeen containsObject:key] &&
+                    candidateByKey[key] == nil) {
+                    NSMutableDictionary *preferred = [entry mutableCopy];
+                    preferred[@"preferredMemberID"] =
+                        candidate[@"member"][@"id"] ?: @"";
+                    preferred[@"ignoreReason"] = ignoredHit
+                        ? @"已忽略" : @"已跳过此版本";
+                    preferred[@"ignoredInstalled"] = @{
+                        @"bundleId": installed.bundleId ?: @"",
+                        @"folderName": installed.folderName ?: @"",
+                    };
+                    [ignoredKeysSeen addObject:key];
+                    [ignoredList addObject:preferred];
+                }
+                continue;
+            }
             if (entry[@"groupKey"] != nil) {
                 NSMutableSet *groups = candidateGroupsByKey[key];
                 if (groups == nil) {
@@ -5944,6 +5974,8 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     NSDictionary *context = [self candidateContext];
     NSSet *ignored = [self ignoredKeys];
     NSDictionary *skipped = [self skippedVersions];
+    NSDictionary *ignoredAt = [self ignoredAt];
+    NSDictionary *skippedAt = [self skippedAt];
     BOOL publishInfos = _derivedPublishPending;
     // 目录还没从缓存建起来时不覆盖旧信息；真没源/全停用时清掉，
     // 免得商店页拿着过期更新一直报。
@@ -5959,7 +5991,9 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
             result = [self computeDerivedWithCatalog:catalog
                                              context:context
                                              ignored:ignored
-                                             skipped:skipped];
+                                             skipped:skipped
+                                           ignoredAt:ignoredAt
+                                           skippedAt:skippedAt];
         } @catch (NSException *exception) {
             result = nil;
         }
@@ -6153,8 +6187,7 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     return sorted;
 }
 
-- (NSArray<NSDictionary *> *)entriesForRecord:(NSDictionary *)record newest:(BOOL)newest {
-    (void)newest;
+- (NSArray<NSDictionary *> *)entriesForRecord:(NSDictionary *)record {
     NSArray<NSDictionary *> *entries = _sourceEntries[record[@"id"]] ?: @[];
     BOOL showFiltered = [self showFilteredEntries];
     NSMutableArray *visible = [NSMutableArray array];
@@ -6603,6 +6636,9 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     LCNPAppModel *bound = [self boundInstalledForEntry:entry
                                                context:context];
     if (bound != nil) {
+        double boundAt = [[self bindingForEntry:entry
+                                        context:context][@"boundAt"]
+            doubleValue];
         NSDictionary *bestBound = nil;
         NSDictionary *bestBoundLocked = nil;
         for (NSDictionary *member in [self membersForEntry:entry]) {
@@ -6627,6 +6663,7 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
                 @"member": member, @"installed": bound,
                 @"latest": latest, @"exactIdentity": @YES,
                 @"confirmedAlias": @NO, @"manualBinding": @YES,
+                @"boundAt": @(boundAt),
                 @"suspiciousJump": @([self
                     suspiciousVersionJumpForMember:member
                                             latest:latest
@@ -7387,6 +7424,22 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     }
     return _skippedCache;
 }
+- (NSDictionary *)ignoredAt {
+    if (_ignoredAtCache == nil) {
+        id stored = [self storedObjectForKey:LCNPSBIgnoredAtKey];
+        _ignoredAtCache = [stored isKindOfClass:[NSDictionary class]]
+            ? stored : @{};
+    }
+    return _ignoredAtCache;
+}
+- (NSDictionary *)skippedAt {
+    if (_skippedAtCache == nil) {
+        id stored = [self storedObjectForKey:LCNPSBSkippedAtKey];
+        _skippedAtCache = [stored isKindOfClass:[NSDictionary class]]
+            ? stored : @{};
+    }
+    return _skippedAtCache;
+}
 /// 忽略/跳过的身份键：update:<包名>|<文件夹>。与 groupKey
 /// 双记双查——商店入口只有 updateKey/文件夹、源页入口是
 /// 条目 groupKey，两边落到同一身份键，口径天然一致；同一
@@ -7400,7 +7453,11 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
 /// 条目的忽略身份键：候选快照优先；已忽略条目候选不在
 /// 表里，退回派生时钉住的 ignoredInstalled。
 - (NSString *)ignoreIdentityKeyForEntry:(NSDictionary *)entry {
+    // 可见行身份认派生快照那份候选（与商店行/更新页行同一
+    // 已装），现算候选可能认到同包名另一份，身份键记错份
+    // 就忽略了个寂寞。快照没有才现算/退回钉住身份。
     NSString *key = [self ignoreIdentityKeyForCandidate:
+        [self candidateForVisibleUpdateEntry:entry] ?:
         [self updateCandidateForEntry:entry]];
     if (key.length > 0) return key;
     NSDictionary *pinned = entry[@"ignoredInstalled"];
@@ -7409,51 +7466,53 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     return [NSString stringWithFormat:@"update:%@|%@",
         bundleID, LCNPSBString(pinned[@"folderName"]) ?: @""];
 }
-- (BOOL)isIgnoredEntry:(NSDictionary *)entry {
-    if ([[self ignoredKeys] containsObject:entry[@"groupKey"]]) {
-        return YES;
-    }
-    NSString *identityKey = [self ignoreIdentityKeyForEntry:entry];
-    return identityKey.length > 0 &&
-        [[self ignoredKeys] containsObject:identityKey];
-}
-- (NSString *)skippedVersionForEntry:(NSDictionary *)entry {
-    NSString *version =
-        LCNPSBString([self skippedVersions][entry[@"groupKey"]]);
-    if (version.length > 0) return version;
-    NSString *identityKey = [self ignoreIdentityKeyForEntry:entry];
-    return identityKey.length > 0
-        ? LCNPSBString([self skippedVersions][identityKey]) : nil;
-}
-- (void)ignoreEntry:(NSDictionary *)entry {
+- (BOOL)ignoreEntry:(NSDictionary *)entry {
     NSMutableSet *keys = [[self ignoredKeys] mutableCopy];
     if (entry[@"groupKey"] != nil) [keys addObject:entry[@"groupKey"]];
     NSString *identityKey = [self ignoreIdentityKeyForEntry:entry];
     if (identityKey.length > 0) [keys addObject:identityKey];
-    if (keys.count == 0) return;
+    // 一把键都没记上（无 groupKey 又认不到已装身份）不假装
+    // 成功：旧口径只要旧记录非空就存盘重算，点了没反应。
+    if (entry[@"groupKey"] == nil && identityKey.length == 0) return NO;
     _ignoredKeysCache = [keys copy];
     [self storeObject:[keys allObjects] forKey:LCNPSBIgnoredKey];
-    [self scheduleDerivedRecomputePublishInfos:_catalog.count > 0
-                                    completion:nil];
+    NSMutableDictionary *at = [[self ignoredAt] mutableCopy];
+    NSNumber *now = @([NSDate date].timeIntervalSince1970);
+    if (entry[@"groupKey"] != nil) at[entry[@"groupKey"]] = now;
+    if (identityKey.length > 0) at[identityKey] = now;
+    _ignoredAtCache = [at copy];
+    [self storeObject:at forKey:LCNPSBIgnoredAtKey];
+    [self scheduleDerivedRecomputePublishInfos:YES completion:nil];
     LCNPSBPostChanged();
+    return YES;
 }
-- (void)skipVersionForEntry:(NSDictionary *)entry {
-    NSDictionary *candidate = [self updateCandidateForEntry:entry];
+- (BOOL)skipVersionForEntry:(NSDictionary *)entry {
+    // 版本与身份都认可见快照候选：现算候选版本/已装与行面
+    // 对不上时，跳过记的是另一个版本，行照样留着。
+    NSDictionary *candidate = [self candidateForVisibleUpdateEntry:entry] ?:
+        [self updateCandidateForEntry:entry];
     NSDictionary *best = candidate[@"member"] ?: [self bestEntryForEntry:entry];
     NSString *version = candidate[@"latest"][@"version"] ?:
         [self latestVersionForApp:best[@"app"]][@"version"];
-    if (version.length == 0) return;
+    if (version.length == 0) return NO;
+    NSString *identityKey =
+        [self ignoreIdentityKeyForCandidate:candidate] ?:
+        [self ignoreIdentityKeyForEntry:entry];
+    if (entry[@"groupKey"] == nil && identityKey.length == 0) return NO;
     NSMutableDictionary *skipped = [[self skippedVersions] mutableCopy];
     if (entry[@"groupKey"] != nil) skipped[entry[@"groupKey"]] = version;
-    NSString *identityKey =
-        [self ignoreIdentityKeyForCandidate:candidate];
     if (identityKey.length > 0) skipped[identityKey] = version;
-    if (skipped.count == 0) return;
     _skippedCache = [skipped copy];
     [self storeObject:skipped forKey:LCNPSBSkippedKey];
-    [self scheduleDerivedRecomputePublishInfos:_catalog.count > 0
-                                    completion:nil];
+    NSMutableDictionary *at = [[self skippedAt] mutableCopy];
+    NSNumber *now = @([NSDate date].timeIntervalSince1970);
+    if (entry[@"groupKey"] != nil) at[entry[@"groupKey"]] = now;
+    if (identityKey.length > 0) at[identityKey] = now;
+    _skippedAtCache = [at copy];
+    [self storeObject:at forKey:LCNPSBSkippedAtKey];
+    [self scheduleDerivedRecomputePublishInfos:YES completion:nil];
     LCNPSBPostChanged();
+    return YES;
 }
 - (void)unignoreEntry:(NSDictionary *)entry {
     NSMutableSet *keys = [[self ignoredKeys] mutableCopy];
@@ -7473,8 +7532,21 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     }
     _skippedCache = [skipped copy];
     [self storeObject:skipped forKey:LCNPSBSkippedKey];
-    [self scheduleDerivedRecomputePublishInfos:_catalog.count > 0
-                                    completion:nil];
+    NSMutableDictionary *ignoredAt = [[self ignoredAt] mutableCopy];
+    NSMutableDictionary *skippedAt = [[self skippedAt] mutableCopy];
+    if (entry[@"groupKey"] != nil) {
+        [ignoredAt removeObjectForKey:entry[@"groupKey"]];
+        [skippedAt removeObjectForKey:entry[@"groupKey"]];
+    }
+    if (identityKey.length > 0) {
+        [ignoredAt removeObjectForKey:identityKey];
+        [skippedAt removeObjectForKey:identityKey];
+    }
+    _ignoredAtCache = [ignoredAt copy];
+    _skippedAtCache = [skippedAt copy];
+    [self storeObject:ignoredAt forKey:LCNPSBIgnoredAtKey];
+    [self storeObject:skippedAt forKey:LCNPSBSkippedAtKey];
+    [self scheduleDerivedRecomputePublishInfos:YES completion:nil];
     LCNPSBPostChanged();
 }
 
@@ -7497,8 +7569,11 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         }
         return;
     }
-    [self ignoreEntry:entry];
-    if (completion != nil) completion(nil);
+    BOOL done = [self ignoreEntry:entry];
+    if (completion != nil) {
+        completion(done ? nil
+            : @"没认准这个更新对应的已装应用，请下拉刷新后重试");
+    }
 }
 - (void)skipVisibleUpdateForBundleID:(NSString *)bundleID
                              version:(NSString *)version
@@ -7515,8 +7590,11 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         }
         return;
     }
-    [self skipVersionForEntry:entry];
-    if (completion != nil) completion(nil);
+    BOOL done = [self skipVersionForEntry:entry];
+    if (completion != nil) {
+        completion(done ? nil
+            : @"没认准这个更新对应的已装应用，请下拉刷新后重试");
+    }
 }
 
 #pragma mark 手动绑定已装应用
@@ -7601,6 +7679,7 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         @"folderName": installed.folderName ?: @"",
         @"name": installed.displayName ?: @"",
         @"looseKeys": [looseKeys allObjects],
+        @"boundAt": @([NSDate date].timeIntervalSince1970),
     };
     _bindingsCache = [bindings copy];
     [self storeObject:bindings forKey:LCNPSBBindingsKey];
@@ -7665,13 +7744,6 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
             localizedStandardCompare:(b.displayName ?: @"")];
     }];
     return apps;
-}
-
-- (BOOL)entryIsUpdate:(NSDictionary *)entry {
-    // 与按钮同一判定：同版本回填候选不算本条更新。
-    NSString *kind = [self installStateForEntry:entry][@"kind"];
-    return [kind isEqualToString:@"updateAvailable"] ||
-           [kind isEqualToString:@"locked"];
 }
 
 - (NSDictionary *)updateSummary {
@@ -8121,48 +8193,6 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     [self rebuildCatalog];
 }
 
-- (void)updateRecord:(NSDictionary *)record
-          customName:(NSString *)customName
-           urlString:(NSString *)urlString {
-    NSMutableDictionary *target = [self recordWithID:record[@"id"]];
-    if (target == nil) return;
-    NSString *cleanName = LCNPSBTrim(customName ?: @"");
-    if (cleanName.length > 0) target[@"customName"] = cleanName;
-    else [target removeObjectForKey:@"customName"];
-    NSString *cleanURL = LCNPSBTrim(urlString ?: @"");
-    BOOL urlChanged = cleanURL.length > 0 &&
-        ![cleanURL isEqualToString:target[@"urlString"]] &&
-        !LCNPSBBool(target[@"isLocalFile"], NO);
-    if (urlChanged) {
-        [self cancelFetchForRecordID:target[@"id"]];
-        // 旧源的 payload/缓存/指纹/校验头全清，不挂到新地址名下。
-        [self setPayload:nil forRecordID:target[@"id"]];
-        @synchronized (self) {
-            NSMutableDictionary *metaCopy = [_metadata mutableCopy];
-            [metaCopy removeObjectForKey:target[@"id"]];
-            _metadata = metaCopy;
-        }
-        [self storeObject:[_metadata copy] forKey:LCNPSBMetadataKey];
-        [[NSFileManager defaultManager] removeItemAtURL:
-            [self payloadCacheURLForRecord:target] error:NULL];
-        for (NSString *key in @[@"etag", @"lastModified", @"lastError",
-                                @"lastErrorDetail", @"lastDataFingerprint",
-                                @"preferredFetchHost", @"lastBytes",
-                                @"isStore", @"unlockCode", @"udid",
-                                @"blacklistCooldownUntil",
-                                @"blacklistMessage",
-                                @"lastFetchAttemptAt"]) {
-            [target removeObjectForKey:key];
-        }
-        target[@"lastFetchedAt"] = @0;
-        target[@"urlString"] = cleanURL;
-        [self applySavedActivationToRecord:target];
-        [self applyBlacklistCooldownToRecord:target];
-    }
-    [self saveRecords];
-    [self rebuildCatalog];
-    if (urlChanged) [self refreshRecord:target force:YES completion:nil];
-}
 
 - (void)saveMetadataForRecord:(NSDictionary *)record payload:(NSDictionary *)payload {
     NSInteger filtered = 0;
@@ -10814,9 +10844,6 @@ didCompleteWithError:(NSError *)error {
     return [self enqueueBatchEntries:entries requireTarget:NO];
 }
 
-- (NSInteger)enqueueUpdateBatchEntries:(NSArray<NSDictionary *> *)entries {
-    return [self enqueueBatchEntries:entries requireTarget:YES];
-}
 
 - (void)enqueueLinkURL:(NSURL *)url
                   name:(NSString *)name
@@ -11377,7 +11404,6 @@ didCompleteWithError:(NSError *)error {
         @"dispatchDuplicateSeenAt": @0,
         @"dispatchDuplicateFolder": [NSNull null],
         @"dispatchTargetAppPath": existing.appURL.path ?: @"",
-        @"dispatchAutoReplace": @(autoReplace),
         @"dispatchRewriting": @(needsRewrite),
         @"dispatchWasWaiting": @NO,
     }];
@@ -12487,23 +12513,18 @@ didCompleteWithError:(NSError *)error {
 - (id)catalogRevisionToken {
     return _sortedCatalogCache ?: _catalog;
 }
-- (NSArray<NSDictionary *> *)entriesForRecord:(NSDictionary *)record {
-    return [self entriesForRecord:record newest:NO];
-}
-
 @end
 
 #pragma mark - 界面组件（照 SourceBox Components）
 
-static UIColor *LCNPSBCardColor(UIView *view) {
+static UIColor *LCNPSBCardColor(void) {
     // 自定义背景只给桌面应用列表，源管理四页一律系统分组底色，
     // 卡片不做壁纸半透明。
-    (void)view;
     return [UIColor secondarySystemGroupedBackgroundColor];
 }
 
 static void LCNPSBStyleCard(UIView *card) {
-    card.backgroundColor = LCNPSBCardColor(card);
+    card.backgroundColor = LCNPSBCardColor();
     card.layer.cornerRadius = 22.0;
     card.layer.cornerCurve = kCACornerCurveContinuous;
     card.layer.borderWidth = 0.5;
@@ -12743,7 +12764,10 @@ static UIImage *LCNPSBFreshInstalledIconImage(LCNPAppModel *app,
     @try {
         SEL selector =
             NSSelectorFromString(@"generateIconForBundleURL:style:hasBorder:");
-        if (app.appURL != nil && [UIImage respondsToSelector:selector]) {
+        Method method = class_getClassMethod([UIImage class], selector);
+        if (app.appURL != nil && method != NULL &&
+            LCNPTypeEncodingMatches(method_getTypeEncoding(method),
+                                    "@@:@qB|@@:@qc")) {
             id (*function)(id, SEL, NSURL *, NSInteger, BOOL) =
                 (id (*)(id, SEL, NSURL *, NSInteger, BOOL))objc_msgSend;
             id result = function((id)[UIImage class], selector,
@@ -13410,7 +13434,7 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
             [pageView addSubview:_selectButton];
             // 搜索框 + 源筛选 chips
             UIView *searchBox = [[UIView alloc] initWithFrame:CGRectZero];
-            searchBox.backgroundColor = LCNPSBCardColor(searchBox);
+            searchBox.backgroundColor = LCNPSBCardColor();
             searchBox.layer.cornerRadius = 14.0;
             searchBox.layer.cornerCurve = kCACornerCurveContinuous;
             searchBox.tag = 9001;
@@ -14784,7 +14808,7 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
     if ([kind isEqualToString:@"banner"]) {
         UIView *banner = [[UIView alloc]
             initWithFrame:CGRectMake(16.0, 4.0, width - 32.0, height - 8.0)];
-        banner.backgroundColor = LCNPSBCardColor(banner);
+        banner.backgroundColor = LCNPSBCardColor();
         banner.layer.cornerRadius = 16.0;
         banner.layer.cornerCurve = kCACornerCurveContinuous;
         UIImageView *icon = [[UIImageView alloc]
@@ -15415,14 +15439,16 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
         [UIAction actionWithTitle:@"跳过此版本"
                             image:LCNPSBSymbol(@"forward.end", 14, nil)
                        identifier:nil handler:^(__kindof UIAction *action) {
-            [weakSelf.store skipVersionForEntry:entry];
-            [weakSelf showToast:@"已跳过此版本"];
+            BOOL done = [weakSelf.store skipVersionForEntry:entry];
+            [weakSelf showToast:done ? @"已跳过此版本"
+                : @"没认准这个更新，请下拉刷新后重试"];
         }],
         [UIAction actionWithTitle:@"忽略此应用"
                             image:LCNPSBSymbol(@"eye.slash", 14, nil)
                        identifier:nil handler:^(__kindof UIAction *action) {
-            [weakSelf.store ignoreEntry:entry];
-            [weakSelf showToast:@"已忽略此应用的更新"];
+            BOOL done = [weakSelf.store ignoreEntry:entry];
+            [weakSelf showToast:done ? @"已忽略此应用的更新"
+                : @"没认准这个更新，请下拉刷新后重试"];
         }],
     ]];
 }
@@ -16229,6 +16255,38 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     self.title = @"扫码添加";
     self.view.backgroundColor = [UIColor blackColor];
     LCNPSBAddCloseButton(self);
+    AVAuthorizationStatus status =
+        [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
+    if (status == AVAuthorizationStatusNotDetermined) {
+        __weak typeof(self) weakSelf = self;
+        [AVCaptureDevice requestAccessForMediaType:AVMediaTypeVideo
+                                 completionHandler:^(BOOL granted) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (granted) [weakSelf setupScanner];
+                else [weakSelf showCameraDenied];
+            });
+        }];
+        return;
+    }
+    if (status != AVAuthorizationStatusAuthorized) {
+        [self showCameraDenied];
+        return;
+    }
+    [self setupScanner];
+}
+
+- (void)showCameraDenied {
+    UILabel *label = LCNPSBLabel(@"没有摄像头权限，请到系统设置里允许",
+                                 16.0, UIFontWeightMedium,
+                                 [UIColor whiteColor]);
+    label.textAlignment = NSTextAlignmentCenter;
+    label.frame = CGRectMake(24.0, 200.0,
+                             self.view.bounds.size.width - 48.0, 30.0);
+    label.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+    [self.view addSubview:label];
+}
+
+- (void)setupScanner {
     AVCaptureDevice *device =
         [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeVideo];
     if (device == nil) {

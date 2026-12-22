@@ -6,10 +6,80 @@
 #import <objc/runtime.h>
 #import <QuartzCore/QuartzCore.h>
 #import <LocalAuthentication/LocalAuthentication.h>
+#import <ImageIO/ImageIO.h>
+#include <string.h>
 
 NSString *const LCNPVersion = @"1.1";
 NSString *const LCNPDisplayName = @"LC原生插件（LC-iOSNative）";
 NSString *const LCNPDefaultsPrefix = @"LCNP.";
+
+BOOL LCNPMethodSignaturesMatch(Method target, Method hook) {
+    if (target == NULL || hook == NULL) return NO;
+    const char *a = method_getTypeEncoding(target);
+    const char *b = method_getTypeEncoding(hook);
+    if (a == NULL || b == NULL) return NO;
+    // 类型编码含参数偏移数字（v16@0:8），跨版本/编译器偏移可不同，
+    // 只比类型序列本身；任一类型不同（返回值/参数个数/参数类型）即不钩。
+    while (*a != '\0' && *b != '\0') {
+        while (*a >= '0' && *a <= '9') a++;
+        while (*b >= '0' && *b <= '9') b++;
+        if (*a != *b) return NO;
+        if (*a == '\0') break;
+        a++; b++;
+    }
+    while (*a >= '0' && *a <= '9') a++;
+    while (*b >= '0' && *b <= '9') b++;
+    return *a == '\0' && *b == '\0';
+}
+
+BOOL LCNPTypeEncodingMatches(const char *encoding, const char *expected) {
+    if (encoding == NULL || expected == NULL) return NO;
+    // expected 可用 | 给多选一，逐个比对去偏移后的类型序列。
+    const char *candidate = expected;
+    while (candidate != NULL) {
+        const char *bar = strchr(candidate, '|');
+        size_t length = bar != NULL ? (size_t)(bar - candidate)
+                                    : strlen(candidate);
+        const char *a = encoding;
+        size_t i = 0;
+        BOOL ok = YES;
+        while (i < length) {
+            while (*a >= '0' && *a <= '9') a++;
+            if (*a != candidate[i]) { ok = NO; break; }
+            a++; i++;
+        }
+        if (ok) {
+            while (*a >= '0' && *a <= '9') a++;
+            if (*a == '\0') return YES;
+        }
+        candidate = bar != NULL ? bar + 1 : NULL;
+    }
+    return NO;
+}
+
+BOOL LCNPClassMethodSignatureMatches(Class cls, SEL selector,
+                                     const char *expected) {
+    if (cls == Nil || selector == NULL) return NO;
+    Method method = class_getClassMethod(cls, selector);
+    return method != NULL &&
+        LCNPTypeEncodingMatches(method_getTypeEncoding(method), expected);
+}
+BOOL LCNPInstanceMethodSignatureMatches(Class cls, SEL selector,
+                                        const char *expected) {
+    if (cls == Nil || selector == NULL) return NO;
+    Method method = class_getInstanceMethod(cls, selector);
+    return method != NULL &&
+        LCNPTypeEncodingMatches(method_getTypeEncoding(method), expected);
+}
+static BOOL LCNPClassMethodEncodingMatches(Class cls, SEL selector,
+                                           const char *expected) {
+    return LCNPClassMethodSignatureMatches(cls, selector, expected);
+}
+static BOOL LCNPInstanceMethodEncodingMatches(id target, SEL selector,
+                                              const char *expected) {
+    return LCNPInstanceMethodSignatureMatches([target class], selector,
+                                              expected);
+}
 
 #pragma mark - 防御式私有调用工具
 
@@ -27,7 +97,8 @@ BOOL LCNPCallBoolClassMethod(NSString *className, NSString *selectorName, BOOL f
             return fallback;
         }
         SEL selector = NSSelectorFromString(selectorName);
-        if (![cls respondsToSelector:selector]) {
+        if (![cls respondsToSelector:selector] ||
+            !LCNPClassMethodEncodingMatches(cls, selector, "B@:|c@:")) {
             return fallback;
         }
         BOOL (*function)(id, SEL) = (BOOL (*)(id, SEL))objc_msgSend;
@@ -44,7 +115,8 @@ id LCNPCallObjectClassMethod(NSString *className, NSString *selectorName) {
             return nil;
         }
         SEL selector = NSSelectorFromString(selectorName);
-        if (![cls respondsToSelector:selector]) {
+        if (![cls respondsToSelector:selector] ||
+            !LCNPClassMethodEncodingMatches(cls, selector, "@@:")) {
             return nil;
         }
         id (*function)(id, SEL) = (id (*)(id, SEL))objc_msgSend;
@@ -60,7 +132,8 @@ id LCNPCallObjectInstanceMethod(id target, NSString *selectorName) {
             return nil;
         }
         SEL selector = NSSelectorFromString(selectorName);
-        if (![target respondsToSelector:selector]) {
+        if (![target respondsToSelector:selector] ||
+            !LCNPInstanceMethodEncodingMatches(target, selector, "@@:")) {
             return nil;
         }
         id (*function)(id, SEL) = (id (*)(id, SEL))objc_msgSend;
@@ -76,7 +149,8 @@ BOOL LCNPCallVoidInstanceMethod(id target, NSString *selectorName) {
             return NO;
         }
         SEL selector = NSSelectorFromString(selectorName);
-        if (![target respondsToSelector:selector]) {
+        if (![target respondsToSelector:selector] ||
+            !LCNPInstanceMethodEncodingMatches(target, selector, "v@:")) {
             return NO;
         }
         void (*function)(id, SEL) = (void (*)(id, SEL))objc_msgSend;
@@ -484,7 +558,9 @@ return self.isPluginSettings || self.isPluginAppStore ||
     // 第一级：私有类方法 generateIconForBundleURL:style:hasBorder:
     @try {
         SEL selector = NSSelectorFromString(@"generateIconForBundleURL:style:hasBorder:");
-        if (self.appURL != nil && [UIImage respondsToSelector:selector]) {
+        if (self.appURL != nil && [UIImage respondsToSelector:selector] &&
+            LCNPClassMethodEncodingMatches([UIImage class], selector,
+                                           "@@:@qB|@@:@qc")) {
             id (*function)(id, SEL, NSURL *, NSInteger, BOOL) =
                 (id (*)(id, SEL, NSURL *, NSInteger, BOOL))objc_msgSend;
             id result = function((id)[UIImage class], selector, self.appURL,
@@ -565,14 +641,34 @@ return self.isPluginSettings || self.isPluginAppStore ||
             name,
         ];
         for (NSString *candidate in candidates) {
-            NSString *path = [[self.appURL URLByAppendingPathComponent:candidate] path];
+            // 图标名来自包内 Info.plist，防 ../ 穿越读包外文件。
+            if ([candidate containsString:@"/"] ||
+                [candidate containsString:@".."]) {
+                continue;
+            }
+            NSURL *fileURL = [self.appURL URLByAppendingPathComponent:candidate];
+            NSString *path = fileURL.path;
             NSDictionary *attrs = [fileManager attributesOfItemAtPath:path error:NULL];
             if (attrs == nil || [attrs fileSize] > 8 * 1024 * 1024) {
                 continue;
             }
-            UIImage *image = [UIImage imageWithContentsOfFile:path];
-            if (image != nil && (image.size.width > 1024 || image.size.height > 1024)) {
-                continue;
+            // 缩略图方式解码封顶 540px，损坏/超大图标不整图解压打爆内存。
+            UIImage *image = nil;
+            CGImageSourceRef source =
+                CGImageSourceCreateWithURL((__bridge CFURLRef)fileURL, NULL);
+            if (source != NULL) {
+                NSDictionary *options = @{
+                    (id)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+                    (id)kCGImageSourceThumbnailMaxPixelSize: @540,
+                    (id)kCGImageSourceCreateThumbnailWithTransform: @YES,
+                };
+                CGImageRef thumb = CGImageSourceCreateThumbnailAtIndex(
+                    source, 0, (__bridge CFDictionaryRef)options);
+                if (thumb != NULL) {
+                    image = [UIImage imageWithCGImage:thumb];
+                    CGImageRelease(thumb);
+                }
+                CFRelease(source);
             }
             if (image == nil) {
                 continue;
@@ -898,17 +994,6 @@ void LCNPStoreSourceAppInfos(NSDictionary<NSString *, NSDictionary *> *infos) {
         NSUserDefaults *defaults = [LCNPEnv pluginDefaults];
         [defaults setObject:infos
                      forKey:LCNPUpdateDefaultsKey(@"sourceAppInfos")];
-        // 旧版只存版本的键同步保留，兼容已有读取方。
-        NSMutableDictionary *versions = [NSMutableDictionary dictionary];
-        [infos enumerateKeysAndObjectsUsingBlock:
-            ^(NSString *bundleId, NSDictionary *info, BOOL *stop) {
-            NSString *version = LCNPStringFromObject(info[@"version"]);
-            if (bundleId.length > 0 && version.length > 0) {
-                versions[bundleId] = version;
-            }
-        }];
-        [defaults setObject:versions
-                     forKey:LCNPUpdateDefaultsKey(@"sourceVersions")];
         [defaults synchronize];
         // 回填更新记录说明：源版本与记录目标版本一致时才写，不张冠李戴。
         NSMutableArray *records = LCNPMutableUpdateRecords();
@@ -1393,8 +1478,14 @@ void LCNPMarkAppOpenedForUpdates(LCNPAppModel *app) {
             mainBundlePath = LCNPStringFromObject(mainBundleObject);
         }
         NSString *currentPath = [[NSBundle mainBundle] bundlePath];
-        if (mainBundlePath.length == 0 || currentPath.length == 0 ||
-            ![mainBundlePath isEqualToString:currentPath]) {
+        // 各 LC 版本/安装方式下 lcMainBundle 可能是 /var 与 /private/var
+        // 或带符号链接的同一路径，归一后再比，免宿主被误判不装。
+        NSString *normalizedMain = [[mainBundlePath
+            stringByStandardizingPath] stringByResolvingSymlinksInPath];
+        NSString *normalizedCurrent = [[currentPath
+            stringByStandardizingPath] stringByResolvingSymlinksInPath];
+        if (normalizedMain.length == 0 || normalizedCurrent.length == 0 ||
+            ![normalizedMain isEqualToString:normalizedCurrent]) {
             return NO;
         }
         return YES;
@@ -1714,9 +1805,11 @@ void LCNPMarkAppOpenedForUpdates(LCNPAppModel *app) {
         NSError *error = nil;
         if ([context canEvaluatePolicy:LAPolicyDeviceOwnerAuthentication
                                  error:&error]) {
+            // reply 捕获 context 保活到回调，免方法返回后释放致回调不来。
             [context evaluatePolicy:LAPolicyDeviceOwnerAuthentication
                     localizedReason:@"验证后显示已隐藏的应用"
                               reply:^(BOOL success, NSError *authError) {
+                (void)context;
                 finish(success);
             }];
         } else if (error.code == LAErrorPasscodeNotSet) {
@@ -1839,6 +1932,11 @@ void LCNPMarkAppOpenedForUpdates(LCNPAppModel *app) {
 
         Class cls = NSClassFromString(@"LCSharedUtils");
         SEL selector = NSSelectorFromString(@"launchToGuestAppWithClassicMode:");
+        if (cls == Nil || ![cls respondsToSelector:selector] ||
+            !LCNPClassMethodEncodingMatches(cls, selector,
+                                            "B@:Q|c@:Q")) {
+            return NO;
+        }
         BOOL (*function)(id, SEL, NSUInteger) =
             (BOOL (*)(id, SEL, NSUInteger))objc_msgSend;
         return function((id)cls, selector, (NSUInteger)0);

@@ -5,6 +5,7 @@
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
+#import <objc/runtime.h>
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -18,6 +19,18 @@ static inline CGFloat LCNPClamp(CGFloat value, CGFloat low, CGFloat high) {
 }
 /// NSUserDefaults 键前缀。
 extern NSString *const LCNPDefaultsPrefix;
+/// 钩子签名校验：目标与钩子方法类型编码去偏移后一致才许换实现，
+/// LC/系统版本改签名时跳过钩子降级，绝不按旧签名硬钩带崩。
+BOOL LCNPMethodSignaturesMatch(Method _Nullable target, Method _Nullable hook);
+/// 方法类型编码（去偏移）是否与期望一致；expected 用 | 分隔多选一
+/// （如 BOOL 的 "B@:" 与 C bool 的 "c@:"）。私有调用前校验签名。
+BOOL LCNPTypeEncodingMatches(const char *_Nullable encoding,
+                             const char *_Nullable expected);
+BOOL LCNPClassMethodSignatureMatches(Class _Nullable cls, SEL _Nullable selector,
+                                     const char *_Nullable expected);
+BOOL LCNPInstanceMethodSignatureMatches(Class _Nullable cls,
+                                        SEL _Nullable selector,
+                                        const char *_Nullable expected);
 
 #pragma mark - 应用模型
 
