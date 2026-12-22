@@ -57,8 +57,10 @@ static NSString *const LCNPSBBIDAliasKey = @"sourceBox.bundleIDAliases.v1";
 static NSString *const LCNPSBHostSyncedKey = @"sourceBox.hostSyncedURLs.v1";
 // 默认源只首次补齐一次；用户删掉某个默认源后记入已删名单，
 // 之后启动、宿主同步都不自动加回，手动重新添加才恢复。
+// v2：GuoDuo/DouDuo 两个旧默认源换成 OneDuo 官方源一个，
+// 已补齐过的设备靠升版标记再跑一次替换迁移。
 static NSString *const LCNPSBDefaultSourcesSeededKey =
-    @"sourceBox.defaultSourcesSeeded.v1";
+    @"sourceBox.defaultSourcesSeeded.v2";
 static NSString *const LCNPSBRemovedDefaultSourcesKey =
     @"sourceBox.removedDefaultSources.v1";
 // 拉黑冷却登记：与源列表分开存，删源重加也不能绕过冷却继续拉。
@@ -79,14 +81,22 @@ static NSString *LCNPSBString(id value) {
     return nil;
 }
 
-// 默认源（顺序即首次添加顺序）：GuoDuo 官方源（GitHub）、
-// 热门软件合集、DouDuo 官方源（备用）、AltGallery。
+// 默认源（顺序即首次添加顺序）：OneDuo 官方源（抖多/果多/音多
+// 一个源全有，官方推荐）、热门软件合集、AltGallery。
 static NSArray<NSString *> *LCNPSBDefaultSourceURLs(void) {
     return @[
-        @"https://raw.githubusercontent.com/81199000/GuoDuo/main/docs/source/guoduo-github.json",
+        @"https://dl.oneduo.app/source.json",
         @"https://raw.githubusercontent.com/vaeann/AltSource/main/apps-all.json",
-        @"https://dl.oneduo.app/douduo/douduo.json",
         @"https://gh-proxy.com/https://raw.githubusercontent.com/bebound/AltGallery/refs/heads/master/all-apps-proxy.json",
+    ];
+}
+
+// 已被 OneDuo 官方源替换掉的旧默认源：迁移时从列表移除并记入
+// 已删名单，宿主同步残留也不加回；用户手动重新添加仍可恢复。
+static NSArray<NSString *> *LCNPSBLegacyDefaultSourceURLs(void) {
+    return @[
+        @"https://raw.githubusercontent.com/81199000/GuoDuo/main/docs/source/guoduo-github.json",
+        @"https://dl.oneduo.app/douduo/douduo.json",
     ];
 }
 
@@ -4270,10 +4280,17 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     return nil;
 }
 
+// 现行默认源与已被替换的旧默认源都算：旧源的已删记录要能挡住
+// 宿主同步加回，手动重新添加旧源也要能清掉已删记录。
 - (BOOL)isDefaultSourceURL:(NSString *)urlString {
     NSString *key = LCNPSBNormalizedSourceURLKey(urlString);
     if (key.length == 0) return NO;
     for (NSString *url in LCNPSBDefaultSourceURLs()) {
+        if ([LCNPSBNormalizedSourceURLKey(url) isEqualToString:key]) {
+            return YES;
+        }
+    }
+    for (NSString *url in LCNPSBLegacyDefaultSourceURLs()) {
         if ([LCNPSBNormalizedSourceURLKey(url) isEqualToString:key]) {
             return YES;
         }
@@ -4320,6 +4337,9 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
 
 // 默认源只补齐一次：已有同链接不重复加，用户删过的默认源
 // 不加回；补齐后置标记，之后增删全听用户的。
+// v2 迁移：旧 GuoDuo/DouDuo 默认源从列表移除、记入已删名单
+// （宿主同步残留也不加回），OneDuo 官方源补到旧源原位置；
+// 两个旧源都被用户删过说明不要这一家，OneDuo 也不补。
 - (BOOL)seedDefaultSourcesIfNeeded {
     if (LCNPSBBool([self storedObjectForKey:LCNPSBDefaultSourcesSeededKey],
                    NO)) {
@@ -4327,8 +4347,36 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     }
     NSMutableSet<NSString *> *removed = [self removedDefaultSourceKeys];
     BOOL changed = NO;
+    NSUInteger legacyIndex = NSNotFound;
+    BOOL legacyAllRemoved = YES;
+    for (NSString *url in LCNPSBLegacyDefaultSourceURLs()) {
+        NSString *key = LCNPSBNormalizedSourceURLKey(url);
+        if (![removed containsObject:key]) legacyAllRemoved = NO;
+        [removed addObject:key];
+        NSMutableDictionary *record = [self recordWithNormalizedURL:url];
+        if (record != nil) {
+            @synchronized (self) {
+                NSUInteger index = [_records indexOfObject:record];
+                if (index != NSNotFound &&
+                    (legacyIndex == NSNotFound || index < legacyIndex)) {
+                    legacyIndex = index;
+                }
+                [_records removeObject:record];
+                NSMutableDictionary *metaCopy = [_metadata mutableCopy];
+                [metaCopy removeObjectForKey:record[@"id"]];
+                _metadata = metaCopy;
+            }
+            changed = YES;
+        }
+    }
+    [self storeObject:[removed allObjects]
+               forKey:LCNPSBRemovedDefaultSourcesKey];
     for (NSString *url in LCNPSBDefaultSourceURLs()) {
         if ([removed containsObject:LCNPSBNormalizedSourceURLKey(url)]) {
+            continue;
+        }
+        if (legacyAllRemoved &&
+            [url isEqualToString:@"https://dl.oneduo.app/source.json"]) {
             continue;
         }
         if ([self recordWithNormalizedURL:url] != nil) continue;
@@ -4341,8 +4389,19 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         } mutableCopy];
         [self applySavedActivationToRecord:record];
         [self applyBlacklistCooldownToRecord:record];
-        @synchronized (self) { [_records addObject:record]; }
+        @synchronized (self) {
+            if (legacyIndex != NSNotFound &&
+                legacyIndex <= _records.count) {
+                [_records insertObject:record atIndex:legacyIndex];
+                legacyIndex++;
+            } else {
+                [_records addObject:record];
+            }
+        }
         changed = YES;
+    }
+    if (changed && _metadata != nil) {
+        [self storeObject:[_metadata copy] forKey:LCNPSBMetadataKey];
     }
     [self storeObject:@YES forKey:LCNPSBDefaultSourcesSeededKey];
     return changed;
@@ -14587,7 +14646,9 @@ heightForRowAtIndexPath:(NSIndexPath *)indexPath {
     // 按钮上距同步减小（见 appCard/downloadCard compact）。
     // 列表布局要放更新说明，仍 104。
     if ([kind isEqualToString:@"update"]) return grid ? 104.0 : 104.0;
-    if ([kind isEqualToString:@"ignored"]) return grid ? 104.0 : 88.0;
+    // 已忽略卡要同时放状态胶囊（打开）与恢复按钮并排/上下，
+    // 还要一行忽略原因，行高比普通卡多留一截防重叠。
+    if ([kind isEqualToString:@"ignored"]) return grid ? 120.0 : 96.0;
     if ([kind isEqualToString:@"recent"]) return grid ? 104.0 : 88.0;
     if ([kind isEqualToString:@"download"]) return grid ? 136.0 : 118.0;
     if ([kind isEqualToString:@"empty"]) return 240.0;
@@ -15606,16 +15667,35 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
                         compact:(BOOL)compact {
     LCNPSBCardView *card = [self appCard:entry width:width height:height
                                  compact:compact update:NO];
-    // 覆盖状态胶囊区域为「恢复」：在卡片右下加恢复按钮。
+    // 状态胶囊（打开）与「恢复」不能叠在同一位置：旧口径恢复
+    // 按钮直接盖在胶囊右半边，两字重叠且胶囊点按区被挡。
+    // 网格卡底行两按钮等宽并排（状态环让位、原因行在按钮
+    // 上方）；列表卡右侧上下两按钮同宽，原因行在左下。
+    LCNPSBStatePill *pill = nil;
+    for (UIView *subview in [card.subviews copy]) {
+        if ([subview isKindOfClass:[LCNPSBStatePill class]]) {
+            pill = (LCNPSBStatePill *)subview;
+        } else if (compact &&
+                   [subview isKindOfClass:[LCNPSBStatusRing class]]) {
+            [subview removeFromSuperview];
+        }
+    }
     UIButton *restore = [UIButton buttonWithType:UIButtonTypeCustom];
     [restore setTitle:@"恢复" forState:UIControlStateNormal];
     [restore setTitleColor:[UIColor systemBlueColor] forState:UIControlStateNormal];
     restore.titleLabel.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightSemibold];
     restore.backgroundColor = [UIColor tertiarySystemFillColor];
-    restore.layer.cornerRadius = 15.0;
-    restore.frame = compact
-        ? CGRectMake(width - 72.0, height - 34.0, 62.0, 30.0)
-        : CGRectMake(width - 80.0, height - 42.0, 68.0, 30.0);
+    if (compact) {
+        CGFloat buttonWidth = (width - 28.0) / 2.0;
+        pill.frame = CGRectMake(10.0, height - 35.0, buttonWidth, 26.0);
+        restore.layer.cornerRadius = 13.0;
+        restore.frame = CGRectMake(18.0 + buttonWidth, height - 35.0,
+                                   buttonWidth, 26.0);
+    } else {
+        pill.frame = CGRectMake(width - 116.0, 8.0, 104.0, 30.0);
+        restore.layer.cornerRadius = 15.0;
+        restore.frame = CGRectMake(width - 116.0, height - 40.0, 104.0, 30.0);
+    }
     __weak typeof(self) weakSelf = self;
     [restore addAction:[UIAction actionWithHandler:^(__kindof UIAction *action) {
         [weakSelf.store unignoreEntry:entry];
@@ -15625,8 +15705,8 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
     UILabel *reason = LCNPSBLabel(entry[@"ignoreReason"] ?: @"已忽略", 11.5,
                                   UIFontWeightRegular, [UIColor secondaryLabelColor]);
     reason.frame = compact
-        ? CGRectMake(10.0, height - 18.0, width - 88.0, 14.0)
-        : CGRectMake(80.0, height - 22.0, width - 170.0, 16.0);
+        ? CGRectMake(10.0, height - 53.0, width - 20.0, 14.0)
+        : CGRectMake(80.0, height - 18.0, width - 204.0, 14.0);
     [card addSubview:reason];
     return card;
 }

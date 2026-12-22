@@ -2685,13 +2685,33 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
         imageView.autoresizingMask =
             UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         imageView.contentMode = UIViewContentModeScaleAspectFill;
+        imageView.tag = 3001;
         [clone addSubview:imageView];
+        // 打开时盖在快照上的图标层（默认藏，关闭收回不用）：
+        // 图标原位展开、快照淡入，照原生 iOS，不露迷你应用画面。
+        LCNPAppModel *app = [self appForSwitcherState:state];
+        UIImage *iconImage = [self iconForSwitcherState:state app:app];
+        clone.backgroundColor = LCNPAverageColorForImage(iconImage);
+        UIImageView *icon = [[UIImageView alloc] initWithImage:iconImage];
+        icon.frame = clone.bounds;
+        icon.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin |
+            UIViewAutoresizingFlexibleRightMargin |
+            UIViewAutoresizingFlexibleTopMargin |
+            UIViewAutoresizingFlexibleBottomMargin;
+        icon.contentMode = UIViewContentModeScaleAspectFill;
+        icon.clipsToBounds = YES;
+        icon.layer.cornerRadius = CGRectGetWidth(frame) * 0.225;
+        icon.layer.cornerCurve = kCACornerCurveContinuous;
+        icon.alpha = 0.0;
+        icon.tag = 3002;
+        [clone addSubview:icon];
         return clone;
     }
     // 没截到真画面也不许空白纯色：液态玻璃海报 + 桌面同源图标 + 名称。
     UIVisualEffectView *glass = LCNPCreateLiquidGlassView(28.0);
     // 无快照海报玻璃压低透明度，展开到全屏也不整屏白雾。
     glass.alpha = 0.45;
+    glass.tag = 3004;
     glass.frame = clone.bounds;
     glass.autoresizingMask =
         UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
@@ -2712,6 +2732,7 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
     icon.layer.cornerCurve = kCACornerCurveContinuous;
     icon.clipsToBounds = YES;
     icon.contentMode = UIViewContentModeScaleAspectFill;
+    icon.tag = 3002;
     [clone addSubview:icon];
     UILabel *name = [[UILabel alloc] initWithFrame:CGRectMake(
         24.0, CGRectGetMidY(frame) + iconSize / 2.0 - 6.0,
@@ -2728,6 +2749,7 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
     name.layer.shadowOpacity = 0.35;
     name.layer.shadowRadius = 6.0;
     name.layer.shadowOffset = CGSizeZero;
+    name.tag = 3003;
     [clone addSubview:name];
     return clone;
 }
@@ -2779,25 +2801,65 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                                  (int64_t)(0.6 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), finish);
-    // 打开（展开到全屏）照三合一：0.45 秒、阻尼 0.85、初速 0、
-    // EaseOut，圆角收平到 0；关闭收回保持原参数不动。
+    // 打开照原生 iOS：图标原位原尺寸长成全屏，约 0.38 秒临界
+    // 阻尼不弹跳；快照保持全屏尺寸居中被窗口裁切揭示（不拉伸），
+    // 图标居中放大淡出、快照淡入。关闭收回保持原参数不动。
     BOOL opening = CGRectGetWidth(toFrame) >= 120.0;
-    [UIView animateWithDuration:opening ? 0.45 : 0.34 delay:0.0
-         usingSpringWithDamping:opening ? 0.85 : 0.86
+    UIView *snapshotView = [clone viewWithTag:3001];
+    UIView *iconView = [clone viewWithTag:3002];
+    if (opening) {
+        if (snapshotView != nil) {
+            snapshotView.frame = CGRectMake(
+                (CGRectGetWidth(fromFrame) - CGRectGetWidth(toFrame)) / 2.0,
+                (CGRectGetHeight(fromFrame) - CGRectGetHeight(toFrame)) / 2.0,
+                CGRectGetWidth(toFrame), CGRectGetHeight(toFrame));
+            snapshotView.autoresizingMask =
+                UIViewAutoresizingFlexibleLeftMargin |
+                UIViewAutoresizingFlexibleRightMargin |
+                UIViewAutoresizingFlexibleTopMargin |
+                UIViewAutoresizingFlexibleBottomMargin;
+            snapshotView.alpha = 0.0;
+            iconView.frame = clone.bounds;
+            iconView.alpha = 1.0;
+        } else {
+            // 无快照：去玻璃海报与名称，图标铺满原位展开淡出，
+            // 底色取图标平均色，不整屏白雾。
+            [clone viewWithTag:3004].alpha = 0.0;
+            [clone viewWithTag:3003].alpha = 0.0;
+            clone.backgroundColor = LCNPAverageColorForImage(
+                [(UIImageView *)iconView image]);
+            iconView.frame = clone.bounds;
+            iconView.layer.cornerRadius =
+                CGRectGetWidth(fromFrame) * 0.225;
+        }
+    }
+    [UIView animateWithDuration:opening ? 0.38 : 0.34 delay:0.0
+         usingSpringWithDamping:opening ? 1.0 : 0.86
           initialSpringVelocity:opening ? 0.0 : 0.08
-                        options:(opening ? UIViewAnimationOptionCurveEaseOut : 0) |
-                                UIViewAnimationOptionBeginFromCurrentState |
+                        options:UIViewAnimationOptionBeginFromCurrentState |
                                 UIViewAnimationOptionAllowUserInteraction
                      animations:^{
         clone.frame = toFrame;
         clone.layer.cornerRadius =
             CGRectGetWidth(toFrame) < 120.0 ? 13.2 : 0.0;
-        if (CGRectGetWidth(toFrame) < 120.0) {
+        if (opening) {
+            snapshotView.alpha = 1.0;
+        } else {
             clone.alpha = 0.0;
         }
     } completion:^(BOOL finished) {
         finish();
     }];
+    if (opening && iconView != nil) {
+        [UIView animateWithDuration:0.26
+                              delay:0.10
+                            options:UIViewAnimationOptionCurveEaseOut |
+                                    UIViewAnimationOptionBeginFromCurrentState
+                         animations:^{
+            iconView.transform = CGAffineTransformMakeScale(1.45, 1.45);
+            iconView.alpha = 0.0;
+        } completion:nil];
+    }
 }
 
 - (void)minimizeStateKeepingAlive:(LCNPGuestState *)state
@@ -4566,13 +4628,10 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
     CGRect toFrame = [guestView convertRect:guestView.bounds toView:nil];
     if (CGRectIsEmpty(toFrame)) toFrame = [UIScreen mainScreen].bounds;
     __weak typeof(self) weakSelf = self;
-    CGRect openingStartFrame = CGRectMake(CGRectGetMidX(fromFrame) - 28.0,
-                                          CGRectGetMidY(fromFrame) - 28.0,
-                                          56.0, 56.0);
     [self animateTransitionCloneForState:state
-                               fromFrame:openingStartFrame
+                               fromFrame:fromFrame
                                  toFrame:toFrame
-                            cornerRadius:56.0 * 0.22
+                            cornerRadius:CGRectGetWidth(fromFrame) * 0.225
                               completion:^{
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (strongSelf == nil) return;

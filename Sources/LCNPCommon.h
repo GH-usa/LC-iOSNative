@@ -226,10 +226,15 @@ NSString *LCNPUpdateKeyForApp(LCNPAppModel *_Nullable app);
 UIVisualEffectView *LCNPCreateLiquidGlassView(CGFloat cornerRadius);
 /// 同上但不加白色描边（桌面 Dock 用，只保留玻璃底）。
 UIVisualEffectView *LCNPCreateLiquidGlassViewWithoutBorder(CGFloat cornerRadius);
+/// 文件夹专用清透液态玻璃：比通用玻璃更透，只留上下缘折射光，
+/// 不铺斜向白雾；文件夹图标、打开面板与标题圆按钮共用。
+UIVisualEffectView *LCNPCreateFolderLiquidGlassView(CGFloat cornerRadius);
 /// 全屏/大面积背景玻璃（文件夹、切换器、搜索）：强模糊透色，不压灰。
 UIVisualEffectView *LCNPCreateLiquidGlassBackdropView(void);
 /// 给普通视图套同一套细亮边/折射高光（按钮、胶囊、卡片用）。
 void LCNPApplyLiquidGlassEdge(UIView *view, CGFloat cornerRadius);
+/// 图标平均色：打开动画里图标淡出后露出的底色，避免白/黑硬切。
+UIColor *LCNPAverageColorForImage(UIImage *_Nullable image);
 
 #pragma mark - 防御式私有调用工具（供各模块复用）
 

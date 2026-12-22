@@ -300,7 +300,10 @@ static char LCNPEdgeSwipeBackTriggeredKey;
 @interface LCNPLiquidGlassView : UIVisualEffectView
 @property (nonatomic, strong) CAGradientLayer *highlightLayer;
 @property (nonatomic, strong) CAShapeLayer *edgeLayer;
+@property (nonatomic, strong) CAShapeLayer *specularLayer;
+@property (nonatomic, strong) CAShapeLayer *refractionLayer;
 @property (nonatomic, assign) CGFloat glassCornerRadius;
+@property (nonatomic, assign) BOOL folderGlass;
 @end
 
 @implementation LCNPLiquidGlassView
@@ -313,12 +316,22 @@ static char LCNPEdgeSwipeBackTriggeredKey;
     CGFloat inset = 0.75;
     CGRect edgeRect = CGRectInset(bounds, inset, inset);
     CGFloat radius = MAX(0.0, self.glassCornerRadius - inset);
-    self.edgeLayer.path = [UIBezierPath
+    CGPathRef edgePath = [UIBezierPath
         bezierPathWithRoundedRect:edgeRect cornerRadius:radius].CGPath;
+    self.edgeLayer.path = edgePath;
+    if (self.folderGlass) {
+        // 原生文件夹的亮边不是整圈同亮：上缘接住光、下缘只有
+        // 一线折射回光，左右自然衰减。圆角矩形路径自左上起笔，
+        // 前半段约合上/右缘，后半段约合下/左缘。
+        self.specularLayer.frame = bounds;
+        self.specularLayer.path = edgePath;
+        self.refractionLayer.frame = bounds;
+        self.refractionLayer.path = edgePath;
+    }
 }
 @end
 
-static UIVisualEffect *LCNPLiquidGlassEffect(BOOL backdrop) {
+static UIVisualEffect *LCNPLiquidGlassEffect(BOOL backdrop, BOOL folder) {
     @try {
         Class glassClass = NSClassFromString(@"UIGlassEffect");
         SEL factory = NSSelectorFromString(@"effectWithStyle:");
@@ -329,7 +342,8 @@ static UIVisualEffect *LCNPLiquidGlassEffect(BOOL backdrop) {
                 glassClass, factory, 0);
             // UIGlassEffect 属性跨版本防御设置：清透、不要灰 tint。
             @try {
-                [effect setValue:[UIColor colorWithWhite:1.0 alpha:0.06]
+                [effect setValue:[UIColor colorWithWhite:1.0
+                                                   alpha:folder ? 0.015 : 0.06]
                           forKey:@"tintColor"];
             } @catch (NSException *exception) {
             }
@@ -344,34 +358,54 @@ static UIVisualEffect *LCNPLiquidGlassEffect(BOOL backdrop) {
     } @catch (NSException *exception) {
     }
     // 旧系统退回：超薄材质本身最透，色彩能透出来；绝不用深色材质压灰。
+    // 文件夹与全屏背景用自适应超薄材质，随壁纸明暗透色；
+    // 通用小玻璃保留浅色材质。都不用深色块压灰。
     return [UIBlurEffect effectWithStyle:
-        backdrop ? UIBlurEffectStyleSystemUltraThinMaterial
-                 : UIBlurEffectStyleSystemUltraThinMaterialLight];
+        (backdrop || folder) ? UIBlurEffectStyleSystemUltraThinMaterial
+                             : UIBlurEffectStyleSystemUltraThinMaterialLight];
 }
 
 static void LCNPDecorateLiquidGlassView(LCNPLiquidGlassView *view,
                                         CGFloat cornerRadius,
-                                        BOOL withBorder) {
+                                        BOOL withBorder,
+                                        BOOL folder) {
     view.glassCornerRadius = cornerRadius;
-    view.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.05];
+    view.folderGlass = folder;
+    view.backgroundColor = [UIColor colorWithWhite:1.0
+                                             alpha:folder ? 0.018 : 0.05];
     view.layer.cornerRadius = cornerRadius;
     view.layer.cornerCurve = kCACornerCurveContinuous;
     view.clipsToBounds = YES;
     if (withBorder) {
         view.layer.borderWidth = 0.5;
-        view.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.42].CGColor;
+        view.layer.borderColor = [UIColor colorWithWhite:1.0
+                                                   alpha:folder ? 0.24 : 0.42].CGColor;
     }
 
     CAGradientLayer *highlight = [CAGradientLayer layer];
-    highlight.colors = @[
-        (id)[UIColor colorWithWhite:1.0 alpha:0.34].CGColor,
-        (id)[UIColor colorWithWhite:1.0 alpha:0.10].CGColor,
-        (id)[UIColor colorWithWhite:1.0 alpha:0.0].CGColor,
-        (id)[UIColor colorWithWhite:1.0 alpha:0.14].CGColor,
-    ];
-    highlight.locations = @[@0.0, @0.22, @0.62, @1.0];
-    highlight.startPoint = CGPointMake(0.08, 0.0);
-    highlight.endPoint = CGPointMake(0.92, 1.0);
+    if (folder) {
+        // 文件夹只在上缘留薄光、底部留极淡回光，中部完全清透，
+        // 壁纸和迷你图标颜色不被斜向白雾洗掉。
+        highlight.colors = @[
+            (id)[UIColor colorWithWhite:1.0 alpha:0.15].CGColor,
+            (id)[UIColor colorWithWhite:1.0 alpha:0.025].CGColor,
+            (id)[UIColor colorWithWhite:1.0 alpha:0.0].CGColor,
+            (id)[UIColor colorWithWhite:1.0 alpha:0.07].CGColor,
+        ];
+        highlight.locations = @[@0.0, @0.16, @0.78, @1.0];
+        highlight.startPoint = CGPointMake(0.5, 0.0);
+        highlight.endPoint = CGPointMake(0.5, 1.0);
+    } else {
+        highlight.colors = @[
+            (id)[UIColor colorWithWhite:1.0 alpha:0.34].CGColor,
+            (id)[UIColor colorWithWhite:1.0 alpha:0.10].CGColor,
+            (id)[UIColor colorWithWhite:1.0 alpha:0.0].CGColor,
+            (id)[UIColor colorWithWhite:1.0 alpha:0.14].CGColor,
+        ];
+        highlight.locations = @[@0.0, @0.22, @0.62, @1.0];
+        highlight.startPoint = CGPointMake(0.08, 0.0);
+        highlight.endPoint = CGPointMake(0.92, 1.0);
+    }
     highlight.cornerCurve = kCACornerCurveContinuous;
     highlight.masksToBounds = YES;
     [view.contentView.layer insertSublayer:highlight atIndex:0];
@@ -380,35 +414,80 @@ static void LCNPDecorateLiquidGlassView(LCNPLiquidGlassView *view,
     if (withBorder) {
         CAShapeLayer *edge = [CAShapeLayer layer];
         edge.fillColor = [UIColor clearColor].CGColor;
-        edge.strokeColor = [UIColor colorWithWhite:1.0 alpha:0.58].CGColor;
-        edge.lineWidth = 1.0;
+        edge.strokeColor = [UIColor colorWithWhite:1.0
+                                             alpha:folder ? 0.20 : 0.58].CGColor;
+        edge.lineWidth = folder ? 0.75 : 1.0;
         [view.contentView.layer addSublayer:edge];
         view.edgeLayer = edge;
+    }
+    if (folder) {
+        CAShapeLayer *specular = [CAShapeLayer layer];
+        specular.fillColor = [UIColor clearColor].CGColor;
+        specular.strokeColor = [UIColor colorWithWhite:1.0 alpha:0.72].CGColor;
+        specular.lineWidth = 1.0;
+        specular.strokeStart = 0.03;
+        specular.strokeEnd = 0.47;
+        specular.lineCap = kCALineCapRound;
+        [view.contentView.layer addSublayer:specular];
+        view.specularLayer = specular;
+        CAShapeLayer *refraction = [CAShapeLayer layer];
+        refraction.fillColor = [UIColor clearColor].CGColor;
+        refraction.strokeColor = [UIColor colorWithWhite:1.0 alpha:0.26].CGColor;
+        refraction.lineWidth = 0.75;
+        refraction.strokeStart = 0.55;
+        refraction.strokeEnd = 0.96;
+        refraction.lineCap = kCALineCapRound;
+        [view.contentView.layer addSublayer:refraction];
+        view.refractionLayer = refraction;
     }
 }
 
 UIVisualEffectView *LCNPCreateLiquidGlassView(CGFloat cornerRadius) {
     LCNPLiquidGlassView *view = [[LCNPLiquidGlassView alloc]
-        initWithEffect:LCNPLiquidGlassEffect(NO)];
-    LCNPDecorateLiquidGlassView(view, cornerRadius, YES);
+        initWithEffect:LCNPLiquidGlassEffect(NO, NO)];
+    LCNPDecorateLiquidGlassView(view, cornerRadius, YES, NO);
     return view;
 }
 
 UIVisualEffectView *LCNPCreateLiquidGlassViewWithoutBorder(CGFloat cornerRadius) {
     LCNPLiquidGlassView *view = [[LCNPLiquidGlassView alloc]
-        initWithEffect:LCNPLiquidGlassEffect(NO)];
-    LCNPDecorateLiquidGlassView(view, cornerRadius, NO);
+        initWithEffect:LCNPLiquidGlassEffect(NO, NO)];
+    LCNPDecorateLiquidGlassView(view, cornerRadius, NO, NO);
+    return view;
+}
+
+UIVisualEffectView *LCNPCreateFolderLiquidGlassView(CGFloat cornerRadius) {
+    LCNPLiquidGlassView *view = [[LCNPLiquidGlassView alloc]
+        initWithEffect:LCNPLiquidGlassEffect(NO, YES)];
+    LCNPDecorateLiquidGlassView(view, cornerRadius, YES, YES);
     return view;
 }
 
 UIVisualEffectView *LCNPCreateLiquidGlassBackdropView(void) {
     LCNPLiquidGlassView *view = [[LCNPLiquidGlassView alloc]
-        initWithEffect:LCNPLiquidGlassEffect(YES)];
+        initWithEffect:LCNPLiquidGlassEffect(YES, NO)];
     // 背景只强模糊透色：不加灰/黑 tint，壁纸与应用色彩透出来。
     view.glassCornerRadius = 0.0;
     view.backgroundColor = [UIColor clearColor];
     view.clipsToBounds = YES;
     return view;
+}
+
+UIColor *LCNPAverageColorForImage(UIImage *image) {
+    CGImageRef cgImage = image.CGImage;
+    if (cgImage == NULL) return [UIColor systemBackgroundColor];
+    unsigned char pixel[4] = {0, 0, 0, 0};
+    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+    CGContextRef context = CGBitmapContextCreate(
+        pixel, 1, 1, 8, 4, space,
+        (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+    CGColorSpaceRelease(space);
+    if (context == NULL) return [UIColor systemBackgroundColor];
+    CGContextDrawImage(context, CGRectMake(0, 0, 1, 1), cgImage);
+    CGContextRelease(context);
+    return [UIColor colorWithRed:pixel[0] / 255.0
+                           green:pixel[1] / 255.0
+                            blue:pixel[2] / 255.0 alpha:1.0];
 }
 
 void LCNPApplyLiquidGlassEdge(UIView *view, CGFloat cornerRadius) {

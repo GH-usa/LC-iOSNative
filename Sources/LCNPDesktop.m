@@ -430,7 +430,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     [self addSubview:self.iconImageView];
 
     // 文件夹图标：iOS 原生液态玻璃风——毛玻璃半透明圆角底 + 小图标网格。
-    self.folderPreviewView = LCNPCreateLiquidGlassView(13.2);
+    self.folderPreviewView = LCNPCreateFolderLiquidGlassView(13.2);
     self.folderPreviewView.userInteractionEnabled = NO;
     self.folderPreviewView.hidden = YES;
     [self addSubview:self.folderPreviewView];
@@ -919,6 +919,9 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         : ([app cachedIconImage] ?: [app placeholderIconImage]);
     self.iconImageView.hidden = isFolder;
     self.folderPreviewView.hidden = !isFolder;
+    // 文件夹自带清透折射边，普通图标的斜向高光盖上去会把
+    // 迷你图标糊成白雾，原生文件夹图标没有这一层。
+    self.glassHighlightView.hidden = isFolder;
     if (isFolder) {
         for (NSInteger index = 0; index < 9; index++) {
             UIImageView *mini = (UIImageView *)
@@ -1388,6 +1391,8 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 @property (nonatomic, assign) NSTimeInterval lastEdgeFlipTime;
 @property (nonatomic, strong) NSMutableArray<NSString *> *dockOrderNames;
 @property (nonatomic, strong) UIView *folderOverlayView;
+@property (nonatomic, weak) UIView *folderOverlayContentView;
+@property (nonatomic, weak) UIView *folderOverlayBackdropView;
 @property (nonatomic, weak) LCNPAppIconView *folderOverlayIconView;
 @property (nonatomic, weak) UITextField *folderTitleField;
 @property (nonatomic, weak) UIPageControl *folderPageControl;
@@ -1415,10 +1420,10 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 @property (nonatomic, strong) NSMutableSet<NSString *> *revealedHiddenNames;
 @property (nonatomic, weak) LCNPAppIconView *folderCandidateView;
 @property (nonatomic, assign) CGPoint folderCandidateCenter;
-/// 候选判定半径（x/y 分开，按格步距算，认目标实际位置）。
+/// 候选判定半径（x/y 分开，按格步距算，只认目标原始槽位中心）。
 @property (nonatomic, assign) CGPoint folderCandidateRadii;
 @property (nonatomic, assign) BOOL folderArmed;
-@property (nonatomic, assign) CGPoint folderCandidateStartPoint;
+@property (nonatomic, assign) NSTimeInterval folderCandidateSince;
 @property (nonatomic, assign) NSInteger folderCandidateToken;
 @property (nonatomic, assign) CGPoint lastDragPoint;
 @property (nonatomic, assign) BOOL sourcesPrefetchStarted;
@@ -1517,6 +1522,8 @@ oppositeMultitask:(BOOL)currentlyMultitask;
                 inArray:(NSArray<LCNPAppModel *> *)array;
 - (CGRect)dockSlotFrameInDockForIndex:(NSInteger)index;
 - (void)layoutDragPreviewAnimated;
+- (void)layoutDragPreviewAnimatedWithGrid:(NSArray<LCNPAppModel *> *)grid
+                                     dock:(NSArray<LCNPAppModel *> *)dock;
 - (BOOL)dragPreviewChangedToGrid:(NSArray<LCNPAppModel *> *)grid
                             dock:(NSArray<LCNPAppModel *> *)dock;
 - (NSInteger)dragTargetIndexAtPoint:(CGPoint)point;
@@ -2582,6 +2589,13 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     [self updateDesktopScrollEnabled];
     if (self.folderOverlayView != nil) {
         self.folderOverlayView.frame = bounds;
+        // 旋转/改尺寸后展开锚点回到中心，免内容组错位。
+        UIView *folderContent = self.folderOverlayContentView;
+        if (folderContent != nil &&
+            CGAffineTransformIsIdentity(folderContent.transform)) {
+            folderContent.layer.anchorPoint = CGPointMake(0.5, 0.5);
+            folderContent.frame = bounds;
+        }
     }
     self.emptyLabel.frame = CGRectMake(32.0, scrollTop + scrollHeight / 2.0 - 30.0,
                                        width - 64.0, 60.0);
@@ -3923,14 +3937,24 @@ oppositeMultitask:(BOOL)currentlyMultitask;
         [self commitFolderTitleField:self.folderTitleField];
         [self.folderTitleField resignFirstResponder];
     }
+    UIView *content = self.folderOverlayContentView;
+    UIView *backdrop = self.folderOverlayBackdropView;
     self.folderOverlayView = nil;
+    self.folderOverlayContentView = nil;
+    self.folderOverlayBackdropView = nil;
     self.folderOverlayIconView = nil;
     self.folderTitleField = nil;
     [self updateDesktopScrollEnabled];
     if (animated && !UIAccessibilityIsReduceMotionEnabled()) {
-        [UIView animateWithDuration:0.24 animations:^{
-            overlay.alpha = 0.0;
-            overlay.transform = CGAffineTransformMakeScale(0.96, 0.96);
+        // 照原生收回：标题与面板一起缩向文件夹图标原位，
+        // 背景模糊单独淡出，不整屏缩放。
+        [UIView animateWithDuration:0.26 delay:0
+                            options:UIViewAnimationOptionCurveEaseIn |
+                                    UIViewAnimationOptionBeginFromCurrentState
+                         animations:^{
+            backdrop.alpha = 0.0;
+            content.alpha = 0.0;
+            content.transform = CGAffineTransformMakeScale(0.78, 0.78);
         } completion:^(BOOL finished) {
             [overlay removeFromSuperview];
         }];
@@ -4048,14 +4072,31 @@ oppositeMultitask:(BOOL)currentlyMultitask;
 
     UIView *overlay = [[UIView alloc] initWithFrame:self.view.bounds];
     overlay.backgroundColor = [UIColor clearColor];
-    UIVisualEffectView *backdrop = LCNPCreateLiquidGlassBackdropView();
-    backdrop.frame = overlay.bounds;
+    // 背景层单独淡入：强模糊透壁纸色，再压一层极淡暗色，
+    // 照原生打开文件夹时桌面退后、面板浮起的层次。
+    UIView *backdrop = [[UIView alloc] initWithFrame:overlay.bounds];
     backdrop.autoresizingMask = UIViewAutoresizingFlexibleWidth |
                                 UIViewAutoresizingFlexibleHeight;
+    UIVisualEffectView *blur = LCNPCreateLiquidGlassBackdropView();
+    blur.frame = backdrop.bounds;
+    blur.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                            UIViewAutoresizingFlexibleHeight;
+    [backdrop addSubview:blur];
+    UIView *dim = [[UIView alloc] initWithFrame:backdrop.bounds];
+    dim.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.12];
+    dim.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                           UIViewAutoresizingFlexibleHeight;
+    dim.userInteractionEnabled = NO;
+    [backdrop addSubview:dim];
     [overlay addSubview:backdrop];
     UITapGestureRecognizer *backdropTap = [[UITapGestureRecognizer alloc]
         initWithTarget:self action:@selector(handleFolderBackdropTap:)];
     [backdrop addGestureRecognizer:backdropTap];
+    // 标题、菜单钮与面板同组，从文件夹图标原位展开/收回。
+    UIView *content = [[UIView alloc] initWithFrame:overlay.bounds];
+    content.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                               UIViewAutoresizingFlexibleHeight;
+    [overlay addSubview:content];
 
     CGFloat width = CGRectGetWidth(self.view.bounds);
     CGFloat height = CGRectGetHeight(self.view.bounds);
@@ -4099,14 +4140,14 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     title.layer.shadowOpacity = 0.30;
     title.layer.shadowOffset = CGSizeMake(0, 1);
     title.layer.shadowRadius = 2.0;
-    [overlay addSubview:title];
+    [content addSubview:title];
     self.folderTitleField = title;
 
     // 重命名/解散收进标题行右侧玻璃圆按钮，不占面板主体。
     UIButton *more = [UIButton buttonWithType:UIButtonTypeSystem];
     more.frame = CGRectMake(panelX + panelWidth - 44.0, titleY + 4.0,
                             36.0, 36.0);
-    UIVisualEffectView *moreGlass = LCNPCreateLiquidGlassView(18.0);
+    UIVisualEffectView *moreGlass = LCNPCreateFolderLiquidGlassView(18.0);
     moreGlass.frame = more.bounds;
     moreGlass.userInteractionEnabled = NO;
     [more addSubview:moreGlass];
@@ -4152,15 +4193,26 @@ oppositeMultitask:(BOOL)currentlyMultitask;
         }],
         dissolveAction,
     ]];
-    [overlay addSubview:more];
+    [content addSubview:more];
 
-    UIVisualEffectView *panel = LCNPCreateLiquidGlassView(40.0);
+    // 面板阴影单独一层：玻璃视图本身裁切，阴影挂它身上出不来。
+    UIView *panelShadow = [[UIView alloc]
+        initWithFrame:CGRectMake(panelX, panelY, panelWidth, panelHeight)];
+    panelShadow.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.08];
+    panelShadow.layer.cornerRadius = 40.0;
+    panelShadow.layer.cornerCurve = kCACornerCurveContinuous;
+    panelShadow.layer.shadowColor = [UIColor blackColor].CGColor;
+    panelShadow.layer.shadowOpacity = 0.24;
+    panelShadow.layer.shadowRadius = 30.0;
+    panelShadow.layer.shadowOffset = CGSizeMake(0, 16);
+    panelShadow.layer.shadowPath = [UIBezierPath
+        bezierPathWithRoundedRect:panelShadow.bounds
+                     cornerRadius:40.0].CGPath;
+    panelShadow.userInteractionEnabled = NO;
+    [content addSubview:panelShadow];
+    UIVisualEffectView *panel = LCNPCreateFolderLiquidGlassView(40.0);
     panel.frame = CGRectMake(panelX, panelY, panelWidth, panelHeight);
-    panel.layer.shadowColor = [UIColor blackColor].CGColor;
-    panel.layer.shadowOpacity = 0.22;
-    panel.layer.shadowRadius = 28.0;
-    panel.layer.shadowOffset = CGSizeMake(0, 14);
-    [overlay addSubview:panel];
+    [content addSubview:panel];
 
     UIScrollView *scroll = [[UIScrollView alloc]
         initWithFrame:CGRectMake(18.0, 18.0, panelWidth - 36.0, gridHeight)];
@@ -4219,22 +4271,43 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     [panel.contentView addSubview:pageControl];
     self.folderPageControl = pageControl;
 
-    overlay.alpha = 0.0;
     [self.view addSubview:overlay];
     [self.view bringSubviewToFront:overlay];
     self.folderOverlayView = overlay;
+    self.folderOverlayContentView = content;
+    self.folderOverlayBackdropView = backdrop;
     self.folderOverlayIconView = iconView;
     self.scrollView.scrollEnabled = NO;
     if (UIAccessibilityIsReduceMotionEnabled()) {
-        overlay.alpha = 1.0;
+        backdrop.alpha = 1.0;
+        content.alpha = 1.0;
     } else {
-        overlay.transform = CGAffineTransformMakeScale(0.92, 0.92);
-        [UIView animateWithDuration:0.34 delay:0
-             usingSpringWithDamping:0.86 initialSpringVelocity:0.2
+        // 锚点钉在所点文件夹图标中心：面板像原生那样从图标
+        // 长出来，而不是整屏居中放大。图标不在层级里时退回屏心。
+        CGRect iconRect = [iconView convertRect:[iconView iconImageFrameInBounds]
+                                         toView:overlay];
+        CGPoint anchor = CGPointMake(
+            CGRectGetMidX(iconRect) / MAX(1.0, width),
+            CGRectGetMidY(iconRect) / MAX(1.0, height));
+        if (!isfinite(anchor.x) || !isfinite(anchor.y) ||
+            CGRectIsEmpty(iconRect)) {
+            anchor = CGPointMake(0.5, 0.5);
+        }
+        anchor.x = MIN(1.0, MAX(0.0, anchor.x));
+        anchor.y = MIN(1.0, MAX(0.0, anchor.y));
+        content.layer.anchorPoint = anchor;
+        content.layer.position = CGPointMake(anchor.x * width,
+                                             anchor.y * height);
+        backdrop.alpha = 0.0;
+        content.alpha = 0.0;
+        content.transform = CGAffineTransformMakeScale(0.78, 0.78);
+        [UIView animateWithDuration:0.38 delay:0
+             usingSpringWithDamping:0.88 initialSpringVelocity:0.15
                             options:UIViewAnimationOptionBeginFromCurrentState
                          animations:^{
-            overlay.alpha = 1.0;
-            overlay.transform = CGAffineTransformIdentity;
+            backdrop.alpha = 1.0;
+            content.alpha = 1.0;
+            content.transform = CGAffineTransformIdentity;
         } completion:nil];
     }
     [self scheduleIconLoading];
@@ -6251,8 +6324,14 @@ oppositeMultitask:(BOOL)currentlyMultitask {
 /// 按预览数组实时让位：其余图标弹簧滑到新位置，原位只留空位，
 /// 被拖图标本体隐藏、只有克隆跟手，不再重叠出两个。
 - (void)layoutDragPreviewAnimated {
-    NSArray<LCNPAppModel *> *grid = self.dragPreviewGridApps ?: self.apps;
-    NSArray<LCNPAppModel *> *dock = self.dragPreviewDockApps ?: @[];
+    [self layoutDragPreviewAnimatedWithGrid:self.dragPreviewGridApps ?: self.apps
+                                       dock:self.dragPreviewDockApps ?: @[]];
+}
+
+/// 按指定数组布局但不改已存的换位预览：文件夹候选期间画面回原始
+/// 布局让目标回到克隆下方，未武装松手仍可按已存预览换位。
+- (void)layoutDragPreviewAnimatedWithGrid:(NSArray<LCNPAppModel *> *)grid
+                                     dock:(NSArray<LCNPAppModel *> *)dock {
     __weak typeof(self) weakSelf = self;
     [UIView animateWithDuration:0.32 delay:0
          usingSpringWithDamping:0.85 initialSpringVelocity:0.2
@@ -6287,8 +6366,8 @@ oppositeMultitask:(BOOL)currentlyMultitask {
                 view.alpha = 0.0;
                 continue;
             }
-            view.alpha = (view == strongSelf.folderCandidateView &&
-                          strongSelf.folderArmed) ? 0.78 : 1.0;
+            view.alpha = view == strongSelf.folderCandidateView
+                ? (strongSelf.folderArmed ? 0.78 : 0.90) : 1.0;
             // Dock↔桌面互拖样式同步：进网格用网格卡片样式、进 Dock
             // 用无标签原生图标，商店/设置与普通应用一致换位。
             view.layoutMode = showsLabel
@@ -6457,99 +6536,112 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     return nil;
 }
 
-/// 目标图标拖动前的原始槽位图标中心（网格/Dock 分开认）。
-/// 让位预览会把目标挤走一格、被拖应用占进它原位：只认实际
-/// （挤走后）中心时，用户叠在目标原位置停住，判定圈里没有
-/// 任何目标，停再久也不武装、只能换位（真机已现：拖红果叠
-/// BattLab 停住建不了文件夹）。只认原始中心也不行：用户追着
-/// 挤走后的图标停住同样对不上。故候选双锚点取近者。
-- (CGPoint)originalIconCenterForView:(LCNPAppIconView *)view
-                               found:(BOOL *)found {
-    if (found != NULL) *found = NO;
-    CGRect iconFrame = [view iconImageFrameInBounds];
-    CGFloat offsetX = CGRectGetMidX(iconFrame) -
-        CGRectGetWidth(view.bounds) / 2.0;
-    NSInteger gridIndex = [self indexOfApp:view.app
-                                   inArray:self.dragOriginalGridApps ?: @[]];
-    if (gridIndex != NSNotFound) {
-        CGRect cell = [self cellFrameInScrollForIndex:gridIndex];
-        CGRect cellInView = [self.scrollView convertRect:cell
-                                                  toView:self.view];
-        if (found != NULL) *found = YES;
-        return CGPointMake(CGRectGetMidX(cellInView) + offsetX,
-                           CGRectGetMinY(cellInView) +
-                               CGRectGetMidY(iconFrame));
-    }
-    NSInteger dockIndex = [self indexOfApp:view.app
+/// 目标在拖动开始时原始槽位的图标中心。只认原始槽位，绝不追
+/// 让位预览挤走后的实际位置：预览一让位目标就逃开一格，用户
+/// 叠在它原位置停住时判定圈里没有目标，停再久也武装不了；
+/// 追着挤走后的图标跑，候选身份/中心又随预览反复变，停留
+/// 计时被反复重置。原生判定认的是槽位：拖到目标槽位中心区
+/// 停住成文件夹，拖过槽位边缘/缝隙则让位换位。
+/// 中心按原始区（网格/Dock）与当前桌面布局几何现算，不用目标
+/// 视图当前 bounds/图标框——预览中它可能已被挪到另一区并换了
+/// 样式，拿当前框算原始中心会偏。
+- (CGPoint)originalIconCenterForApp:(LCNPAppModel *)app isDock:(BOOL)isDock {
+    if (isDock) {
+        NSInteger index = [self indexOfApp:app
                                    inArray:self.dragOriginalDockApps ?: @[]];
-    if (dockIndex != NSNotFound) {
-        CGRect slot = [self dockSlotFrameInDockForIndex:dockIndex];
-        CGRect slotInView = [self.dockView.contentView convertRect:slot
-                                                             toView:self.view];
-        if (found != NULL) *found = YES;
-        return CGPointMake(CGRectGetMidX(slotInView) + offsetX,
-                           CGRectGetMinY(slotInView) +
-                               CGRectGetMidY(iconFrame));
+        if (index == NSNotFound) return CGPointMake(-1000.0, -1000.0);
+        CGRect slot = [self dockSlotFrameInDockForIndex:index];
+        CGRect frame = [self.dockView.contentView convertRect:slot
+                                                       toView:self.view];
+        // Dock 图标 60、无标题、整组居中，中心即槽位中心。
+        return CGPointMake(CGRectGetMidX(frame), CGRectGetMidY(frame));
     }
-    return CGPointZero;
+    NSInteger index = [self indexOfApp:app
+                               inArray:self.dragOriginalGridApps ?: @[]];
+    if (index == NSNotFound) return CGPointMake(-1000.0, -1000.0);
+    CGRect cell = [self cellFrameInScrollForIndex:index];
+    CGRect frame = [self.scrollView convertRect:cell toView:self.view];
+    switch ([LCNPSettings desktopLayoutMode]) {
+        case LCNPDesktopLayoutModeAnimeCard: {
+            CGFloat side = MIN(72.0, MAX(44.0, CGRectGetHeight(frame) - 64.0));
+            return CGPointMake(CGRectGetMidX(frame),
+                               CGRectGetMinY(frame) + 16.0 + side / 2.0);
+        }
+        case LCNPDesktopLayoutModeNativeList: {
+            CGFloat side = MIN(52.0, CGRectGetHeight(frame) - 16.0);
+            return CGPointMake(CGRectGetMinX(frame) + 14.0 + side / 2.0,
+                               CGRectGetMidY(frame));
+        }
+        case LCNPDesktopLayoutModeSanHeYiGrid: {
+            CGFloat side = MIN(58.0, MAX(40.0, CGRectGetHeight(frame) - 24.0));
+            return CGPointMake(CGRectGetMinX(frame) + 14.0 + side / 2.0,
+                               CGRectGetMidY(frame));
+        }
+        case LCNPDesktopLayoutModeNative:
+        default: {
+            CGFloat pageWidth = CGRectGetWidth(self.scrollView.bounds);
+            CGFloat iconSide = LCNPNativeIconSideForScreenWidth(pageWidth);
+            CGFloat iconTop = MAX(2.0,
+                (CGRectGetHeight(frame) - iconSide - 19.0) / 2.0);
+            return CGPointMake(CGRectGetMidX(frame),
+                               CGRectGetMinY(frame) + iconTop + iconSide / 2.0);
+        }
+    }
 }
 
-/// 文件夹候选双锚点：目标原始槽位中心与实际（让位后）中心
-/// 取近者（见 originalIconCenterForView 说明）。
-/// 候选只记不停留不冻结：拖动换位照常让位，移动超过 18pt 重置
-/// 停留计时；叠准任一锚点近乎停住 0.45 秒才武装。快速划过不武装。
+/// 文件夹候选：被拖图标中心进入目标原始槽位的中心区才算。
+/// 中心区取步距约三分之一（椭圆），槽位边缘与缝隙留给换位：
+/// 划过邻居、拖到缝隙照常让位，只有叠准中心才进候选。
+/// 已进候选后带 10pt 粘滞：区内小幅移动/手指抖动不换候选、
+/// 不重置停留计时；拖出粘滞区才取消，恢复换位。
 - (LCNPAppIconView *)folderCandidateAtPoint:(CGPoint)point
                                      center:(CGPoint *)outCenter {
+    if (self.folderCandidateView != nil) {
+        CGFloat rx = MAX(1.0, self.folderCandidateRadii.x + 10.0);
+        CGFloat ry = MAX(1.0, self.folderCandidateRadii.y + 10.0);
+        CGFloat nd = hypot((point.x - self.folderCandidateCenter.x) / rx,
+                           (point.y - self.folderCandidateCenter.y) / ry);
+        if (nd <= 1.0) {
+            if (outCenter != NULL) *outCenter = self.folderCandidateCenter;
+            return self.folderCandidateView;
+        }
+    }
     CGRect dockFrame = [self.dockView convertRect:self.dockView.bounds
                                            toView:self.view];
     BOOL overDock = [LCNPSettings dockEnabled] && !self.dockView.hidden &&
         CGRectContainsPoint(CGRectInset(dockFrame, -6.0, -12.0), point);
+    NSArray<LCNPAppModel *> *apps = overDock
+        ? (self.dragOriginalDockApps ?: @[])
+        : (self.dragOriginalGridApps ?: @[]);
     CGFloat radiusX = overDock
-        ? MAX(30.0, CGRectGetWidth(dockFrame) / 4.0 * 0.42)
-        : MAX(30.0, self.gridCellWidth * 0.42);
+        ? MIN(40.0, MAX(30.0, CGRectGetWidth(dockFrame) / 4.0 * 0.34))
+        : MIN(46.0, MAX(30.0, self.gridCellWidth * 0.34));
     CGFloat radiusY = overDock
-        ? MAX(30.0, CGRectGetHeight(dockFrame) * 0.38)
-        : MAX(30.0, self.gridCellHeight * 0.38);
+        ? MIN(40.0, MAX(30.0, CGRectGetHeight(dockFrame) * 0.34))
+        : MIN(46.0, MAX(30.0, self.gridCellHeight * 0.34));
     LCNPAppIconView *candidate = nil;
     CGPoint candidateCenter = CGPointZero;
     CGFloat bestDistance = 1.0;
-    for (LCNPAppIconView *view in [self allDragIconViews]) {
-        if (view == self.dragSourceIconView || view.app == nil ||
-            view.alpha < 0.05 ||
-            [view.app.folderName
-                isEqualToString:self.draggingApp.folderName]) {
+    for (LCNPAppModel *app in apps) {
+        if (app == nil ||
+            [app.folderName isEqualToString:self.draggingApp.folderName] ||
+            [app.folderName hasPrefix:@"__LCNPInstalling__"]) {
             continue;
         }
-        // 双锚点：实际中心（让位后，须与拖点同区）与原始槽位
-        // 中心（让位前，用户叠原位置停住认这个），取近者。
-        CGPoint anchors[2];
-        NSInteger anchorCount = 0;
-        BOOL inDock = view.superview == self.dockView.contentView;
-        if (inDock == overDock) {
-            CGRect iconFrame = [view convertRect:[view iconImageFrameInBounds]
-                                          toView:self.view];
-            CGPoint center = CGPointMake(CGRectGetMidX(iconFrame),
-                                         CGRectGetMidY(iconFrame));
-            if (overDock ||
-                CGRectContainsPoint(
-                    CGRectInset(self.scrollView.frame, -2.0, -2.0), center)) {
-                anchors[anchorCount++] = center;
-            }
+        CGPoint center = [self originalIconCenterForApp:app isDock:overDock];
+        if (!overDock &&
+            !CGRectContainsPoint(CGRectInset(self.scrollView.frame, -2.0, -2.0),
+                                 center)) {
+            continue;
         }
-        BOOL hasOriginal = NO;
-        CGPoint originalCenter = [self originalIconCenterForView:view
-                                                           found:&hasOriginal];
-        if (hasOriginal) anchors[anchorCount++] = originalCenter;
-        for (NSInteger i = 0; i < anchorCount; i++) {
-            CGPoint center = anchors[i];
-            CGFloat distance = hypot((point.x - center.x) / radiusX,
-                                     (point.y - center.y) / radiusY);
-            if (distance < bestDistance) {
-                bestDistance = distance;
-                candidate = view;
-                candidateCenter = center;
-            }
-        }
+        CGFloat distance = hypot((point.x - center.x) / radiusX,
+                                 (point.y - center.y) / radiusY);
+        if (distance >= bestDistance) continue;
+        LCNPAppIconView *view = [self dragIconViewForApp:app];
+        if (view == nil) continue;
+        bestDistance = distance;
+        candidate = view;
+        candidateCenter = center;
     }
     if (candidate != nil) {
         self.folderCandidateRadii = CGPointMake(radiusX, radiusY);
@@ -6565,15 +6657,19 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     self.folderCandidateCenter = CGPointZero;
     self.folderCandidateRadii = CGPointZero;
     self.folderArmed = NO;
+    self.folderCandidateSince = 0;
     self.folderCandidateToken++;
 }
 
+/// 候选停留 0.30 秒武装。计时只在进候选时起算，区内移动不重置；
+/// 武装时目标已在候选进入时回到原始槽位（见 updateDrag），
+/// 中心固定不漂，松手判定与武装判定用同一中心同一半径。
 - (void)scheduleFolderArmForCandidate:(LCNPAppIconView *)candidate {
     NSInteger token = ++self.folderCandidateToken;
     __weak typeof(self) weakSelf = self;
     __weak LCNPAppIconView *weakCandidate = candidate;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                 (int64_t)(0.45 * NSEC_PER_SEC)),
+                                 (int64_t)(0.30 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         __strong typeof(weakSelf) strongSelf = weakSelf;
         LCNPAppIconView *c = weakCandidate;
@@ -6587,35 +6683,11 @@ oppositeMultitask:(BOOL)currentlyMultitask {
         }
         CGPoint ctr = strongSelf.folderCandidateCenter;
         CGPoint last = strongSelf.lastDragPoint;
-        CGFloat rx = MAX(1.0, strongSelf.folderCandidateRadii.x + 6.0);
-        CGFloat ry = MAX(1.0, strongSelf.folderCandidateRadii.y + 6.0);
+        CGFloat rx = MAX(1.0, strongSelf.folderCandidateRadii.x + 10.0);
+        CGFloat ry = MAX(1.0, strongSelf.folderCandidateRadii.y + 10.0);
         if (hypot((last.x - ctr.x) / rx,
                   (last.y - ctr.y) / ry) > 1.0) return;
-        // 停留计时已在 updateDrag 里随移动重置；能走到这里说明
-        // 已在目标中心附近停满 0.45 秒，直接武装，不再二次等待。
         strongSelf.folderArmed = YES;
-        // 停在目标原始槽位上武装时，让位预览已把目标挤走一格：
-        // 回原始布局让目标滑回克隆正下方对齐（原生手感），候选
-        // 中心同步回原始锚点，松手判定才对得上。停在挤走后的
-        // 实际位置武装则不回布局，目标本就在克隆下方。
-        BOOL hasOriginal = NO;
-        CGPoint originalCenter =
-            [strongSelf originalIconCenterForView:c found:&hasOriginal];
-        if (hasOriginal &&
-            hypot((last.x - originalCenter.x) / rx,
-                  (last.y - originalCenter.y) / ry) <= 1.0) {
-            strongSelf.folderCandidateCenter = originalCenter;
-            if ([strongSelf dragPreviewChangedToGrid:
-                        strongSelf.dragOriginalGridApps
-                                                 dock:
-                        strongSelf.dragOriginalDockApps]) {
-                strongSelf.dragPreviewGridApps =
-                    strongSelf.dragOriginalGridApps;
-                strongSelf.dragPreviewDockApps =
-                    strongSelf.dragOriginalDockApps;
-                [strongSelf layoutDragPreviewAnimated];
-            }
-        }
         c.alpha = 0.78;
         c.transform = CGAffineTransformMakeScale(1.18, 1.18);
         [[[UIImpactFeedbackGenerator alloc]
@@ -6656,44 +6728,47 @@ oppositeMultitask:(BOOL)currentlyMultitask {
                 targetPage * CGRectGetWidth(self.scrollView.bounds), 0.0)
                                      animated:YES];
             [self saveCurrentPage];
+            [self clearFolderCandidate];
             [self showPageDotsForPaging];
             [[[UISelectionFeedbackGenerator alloc] init] selectionChanged];
 
         }
     }
 
-    // 原生拖叠：叠准目标原始/实际任一锚点并近乎停住 0.45 秒才武装；
-    // 未武装时让位布局照常，拖动换位优先，划出或松手按换位走。
+    // 原生拖叠：叠准目标原始槽位中心区进候选，画面立刻回原始
+    // 布局让目标回到克隆下方（不再被让位预览挤走），目标微放大
+    // 提示停住；停满 0.30 秒武装，松手成文件夹。区内移动不
+    // 重置计时；拖出候选区取消并恢复让位换位。未武装松手按
+    // 已存的换位预览落位（快速叠过松手仍是换位，不回原位）。
     CGPoint dragPoint = [self dragIconCenter];
     self.lastDragPoint = dragPoint;
     CGPoint candidateCenter = CGPointZero;
     LCNPAppIconView *candidate =
         [self folderCandidateAtPoint:dragPoint center:&candidateCenter];
+    BOOL hadFolderCandidate = self.folderCandidateView != nil;
     if (candidate != nil) {
         if (self.folderCandidateView != candidate) {
             [self clearFolderCandidate];
             self.folderCandidateView = candidate;
             self.folderCandidateCenter = candidateCenter;
-            self.folderCandidateStartPoint = dragPoint;
+            self.folderCandidateSince =
+                [NSDate timeIntervalSinceReferenceDate];
             self.folderArmed = NO;
+            candidate.alpha = 0.90;
+            candidate.transform = CGAffineTransformMakeScale(1.08, 1.08);
             [self scheduleFolderArmForCandidate:candidate];
-        } else if (!self.folderArmed) {
-            // 候选中心跟双锚点近者走（原位或让位后位置）。
-            self.folderCandidateCenter = candidateCenter;
-            if (hypot(dragPoint.x - self.folderCandidateStartPoint.x,
-                      dragPoint.y - self.folderCandidateStartPoint.y) > 18.0) {
-                // 还在移动（换位途中）不算停留：重置停留计时，
-                // 须叠准目标近乎停住 0.45 秒才武装文件夹。
-                self.folderCandidateStartPoint = dragPoint;
-                [self scheduleFolderArmForCandidate:candidate];
-            }
+            [self layoutDragPreviewAnimatedWithGrid:
+                      self.dragOriginalGridApps ?: @[]
+                                               dock:
+                      self.dragOriginalDockApps ?: @[]];
         }
         if (self.folderArmed) {
-            // 已武装：冻结当前预览，目标稳定不动等松手成文件夹。
+            // 已武装：冻结原始布局，目标稳定不动等松手成文件夹。
             return;
         }
-        // 未武装不冻结让位：图标照常移位换位，停准中心才转文件夹。
-    } else if (self.folderCandidateView != nil) {
+        // 未武装：往下照常算换位预览存着，但不布局（画面保持
+        // 原始布局、目标不逃），停住等计时武装。
+    } else if (hadFolderCandidate) {
         [self clearFolderCandidate];
     }
 
@@ -6764,11 +6839,17 @@ oppositeMultitask:(BOOL)currentlyMultitask {
             previewDock = dockWithout;
         }
     }
-    if ([self dragPreviewChangedToGrid:previewGrid dock:previewDock]) {
+    BOOL previewChanged =
+        [self dragPreviewChangedToGrid:previewGrid dock:previewDock];
+    if (previewChanged) {
         self.dragPreviewGridApps = previewGrid;
         self.dragPreviewDockApps = previewDock;
+    }
+    if (candidate == nil && (previewChanged || hadFolderCandidate)) {
         [self layoutDragPreviewAnimated];
-        [[[UISelectionFeedbackGenerator alloc] init] selectionChanged];
+        if (previewChanged) {
+            [[[UISelectionFeedbackGenerator alloc] init] selectionChanged];
+        }
     }
 }
 
@@ -6844,13 +6925,20 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     if (clone == nil) {
         return;
     }
+    // 松手点与最后一次 Changed 可能差一截，按松手点同步克隆再判定。
+    clone.center = CGPointMake(point.x - self.dragTouchOffset.x,
+                               point.y - self.dragTouchOffset.y);
+    self.lastDragPoint = [self dragIconCenter];
     BOOL armedInRange = NO;
-    if (!cancelled && self.folderArmed &&
+    BOOL dwellElapsed = self.folderCandidateSince > 0 &&
+        [NSDate timeIntervalSinceReferenceDate] -
+            self.folderCandidateSince >= 0.30;
+    if (!cancelled && (self.folderArmed || dwellElapsed) &&
         self.folderCandidateView != nil) {
         CGPoint iconCenter = [self dragIconCenter];
         CGPoint ctr = self.folderCandidateCenter;
-        CGFloat rx = MAX(1.0, self.folderCandidateRadii.x + 6.0);
-        CGFloat ry = MAX(1.0, self.folderCandidateRadii.y + 6.0);
+        CGFloat rx = MAX(1.0, self.folderCandidateRadii.x + 10.0);
+        CGFloat ry = MAX(1.0, self.folderCandidateRadii.y + 10.0);
         armedInRange = hypot((iconCenter.x - ctr.x) / rx,
                              (iconCenter.y - ctr.y) / ry) <= 1.0;
     }
@@ -7219,17 +7307,14 @@ oppositeMultitask:(BOOL)currentlyMultitask {
             [[LCNPDesktopManager sharedManager] isDesktopVisible]];
     });
 
-    // 打开效果照三合一（见下），不加全屏模糊/白层。
+    // 原生 iOS 打开：所点图标原位、原尺寸直接长成全屏窗口，
+    // 图标图形居中适度放大并淡出，底色取图标平均色过渡到客体。
+    // 不缩成小方框、不把图标拉伸成全屏、不弹跳。
     [self.launchCloneView removeFromSuperview];
-    // 打开效果照三合一：目标窗从 56pt 方框弹簧展开到全屏，
-    // 圆角 56*0.22 收平；不播图标单独放大，桌面不退后不变淡。
-    CGRect launchStartFrame = CGRectMake(CGRectGetMidX(iconFrame) - 28.0,
-                                         CGRectGetMidY(iconFrame) - 28.0,
-                                         56.0, 56.0);
-    UIView *clone = [[UIView alloc] initWithFrame:launchStartFrame];
-    clone.backgroundColor = [UIColor clearColor];
+    UIView *clone = [[UIView alloc] initWithFrame:iconFrame];
+    clone.backgroundColor = LCNPAverageColorForImage([app iconImage]);
     clone.clipsToBounds = YES;
-    clone.layer.cornerRadius = 56.0 * 0.22;
+    clone.layer.cornerRadius = CGRectGetWidth(iconFrame) * 0.225;
     clone.layer.cornerCurve = kCACornerCurveContinuous;
     // 不挂 shadow：clipsToBounds 下阴影本就被裁掉，留着只增加
     // 展开逐帧的离屏渲染负担。
@@ -7239,10 +7324,13 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     cloneIcon.image = [app iconImage];
     cloneIcon.contentMode = UIViewContentModeScaleAspectFill;
     cloneIcon.clipsToBounds = YES;
-    cloneIcon.layer.cornerRadius = 56.0 * 0.22;
+    cloneIcon.layer.cornerRadius = CGRectGetWidth(iconFrame) * 0.225;
     cloneIcon.layer.cornerCurve = kCACornerCurveContinuous;
-    cloneIcon.autoresizingMask = UIViewAutoresizingFlexibleWidth |
-                                 UIViewAutoresizingFlexibleHeight;
+    // 图标保持原尺寸居中（只随窗口中心移动），绝不随窗口拉伸。
+    cloneIcon.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin |
+                                 UIViewAutoresizingFlexibleRightMargin |
+                                 UIViewAutoresizingFlexibleTopMargin |
+                                 UIViewAutoresizingFlexibleBottomMargin;
     cloneIcon.tag = 2001;
     [clone addSubview:cloneIcon];
     [window addSubview:clone];
@@ -7282,18 +7370,30 @@ oppositeMultitask:(BOOL)currentlyMultitask {
             }
         });
     }
-    // 三合一打开参数：0.45 秒、弹簧阻尼 0.85、初速 0、EaseOut，
-    // 圆角同程收平到 0；图标随窗口整体展开，客体出来直接接内容。
-    LCNPAnimateLaunchCornerRadius(clone, 0.0, 0.45, 0.85);
-    [UIView animateWithDuration:0.45
+    // 原生手感：约 0.38 秒临界阻尼（不弹跳），桌面轻微放大淡出，
+    // 图标中段淡出，圆角同程收平；客体出来直接接内容。
+    LCNPAnimateLaunchCornerRadius(clone, 0.0, 0.38, 1.0);
+    [UIView animateWithDuration:0.38
                           delay:0.0
-         usingSpringWithDamping:0.85
+         usingSpringWithDamping:1.0
           initialSpringVelocity:0.0
-                        options:UIViewAnimationOptionCurveEaseOut |
-                                UIViewAnimationOptionBeginFromCurrentState |
+                        options:UIViewAnimationOptionBeginFromCurrentState |
                                 UIViewAnimationOptionAllowUserInteraction
                      animations:^{
         clone.frame = window.bounds;
+        weakSelf.contentView.transform =
+            CGAffineTransformMakeScale(1.06, 1.06);
+        weakSelf.contentView.alpha = 0.0;
+        weakSelf.wallpaperView.transform =
+            CGAffineTransformMakeScale(1.08, 1.08);
+    } completion:nil];
+    [UIView animateWithDuration:0.26
+                          delay:0.10
+                        options:UIViewAnimationOptionCurveEaseOut |
+                                UIViewAnimationOptionBeginFromCurrentState
+                     animations:^{
+        cloneIcon.transform = CGAffineTransformMakeScale(1.45, 1.45);
+        cloneIcon.alpha = 0.0;
     } completion:nil];
 }
 
