@@ -3282,6 +3282,12 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     /// 与 _derivedCatalog 对应时主线程每格只查表不重算。
     NSDictionary *_candidateByGroupKey;
     NSDictionary *_displayInstalledByGroupKey;
+    /// 后台派生算好的更新页行与角标数：主线程只读缓存，
+    /// 绝不现扫目录组行（run #79 打开页面就卡）。
+    NSArray *_visibleUpdateRowsCache;
+    NSInteger _badgeUpdateCountCache;
+    NSDictionary *_bindingsByLooseCache;
+    NSDictionary *_bindingsByLooseCacheSource;
     NSArray *_derivedCatalog;
     NSUInteger _installedGeneration;
     NSMutableDictionary *_cardStateCache;
@@ -4803,8 +4809,14 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
             [self installedAppForEntry:entry context:context
                              candidate:candidate candidateComputed:YES];
         if (installed == nil) continue;
+        // 去重键必须带文件夹：抖多/果多这类改版应用常共用
+        // 同一包名、装在不同文件夹，只按包名去重会互相顶掉
+        // （run #79 果多进更新页、抖多消失）。同包同文件夹
+        // 才是同一份已装，才合并一行。
         NSString *key = installed.bundleId.length > 0
-            ? installed.bundleId : entry[@"groupKey"];
+            ? [NSString stringWithFormat:@"%@|%@",
+                   installed.bundleId, installed.folderName ?: @""]
+            : entry[@"groupKey"];
         // 绑定组本身版本不新（绑的 1.3.2 组）也要记下：
         // 新版组（2.0）候选定稿后回填本组按钮显示「更新」。
         if (entry[@"groupKey"] != nil &&
@@ -4890,6 +4902,49 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         if (replace) {
             byKey[key] = preferred;
             candidateByKey[key] = candidate;
+        }
+    }
+    // 绑定硬保证（后台扫，主线程不扫）：绑定组候选若被预筛/
+    // 去重/忽略漏掉，这里逐组现算补进赢家表并回填全部绑定
+    // 组，按钮查表、更新页行、角标同一份。果多绑旧版组、
+    // 新版组出更新靠这条兜底，不再靠主线程现算。
+    if ([context[@"bindings"] count] > 0) {
+        for (NSDictionary *entry in catalog) {
+            if ([self boundInstalledForEntry:entry context:context] == nil) {
+                continue;
+            }
+            NSDictionary *candidate =
+                [self updateCandidateForEntry:entry context:context];
+            LCNPAppModel *installed = candidate[@"installed"];
+            if (candidate == nil || installed.bundleId.length == 0) {
+                continue;
+            }
+            NSString *key = [NSString stringWithFormat:@"%@|%@",
+                installed.bundleId, installed.folderName ?: @""];
+            if (entry[@"groupKey"] != nil) {
+                NSMutableSet *groups = candidateGroupsByKey[key];
+                if (groups == nil) {
+                    groups = [NSMutableSet set];
+                    candidateGroupsByKey[key] = groups;
+                }
+                [groups addObject:entry[@"groupKey"]];
+            }
+            NSDictionary *existing = candidateByKey[key];
+            BOOL replace = existing == nil ||
+                ([existing[@"locked"] boolValue] &&
+                 ![candidate[@"locked"] boolValue]) ||
+                (![existing[@"manualBinding"] boolValue] &&
+                 [candidate[@"manualBinding"] boolValue] &&
+                 [existing[@"locked"] boolValue] ==
+                     [candidate[@"locked"] boolValue]);
+            if (!replace) continue;
+            NSMutableDictionary *preferred = [entry mutableCopy];
+            preferred[@"preferredMemberID"] =
+                candidate[@"member"][@"id"] ?: @"";
+            if (byKey[key] == nil) [order addObject:key];
+            byKey[key] = preferred;
+            candidateByKey[key] = candidate;
+            [ignoredKeysSeen removeObject:key];
         }
     }
     NSMutableArray *updates = [NSMutableArray array];
@@ -5026,7 +5081,13 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     NSMutableDictionary *displayInstalled =
         [recognizedByGroupKey mutableCopy];
     [displayInstalled addEntriesFromDictionary:propagated];
+    NSInteger badgeCount = 0;
+    for (NSString *key in order) {
+        if (![candidateByKey[key][@"locked"] boolValue]) badgeCount++;
+    }
     return @{@"summary": summary,
+             @"visibleRows": [updates copy],
+             @"badgeCount": @(badgeCount),
              @"candidatesByKey": [candidatesByUpdateKey copy],
              @"candidateByGroupKey": [candidateByGroupKey copy],
              @"displayInstalled": [displayInstalled copy],
@@ -5121,6 +5182,10 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
                 self->_displayInstalledByGroupKey =
                     result[@"displayInstalled"] ?: @{};
                 self->_derivedCatalog = result[@"catalog"];
+                self->_visibleUpdateRowsCache =
+                    result[@"visibleRows"] ?: @[];
+                self->_badgeUpdateCountCache =
+                    [result[@"badgeCount"] integerValue];
             } else if (self->_updateSummaryCache == nil) {
                 self->_updateSummaryCache = @{@"updates": @[],
                                               @"upToDate": @[],
@@ -5433,6 +5498,11 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
 }
 - (NSDictionary *)candidateContext {
     NSDictionary *bindings = [self manualBindingsSnapshot];
+    // 跨组别名索引按绑定表指针缓存：每格判定不再重建。
+    if (_bindingsByLooseCacheSource != bindings) {
+        _bindingsByLooseCache = [self bindingsByLooseKey:bindings];
+        _bindingsByLooseCacheSource = bindings;
+    }
     return @{@"byBundle": _installedByBundleID ?: @{},
              @"byName": _installedByNameKey ?: @{},
              @"byLooseName": _installedByLooseNameKey ?: @{},
@@ -5442,8 +5512,7 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
              @"confirmedMemberByGroupKey":
                  _confirmedMemberByGroupKey ?: @{},
              @"bindings": bindings,
-             @"bindingsByLooseKey":
-                 [self bindingsByLooseKey:bindings],
+             @"bindingsByLooseKey": _bindingsByLooseCache ?: @{},
              @"aliases": [self aliasesSnapshot]};
 }
 
@@ -5626,26 +5695,14 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
 }
 
 - (NSDictionary *)updateCandidateForEntry:(NSDictionary *)entry {
-    // 单一事实源：只要派生算过一轮，按钮/详情/入队一律查
-    // 那一轮的候选表（只含可见更新赢家），与更新页汇总、
-    // 商店候选标记同轮产出。目录刚换、后台重算中也查旧表，
-    // 绝不现算——现算会算出汇总还没有的候选，应用页满屏
-    // 「更新」而更新页空白（真机已现）。源筛选指定成员同样
-    // 查表：赢家组才显示更新。派生从未算过才现算兜底。
+    // 单一事实源：派生算过一轮后按钮/详情/入队只查候选表
+    // O(1)，绝不逐格现算（run #79 绑定兜底每格建上下文+
+    // 扫成员，打开页面就卡）。绑定候选由后台派生保证进表
+    // 并回填全部绑定组，查不到即本轮无更新。派生从未算过
+    // （冷启动目录未建）才单条现算兜底。
     if (entry[@"groupKey"] != nil && _derivedCatalog != nil &&
         _candidateByGroupKey != nil) {
-        NSDictionary *hit = _candidateByGroupKey[entry[@"groupKey"]];
-        if (hit != nil) return hit;
-        // 手动绑定是用户确证：候选表没这条（派生轮次分叉/
-        // 表被旧轮覆盖，run #78 果多按钮变「打开」）时现算
-        // 兜底，不许绑定新版回落「打开」。非绑定仍只查表，
-        // 防按钮与更新页口径分叉。visibleUpdates 同口径
-        // 现算绑定候选组行，两边仍同一判定。
-        NSDictionary *context = [self candidateContext];
-        if ([self boundInstalledForEntry:entry context:context] != nil) {
-            return [self updateCandidateForEntry:entry context:context];
-        }
-        return nil;
+        return _candidateByGroupKey[entry[@"groupKey"]];
     }
     return [self updateCandidateForEntry:entry
                                  context:[self candidateContext]];
@@ -6246,6 +6303,18 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         // 可下载新版才「更新」，只有锁定新版才「需解锁」，
         // 都不新回落「打开」。
         NSString *preferredID = entry[@"preferredMemberID"];
+        // 更新页行/赢家行：preferredMemberID 正是候选赢家成员，
+        // 胶囊直接按候选判定（可下载=更新、锁定=需解锁），
+        // 不再逐成员复核把行按钮打回「打开」（run #79 果多
+        // 在更新页按钮却是打开）。同版本回填组 preferred 不是
+        // 赢家成员，仍走下面逐成员复核显示「打开」。
+        if (preferredID.length > 0 &&
+            [preferredID isEqualToString:candidate[@"member"][@"id"]]) {
+            return @{@"kind": [candidate[@"locked"] boolValue]
+                         ? @"locked" : @"updateAvailable",
+                     @"installedVersion":
+                         installed.versionString ?: @""};
+        }
         BOOL entryDownloadableNewer = NO;
         BOOL entryLockedNewer = NO;
         for (NSDictionary *member in [self membersForEntry:entry]) {
@@ -6505,73 +6574,19 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     return @{@"updates": @[], @"upToDate": @[], @"ignored": @[]};
 }
 - (NSArray<NSDictionary *> *)visibleUpdates {
-    // 单一数据源：更新页行直接从候选表组，不读汇总再补行
-    // （run #78 补行与汇总分叉，果多行没补上按钮还变打开）。
-    // 候选表含同已装多组回填，同一候选多把 groupKey 指向，
-    // 按已装包名+文件夹去重只出一行；行条目取含赢家成员
-    // 的目录组，preferredMemberID 指向赢家成员。
-    NSMutableArray<NSDictionary *> *rows = [NSMutableArray array];
-    NSMutableSet<NSString *> *seen = [NSMutableSet set];
-    NSMutableArray<NSDictionary *> *candidates = [NSMutableArray array];
-    for (NSDictionary *candidate in _candidateByGroupKey.allValues) {
-        LCNPAppModel *installed = candidate[@"installed"];
-        NSString *key = [NSString stringWithFormat:@"%@|%@",
-            installed.bundleId ?: @"", installed.folderName ?: @""];
-        if (installed.bundleId.length == 0 || [seen containsObject:key]) {
-            continue;
-        }
-        [seen addObject:key];
-        [candidates addObject:candidate];
-    }
-    // 绑定候选表里没有时同按钮口径现算（用户确证不许丢），
-    // 与按钮同一函数同一判定，不再各算一套。
-    NSDictionary *context = nil;
-    for (NSDictionary *entry in
-             [self manualBindingsSnapshot].count > 0 ? _catalog ?: @[] : @[]) {
-        if (context == nil) context = [self candidateContext];
-        if ([self boundInstalledForEntry:entry context:context] == nil) {
-            continue;
-        }
-        NSDictionary *candidate =
-            [self updateCandidateForEntry:entry context:context];
-        LCNPAppModel *installed = candidate[@"installed"];
-        if (candidate == nil || installed.bundleId.length == 0) continue;
-        NSString *key = [NSString stringWithFormat:@"%@|%@",
-            installed.bundleId ?: @"", installed.folderName ?: @""];
-        if ([seen containsObject:key]) continue;
-        [seen addObject:key];
-        [candidates addObject:candidate];
-    }
-    for (NSDictionary *candidate in candidates) {
-        NSString *memberID = candidate[@"member"][@"id"];
-        NSDictionary *found = nil;
-        for (NSDictionary *entry in _catalog ?: @[]) {
-            for (NSDictionary *member in [self membersForEntry:entry]) {
-                if ([member[@"id"] isEqualToString:memberID]) {
-                    found = entry;
-                    break;
-                }
-            }
-            if (found != nil) break;
-        }
-        if (found == nil) continue;
-        NSMutableDictionary *row = [found mutableCopy];
-        row[@"preferredMemberID"] = memberID ?: @"";
-        [rows addObject:row];
-    }
-    return rows;
+    // 只读后台派生算好的行缓存 O(1)：旧实现主线程扫全目录
+    // 逐条查绑定+现算候选、再逐候选扫目录找成员组行，
+    // badge/切页/通知反复调用，打开页面就卡（run #79）。
+    // 缓存未就绪返回上一轮汇总行并触发派生，算完发通知刷新。
+    if (_visibleUpdateRowsCache != nil) return _visibleUpdateRowsCache;
+    return [self updateSummary][@"updates"] ?: @[];
 }
 - (NSArray<NSDictionary *> *)upToDateEntries { return [self updateSummary][@"upToDate"]; }
 - (NSArray<NSDictionary *> *)ignoredEntries { return [self updateSummary][@"ignored"]; }
 - (NSInteger)badgeUpdateCount {
-    // 角标只数可下载更新，与更新页同一候选表口径；锁定
-    // 需解锁行在更新页显示但不计角标（点了也下不了）。
-    NSInteger count = 0;
-    for (NSDictionary *row in [self visibleUpdates]) {
-        NSDictionary *candidate = [self updateCandidateForEntry:row];
-        if (candidate != nil && ![candidate[@"locked"] boolValue]) count++;
-    }
-    return count;
+    // 角标只数可下载更新，后台派生同轮算好，主线程只读数。
+    if (_visibleUpdateRowsCache != nil) return _badgeUpdateCountCache;
+    return 0;
 }
 
 - (BOOL)showFilteredEntries {
@@ -10208,14 +10223,16 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
     for (UIView *pageView in _pageViews) pageView.frame = self.view.bounds;
     CGFloat width = self.view.bounds.size.width;
     CGFloat height = self.view.bounds.size.height;
-    CGFloat dockWidth = MIN(width - 32.0, 420.0);
+    CGFloat dockWidth = MIN(width - 24.0, 420.0);
     CGFloat bottom = self.view.safeAreaInsets.bottom;
+    // 底部栏收紧：距底 24→8（安全区外再留 8），栏高
+    // 64→56，栏内按钮上下内边距 6→4、左右 4→3。
     _dockView.frame = CGRectMake((width - dockWidth) / 2.0,
-                                 height - bottom - 24.0 - 64.0, dockWidth, 64.0);
+                                 height - bottom - 8.0 - 56.0, dockWidth, 56.0);
     CGFloat itemWidth = dockWidth / 4.0;
     for (NSInteger i = 0; i < (NSInteger)_dockButtons.count; i++) {
-        _dockButtons[i].frame = CGRectMake(i * itemWidth + 4.0, 6.0,
-                                           itemWidth - 8.0, 52.0);
+        _dockButtons[i].frame = CGRectMake(i * itemWidth + 3.0, 4.0,
+                                           itemWidth - 6.0, 48.0);
     }
     UIButton *updates = _dockButtons.count > 2 ? _dockButtons[2] : nil;
     if (updates != nil) {
@@ -10224,6 +10241,23 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
     }
     _batchBar.frame = CGRectMake(16.0, CGRectGetMinY(_dockView.frame) - 62.0,
                                  width - 32.0, 52.0);
+    [_dockView bringSubviewToFront:_dockBadge];
+    // 四页列表滑到底时最后一行不被悬浮底部栏压住：底部
+    // 内边距按栏实际占用（栏高 56 + 栏下间距 8 + 安全区，
+    // 批量栏可见时再加 62）+ 16 间距动态算。旧写死 120
+    // 小于旧栏占用（安全区 34 时为 122），最后一行胶囊按钮
+    // 滑到底仍被栏遮住。contentInsetAdjustmentBehavior
+    // 已关自动叠加，这里给多少就是多少，不重复算安全区。
+    CGFloat occupied = height - CGRectGetMinY(_dockView.frame);
+    if (!_batchBar.hidden) occupied += 62.0;
+    CGFloat bottomInset = occupied + 16.0;
+    for (UITableView *table in _tables) {
+        if (fabs(table.contentInset.bottom - bottomInset) < 0.5) continue;
+        UIEdgeInsets inset = table.contentInset;
+        inset.bottom = bottomInset;
+        table.contentInset = inset;
+        table.verticalScrollIndicatorInsets = inset;
+    }
     [self layoutChips];
 }
 
@@ -10411,7 +10445,13 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
     table.dataSource = self;
     table.delegate = self;
     table.tag = page;
+    // 底部内边距在 viewDidLayoutSubviews 按底部栏实际占用
+    // 动态设置；关自动安全区叠加防重复计算，120 仅作
+    // 首次布局前的兜底值。
+    table.contentInsetAdjustmentBehavior =
+        UIScrollViewContentInsetAdjustmentNever;
     table.contentInset = UIEdgeInsetsMake(0, 0, 120.0, 0);
+    table.verticalScrollIndicatorInsets = table.contentInset;
     table.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
     UIRefreshControl *refresh = [[UIRefreshControl alloc] init];
     [refresh addTarget:self action:@selector(pullRefresh:)
@@ -10456,7 +10496,7 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
     _dockView.backgroundColor = dark
         ? [UIColor colorWithWhite:0.16 alpha:0.82]
         : [UIColor colorWithWhite:1.0 alpha:0.82];
-    _dockView.layer.cornerRadius = 32.0;
+    _dockView.layer.cornerRadius = 28.0;
     _dockView.layer.cornerCurve = kCACornerCurveContinuous;
     _dockView.layer.borderWidth = 0.5;
     _dockView.layer.borderColor = [UIColor separatorColor].CGColor;
@@ -10472,7 +10512,7 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
     for (NSInteger i = 0; i < 4; i++) {
         UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom];
         button.tag = i;
-        button.layer.cornerRadius = 26.0;
+        button.layer.cornerRadius = 24.0;
         button.layer.cornerCurve = kCACornerCurveContinuous;
         [button setTitle:titles[i] forState:UIControlStateNormal];
         button.titleLabel.font = [UIFont systemFontOfSize:11.0 weight:UIFontWeightMedium];
@@ -10493,7 +10533,10 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
     _dockBadge.clipsToBounds = YES;
     _dockBadge.textAlignment = NSTextAlignmentCenter;
     _dockBadge.hidden = YES;
-    [self.view addSubview:_dockBadge];
+    // 角标 frame 按 dock 内坐标算，必须挂 dockView：旧实现挂
+    // self.view 却用 dock 内坐标，角标跑到屏幕顶部看不见。
+    [_dockView addSubview:_dockBadge];
+    [_dockView bringSubviewToFront:_dockBadge];
     [self refreshDock];
 }
 
@@ -10535,6 +10578,7 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
         apply();
     }
     NSInteger badge = [_store badgeUpdateCount];
+    [_dockView bringSubviewToFront:_dockBadge];
     _dockBadge.hidden = badge <= 0;
     _dockBadge.text = badge > 99 ? @"99" : [NSString stringWithFormat:@"%ld", (long)badge];
 }
@@ -10927,6 +10971,8 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
         _selecting ? [UIColor systemBlueColor] : [UIColor secondaryLabelColor])
                    forState:UIControlStateNormal];
     _batchBar.hidden = !(_selecting && _page == 1);
+    // 批量栏显隐改变列表底部内边距，触发重新布局重算。
+    [self.view setNeedsLayout];
     _batchLabel.text = [NSString stringWithFormat:@"已选 %lu 个",
         (unsigned long)_selectedKeys.count];
 }
@@ -12086,8 +12132,11 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
         [icon configureWithURLString:app[@"iconURL"] name:app[@"name"]
                                 tint:tint localPath:nil];
         [card addSubview:icon];
+        // 状态环与胶囊同基线：胶囊贴卡底（y=height-35，高 26，
+        // 中心 height-22），环中心跟同一值。更新卡比应用卡高，
+        // 环写死 y 时胶囊下沉、环不动，三卡看着错位。
         LCNPSBStatusRing *ring = [[LCNPSBStatusRing alloc]
-            initWithFrame:CGRectMake(27.0, 69.0, 22.0, 22.0)];
+            initWithFrame:CGRectMake(27.0, height - 33.0, 22.0, 22.0)];
         ring.kind = state[@"kind"] ?: state[@"state"];
         ring.fraction = [state[@"progress"] doubleValue];
         [card addSubview:ring];
@@ -12116,7 +12165,7 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
                 LCNPSBSymbol(selected ? @"checkmark.circle.fill" : @"circle",
                              24.0, selected ? [UIColor systemBlueColor]
                                             : [UIColor tertiaryLabelColor])];
-            check.frame = CGRectMake(width - 40.0, height - 38.0, 28.0, 28.0);
+            check.frame = CGRectMake(width - 40.0, height - 36.0, 28.0, 28.0);
             [card addSubview:check];
         } else {
             LCNPSBStatePill *pill = [[LCNPSBStatePill alloc]
@@ -12241,7 +12290,7 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
     restore.backgroundColor = [UIColor tertiarySystemFillColor];
     restore.layer.cornerRadius = 15.0;
     restore.frame = compact
-        ? CGRectMake(width - 72.0, height - 38.0, 62.0, 30.0)
+        ? CGRectMake(width - 72.0, height - 37.0, 62.0, 30.0)
         : CGRectMake(width - 80.0, height - 42.0, 68.0, 30.0);
     __weak typeof(self) weakSelf = self;
     [restore addAction:[UIAction actionWithHandler:^(__kindof UIAction *action) {

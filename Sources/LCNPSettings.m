@@ -3795,6 +3795,19 @@ static dispatch_queue_t LCNPAppUpdatesRefreshQueue(void) {
     title.tag = 3;
     [self.topBarView addSubview:title];
 
+    // 商店角标：可用更新数量，与更新页同一候选口径
+    // （availableRows 只认源管理发布的更新候选）。
+    UILabel *badge = [[UILabel alloc] initWithFrame:CGRectZero];
+    badge.backgroundColor = [UIColor systemRedColor];
+    badge.textColor = [UIColor whiteColor];
+    badge.font = [UIFont systemFontOfSize:11.0 weight:UIFontWeightBold];
+    badge.textAlignment = NSTextAlignmentCenter;
+    badge.layer.cornerRadius = 9.0;
+    badge.clipsToBounds = YES;
+    badge.hidden = YES;
+    badge.tag = 4;
+    [self.topBarView addSubview:badge];
+
     self.tableView = [[UITableView alloc] initWithFrame:CGRectZero
                                                   style:UITableViewStylePlain];
     self.tableView.backgroundColor = [UIColor clearColor];
@@ -3862,6 +3875,9 @@ static dispatch_queue_t LCNPAppUpdatesRefreshQueue(void) {
                              top + 10.0, 44.0, 44.0);
     title.frame = CGRectMake(76.0, top + 10.0,
                              CGRectGetWidth(bounds) - 152.0, 44.0);
+    UILabel *badge = (UILabel *)[self.topBarView viewWithTag:4];
+    badge.frame = CGRectMake(CGRectGetWidth(bounds) / 2.0 + 42.0,
+                             top + 12.0, 22.0, 18.0);
     self.tableView.frame = CGRectMake(0.0, barHeight,
                                       CGRectGetWidth(bounds),
                                       CGRectGetHeight(bounds) - barHeight);
@@ -4000,7 +4016,19 @@ static dispatch_queue_t LCNPAppUpdatesRefreshQueue(void) {
             if (result[@"recent"] != nil) {
                 self.recentRows = result[@"recent"];
             }
-            if (self.isViewLoaded) [self.tableView reloadData];
+            if (self.isViewLoaded) {
+                [self.tableView reloadData];
+                UILabel *badge =
+                    (UILabel *)[self.topBarView viewWithTag:4];
+                NSInteger count = 0;
+                for (NSDictionary *row in self.availableRows) {
+                    if (![row[@"info"][@"locked"] boolValue]) count++;
+                }
+                badge.hidden = count <= 0;
+                badge.text = count > 99 ? @"99"
+                    : [NSString stringWithFormat:@"%ld", (long)count];
+                [self.topBarView bringSubviewToFront:badge];
+            }
             for (void (^completion)(void) in completions) {
                 completion();
             }
