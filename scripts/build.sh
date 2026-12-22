@@ -16,6 +16,9 @@ if [[ -z "$VERSION" ]]; then
   exit 2
 fi
 OUTPUT="dist/LC-iOSNative_v${VERSION}.dylib"
+# 打开效果变体测试包：一次编 4 个明确标注的包（含对照），
+# B 另复制为正式包名供 workflow 校验/发布。选定后删此循环。
+# OPEN_VARIANTS=single 时只编正式包（B原生揭示）。
 
 build() {
   local sdk_path
@@ -33,9 +36,20 @@ build() {
   fi
   echo "Sources: ${sources[*]}"
 
-  rm -f "$OUTPUT"
+  rm -f "$OUTPUT" dist/LC-iOSNative_v"${VERSION}"_open*.dylib
+  local variants="0:A-control 1:B-native-reveal 2:C-pop-expand 3:D-icon-morph"
+  if [[ "${OPEN_VARIANTS:-all}" == "single" ]]; then
+    variants="1:B-native-reveal"
+  fi
+  local entry
+  for entry in $variants; do
+  local variant="${entry%%:*}"
+  local label="${entry#*:}"
+  local variant_output="dist/LC-iOSNative_v${VERSION}_open${label}.dylib"
+  echo "Variant: ${label} -> ${variant_output}"
   set -x
   xcrun --sdk iphoneos clang \
+    -DLCNP_OPEN_VARIANT="${variant}" \
     -isysroot "$sdk_path" \
     -arch arm64 \
     -miphoneos-version-min=16.0 \
@@ -58,14 +72,18 @@ build() {
     -lz \
     -I Sources \
     "${sources[@]}" \
-    -o "$OUTPUT"
+    -o "$variant_output"
   local clang_status=$?
   set +x
-  if [[ $clang_status -ne 0 || ! -f "$OUTPUT" ]]; then
+  if [[ $clang_status -ne 0 || ! -f "$variant_output" ]]; then
     echo "error: clang link failed (exit ${clang_status})" >&2
     return 1
   fi
-  strip -x "$OUTPUT" || true
+  strip -x "$variant_output" || true
+  if [[ "$variant" == "1" ]]; then
+    cp "$variant_output" "$OUTPUT"
+  fi
+  done
   
   ls -l dist/
   echo "BUILD OK -> ${OUTPUT}"

@@ -2818,6 +2818,7 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
     // 图标固定小尺寸淡出。关闭收回保持原参数不动。
     UIView *snapshotView = [clone viewWithTag:3001];
     UIView *iconView = [clone viewWithTag:3002];
+    LCNPOpenEffectParams openParams = LCNPOpenEffectParamsForVariant();
     if (opening) {
         // 窗口从图标位置弹出、四周扩大到全屏：展开的是窗口，
         // 不是图标。图标固定小尺寸居中、快速淡出，绝不拉伸。
@@ -2826,28 +2827,43 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
             (CGRectGetWidth(clone.bounds) - iconSide) / 2.0,
             (CGRectGetHeight(clone.bounds) - iconSide) / 2.0,
             iconSide, iconSide);
-        iconView.autoresizingMask =
-            UIViewAutoresizingFlexibleLeftMargin |
-            UIViewAutoresizingFlexibleRightMargin |
-            UIViewAutoresizingFlexibleTopMargin |
-            UIViewAutoresizingFlexibleBottomMargin;
+        iconView.autoresizingMask = openParams.contentMode == 1
+            ? UIViewAutoresizingNone
+            : (UIViewAutoresizingFlexibleLeftMargin |
+               UIViewAutoresizingFlexibleRightMargin |
+               UIViewAutoresizingFlexibleTopMargin |
+               UIViewAutoresizingFlexibleBottomMargin);
         iconView.layer.cornerRadius = iconSide * 0.225;
         iconView.layer.cornerCurve = kCACornerCurveContinuous;
         iconView.clipsToBounds = YES;
         iconView.alpha = 1.0;
         if (snapshotView != nil) {
-            // 快照按全屏尺寸居中被窗口裁切：窗口四周扩大时
-            // 内容被逐步揭示，不把整页画面缩进小窗再拉伸放大。
             CGRect full = scene.coordinateSpace.bounds;
-            snapshotView.frame = CGRectMake(
-                (CGRectGetWidth(clone.bounds) - CGRectGetWidth(full)) / 2.0,
-                (CGRectGetHeight(clone.bounds) - CGRectGetHeight(full)) / 2.0,
-                CGRectGetWidth(full), CGRectGetHeight(full));
-            snapshotView.autoresizingMask =
-                UIViewAutoresizingFlexibleLeftMargin |
-                UIViewAutoresizingFlexibleRightMargin |
-                UIViewAutoresizingFlexibleTopMargin |
-                UIViewAutoresizingFlexibleBottomMargin;
+            if (openParams.contentMode == 1) {
+                // B原生揭示：快照固定在全屏坐标，窗口四周扩大时
+                // 内容被逐步揭示，画面本身不缩放不漂移。
+                snapshotView.frame = CGRectMake(
+                    -CGRectGetMinX(fromFrame), -CGRectGetMinY(fromFrame),
+                    CGRectGetWidth(full), CGRectGetHeight(full));
+                snapshotView.autoresizingMask = UIViewAutoresizingNone;
+            } else if (openParams.contentMode == 2) {
+                // C/D：内容贴满窗口等比长大。
+                snapshotView.frame = clone.bounds;
+                snapshotView.autoresizingMask =
+                    UIViewAutoresizingFlexibleWidth |
+                    UIViewAutoresizingFlexibleHeight;
+            } else {
+                // A对照：现版居中裁切揭示。
+                snapshotView.frame = CGRectMake(
+                    (CGRectGetWidth(clone.bounds) - CGRectGetWidth(full)) / 2.0,
+                    (CGRectGetHeight(clone.bounds) - CGRectGetHeight(full)) / 2.0,
+                    CGRectGetWidth(full), CGRectGetHeight(full));
+                snapshotView.autoresizingMask =
+                    UIViewAutoresizingFlexibleLeftMargin |
+                    UIViewAutoresizingFlexibleRightMargin |
+                    UIViewAutoresizingFlexibleTopMargin |
+                    UIViewAutoresizingFlexibleBottomMargin;
+            }
             snapshotView.alpha = 0.0;
         } else {
             // 无快照：去玻璃海报与名称，启动底色随窗口展开，
@@ -2874,38 +2890,81 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
         [clone.layer addAnimation:shadowAnim forKey:@"lcnpShadowPath"];
     }
     if (opening) {
-        // 纯展开：0.35 秒 EaseOut 到全屏，圆角同程收平，无弹簧。
-        CABasicAnimation *radiusAnim =
-            [CABasicAnimation animationWithKeyPath:@"cornerRadius"];
-        radiusAnim.fromValue = @(clone.layer.cornerRadius);
-        radiusAnim.toValue = @0.0;
-        radiusAnim.duration = 0.35;
-        radiusAnim.timingFunction = [CAMediaTimingFunction
-            functionWithName:kCAMediaTimingFunctionEaseOut];
-        clone.layer.cornerRadius = 0.0;
-        [clone.layer addAnimation:radiusAnim
-                           forKey:@"lcnpLaunchCornerRadius"];
-        [UIView animateWithDuration:0.22 delay:0.05
+        // 打开变体（A/B/C/D 参数见 LCNPOpenEffectParamsForVariant）。
+        if (openParams.damping > 0.0) {
+            CASpringAnimation *radiusAnim =
+                [CASpringAnimation animationWithKeyPath:@"cornerRadius"];
+            radiusAnim.fromValue = @(clone.layer.cornerRadius);
+            radiusAnim.toValue = @0.0;
+            radiusAnim.mass = 1.0;
+            CGFloat omega = 2.0 * M_PI / openParams.duration;
+            radiusAnim.stiffness = omega * omega;
+            radiusAnim.damping = 2.0 * openParams.damping * omega;
+            radiusAnim.initialVelocity = 0.0;
+            radiusAnim.duration = radiusAnim.settlingDuration;
+            clone.layer.cornerRadius = 0.0;
+            [clone.layer addAnimation:radiusAnim
+                               forKey:@"lcnpLaunchCornerRadius"];
+        } else {
+            CABasicAnimation *radiusAnim =
+                [CABasicAnimation animationWithKeyPath:@"cornerRadius"];
+            radiusAnim.fromValue = @(clone.layer.cornerRadius);
+            radiusAnim.toValue = @0.0;
+            radiusAnim.duration = openParams.duration;
+            radiusAnim.timingFunction = [CAMediaTimingFunction
+                functionWithName:kCAMediaTimingFunctionEaseOut];
+            clone.layer.cornerRadius = 0.0;
+            [clone.layer addAnimation:radiusAnim
+                               forKey:@"lcnpLaunchCornerRadius"];
+        }
+        [UIView animateWithDuration:openParams.contentMode == 1 ? 0.18 : 0.22
+                              delay:openParams.contentMode == 1 ? 0.0 : 0.05
                             options:UIViewAnimationOptionCurveEaseOut |
                                     UIViewAnimationOptionBeginFromCurrentState
                          animations:^{
             snapshotView.alpha = 1.0;
         } completion:nil];
-        [UIView animateWithDuration:0.16 delay:0.06
+        [UIView animateWithDuration:openParams.iconFadeDuration
+                              delay:openParams.iconFadeDelay
                             options:UIViewAnimationOptionCurveEaseOut |
                                     UIViewAnimationOptionBeginFromCurrentState
                          animations:^{
             iconView.alpha = 0.0;
+            if (openParams.iconScale != 1.0) {
+                iconView.transform = CGAffineTransformMakeScale(
+                    openParams.iconScale, openParams.iconScale);
+            }
         } completion:nil];
-        [UIView animateWithDuration:0.35 delay:0.0
-                            options:UIViewAnimationOptionCurveEaseOut |
-                                    UIViewAnimationOptionBeginFromCurrentState |
-                                    UIViewAnimationOptionAllowUserInteraction
-                         animations:^{
+        CGRect fullBounds = scene.coordinateSpace.bounds;
+        CGFloat iconSide = MIN(CGRectGetWidth(fromFrame), 72.0);
+        void (^expandBlock)(void) = ^{
             clone.frame = toFrame;
-        } completion:^(BOOL finished) {
-            finish();
-        }];
+            if (openParams.contentMode == 1) {
+                // 内容与图标本地坐标同曲线补偿，屏幕位置固定。
+                snapshotView.frame = fullBounds;
+                iconView.frame = CGRectMake(
+                    CGRectGetMidX(fromFrame) - iconSide / 2.0,
+                    CGRectGetMidY(fromFrame) - iconSide / 2.0,
+                    iconSide, iconSide);
+            }
+        };
+        void (^expandDone)(BOOL) = ^(BOOL finished) { finish(); };
+        if (openParams.damping > 0.0) {
+            [UIView animateWithDuration:openParams.duration
+                                  delay:0.0
+                 usingSpringWithDamping:openParams.damping
+                  initialSpringVelocity:openParams.velocity
+                                options:UIViewAnimationOptionBeginFromCurrentState |
+                                        UIViewAnimationOptionAllowUserInteraction
+                             animations:expandBlock completion:expandDone];
+        } else {
+            [UIView animateWithDuration:openParams.duration
+                                  delay:0.0
+                                options:UIViewAnimationOptionCurveEaseOut |
+                                        UIViewAnimationOptionBeginFromCurrentState |
+                                        UIViewAnimationOptionAllowUserInteraction
+                             animations:expandBlock completion:expandDone];
+        }
     } else {
         [UIView animateWithDuration:0.34 delay:0.0
              usingSpringWithDamping:0.86

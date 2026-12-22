@@ -236,6 +236,24 @@ void LCNPApplyLiquidGlassEdge(UIView *view, CGFloat cornerRadius);
 /// 图标平均色：打开动画里图标淡出后露出的底色，避免白/黑硬切。
 UIColor *LCNPAverageColorForImage(UIImage *_Nullable image);
 
+#pragma mark - 打开效果变体（测试包标注，选定后删多余变体）
+
+/// 编译期变体 LCNP_OPEN_VARIANT（build.sh 一次编 4 包）：
+/// 0=A对照（现版） 1=B原生揭示 2=C弹出四周 3=D图标morph。
+/// 未定义时默认 1（B原生揭示），正式包名不变。
+typedef struct {
+    NSTimeInterval duration;
+    CGFloat damping;        // 0=EaseOut，非0=弹簧阻尼
+    CGFloat velocity;
+    CGFloat iconScale;      // 图标最终放大倍率（1=不放大）
+    NSTimeInterval iconFadeDelay;
+    NSTimeInterval iconFadeDuration;
+    NSInteger contentMode;  // 0=居中揭示(现版) 1=屏幕固定揭示 2=等比缩放
+    CGFloat desktopScale;   // 桌面退后放大（1=不动）
+} LCNPOpenEffectParams;
+NSInteger LCNPOpenEffectVariant(void);
+LCNPOpenEffectParams LCNPOpenEffectParamsForVariant(void);
+
 #pragma mark - 防御式私有调用工具（供各模块复用）
 
 /// 类是否存在。

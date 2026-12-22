@@ -7379,10 +7379,17 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     cloneIcon.layer.cornerCurve = kCACornerCurveContinuous;
     // 图标固定原尺寸居中：窗口四周扩大时它不跟随拉伸，
     // 只在小尺寸停留一瞬后淡出，展开的是窗口与启动底色。
-    cloneIcon.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin |
-                                 UIViewAutoresizingFlexibleRightMargin |
-                                 UIViewAutoresizingFlexibleTopMargin |
-                                 UIViewAutoresizingFlexibleBottomMargin;
+    LCNPOpenEffectParams openParams = LCNPOpenEffectParamsForVariant();
+    if (openParams.contentMode == 1) {
+        // B原生揭示：图标锚定原位，下方动画把它的本地坐标反向
+        // 补偿窗口扩张，屏幕位置纹丝不动，只淡出不放大不漂移。
+        cloneIcon.autoresizingMask = UIViewAutoresizingNone;
+    } else {
+        cloneIcon.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin |
+                                     UIViewAutoresizingFlexibleRightMargin |
+                                     UIViewAutoresizingFlexibleTopMargin |
+                                     UIViewAutoresizingFlexibleBottomMargin;
+    }
     cloneIcon.tag = 2001;
     [clone addSubview:cloneIcon];
     [window addSubview:clone];
@@ -7425,35 +7432,66 @@ oppositeMultitask:(BOOL)currentlyMultitask {
             }
         });
     }
-    // 窗口弹出四周扩大：0.35 秒 EaseOut 到全屏，圆角同程收平；
-    // 图标原尺寸快速淡出（不放大不拉伸），桌面不动。
-    {
+    // 打开变体动画（A对照/B原生揭示/C弹出四周/D图标morph 共用
+    // 入口，参数见 LCNPOpenEffectParamsForVariant）。
+    if (openParams.damping > 0.0) {
+        LCNPAnimateLaunchCornerRadius(clone, 0.0,
+                                      openParams.duration,
+                                      openParams.damping);
+    } else {
         CABasicAnimation *radiusAnim =
             [CABasicAnimation animationWithKeyPath:@"cornerRadius"];
         radiusAnim.fromValue = @(clone.layer.cornerRadius);
         radiusAnim.toValue = @0.0;
-        radiusAnim.duration = 0.35;
+        radiusAnim.duration = openParams.duration;
         radiusAnim.timingFunction = [CAMediaTimingFunction
             functionWithName:kCAMediaTimingFunctionEaseOut];
         clone.layer.cornerRadius = 0.0;
         [clone.layer addAnimation:radiusAnim
                            forKey:@"lcnpLaunchCornerRadius"];
     }
-    [UIView animateWithDuration:0.16
-                          delay:0.06
+    [UIView animateWithDuration:openParams.iconFadeDuration
+                          delay:openParams.iconFadeDelay
                         options:UIViewAnimationOptionCurveEaseOut |
                                 UIViewAnimationOptionBeginFromCurrentState
                      animations:^{
         cloneIcon.alpha = 0.0;
+        if (openParams.iconScale != 1.0) {
+            cloneIcon.transform = CGAffineTransformMakeScale(
+                openParams.iconScale, openParams.iconScale);
+        }
     } completion:nil];
-    [UIView animateWithDuration:0.35
-                          delay:0.0
-                        options:UIViewAnimationOptionCurveEaseOut |
-                                UIViewAnimationOptionBeginFromCurrentState |
-                                UIViewAnimationOptionAllowUserInteraction
-                     animations:^{
+    void (^expandBlock)(void) = ^{
         clone.frame = window.bounds;
-    } completion:nil];
+        if (openParams.contentMode == 1) {
+            // 图标本地坐标补到全屏坐标系的原图标位置，与窗口
+            // 扩张同曲线，屏幕位置固定（锚定原位揭示）。
+            cloneIcon.frame = iconFrame;
+        }
+        if (openParams.desktopScale != 1.0) {
+            CGAffineTransform zoom = CGAffineTransformMakeScale(
+                openParams.desktopScale, openParams.desktopScale);
+            weakSelf.contentView.transform = zoom;
+            weakSelf.wallpaperView.transform = zoom;
+            weakSelf.contentView.alpha = 0.88;
+        }
+    };
+    if (openParams.damping > 0.0) {
+        [UIView animateWithDuration:openParams.duration
+                              delay:0.0
+             usingSpringWithDamping:openParams.damping
+              initialSpringVelocity:openParams.velocity
+                            options:UIViewAnimationOptionBeginFromCurrentState |
+                                    UIViewAnimationOptionAllowUserInteraction
+                         animations:expandBlock completion:nil];
+    } else {
+        [UIView animateWithDuration:openParams.duration
+                              delay:0.0
+                            options:UIViewAnimationOptionCurveEaseOut |
+                                    UIViewAnimationOptionBeginFromCurrentState |
+                                    UIViewAnimationOptionAllowUserInteraction
+                         animations:expandBlock completion:nil];
+    }
 }
 
 - (void)reverseLaunchAnimationToRect:(CGRect)iconFrame {
@@ -7481,6 +7519,8 @@ oppositeMultitask:(BOOL)currentlyMultitask {
                         options:UIViewAnimationOptionBeginFromCurrentState
                      animations:^{
         clone.frame = iconFrame;
+        cloneIcon.frame = CGRectMake(0, 0, CGRectGetWidth(iconFrame),
+                                     CGRectGetHeight(iconFrame));
         cloneIcon.transform = CGAffineTransformIdentity;
         weakSelf.contentView.transform = CGAffineTransformIdentity;
         weakSelf.contentView.alpha = 1.0;

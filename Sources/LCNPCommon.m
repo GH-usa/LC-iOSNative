@@ -490,6 +490,28 @@ UIColor *LCNPAverageColorForImage(UIImage *image) {
                             blue:pixel[2] / 255.0 alpha:1.0];
 }
 
+NSInteger LCNPOpenEffectVariant(void) {
+#ifdef LCNP_OPEN_VARIANT
+    return LCNP_OPEN_VARIANT;
+#else
+    return 1;
+#endif
+}
+
+LCNPOpenEffectParams LCNPOpenEffectParamsForVariant(void) {
+    switch (LCNPOpenEffectVariant()) {
+        case 0: // A对照：现版原样
+            return (LCNPOpenEffectParams){0.35, 0, 0, 1.0, 0.06, 0.16, 0, 1.0};
+        case 2: // C弹出四周：弹簧弹出，内容等比长大，图标轻放大
+            return (LCNPOpenEffectParams){0.42, 0.80, 0.55, 1.35, 0.05, 0.20, 2, 1.02};
+        case 3: // D图标morph：图标放大交叉淡入内容（经典 SpringBoard）
+            return (LCNPOpenEffectParams){0.38, 0.88, 0.20, 2.10, 0.10, 0.22, 2, 1.03};
+        default: // B原生揭示：窗口四周扩大，内容屏幕固定被揭示，
+                 // 图标锚定原位不放大快速淡出，桌面轻微退后
+            return (LCNPOpenEffectParams){0.34, 0.92, 0.35, 1.0, 0.02, 0.14, 1, 1.045};
+    }
+}
+
 void LCNPApplyLiquidGlassEdge(UIView *view, CGFloat cornerRadius) {
     if (view == nil) return;
     view.layer.cornerRadius = cornerRadius;
