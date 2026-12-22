@@ -24,6 +24,10 @@ static NSString *const LCNPSBRecordsKey = @"sourceBox.records.v1";
 static NSString *const LCNPSBMetadataKey = @"sourceBox.metadata.v1";
 static NSString *const LCNPSBIgnoredKey = @"sourceBox.ignoredApps.v1";
 static NSString *const LCNPSBSkippedKey = @"sourceBox.skippedVersions.v1";
+// 手动绑定：groupKey → {bundleId, folderName, name}。用户长按
+// 条目自己确证「这条源条目就是我已装的这个应用」，假包名/
+// 改名条目绑一次永不认错，优先级高于一切自动匹配。
+static NSString *const LCNPSBBindingsKey = @"sourceBox.manualBindings.v1";
 static NSString *const LCNPSBShowFilteredKey = @"sourceBox.showFiltered.v1";
 static NSString *const LCNPSBLayoutKey = @"sourceBox.layoutMode.v1";
 // 各页布局独立存值：应用/更新/下载/源详情各一把键，切换一页
@@ -41,7 +45,6 @@ static NSString *LCNPSBLayoutKeyForPage(NSInteger page) {
 }
 static NSString *const LCNPSBSortKey = @"sourceBox.sortMode.v2";
 static NSString *const LCNPSBLegacySortKey = @"sourceBox.sortMode.v1";
-static NSString *const LCNPSBSortAscendingKey = @"sourceBox.sortAscending.v1";
 static NSString *const LCNPSBUDIDKey = @"sourceBox.deviceUDID.v1";
 // 已激活源登记：与源列表分开存，删源不删登记，重新添加同一源自动恢复。
 static NSString *const LCNPSBActivationsKey = @"sourceBox.activations.v1";
@@ -3133,6 +3136,14 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
 - (void)skipVersionForEntry:(NSDictionary *)entry;
 - (void)unignoreEntry:(NSDictionary *)entry;
 - (BOOL)isIgnoredEntry:(NSDictionary *)entry;
+/// 手动绑定（用户确证，优先于包名/别名一切自动匹配）：
+/// 绑定那份已装解析不到（被删）时回退自动匹配，不崩不误报。
+- (nullable LCNPAppModel *)boundInstalledForEntry:(NSDictionary *)entry;
+- (BOOL)isManuallyBoundEntry:(NSDictionary *)entry;
+- (void)bindEntry:(NSDictionary *)entry toInstalled:(LCNPAppModel *)installed;
+- (void)unbindEntry:(NSDictionary *)entry;
+/// 已装应用全名单（绑定选择列表用，按名称排序）。
+- (NSArray<LCNPAppModel *> *)allInstalledApps;
 - (nullable NSString *)skippedVersionForEntry:(NSDictionary *)entry;
 - (nullable NSDictionary *)enqueueEntry:(NSDictionary *)entry version:(nullable NSDictionary *)version;
 /// 商店 App 更新入口：按已安装真实包名找「更新」页同一可见更新条目，
@@ -3179,7 +3190,6 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
 - (NSInteger)sortMode;
 - (void)setSortMode:(NSInteger)mode;
 - (BOOL)sortAscending;
-- (void)setSortAscending:(BOOL)ascending;
 - (NSString *)sortTitle;
 - (NSArray<NSString *> *)sortModeNames;
 - (UIMenu *)sortMenu;
@@ -3223,6 +3233,9 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
                                       candidate:(nullable NSDictionary *)candidate
                               candidateComputed:(BOOL)candidateComputed;
 - (NSString *)updateCandidateKeyForEntry:(NSDictionary *)entry;
+- (NSDictionary *)manualBindingsSnapshot;
+- (nullable LCNPAppModel *)boundInstalledForEntry:(NSDictionary *)entry
+                                           context:(NSDictionary *)context;
 @end
 
 @implementation LCNPSBStore {
@@ -3280,6 +3293,7 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     NSString *_sortedCatalogKey;
     NSSet *_ignoredKeysCache;
     NSDictionary *_skippedCache;
+    NSDictionary *_bindingsCache;
     NSDictionary *_aliasesCache;
     NSString *_udidCache;
     BOOL _udidCacheLoaded;
@@ -4289,6 +4303,10 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         context[@"confirmedByGroupKey"][entry[@"groupKey"]] != nil) {
         return YES;
     }
+    // 手动绑定条目同理：包名/名字都对不上也要进候选计算。
+    if ([self boundInstalledForEntry:entry context:context] != nil) {
+        return YES;
+    }
     for (NSDictionary *member in [self membersForEntry:entry]) {
         NSDictionary *app = member[@"app"];
         NSString *bundleID = app[@"bundleIdentifier"] ?: @"";
@@ -4389,7 +4407,11 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
                 }
             }
         }
-        LCNPAppModel *installed = strict ?: loose;
+        // 手动绑定优先于一切自动识别：显示已装、图标种子、
+        // 更新候选都认用户绑的那份，不被包名/别名认错的带偏。
+        LCNPAppModel *installed =
+            [self boundInstalledForEntry:entry context:context] ?:
+            (strict ?: loose);
         if (entry[@"groupKey"] != nil) {
             if (installed != nil) {
                 recognizedByGroupKey[entry[@"groupKey"]] = installed;
@@ -5131,7 +5153,7 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         }
         NSComparisonResult byName = [bestA[@"nameKey"] compare:bestB[@"nameKey"]];
         if (byName != NSOrderedSame) {
-            // 名称模式下同名次序也跟升降序一致，不恒升序。
+            // 名称模式固定 A-Z，同名次序恒升序（ascending 恒真）。
             if (mode == 2 && !ascending) {
                 return byName == NSOrderedAscending ? NSOrderedDescending
                                                     : NSOrderedAscending;
@@ -5278,6 +5300,7 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
                  _confirmedInstalledByGroupKey ?: @{},
              @"confirmedMemberByGroupKey":
                  _confirmedMemberByGroupKey ?: @{},
+             @"bindings": [self manualBindingsSnapshot],
              @"aliases": [self aliasesSnapshot]};
 }
 
@@ -5517,6 +5540,62 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
 
 - (NSDictionary *)updateCandidateForEntry:(NSDictionary *)entry
                                   context:(NSDictionary *)context {
+    // 手动绑定：用户已确证同一应用，成员身份不再逐个核，
+    // 全组成员里取可下载最高版（锁定最新版更新则需解锁候选），
+    // 版本比较照现有口径。跳变≥5 防线对手动绑定放行（用户
+    // 确证，WQ 那种源标错版本用户绑了就是要它），但候选带
+    // suspiciousJump 标，详情页提示版本跳变大。
+    LCNPAppModel *bound = [self boundInstalledForEntry:entry
+                                               context:context];
+    if (bound != nil) {
+        NSDictionary *bestBound = nil;
+        NSDictionary *bestBoundLocked = nil;
+        for (NSDictionary *member in [self membersForEntry:entry]) {
+            NSDictionary *app = member[@"app"];
+            NSDictionary *downloadable =
+                [self downloadableVersionForApp:app];
+            NSDictionary *latestAll = [self latestVersionForApp:app];
+            NSDictionary *latest = downloadable ?: latestAll;
+            if (latest == nil) continue;
+            BOOL locked = downloadable == nil;
+            if (![self version:latest isNewerThanInstalled:bound]) {
+                if (latestAll != nil && latestAll != latest &&
+                    [self version:latestAll
+                        isNewerThanInstalled:bound]) {
+                    latest = latestAll;
+                    locked = YES;
+                } else {
+                    continue;
+                }
+            }
+            NSDictionary *candidate = @{
+                @"member": member, @"installed": bound,
+                @"latest": latest, @"exactIdentity": @YES,
+                @"confirmedAlias": @NO, @"manualBinding": @YES,
+                @"suspiciousJump": @([self
+                    suspiciousVersionJumpForMember:member
+                                            latest:latest
+                                         installed:bound
+                                             entry:entry
+                                           context:context]),
+                @"locked": @(locked),
+            };
+            if (locked) {
+                if (bestBoundLocked == nil ||
+                    [self compareVersionEntry:latest
+                                      toEntry:bestBoundLocked[@"latest"]] ==
+                        NSOrderedDescending) {
+                    bestBoundLocked = candidate;
+                }
+            } else if (bestBound == nil ||
+                [self compareVersionEntry:latest
+                                  toEntry:bestBound[@"latest"]] ==
+                    NSOrderedDescending) {
+                bestBound = candidate;
+            }
+        }
+        return bestBound ?: bestBoundLocked;
+    }
     NSDictionary *best = nil;
     NSDictionary *bestLocked = nil;
     for (NSDictionary *member in [self membersForEntry:entry]) {
@@ -5636,6 +5715,9 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
                                context:(NSDictionary *)context
                              candidate:(NSDictionary *)candidate
                      candidateComputed:(BOOL)candidateComputed {
+    LCNPAppModel *bound = [self boundInstalledForEntry:entry
+                                               context:context];
+    if (bound != nil) return bound;
     if (!candidateComputed) {
         candidate = [self updateCandidateForEntry:entry context:context];
     }
@@ -5809,6 +5891,9 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
                             candidateComputed:(BOOL)candidateComputed
                                       context:(NSDictionary *)context
                            includePropagated:(BOOL)includePropagated {
+    LCNPAppModel *bound = [self boundInstalledForEntry:entry
+                                               context:context];
+    if (bound != nil) return bound;
     if (includePropagated && entry[@"groupKey"] != nil &&
         _derivedCatalog == _catalog &&
         _displayInstalledByGroupKey != nil) {
@@ -5869,6 +5954,7 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         @"best": best ?: entry,
         @"state": state ?: @{},
         @"memberCount": @([self membersForEntry:entry].count),
+        @"bound": @([self isManuallyBoundEntry:entry]),
     } mutableCopy];
     if (latest != nil) snapshot[@"latest"] = latest;
     if (installed != nil) snapshot[@"installed"] = installed;
@@ -6073,6 +6159,96 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     [self scheduleDerivedRecomputePublishInfos:_catalog.count > 0
                                     completion:nil];
     LCNPSBPostChanged();
+}
+
+#pragma mark 手动绑定已装应用
+
+- (NSDictionary *)manualBindingsSnapshot {
+    if (_bindingsCache == nil) {
+        id stored = [self storedObjectForKey:LCNPSBBindingsKey];
+        _bindingsCache = [stored isKindOfClass:[NSDictionary class]]
+            ? stored : @{};
+    }
+    return _bindingsCache;
+}
+
+/// 按绑定解析已装：先认准 folderName 那份拷贝；文件夹不在了
+/// 但同包名还在（删了重装文件夹名会变）认同包名最高版；
+/// 同包名也没有（真被删）返回 nil，调用方回退自动匹配，
+/// 绑定记录保留，用户重装回来自动认回。
+- (LCNPAppModel *)boundInstalledForEntry:(NSDictionary *)entry
+                                 context:(NSDictionary *)context {
+    NSString *groupKey = entry[@"groupKey"];
+    if (groupKey.length == 0) return nil;
+    NSDictionary *binding = context[@"bindings"][groupKey];
+    if (![binding isKindOfClass:[NSDictionary class]]) return nil;
+    NSString *bundleID = LCNPSBString(binding[@"bundleId"]);
+    if (bundleID.length == 0) return nil;
+    NSString *folderName = LCNPSBString(binding[@"folderName"]);
+    LCNPAppModel *best = nil;
+    for (LCNPAppModel *copy in context[@"byBundle"][bundleID] ?: @[]) {
+        if (folderName.length > 0 &&
+            [copy.folderName isEqualToString:folderName]) {
+            return copy;
+        }
+        if (best == nil ||
+            LCNPVersionIsNewer(copy.versionString, best.versionString)) {
+            best = copy;
+        }
+    }
+    return best;
+}
+- (LCNPAppModel *)boundInstalledForEntry:(NSDictionary *)entry {
+    return [self boundInstalledForEntry:entry
+                                context:[self candidateContext]];
+}
+- (BOOL)isManuallyBoundEntry:(NSDictionary *)entry {
+    NSString *groupKey = entry[@"groupKey"];
+    return groupKey.length > 0 &&
+        [self manualBindingsSnapshot][groupKey] != nil;
+}
+- (void)bindEntry:(NSDictionary *)entry
+      toInstalled:(LCNPAppModel *)installed {
+    NSString *groupKey = entry[@"groupKey"];
+    if (groupKey.length == 0 || installed.bundleId.length == 0) return;
+    NSMutableDictionary *bindings =
+        [[self manualBindingsSnapshot] mutableCopy];
+    bindings[groupKey] = @{
+        @"bundleId": installed.bundleId,
+        @"folderName": installed.folderName ?: @"",
+        @"name": installed.displayName ?: @"",
+    };
+    _bindingsCache = [bindings copy];
+    [self storeObject:bindings forKey:LCNPSBBindingsKey];
+    // 绑定是判定输入：派生重算一轮，按钮/更新页/商店同轮换口径。
+    [self scheduleDerivedRecomputePublishInfos:_catalog.count > 0
+                                    completion:nil];
+    LCNPSBPostChanged();
+}
+- (void)unbindEntry:(NSDictionary *)entry {
+    NSString *groupKey = entry[@"groupKey"];
+    if (groupKey.length == 0) return;
+    NSMutableDictionary *bindings =
+        [[self manualBindingsSnapshot] mutableCopy];
+    [bindings removeObjectForKey:groupKey];
+    _bindingsCache = [bindings copy];
+    [self storeObject:bindings forKey:LCNPSBBindingsKey];
+    [self scheduleDerivedRecomputePublishInfos:_catalog.count > 0
+                                    completion:nil];
+    LCNPSBPostChanged();
+}
+- (NSArray<LCNPAppModel *> *)allInstalledApps {
+    NSMutableArray<LCNPAppModel *> *apps = [NSMutableArray array];
+    for (NSArray<LCNPAppModel *> *copies in
+             _installedByBundleID.allValues) {
+        [apps addObjectsFromArray:copies];
+    }
+    [apps sortUsingComparator:^NSComparisonResult(LCNPAppModel *a,
+                                                  LCNPAppModel *b) {
+        return [(a.displayName ?: @"")
+            localizedStandardCompare:(b.displayName ?: @"")];
+    }];
+    return apps;
 }
 
 - (BOOL)entryIsUpdate:(NSDictionary *)entry {
@@ -8188,6 +8364,9 @@ didCompleteWithError:(NSError *)error {
         if (targetInstalled.bundleId.length > 0) {
             jobInfo[@"targetBundleIdentifier"] = targetInstalled.bundleId;
         }
+        if (targetInstalled.folderName.length > 0) {
+            jobInfo[@"targetFolderName"] = targetInstalled.folderName;
+        }
         [[LCNPSBDownloadEngine sharedEngine] enqueueJob:jobInfo];
         queued++;
     }
@@ -8844,13 +9023,6 @@ static BOOL LCNPSBHostSupportsAutoReplaceInstall(void) {
     NSInteger legacy = stored.integerValue;
     return (legacy >= 0 && legacy <= 2) ? legacy : 0;
 }
-- (BOOL)legacySortWasRemoved {
-    NSNumber *stored =
-        LCNPSBNumber([self storedObjectForKey:LCNPSBLegacySortKey]);
-    if (stored == nil) return NO;
-    NSInteger legacy = stored.integerValue;
-    return legacy == 3 || legacy == 4 || legacy == 5 || legacy == 6;
-}
 - (NSInteger)sortMode {
     NSNumber *stored =
         LCNPSBNumber([self storedObjectForKey:LCNPSBSortKey]);
@@ -8860,45 +9032,18 @@ static BOOL LCNPSBHostSupportsAutoReplaceInstall(void) {
         ? mode : 0;
 }
 - (BOOL)sortAscending {
-    // 旧存值是已删方式（含 v1 大小、v2 的 3 大小）且还没选过
-    // 现有方式：映射默认并回到自然方向，不沿用旧方式的升降序
-    // （免得出现「默认顺序 ↓」）。
-    NSNumber *storedMode =
-        LCNPSBNumber([self storedObjectForKey:LCNPSBSortKey]);
-    BOOL storedModeRemoved = storedMode != nil &&
-        (storedMode.integerValue < 0 ||
-         storedMode.integerValue >= (NSInteger)[self sortModeNames].count);
-    BOOL migratedToDefault = storedModeRemoved ||
-        (storedMode == nil && [self legacySortWasRemoved]);
-    if (!migratedToDefault) {
-        id stored = [self storedObjectForKey:LCNPSBSortAscendingKey];
-        if ([stored isKindOfClass:[NSNumber class]]) return [stored boolValue];
-    }
-    // 没存过方向时按各排序的自然方向：默认/名称升序，
-    // 最新发布降序（新在前）。
-    NSInteger mode = [self sortMode];
-    return mode == 0 || mode == 2;
+    // 升降序切换已删：各方式固定合理方向（默认顺序/名称 A-Z
+    // 升序，最新发布降序新在前）。旧存的方向值一律忽略，
+    // 存过降序的用户迁移到固定方向，不再跳变。
+    return [self sortMode] != 1;
 }
 - (void)setSortMode:(NSInteger)mode {
     if (mode < 0 || mode >= (NSInteger)[self sortModeNames].count) mode = 0;
-    // 还没写过新键（含旧存值映射中）、或新键存的是已删的大小（3）
-    // 也算切换，方向回到自然方向并把存值改写成现有方式。
-    NSNumber *storedMode =
-        LCNPSBNumber([self storedObjectForKey:LCNPSBSortKey]);
-    BOOL changed = storedMode == nil ||
-        storedMode.integerValue < 0 ||
-        storedMode.integerValue >= (NSInteger)[self sortModeNames].count ||
-        mode != storedMode.integerValue;
     [self storeObject:@(mode) forKey:LCNPSBSortKey];
-    if (changed) {
-        // 换排序方式先回到该方式的自然方向，之后可再切换升降序。
-        [self storeObject:@(mode == 0 || mode == 2)
-                   forKey:LCNPSBSortAscendingKey];
-    }
     LCNPSBPostChanged();
 }
-/// 紧凑原生小菜单（UIMenu）：三种排序 + 分隔组一个升降序切换项
-/// （显示当前方向，点一下切换），选中排序系统勾选，
+/// 紧凑原生小菜单（UIMenu）：只留三种排序方式，无升降序切换，
+/// 选中排序系统勾选，
 /// 行高/宽度由系统菜单决定，不再用大弹窗。
 - (UIMenu *)sortMenu {
     __weak typeof(self) weakSelf = self;
@@ -8914,36 +9059,11 @@ static BOOL LCNPSBHostSupportsAutoReplaceInstall(void) {
             ? UIMenuElementStateOn : UIMenuElementStateOff;
         [children addObject:action];
     }
-    BOOL ascending = [self sortAscending];
-    UIAction *direction = [UIAction
-        actionWithTitle:ascending ? @"升降序 ↑" : @"升降序 ↓"
-        image:nil identifier:nil
-        handler:^(__kindof UIAction *action) {
-            [weakSelf setSortAscending:![weakSelf sortAscending]];
-        }];
-    [children addObject:[UIMenu menuWithTitle:@""
-        image:nil identifier:nil
-        options:UIMenuOptionsDisplayInline children:@[direction]]];
     return [UIMenu menuWithTitle:@"" children:children];
 }
-- (void)setSortAscending:(BOOL)ascending {
-    // 旧存值映射中（还没写新键、或新键是已删的大小）先把映射后
-    // 的方式落盘，否则方向存了也会被映射逻辑忽略、切换不生效。
-    NSNumber *storedMode =
-        LCNPSBNumber([self storedObjectForKey:LCNPSBSortKey]);
-    if (storedMode == nil || storedMode.integerValue < 0 ||
-        storedMode.integerValue >= (NSInteger)[self sortModeNames].count) {
-        [self storeObject:@([self sortMode]) forKey:LCNPSBSortKey];
-    }
-    [self storeObject:@(ascending) forKey:LCNPSBSortAscendingKey];
-    LCNPSBPostChanged();
-}
 - (NSString *)sortTitle {
-    NSString *name = [self sortModeNames][[self sortMode]];
-    // 默认顺序升序、名称 A-Z 本身即升序，按钮不带箭头。
-    if ([self sortAscending] && ([self sortMode] == 0 || [self sortMode] == 2)) return name;
-    return [NSString stringWithFormat:@"%@ %@",
-        name, [self sortAscending] ? @"↑" : @"↓"];
+    // 无升降序状态，按钮只显示排序方式名，不带箭头。
+    return [self sortModeNames][[self sortMode]];
 }
 - (NSArray<NSDictionary *> *)visibleSortedCatalog:(NSArray<NSDictionary *> *)catalog
                                           sortMode:(NSInteger)mode
@@ -9402,6 +9522,7 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
 - (void)presentUnlockForRecord:(NSDictionary *)record;
 - (void)presentLinkDownload;
 - (void)presentLinkDownloadWithText:(NSString *)text;
+- (void)presentBindingPickerForEntry:(NSDictionary *)entry;
 @end
 
 @interface LCNPSourcesViewController () <UITableViewDataSource, UITableViewDelegate,
@@ -11297,6 +11418,9 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
         ? [NSString stringWithFormat:@"%@ · %lu 个源",
             best[@"sourceName"], (unsigned long)memberCount]
         : best[@"sourceName"];
+    if ([snapshot[@"bound"] boolValue]) {
+        sourceText = [sourceText stringByAppendingString:@" · 已绑定"];
+    }
     UIColor *tint = LCNPSBColorFromHex(app[@"tintColor"] ?: best[@"sourceTint"]);
     NSString *versionText = nil;
     if (isUpdate && installed != nil) {
@@ -11476,6 +11600,27 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
                     [UIPasteboard generalPasteboard].string = latest[@"downloadURL"];
                     [strongSelf showCopyToast:@"已复制下载链接"];
                 }]];
+        }
+        if (entry[@"groupKey"] != nil) {
+            BOOL bound = [strongSelf.store isManuallyBoundEntry:entry];
+            [children addObject:[UIAction
+                actionWithTitle:bound ? @"重新绑定已装应用"
+                                      : @"绑定已装应用"
+                image:LCNPSBSymbol(@"link", 14, nil)
+                identifier:nil
+                handler:^(__kindof UIAction *action) {
+                    [strongSelf presentBindingPickerForEntry:entry];
+                }]];
+            if (bound) {
+                [children addObject:[UIAction
+                    actionWithTitle:@"解除绑定"
+                    image:LCNPSBSymbol(@"xmark.circle", 14, nil)
+                    identifier:nil
+                    handler:^(__kindof UIAction *action) {
+                        [strongSelf.store unbindEntry:entry];
+                        [strongSelf showToast:@"已解除绑定，恢复自动匹配"];
+                    }]];
+            }
         }
         if (installed != nil) {
             UIAction *uninstall = [UIAction actionWithTitle:@"卸载应用"
@@ -12053,6 +12198,96 @@ static void LCNPSBAddCloseButton(UIViewController *viewController) {
 - (void)lcnpsb_close {
     [self dismissViewControllerAnimated:YES completion:nil];
 }
+@end
+
+/// 手动绑定选择列表：已装应用名称/版本/包名，可搜索；
+/// 选中即绑定当前条目到那份已装（同包多份逐份列，认准拷贝）。
+@interface LCNPSBBindingPickerViewController : UITableViewController
+    <UISearchResultsUpdating>
+@property (nonatomic, strong) LCNPSBStore *store;
+@property (nonatomic, strong) NSDictionary *entry;
+@property (nonatomic, copy) void (^onPicked)(LCNPAppModel *installed);
+@property (nonatomic, strong) NSArray<LCNPAppModel *> *allApps;
+@property (nonatomic, strong) NSArray<LCNPAppModel *> *shownApps;
+@end
+
+@implementation LCNPSBBindingPickerViewController
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"绑定已装应用";
+    LCNPSBAddCloseButton(self);
+    _allApps = [_store allInstalledApps];
+    _shownApps = _allApps;
+    UISearchController *search =
+        [[UISearchController alloc] initWithSearchResultsController:nil];
+    search.searchResultsUpdater = self;
+    search.obscuresBackgroundDuringPresentation = NO;
+    search.searchBar.placeholder = @"搜名称或包名";
+    self.navigationItem.searchController = search;
+    self.navigationItem.hidesSearchBarWhenScrolling = NO;
+    self.definesPresentationContext = YES;
+    [self.tableView registerClass:[UITableViewCell class]
+           forCellReuseIdentifier:@"binding"];
+}
+
+- (void)updateSearchResultsForSearchController:
+        (UISearchController *)searchController {
+    NSString *query = [searchController.searchBar.text
+        stringByTrimmingCharactersInSet:
+            [NSCharacterSet whitespaceCharacterSet]].lowercaseString;
+    if (query.length == 0) {
+        _shownApps = _allApps;
+    } else {
+        NSMutableArray *filtered = [NSMutableArray array];
+        for (LCNPAppModel *app in _allApps) {
+            if ([app.displayName.lowercaseString containsString:query] ||
+                [app.bundleId.lowercaseString containsString:query]) {
+                [filtered addObject:app];
+            }
+        }
+        _shownApps = filtered;
+    }
+    [self.tableView reloadData];
+}
+
+- (NSInteger)tableView:(UITableView *)tableView
+ numberOfRowsInSection:(NSInteger)section {
+    return (NSInteger)_shownApps.count;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView
+         cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    UITableViewCell *cell =
+        [tableView dequeueReusableCellWithIdentifier:@"binding"
+                                        forIndexPath:indexPath];
+    LCNPAppModel *app = _shownApps[(NSUInteger)indexPath.row];
+    UIListContentConfiguration *content =
+        [cell defaultContentConfiguration];
+    content.text = app.displayName ?: @"未命名";
+    content.secondaryText = [NSString stringWithFormat:@"版本 %@ · %@",
+        app.versionString ?: @"?", app.bundleId ?: @""];
+    content.secondaryTextProperties.color =
+        [UIColor secondaryLabelColor];
+    cell.contentConfiguration = content;
+    LCNPAppModel *bound = [_store boundInstalledForEntry:_entry];
+    BOOL isBound = bound != nil &&
+        [bound.bundleId isEqualToString:app.bundleId] &&
+        [bound.folderName isEqualToString:app.folderName];
+    cell.accessoryType = isBound ? UITableViewCellAccessoryCheckmark
+                                 : UITableViewCellAccessoryNone;
+    return cell;
+}
+
+- (void)tableView:(UITableView *)tableView
+didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    LCNPAppModel *app = _shownApps[(NSUInteger)indexPath.row];
+    [_store bindEntry:_entry toInstalled:app];
+    if (_onPicked != nil) _onPicked(app);
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+
 @end
 
 /// 扫码添加源（AVFoundation）。
@@ -12786,6 +13021,9 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     [parts addObject:[NSString stringWithFormat:@"state:%@|%@",
         state[@"kind"] ?: state[@"state"] ?: @"", state[@"message"] ?: @""]];
     [parts addObject:_selectedSourceID ?: @""];
+    LCNPAppModel *bound = [_store boundInstalledForEntry:_entry];
+    [parts addObject:[NSString stringWithFormat:@"bound:%@|%@",
+        bound.bundleId ?: @"", bound.folderName ?: @""]];
     return [parts componentsJoinedByString:@"\n"];
 }
 
@@ -13047,6 +13285,19 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     }
     if (installed != nil) {
         [infoRows addObject:@[@"已安装", installed.versionString ?: @""]];
+    }
+    LCNPAppModel *bound = [_store boundInstalledForEntry:_entry];
+    if (bound != nil) {
+        NSDictionary *candidate = [_store updateCandidateForEntry:_entry];
+        NSString *boundText = [NSString stringWithFormat:@"%@ %@",
+            bound.displayName ?: @"", bound.versionString ?: @""];
+        if ([candidate[@"suspiciousJump"] boolValue]) {
+            boundText = [boundText stringByAppendingString:
+                @"（版本跳变大，请确认绑对）"];
+        }
+        [infoRows addObject:@[@"已绑定", boundText]];
+    } else if ([_store isManuallyBoundEntry:_entry]) {
+        [infoRows addObject:@[@"已绑定", @"绑定的应用已不在，暂按自动匹配"]];
     }
     for (NSArray<NSString *> *infoRow in infoRows) {
         UILabel *key = LCNPSBLabel(infoRow[0], 14.0, UIFontWeightRegular,
@@ -13484,6 +13735,24 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     link.store = self.store;
     link.initialText = text;
     [self presentViewController:LCNPSBSheet(link) animated:YES completion:nil];
+}
+
+- (void)presentBindingPickerForEntry:(NSDictionary *)entry {
+    LCNPSBBindingPickerViewController *picker =
+        [[LCNPSBBindingPickerViewController alloc] initWithStyle:
+            UITableViewStyleInsetGrouped];
+    picker.store = self.store;
+    picker.entry = entry;
+    __weak typeof(self) weakSelf = self;
+    picker.onPicked = ^(LCNPAppModel *installed) {
+        [weakSelf showToast:[NSString stringWithFormat:
+            @"已绑定 %@，更新判定认准它",
+            installed.displayName ?: @"已装应用"]];
+    };
+    UIViewController *presenter =
+        self.navigationController.topViewController ?: self;
+    [presenter presentViewController:LCNPSBSheet(picker)
+                            animated:YES completion:nil];
 }
 
 @end
