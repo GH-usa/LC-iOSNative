@@ -10197,10 +10197,6 @@ didCompleteWithError:(NSError *)error {
                  @"build": item[@"build"] ?: @"",
                  @"createdAt": item[@"createdAt"] ?: @0};
     };
-    for (NSMutableDictionary *item in result) {
-        item[@"priority"] =
-            @(5 - [self progressRankForJob:jobForItem(item)]);
-    }
     [result sortUsingComparator:
         ^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
         NSDictionary *jobA = jobForItem(a);
