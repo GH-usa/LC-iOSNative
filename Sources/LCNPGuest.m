@@ -2783,7 +2783,7 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
     clone.layer.cornerRadius = cornerRadius;
     BOOL opening = CGRectGetWidth(toFrame) >= 120.0;
     if (opening) {
-        // 打开纯展开到全屏，不挂阴影、不做多余效果。
+        // 打开窗口弹出四周扩大到全屏，不挂阴影。
         toFrame = scene.coordinateSpace.bounds;
     } else {
         clone.layer.shadowColor = [UIColor blackColor].CGColor;
@@ -2814,33 +2814,48 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                                  (int64_t)(0.6 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), finish);
-    // 打开只做展开扩大：整页内容贴满窗口，从图标位置一气
-    // 扩大到全屏。关闭收回保持原参数不动。
+    // 打开：窗口从图标位置弹出四周扩大，内容被窗口揭示、
+    // 图标固定小尺寸淡出。关闭收回保持原参数不动。
     UIView *snapshotView = [clone viewWithTag:3001];
     UIView *iconView = [clone viewWithTag:3002];
     if (opening) {
+        // 窗口从图标位置弹出、四周扩大到全屏：展开的是窗口，
+        // 不是图标。图标固定小尺寸居中、快速淡出，绝不拉伸。
+        CGFloat iconSide = MIN(CGRectGetWidth(fromFrame), 72.0);
+        iconView.frame = CGRectMake(
+            (CGRectGetWidth(clone.bounds) - iconSide) / 2.0,
+            (CGRectGetHeight(clone.bounds) - iconSide) / 2.0,
+            iconSide, iconSide);
+        iconView.autoresizingMask =
+            UIViewAutoresizingFlexibleLeftMargin |
+            UIViewAutoresizingFlexibleRightMargin |
+            UIViewAutoresizingFlexibleTopMargin |
+            UIViewAutoresizingFlexibleBottomMargin;
+        iconView.layer.cornerRadius = iconSide * 0.225;
+        iconView.layer.cornerCurve = kCACornerCurveContinuous;
+        iconView.clipsToBounds = YES;
+        iconView.alpha = 1.0;
         if (snapshotView != nil) {
-            // 快照保持贴满克隆 bounds 随展开等比缩放，alpha 全程 1，
-            // 省掉全屏 alpha 合成，逐帧只剩 bounds 插值。
-            snapshotView.frame = clone.bounds;
+            // 快照按全屏尺寸居中被窗口裁切：窗口四周扩大时
+            // 内容被逐步揭示，不把整页画面缩进小窗再拉伸放大。
+            CGRect full = scene.coordinateSpace.bounds;
+            snapshotView.frame = CGRectMake(
+                (CGRectGetWidth(clone.bounds) - CGRectGetWidth(full)) / 2.0,
+                (CGRectGetHeight(clone.bounds) - CGRectGetHeight(full)) / 2.0,
+                CGRectGetWidth(full), CGRectGetHeight(full));
             snapshotView.autoresizingMask =
-                UIViewAutoresizingFlexibleWidth |
-                UIViewAutoresizingFlexibleHeight;
-            snapshotView.alpha = 1.0;
-            // 有真画面就只展开画面，图标层不盖、不淡出。
-            iconView.alpha = 0.0;
+                UIViewAutoresizingFlexibleLeftMargin |
+                UIViewAutoresizingFlexibleRightMargin |
+                UIViewAutoresizingFlexibleTopMargin |
+                UIViewAutoresizingFlexibleBottomMargin;
+            snapshotView.alpha = 0.0;
         } else {
-            // 无快照：去玻璃海报与名称，图标铺满原位展开淡出，
-            // 底色取图标平均色，不整屏白雾。
+            // 无快照：去玻璃海报与名称，启动底色随窗口展开，
+            // 图标原尺寸短暂出现后淡出，不整屏白雾。
             [clone viewWithTag:3004].alpha = 0.0;
             [clone viewWithTag:3003].alpha = 0.0;
             clone.backgroundColor = LCNPAverageColorForImage(
                 [(UIImageView *)iconView image]);
-            iconView.frame = clone.bounds;
-            iconView.autoresizingMask =
-                UIViewAutoresizingFlexibleWidth |
-                UIViewAutoresizingFlexibleHeight;
-            iconView.alpha = 1.0;
         }
     }
     if (!opening) {
@@ -2870,6 +2885,18 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
         clone.layer.cornerRadius = 0.0;
         [clone.layer addAnimation:radiusAnim
                            forKey:@"lcnpLaunchCornerRadius"];
+        [UIView animateWithDuration:0.22 delay:0.05
+                            options:UIViewAnimationOptionCurveEaseOut |
+                                    UIViewAnimationOptionBeginFromCurrentState
+                         animations:^{
+            snapshotView.alpha = 1.0;
+        } completion:nil];
+        [UIView animateWithDuration:0.16 delay:0.06
+                            options:UIViewAnimationOptionCurveEaseOut |
+                                    UIViewAnimationOptionBeginFromCurrentState
+                         animations:^{
+            iconView.alpha = 0.0;
+        } completion:nil];
         [UIView animateWithDuration:0.35 delay:0.0
                             options:UIViewAnimationOptionCurveEaseOut |
                                     UIViewAnimationOptionBeginFromCurrentState |
@@ -3518,6 +3545,7 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
         if (![card.layer.name isEqualToString:@"LCNPSwitcherCard"]) continue;
         if (card == self.switcherPanningCard) continue;
         CGFloat distance = fabs((CGFloat)card.tag - centerIndex);
+        if (distance > 2.5 && card.alpha <= 0.85) continue;
         CGFloat near = MIN(distance, 1.0);
         CGFloat smooth = near * near * (3.0 - 2.0 * near);
         CGFloat far = MAX(0.0, MIN(distance - 1.0, 1.0));
@@ -3763,10 +3791,15 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
     // 竖直方向只归卡片上滑关闭：滚动视图不竖弹、不抢竖滑，
     // 免得第一次上滑被滚动视图吞掉只回弹、第二次才关。
     scroll.alwaysBounceVertical = NO;
-    scroll.directionalLockEnabled = YES;
-    // 照原生切换卡滑行：比 Fast 档滑得远、停得顺，松手后
-    // 减速段逐帧驱动卡片连续插值，不一松手就急停吸附。
-    scroll.decelerationRate = 0.994;
+    // 不锁方向、不延迟触摸：横滑点下即跟手，方向锁与触摸
+    // 延迟都会让起手顿一下。竖滑归卡片 pan 按方向分工。
+    scroll.directionalLockEnabled = NO;
+    scroll.delaysContentTouches = NO;
+    scroll.canCancelContentTouches = YES;
+    // 照原生 14-18 秒：轻甩滑一张顺势吸附停稳，不长距离
+    // 慢爬。Fast 档减速 + 投影吸附，停点在 willEndDragging
+    // 里封顶，不一甩飞过好几张再慢慢爬回来。
+    scroll.decelerationRate = UIScrollViewDecelerationRateFast;
     scroll.backgroundColor = [UIColor clearColor];
     scroll.contentSize = CGSizeMake(
         width + stride * MAX((NSInteger)0, (NSInteger)count - 1), height);
@@ -3874,8 +3907,8 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
         frame:CGRectMake(0.0, 36.0, size.width,
                          MAX(120.0, size.height - 36.0))];
     preview.layer.shadowColor = [UIColor blackColor].CGColor;
-    preview.layer.shadowOpacity = 0.38;
-    preview.layer.shadowRadius = 30.0;
+    preview.layer.shadowOpacity = 0.32;
+    preview.layer.shadowRadius = 18.0;
     preview.layer.shadowOffset = CGSizeMake(0.0, 14.0);
     // 显式 shadowPath：横滑逐帧变换时不再离屏重算大半径阴影。
     preview.layer.shadowPath = [UIBezierPath
@@ -4117,9 +4150,12 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
     if (index != self.switcherSelectedIndex) {
         self.switcherSelectedIndex = index;
         if (scrollView.isDragging) {
-            UISelectionFeedbackGenerator *feedback =
-                [[UISelectionFeedbackGenerator alloc] init];
+            static UISelectionFeedbackGenerator *feedback = nil;
+            if (feedback == nil) {
+                feedback = [[UISelectionFeedbackGenerator alloc] init];
+            }
             [feedback selectionChanged];
+            [feedback prepare];
         }
     }
     [self layoutSwitcherCards];
@@ -4135,6 +4171,17 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
     // 连甩可滑过数张后顺势停在投影点最近的卡。
     NSInteger index = [self nearestSwitcherIndexForOffset:
         targetContentOffset->x];
+    // 封顶单次滑行张数：轻甩一张、快甩最多三张，照原生
+    // 一张张滑的手感，不投影飞远再慢爬吸附。
+    if (self.switcherCardStride > 0) {
+        NSInteger start = [self nearestSwitcherIndexForOffset:
+            scrollView.contentOffset.x];
+        NSInteger maxTravel = fabs(velocity.x) > 2.2 ? 3
+            : (fabs(velocity.x) > 0.55 ? 2 : 1);
+        index = MAX(start - maxTravel, MIN(start + maxTravel, index));
+        index = MAX(0, MIN(index,
+            (NSInteger)self.switcherStates.count - 1));
+    }
     if (fabs(velocity.x) > 0.55 && self.switcherCardStride > 0) {
         NSInteger current = [self nearestSwitcherIndexForOffset:
             scrollView.contentOffset.x];
@@ -4191,7 +4238,7 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
         // 只接竖直滑动（上滑关卡、下拖跟手回弹），横滑留给
         // 切换器滚动。慢起手速度小也不能判失败吞掉整次滑动，
         // 只按方向判，不设速度门槛。
-        return fabs(velocity.y) >= fabs(velocity.x) * 0.55;
+        return fabs(velocity.y) >= fabs(velocity.x) * 1.35;
     }
     return YES;
 }
@@ -4216,6 +4263,12 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
         if (gesture.state == UIGestureRecognizerStateBegan) return;
     }
     if (gesture.state == UIGestureRecognizerStateChanged) {
+        if (fabs(translation.x) > fabs(translation.y) * 1.2 &&
+            fabs(translation.y) < 24.0) {
+            // 横滑为主：卡片不跟竖向变换，交给滚动视图左右滑，
+            // 免得横滑时卡被 pan 拽得上下抖。
+            return;
+        }
         CGFloat y = translation.y < 0
             ? translation.y
             : MIN(72.0, translation.y * 0.35);

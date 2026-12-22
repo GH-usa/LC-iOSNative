@@ -7359,8 +7359,8 @@ oppositeMultitask:(BOOL)currentlyMultitask {
             [[LCNPDesktopManager sharedManager] isDesktopVisible]];
     });
 
-    // 打开只做一件事：点图标，窗口从图标位置展开扩大到全屏。
-    // 内容贴满窗口随展开一起放大，桌面不动、无淡出无弹簧。
+    // 打开：窗口从图标位置弹出、四周扩大到全屏；启动底色随
+    // 窗口展开，图标只在原尺寸短暂出现并快速淡出，绝不拉伸。
     [self.launchCloneView removeFromSuperview];
     UIView *clone = [[UIView alloc] initWithFrame:iconFrame];
     clone.backgroundColor = LCNPAverageColorForImage([app iconImage]);
@@ -7375,9 +7375,14 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     cloneIcon.image = [app iconImage];
     cloneIcon.contentMode = UIViewContentModeScaleAspectFill;
     cloneIcon.clipsToBounds = YES;
-    // 图标贴满克隆窗口，窗口展开多大它就扩大多大。
-    cloneIcon.autoresizingMask = UIViewAutoresizingFlexibleWidth |
-                                 UIViewAutoresizingFlexibleHeight;
+    cloneIcon.layer.cornerRadius = CGRectGetWidth(iconFrame) * 0.225;
+    cloneIcon.layer.cornerCurve = kCACornerCurveContinuous;
+    // 图标固定原尺寸居中：窗口四周扩大时它不跟随拉伸，
+    // 只在小尺寸停留一瞬后淡出，展开的是窗口与启动底色。
+    cloneIcon.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin |
+                                 UIViewAutoresizingFlexibleRightMargin |
+                                 UIViewAutoresizingFlexibleTopMargin |
+                                 UIViewAutoresizingFlexibleBottomMargin;
     cloneIcon.tag = 2001;
     [clone addSubview:cloneIcon];
     [window addSubview:clone];
@@ -7420,8 +7425,8 @@ oppositeMultitask:(BOOL)currentlyMultitask {
             }
         });
     }
-    // 纯展开：0.35 秒 EaseOut，图标窗口一气扩大到全屏，
-    // 圆角同程收平；桌面/壁纸不缩放不淡出，图标不单独动画。
+    // 窗口弹出四周扩大：0.35 秒 EaseOut 到全屏，圆角同程收平；
+    // 图标原尺寸快速淡出（不放大不拉伸），桌面不动。
     {
         CABasicAnimation *radiusAnim =
             [CABasicAnimation animationWithKeyPath:@"cornerRadius"];
@@ -7434,6 +7439,13 @@ oppositeMultitask:(BOOL)currentlyMultitask {
         [clone.layer addAnimation:radiusAnim
                            forKey:@"lcnpLaunchCornerRadius"];
     }
+    [UIView animateWithDuration:0.16
+                          delay:0.06
+                        options:UIViewAnimationOptionCurveEaseOut |
+                                UIViewAnimationOptionBeginFromCurrentState
+                     animations:^{
+        cloneIcon.alpha = 0.0;
+    } completion:nil];
     [UIView animateWithDuration:0.35
                           delay:0.0
                         options:UIViewAnimationOptionCurveEaseOut |
