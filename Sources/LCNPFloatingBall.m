@@ -3,11 +3,11 @@
 // 悬浮球：原液态玻璃白环红点外观（照三合一原球：内圈白环+中心红点，
 // 默认 44pt，竖列图标跟随设置大小与球同大，大小/不透明度/贴边露半/
 // 闲置淡化/红点闪烁设置恢复，旧键名尊重旧存值）+ 新功能：
-// - 单击展开/收起竖列（圆图标与球同大、同轴居中，排在球下方/上方），
+// - 单击展开/收起竖列（圆图标与球同大、同轴居中，默认排在球上方），
 //   点当前软件留在该软件、点其他切换、首页回桌面，点后收起；
 //   竖列应用图标右上角红叉、长按竖列应用图标都真关闭该应用
 //   （长按只限竖列列表里的应用图标，别处长按不变）；
-// - 双击开应用切换卡且竖列同屏；长按 0.5 秒关闭全部应用回桌面（中等震动）；
+// - 双击只开应用切换卡、不展开竖列；长按 0.5 秒关闭全部应用回桌面（中等震动）；
 // - 拖动松手按速度投影吸附左/右/上/下四边；
 // - 闲置先贴边露半、再淡化、最后完全隐藏，摸屏幕任意处恢复。
 
@@ -1000,11 +1000,11 @@ static const NSTimeInterval LCNPBallDoubleTapWindow = 0.32;
 
 - (void)performDoubleTap {
     [self ballActionFeedback];
-    // 双击开切换卡，竖列同时展开留在卡片右侧。
-    [self expandDock];
+    // 双击只开切换卡，不展开竖列；竖列已展开时一并收起。
+    [self collapseDockAnimated:YES];
     if (self.classicMode ||
         ![[LCNPGuestManager sharedManager] presentAppSwitcher]) {
-        // 没有运行应用时只留竖列，不回桌面抢用户当前画面。
+        // 没有运行应用时不展开竖列，也不回桌面抢用户当前画面。
     }
     [self scheduleIdleHide];
 }
@@ -1102,7 +1102,7 @@ static const NSTimeInterval LCNPBallDoubleTapWindow = 0.32;
 #pragma mark 竖列
 
 // 竖列：圆图标大小跟随悬浮球设置（球多大图标多大），中心与悬浮球中心
-// 同轴，排在球下方（放不下排上方），不与球重叠、不盖桌面主要区域；
+// 同轴，默认排在球上方（上方连首页都放不下才排下方），不与球重叠；
 // 球展开时保持原大小不放大。点当前软件留在该软件、点其他切换、
 // 首页回插件桌面，点后立即收起。应用图标右上角红叉、长按应用图标
 // 真关闭该应用（长按只挂竖列应用图标，别处长按不变），关完竖列刷新。
@@ -1121,7 +1121,8 @@ static const CGFloat LCNPdockItemSpacing = 10.0;
     if (self.classicMode) return @[];
     NSArray<LCNPAppModel *> *apps =
         [[LCNPGuestManager sharedManager] floatingDockRunningApps];
-    // 可显示数按球下方/上方较长一段算，竖列绝不压到球上。
+    // 可显示数默认按球上方空间算，竖列不因下方更长就改排下方；
+    // 上方连首页都放不下时才按下方算。竖列绝不压到球上。
     CGRect bounds = self.window.bounds;
     UIEdgeInsets safe = self.window.safeAreaInsets;
     CGFloat top = MAX(safe.top + 8.0, 24.0);
@@ -1130,8 +1131,9 @@ static const CGFloat LCNPdockItemSpacing = 10.0;
                                         : [self ballRestFrame];
     CGFloat below = bottom - (CGRectGetMaxY(ballFrame) + 10.0);
     CGFloat above = (CGRectGetMinY(ballFrame) - 10.0) - top;
-    CGFloat available = MAX(0.0, MAX(below, above));
     CGFloat itemDiameter = [self dockItemDiameter];
+    CGFloat directionSpace = above >= itemDiameter + 12.0 ? above : below;
+    CGFloat available = MAX(0.0, directionSpace - 12.0);
     NSInteger maxItems = (NSInteger)floor(
         (available + LCNPdockItemSpacing) /
         (itemDiameter + LCNPdockItemSpacing));
@@ -1209,17 +1211,17 @@ static const CGFloat LCNPdockItemSpacing = 10.0;
     CGFloat ballCenterX = self.ball != nil ? self.ball.center.x
                                            : CGRectGetMidX(ballFrame);
     CGFloat x = ballCenterX - itemDiameter / 2.0 - dockPadding;
-    // 优先排球下方，放不下排球上方；都不够才贴边 clamp（应用数已按
-    // 较长一段截断，正常不会走到 clamp 与球重叠）。
+    // 默认排球上方；上方连首页都放不下才排下方。应用数已按上方
+    // 空间截断，正常不会走到 clamp 与球重叠。
     CGFloat yBelow = CGRectGetMaxY(ballFrame) + 10.0;
     CGFloat yAbove = CGRectGetMinY(ballFrame) - 10.0 - totalHeight;
     CGFloat y;
-    if (yBelow + totalHeight <= bottom) {
-        y = yBelow;
-    } else if (yAbove >= top) {
+    if (yAbove >= top) {
         y = yAbove;
+    } else if (yBelow + totalHeight <= bottom) {
+        y = yBelow;
     } else {
-        y = LCNPClamp(yBelow, top, MAX(top, bottom - totalHeight));
+        y = LCNPClamp(yAbove, top, MAX(top, bottom - totalHeight));
     }
     UIView *dock = [[UIView alloc] initWithFrame:CGRectMake(
         x, y, itemDiameter + dockPadding * 2.0, totalHeight)];

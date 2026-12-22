@@ -236,50 +236,39 @@ void LCNPApplyLiquidGlassEdge(UIView *view, CGFloat cornerRadius);
 /// 图标平均色：打开动画里图标淡出后露出的底色，避免白/黑硬切。
 UIColor *LCNPAverageColorForImage(UIImage *_Nullable image);
 
-#pragma mark - 打开效果变体（测试包标注，选定后删多余变体）
+#pragma mark - 打开效果（C 弹出四周扩大）
 
-/// 编译期变体 LCNP_OPEN_VARIANT（build.sh 一次编 6 包，用户选定后删多余）：
-/// 全部围绕 C「弹出四周扩大」发散：
-/// 2=1号C原版 4=2号快弹利落 5=3号果冻回弹
-/// 6=4号先横后纵 7=5号微倾摆正 8=6号深景下沉。
-/// 未定义时默认 2（C原版），正式包名不变。
+/// 用户选定的 C 打开效果参数：窗口从图标弹出、四周扩大到全屏，
+/// 内容贴满窗口等比长大，图标轻放大淡出，桌面轻微退后。
 typedef struct {
     NSTimeInterval duration;
-    CGFloat damping;        // 0=EaseOut，非0=弹簧阻尼
+    CGFloat damping;
     CGFloat velocity;
-    CGFloat iconScale;      // 图标最终放大倍率（1=不放大）
+    CGFloat iconScale;
     NSTimeInterval iconFadeDelay;
     NSTimeInterval iconFadeDuration;
-    NSInteger contentMode;  // 本批 6 版统一 2=内容贴满窗口等比长大
-    CGFloat desktopScale;   // 桌面退后缩放（1=不动，<1=下沉缩小）
-    NSInteger style;        // 0=C原版 1=快弹 2=果冻 3=先横后纵 4=微倾 5=深景
-    CGFloat desktopAlpha;   // 桌面退后透明度
+    CGFloat desktopScale;
+    CGFloat desktopAlpha;
 } LCNPOpenEffectParams;
-NSInteger LCNPOpenEffectVariant(void);
-LCNPOpenEffectParams LCNPOpenEffectParamsForVariant(void);
+LCNPOpenEffectParams LCNPOpenEffectParamsCurrent(void);
 
-#pragma mark - 切换卡滑动变体（测试包标注，选定后删多余变体）
+#pragma mark - 切换卡滑动效果
 
-/// 编译期变体 LCNP_SWITCHER_VARIANT（与打开 6 版同包配对，用户选定后删多余）：
-/// 1=原生堆叠 2=快滑利落 3=滑行惯性 4=景深堆叠 5=微倾转盘 6=视差浮起。
-/// 未定义时默认 1（现版手感）。只影响切换卡左右滑动，不碰上滑关闭。
+/// 切换卡左右滑动参数（原生堆叠）：只影响左右滑动，
+/// 不碰上滑关闭、点卡打开与入场动画。
 typedef struct {
-    CGFloat decelerationRate; // UIScrollView 减速档（越小停得越快）
-    NSInteger style;          // 1原生 2快滑 3惯性 4景深 5微倾 6视差
-    CGFloat scaleDrop;        // 邻卡（一格外）缩放落差
-    CGFloat alphaDrop;        // 邻卡透明度落差
-    CGFloat yDrop;            // 邻卡下沉 pt
-    CGFloat farScaleDrop;     // 两格外追加缩放落差
-    CGFloat farAlphaDrop;     // 两格外追加透明度落差
-    CGFloat farYDrop;         // 两格外追加下沉 pt
-    CGFloat rotation;         // 每格倾角 rad（微倾版用，其余 0）
-    CGFloat parallaxX;        // 邻卡向中心视差靠拢 pt（视差版用）
-    CGFloat flickThreshold;   // 轻甩至少滑一张的速度门槛
-    NSInteger maxTravelLight; // 轻甩最多滑几张
-    NSInteger maxTravelFast;  // 快甩最多滑几张
+    CGFloat decelerationRate;
+    CGFloat scaleDrop;
+    CGFloat alphaDrop;
+    CGFloat yDrop;
+    CGFloat farScaleDrop;
+    CGFloat farAlphaDrop;
+    CGFloat farYDrop;
+    CGFloat flickThreshold;
+    NSInteger maxTravelLight;
+    NSInteger maxTravelFast;
 } LCNPSwitcherEffectParams;
-NSInteger LCNPSwitcherEffectVariant(void);
-LCNPSwitcherEffectParams LCNPSwitcherEffectParamsForVariant(void);
+LCNPSwitcherEffectParams LCNPSwitcherEffectParamsCurrent(void);
 
 #pragma mark - 防御式私有调用工具（供各模块复用）
 

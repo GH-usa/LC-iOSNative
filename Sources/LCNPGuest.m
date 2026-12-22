@@ -2819,7 +2819,7 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
     // 图标固定小尺寸淡出。关闭收回保持原参数不动。
     UIView *snapshotView = [clone viewWithTag:3001];
     UIView *iconView = [clone viewWithTag:3002];
-    LCNPOpenEffectParams openParams = LCNPOpenEffectParamsForVariant();
+    LCNPOpenEffectParams openParams = LCNPOpenEffectParamsCurrent();
     if (opening) {
         // 窗口从图标位置弹出、四周扩大到全屏：展开的是窗口，
         // 不是图标。图标固定小尺寸居中、快速淡出，绝不拉伸。
@@ -2828,52 +2828,20 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
             (CGRectGetWidth(clone.bounds) - iconSide) / 2.0,
             (CGRectGetHeight(clone.bounds) - iconSide) / 2.0,
             iconSide, iconSide);
-        iconView.autoresizingMask = openParams.contentMode == 1
-            ? UIViewAutoresizingNone
-            : (UIViewAutoresizingFlexibleLeftMargin |
-               UIViewAutoresizingFlexibleRightMargin |
-               UIViewAutoresizingFlexibleTopMargin |
-               UIViewAutoresizingFlexibleBottomMargin);
+        iconView.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin |
+            UIViewAutoresizingFlexibleRightMargin |
+            UIViewAutoresizingFlexibleTopMargin |
+            UIViewAutoresizingFlexibleBottomMargin;
         iconView.layer.cornerRadius = iconSide * 0.225;
         iconView.layer.cornerCurve = kCACornerCurveContinuous;
         iconView.clipsToBounds = YES;
         iconView.alpha = 1.0;
-        if (openParams.style == 4) {
-            CGFloat tilt = CGRectGetMidX(fromFrame) <
-                CGRectGetMidX(scene.coordinateSpace.bounds) ? -0.035 : 0.035;
-            clone.transform = CGAffineTransformMakeRotation(tilt);
-        } else if (openParams.style == 5) {
-            clone.layer.borderWidth = 1.0;
-            clone.layer.borderColor =
-                [UIColor colorWithWhite:1.0 alpha:0.45].CGColor;
-        }
         if (snapshotView != nil) {
-            CGRect full = scene.coordinateSpace.bounds;
-            if (openParams.contentMode == 1) {
-                // 屏幕固定揭示（本批未用）：快照固定在全屏坐标，窗口四周扩大时
-                // 内容被逐步揭示，画面本身不缩放不漂移。
-                snapshotView.frame = CGRectMake(
-                    -CGRectGetMinX(fromFrame), -CGRectGetMinY(fromFrame),
-                    CGRectGetWidth(full), CGRectGetHeight(full));
-                snapshotView.autoresizingMask = UIViewAutoresizingNone;
-            } else if (openParams.contentMode == 2) {
-                // C/D：内容贴满窗口等比长大。
-                snapshotView.frame = clone.bounds;
-                snapshotView.autoresizingMask =
-                    UIViewAutoresizingFlexibleWidth |
-                    UIViewAutoresizingFlexibleHeight;
-            } else {
-                // 居中裁切揭示（本批未用）。
-                snapshotView.frame = CGRectMake(
-                    (CGRectGetWidth(clone.bounds) - CGRectGetWidth(full)) / 2.0,
-                    (CGRectGetHeight(clone.bounds) - CGRectGetHeight(full)) / 2.0,
-                    CGRectGetWidth(full), CGRectGetHeight(full));
-                snapshotView.autoresizingMask =
-                    UIViewAutoresizingFlexibleLeftMargin |
-                    UIViewAutoresizingFlexibleRightMargin |
-                    UIViewAutoresizingFlexibleTopMargin |
-                    UIViewAutoresizingFlexibleBottomMargin;
-            }
+            // C：内容贴满窗口等比长大。
+            snapshotView.frame = clone.bounds;
+            snapshotView.autoresizingMask =
+                UIViewAutoresizingFlexibleWidth |
+                UIViewAutoresizingFlexibleHeight;
             snapshotView.alpha = 0.0;
         } else {
             // 无快照：去玻璃海报与名称，启动底色随窗口展开，
@@ -2900,35 +2868,22 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
         [clone.layer addAnimation:shadowAnim forKey:@"lcnpShadowPath"];
     }
     if (opening) {
-        // 打开变体（6 版围绕 C 弹出四周，参数见 LCNPOpenEffectParamsForVariant）。
-        if (openParams.damping > 0.0) {
-            CASpringAnimation *radiusAnim =
-                [CASpringAnimation animationWithKeyPath:@"cornerRadius"];
-            radiusAnim.fromValue = @(clone.layer.cornerRadius);
-            radiusAnim.toValue = @0.0;
-            radiusAnim.mass = 1.0;
-            CGFloat omega = 2.0 * M_PI / openParams.duration;
-            radiusAnim.stiffness = omega * omega;
-            radiusAnim.damping = 2.0 * openParams.damping * omega;
-            radiusAnim.initialVelocity = 0.0;
-            radiusAnim.duration = radiusAnim.settlingDuration;
-            clone.layer.cornerRadius = 0.0;
-            [clone.layer addAnimation:radiusAnim
-                               forKey:@"lcnpLaunchCornerRadius"];
-        } else {
-            CABasicAnimation *radiusAnim =
-                [CABasicAnimation animationWithKeyPath:@"cornerRadius"];
-            radiusAnim.fromValue = @(clone.layer.cornerRadius);
-            radiusAnim.toValue = @0.0;
-            radiusAnim.duration = openParams.duration;
-            radiusAnim.timingFunction = [CAMediaTimingFunction
-                functionWithName:kCAMediaTimingFunctionEaseOut];
-            clone.layer.cornerRadius = 0.0;
-            [clone.layer addAnimation:radiusAnim
-                               forKey:@"lcnpLaunchCornerRadius"];
-        }
-        [UIView animateWithDuration:openParams.contentMode == 1 ? 0.18 : 0.22
-                              delay:openParams.contentMode == 1 ? 0.0 : 0.05
+        // C 打开效果：弹簧弹出四周扩大，圆角同程收平。
+        CASpringAnimation *radiusAnim =
+            [CASpringAnimation animationWithKeyPath:@"cornerRadius"];
+        radiusAnim.fromValue = @(clone.layer.cornerRadius);
+        radiusAnim.toValue = @0.0;
+        radiusAnim.mass = 1.0;
+        CGFloat omega = 2.0 * M_PI / openParams.duration;
+        radiusAnim.stiffness = omega * omega;
+        radiusAnim.damping = 2.0 * openParams.damping * omega;
+        radiusAnim.initialVelocity = 0.0;
+        radiusAnim.duration = radiusAnim.settlingDuration;
+        clone.layer.cornerRadius = 0.0;
+        [clone.layer addAnimation:radiusAnim
+                           forKey:@"lcnpLaunchCornerRadius"];
+        [UIView animateWithDuration:0.22
+                              delay:0.05
                             options:UIViewAnimationOptionCurveEaseOut |
                                     UIViewAnimationOptionBeginFromCurrentState
                          animations:^{
@@ -2940,65 +2895,21 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
                                     UIViewAnimationOptionBeginFromCurrentState
                          animations:^{
             iconView.alpha = 0.0;
-            if (openParams.iconScale != 1.0) {
-                iconView.transform = CGAffineTransformMakeScale(
-                    openParams.iconScale, openParams.iconScale);
-            }
+            iconView.transform = CGAffineTransformMakeScale(
+                openParams.iconScale, openParams.iconScale);
         } completion:nil];
-        CGRect fullBounds = scene.coordinateSpace.bounds;
-        CGFloat iconSide = MIN(CGRectGetWidth(fromFrame), 72.0);
         void (^expandBlock)(void) = ^{
             clone.frame = toFrame;
             clone.transform = CGAffineTransformIdentity;
-            if (openParams.style == 5) {
-                root.view.backgroundColor =
-                    [UIColor colorWithWhite:0.0 alpha:0.22];
-            }
-            if (openParams.contentMode == 1) {
-                // 内容与图标本地坐标同曲线补偿，屏幕位置固定。
-                snapshotView.frame = fullBounds;
-                iconView.frame = CGRectMake(
-                    CGRectGetMidX(fromFrame) - iconSide / 2.0,
-                    CGRectGetMidY(fromFrame) - iconSide / 2.0,
-                    iconSide, iconSide);
-            }
         };
         void (^expandDone)(BOOL) = ^(BOOL finished) { finish(); };
-        if (openParams.style == 3) {
-            CGFloat bandHeight = MIN(CGRectGetHeight(fullBounds),
-                                     CGRectGetHeight(fromFrame) * 1.9);
-            CGRect band = CGRectMake(0.0,
-                CGRectGetMidY(fromFrame) - bandHeight / 2.0,
-                CGRectGetWidth(fullBounds), bandHeight);
-            [UIView animateKeyframesWithDuration:openParams.duration
-                                           delay:0.0
-                                         options:UIViewKeyframeAnimationOptionCalculationModeCubic
-                                      animations:^{
-                [UIView addKeyframeWithRelativeStartTime:0.0
-                                        relativeDuration:0.45
-                                              animations:^{
-                    clone.frame = band;
-                }];
-                [UIView addKeyframeWithRelativeStartTime:0.45
-                                        relativeDuration:0.55
-                                              animations:expandBlock];
-            } completion:expandDone];
-        } else if (openParams.damping > 0.0) {
-            [UIView animateWithDuration:openParams.duration
-                                  delay:0.0
-                 usingSpringWithDamping:openParams.damping
-                  initialSpringVelocity:openParams.velocity
-                                options:UIViewAnimationOptionBeginFromCurrentState |
-                                        UIViewAnimationOptionAllowUserInteraction
-                             animations:expandBlock completion:expandDone];
-        } else {
-            [UIView animateWithDuration:openParams.duration
-                                  delay:0.0
-                                options:UIViewAnimationOptionCurveEaseOut |
-                                        UIViewAnimationOptionBeginFromCurrentState |
-                                        UIViewAnimationOptionAllowUserInteraction
-                             animations:expandBlock completion:expandDone];
-        }
+        [UIView animateWithDuration:openParams.duration
+                              delay:0.0
+             usingSpringWithDamping:openParams.damping
+              initialSpringVelocity:openParams.velocity
+                            options:UIViewAnimationOptionBeginFromCurrentState |
+                                    UIViewAnimationOptionAllowUserInteraction
+                         animations:expandBlock completion:expandDone];
     } else {
         [UIView animateWithDuration:0.34 delay:0.0
              usingSpringWithDamping:0.86
@@ -3634,9 +3545,8 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
         return;
     }
     CGFloat centerIndex = scroll.contentOffset.x / self.switcherCardStride;
-    // 切换卡滑动 6 版：邻卡缩放/变淡/下沉/微倾/视差按变体参数
-    // 逐帧连续插值（参数见 LCNPSwitcherEffectParamsForVariant）。
-    LCNPSwitcherEffectParams fx = LCNPSwitcherEffectParamsForVariant();
+    // 切换卡滑动：邻卡缩放/变淡/下沉逐帧连续插值。
+    LCNPSwitcherEffectParams fx = LCNPSwitcherEffectParamsCurrent();
     CGFloat farAlpha = 1.0 - fx.alphaDrop - fx.farAlphaDrop;
     for (UIView *card in scroll.subviews) {
         if (![card.layer.name isEqualToString:@"LCNPSwitcherCard"]) continue;
@@ -3649,18 +3559,10 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
         CGFloat far = MAX(0.0, MIN(distance - 1.0, 1.0));
         CGFloat scale = 1.0 - fx.scaleDrop * smooth - fx.farScaleDrop * far;
         card.alpha = 1.0 - fx.alphaDrop * smooth - fx.farAlphaDrop * far;
-        CGFloat direction = signedDistance > 0 ? 1.0
-            : (signedDistance < 0 ? -1.0 : 0.0);
         CGAffineTransform transform = CGAffineTransformMakeScale(scale, scale);
-        if (fx.rotation != 0.0) {
-            transform = CGAffineTransformConcat(transform,
-                CGAffineTransformMakeRotation(
-                    direction * fx.rotation * smooth));
-        }
         card.transform = CGAffineTransformConcat(transform,
             CGAffineTransformMakeTranslation(
-                -direction * fx.parallaxX * smooth,
-                fx.yDrop * smooth + fx.farYDrop * far));
+                0.0, fx.yDrop * smooth + fx.farYDrop * far));
         card.layer.zPosition = 100.0 - MIN(distance, 3.0) * 10.0;
     }
 }
@@ -3902,10 +3804,10 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
     scroll.directionalLockEnabled = NO;
     scroll.delaysContentTouches = NO;
     scroll.canCancelContentTouches = YES;
-    // 减速档按切换卡滑动变体（1号=Fast 原生档）；停点在
-    // willEndDragging 里按变体封顶滑行张数再吸附居中。
+    // 减速档照原生堆叠；停点在 willEndDragging 里
+    // 封顶滑行张数再吸附居中。
     scroll.decelerationRate =
-        LCNPSwitcherEffectParamsForVariant().decelerationRate;
+        LCNPSwitcherEffectParamsCurrent().decelerationRate;
     scroll.backgroundColor = [UIColor clearColor];
     scroll.contentSize = CGSizeMake(
         width + stride * MAX((NSInteger)0, (NSInteger)count - 1), height);
@@ -4277,9 +4179,9 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
     // 连甩可滑过数张后顺势停在投影点最近的卡。
     NSInteger index = [self nearestSwitcherIndexForOffset:
         targetContentOffset->x];
-    // 封顶单次滑行张数按变体：快滑版一次一张、惯性版可连滑
-    // 数张、其余照原生一张张滑，不投影飞远再慢爬吸附。
-    LCNPSwitcherEffectParams fx = LCNPSwitcherEffectParamsForVariant();
+    // 封顶单次滑行张数：轻甩最多两张、快甩最多三张，
+    // 不投影飞远再慢爬吸附。
+    LCNPSwitcherEffectParams fx = LCNPSwitcherEffectParamsCurrent();
     if (self.switcherCardStride > 0) {
         NSInteger start = [self nearestSwitcherIndexForOffset:
             scrollView.contentOffset.x];

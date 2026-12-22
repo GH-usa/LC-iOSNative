@@ -490,64 +490,16 @@ UIColor *LCNPAverageColorForImage(UIImage *image) {
                             blue:pixel[2] / 255.0 alpha:1.0];
 }
 
-NSInteger LCNPOpenEffectVariant(void) {
-#ifdef LCNP_OPEN_VARIANT
-    return LCNP_OPEN_VARIANT;
-#else
-    return 2;
-#endif
+LCNPOpenEffectParams LCNPOpenEffectParamsCurrent(void) {
+    // C 弹出四周扩大：0.42 秒弹簧，图标放大 1.35 倍淡出，
+    // 桌面放大 1.02 退后并轻微变淡。
+    return (LCNPOpenEffectParams){0.42, 0.80, 0.55, 1.35, 0.05, 0.20, 1.02, 0.88};
 }
 
-LCNPOpenEffectParams LCNPOpenEffectParamsForVariant(void) {
-    // 6 版同源：窗口都从图标弹出、四周扩大到全屏，内容等比长大；
-    // 区别只在节奏、轨迹与桌面退后方式，不碰其他功能。
-    switch (LCNPOpenEffectVariant()) {
-        case 4: // 2号快弹利落：短促高阻尼，点下即到，不拖尾
-            return (LCNPOpenEffectParams){0.30, 0.96, 0.85, 1.12, 0.02, 0.12, 2, 1.0, 1, 1.0};
-        case 5: // 3号果冻回弹：低阻尼大初速，窗口冲过头再弹回落位
-            return (LCNPOpenEffectParams){0.55, 0.62, 0.95, 1.55, 0.06, 0.26, 2, 1.035, 2, 0.86};
-        case 6: // 4号先横后纵：先横向拉满屏宽，再纵向撑满全屏
-            return (LCNPOpenEffectParams){0.46, 0.86, 0.45, 1.25, 0.04, 0.18, 2, 1.015, 3, 0.90};
-        case 7: // 5号微倾摆正：弹出时带一点倾角，扩大中摆正落位
-            return (LCNPOpenEffectParams){0.44, 0.84, 0.50, 1.30, 0.05, 0.20, 2, 1.02, 4, 0.88};
-        case 8: // 6号深景下沉：桌面缩小压暗退到深处，窗口浮起扩大
-            return (LCNPOpenEffectParams){0.48, 0.88, 0.35, 1.18, 0.03, 0.16, 2, 0.955, 5, 0.68};
-        default: // 1号C原版：用户说勉强能看的那版，原样作对照
-            return (LCNPOpenEffectParams){0.42, 0.80, 0.55, 1.35, 0.05, 0.20, 2, 1.02, 0, 0.88};
-    }
-}
-
-NSInteger LCNPSwitcherEffectVariant(void) {
-#ifdef LCNP_SWITCHER_VARIANT
-    return LCNP_SWITCHER_VARIANT;
-#else
-    return 1;
-#endif
-}
-
-LCNPSwitcherEffectParams LCNPSwitcherEffectParamsForVariant(void) {
-    // 6 版只改左右滑动的减速、滑行张数与邻卡插值，
-    // 上滑关闭、点卡打开、入场动画一律不动。
-    switch (LCNPSwitcherEffectVariant()) {
-        case 2: // 快滑利落：停得快、一次一张、邻卡近乎平齐
-            return (LCNPSwitcherEffectParams){0.985, 2, 0.015, 0.04, 2.0,
-                0.006, 0.02, 2.0, 0.0, 0.0, 0.35, 1, 2};
-        case 3: // 滑行惯性：长滑行、可连滑数张、邻卡退后明显
-            return (LCNPSwitcherEffectParams){0.998, 3, 0.050, 0.14, 10.0,
-                0.020, 0.08, 6.0, 0.0, 0.0, 0.55, 3, 5};
-        case 4: // 景深堆叠：邻卡大幅缩小变淡下沉，中心卡浮起
-            return (LCNPSwitcherEffectParams){0.990, 4, 0.090, 0.22, 18.0,
-                0.035, 0.12, 10.0, 0.0, 0.0, 0.55, 2, 3};
-        case 5: // 微倾转盘：邻卡按左右方向微倾，像转盘掠过
-            return (LCNPSwitcherEffectParams){0.994, 5, 0.045, 0.12, 8.0,
-                0.018, 0.06, 5.0, 0.035, 0.0, 0.50, 2, 3};
-        case 6: // 视差浮起：邻卡向中心靠拢重叠，中心卡更突出
-            return (LCNPSwitcherEffectParams){0.996, 6, 0.020, 0.06, 12.0,
-                0.010, 0.04, 6.0, 0.0, 22.0, 0.50, 2, 4};
-        default: // 1号原生堆叠：现版手感原样作对照
-            return (LCNPSwitcherEffectParams){0.990, 1, 0.035, 0.10, 6.0,
-                0.012, 0.06, 4.0, 0.0, 0.0, 0.55, 2, 3};
-    }
+LCNPSwitcherEffectParams LCNPSwitcherEffectParamsCurrent(void) {
+    // 原生堆叠：邻卡轻微缩小、变淡、下沉，轻甩最多两张、快甩最多三张。
+    return (LCNPSwitcherEffectParams){0.990, 0.035, 0.10, 6.0,
+        0.012, 0.06, 4.0, 0.55, 2, 3};
 }
 
 void LCNPApplyLiquidGlassEdge(UIView *view, CGFloat cornerRadius) {
