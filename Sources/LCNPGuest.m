@@ -61,6 +61,13 @@ static BOOL LCNPSuppressingNativeChrome = NO;
 @property (nonatomic, strong) UIImage *snapshotImage;
 @property (nonatomic, strong) UIView *snapshotView;
 @property (nonatomic, assign) NSTimeInterval lastSnapshotAt;
+/// 轮询下一次可截快照的时间。成功后 +5 秒、失败/空白后
+/// +20 秒退避，远程场景截不到时不再每 0.8 秒全屏截图。
+/// 最小化/切换器/关闭等显式调用不受此限。
+@property (nonatomic, assign) NSTimeInterval nextSnapshotAt;
+/// 上次发 playing 信号尝试时间：容器标识缺失发不出时轮询
+/// 重试要节流，免得每 0.8 秒扫一遍已装应用找标识。
+@property (nonatomic, assign) NSTimeInterval lastVideoResumeAttemptAt;
 @end
 
 @implementation LCNPGuestState
@@ -85,6 +92,9 @@ static BOOL LCNPSuppressingNativeChrome = NO;
 @interface LCNPGuestVideoAutoPause : NSObject
 + (void)startClassic:(BOOL)classic;
 + (void)pauseNow;
+/// 经典客体回首页失败、应用仍在前台：解除盖着标记并恢复
+/// 自动暂停的视频，否则手动点播放也会被永久拦下。
++ (void)cancelPauseAfterFailedClassicReturn;
 @end
 
 static NSHashTable<AVPlayer *> *LCNPTrackedPlayers;
@@ -226,7 +236,10 @@ static LCNPMPVSetStringIMP LCNPMPVOriginalSetOptionString = NULL;
 static LCNPMPVCommandStringIMP LCNPMPVOriginalLoadConfigFile = NULL;
 static LCNPMPVFreeIMP LCNPMPVOriginalFree = NULL;
 
-// handle(指针) -> @{@"autoPaused": @BOOL}
+// handle(指针) -> @{@"autoPaused": @BOOL, @"manualPaused": @BOOL}
+// manualPaused：没盖着时应用/用户主动暂停过。盖着期间这类句柄
+// 解除暂停不拦、不记待恢复（手动暂停不动）；只有插件自动暂停
+// 过的、或盖着期间新起播的真视频才拦。
 static NSMutableDictionary<NSValue *, NSMutableDictionary *> *LCNPMPVHandles;
 
 static BOOL LCNPHasActivePiP(void) {
@@ -278,6 +291,22 @@ static BOOL LCNPMPVIsAutoPaused(LCNPMPVHandle *handle) {
     }
 }
 
+static void LCNPMPVSetManualPaused(LCNPMPVHandle *handle, BOOL value) {
+    if (handle == NULL) return;
+    LCNPMPVTrackHandle(handle);
+    @synchronized (LCNPGuestVideoAutoPause.class) {
+        LCNPMPVHandles[[NSValue valueWithPointer:handle]]
+            [@"manualPaused"] = @(value);
+    }
+}
+
+static BOOL LCNPMPVIsManualPaused(LCNPMPVHandle *handle) {
+    @synchronized (LCNPGuestVideoAutoPause.class) {
+        return [LCNPMPVHandles[[NSValue valueWithPointer:handle]]
+                    [@"manualPaused"] boolValue];
+    }
+}
+
 static BOOL LCNPMPVStringIsTrue(const char *value) {
     return value != NULL &&
         (strcasecmp(value, "yes") == 0 || strcmp(value, "1") == 0 ||
@@ -310,23 +339,74 @@ static BOOL LCNPMPVIsPaused(LCNPMPVHandle *handle) {
     return paused != nil && LCNPMPVStringIsTrue(paused.UTF8String);
 }
 
+// 当前文件是否真有视频轨。只看 vid=no 不够：vid=auto 的纯音频
+// 文件 vid 不是 no，照旧口径会被误暂停/误拦。优先查 track-list
+// 里已选中的非专辑封面视频轨；查不到轨道表再退回 vid 编号 /
+// 画面宽高。判不准时返回 NO，宁可漏停不误停纯音乐。
+static BOOL LCNPMPVHasVideoTrack(LCNPMPVHandle *handle) {
+    @try {
+        NSString *vid = LCNPMPVGetString(handle, "vid");
+        if ([vid isEqualToString:@"no"]) return NO;
+        NSString *countValue = LCNPMPVGetString(handle, "track-list/count");
+        NSInteger count = countValue.integerValue;
+        if (count > 0) {
+            for (NSInteger index = 0; index < MIN(count, 64); index++) {
+                NSString *prefix = [NSString stringWithFormat:
+                    @"track-list/%ld/", (long)index];
+                NSString *type = LCNPMPVGetString(handle,
+                    [prefix stringByAppendingString:@"type"].UTF8String);
+                if (![type isEqualToString:@"video"]) continue;
+                NSString *albumArt = LCNPMPVGetString(handle,
+                    [prefix stringByAppendingString:@"albumart"].UTF8String);
+                if (albumArt != nil &&
+                    LCNPMPVStringIsTrue(albumArt.UTF8String)) {
+                    continue; // 专辑封面不是视频，纯音乐不动
+                }
+                NSString *selected = LCNPMPVGetString(handle,
+                    [prefix stringByAppendingString:@"selected"].UTF8String);
+                if (selected == nil ||
+                    LCNPMPVStringIsTrue(selected.UTF8String)) {
+                    return YES;
+                }
+            }
+            return NO; // 有轨道表但没有选中的真视频轨
+        }
+        if (vid != nil && vid.integerValue > 0) return YES;
+        NSString *width = LCNPMPVGetString(handle, "width");
+        NSString *height = LCNPMPVGetString(handle, "height");
+        return width.integerValue > 0 && height.integerValue > 0;
+    } @catch (NSException *exception) {
+        return NO;
+    }
+}
+
 // 暂停单个句柄：只停真正在播的视频。已手动暂停/纯音频/空闲不动，
 // 也不记待恢复；真停了才记 autoPaused，进页面才恢复。
-static void LCNPMPVPauseHandle(LCNPMPVHandle *handle) {
+static void LCNPMPVPauseHandle(LCNPMPVHandle *handle,
+                               BOOL markManualIfAlreadyPaused) {
     if (handle == NULL ||
         LCNPMPVOriginalSetPropertyString == NULL ||
         LCNPMPVOriginalGetPropertyString == NULL) {
         return;
     }
     @try {
-        if (LCNPMPVIsPaused(handle)) return;
-        NSString *vid = LCNPMPVGetString(handle, "vid");
-        if ([vid isEqualToString:@"no"]) return; // 纯音频不动
+        if (LCNPHasActivePiP()) return; // 画中画浮窗播放绝不碰
+        if (LCNPMPVIsPaused(handle)) {
+            // 盖着前已暂停：多半是用户手动暂停，记下，盖着期间
+            // 应用解除暂停不拦、不替用户恢复。
+            if (markManualIfAlreadyPaused &&
+                !LCNPMPVIsAutoPaused(handle)) {
+                LCNPMPVSetManualPaused(handle, YES);
+            }
+            return;
+        }
+        if (!LCNPMPVHasVideoTrack(handle)) return; // 纯音频不动
         NSString *idle = LCNPMPVGetString(handle, "idle-active");
         if (idle != nil && LCNPMPVStringIsTrue(idle.UTF8String)) {
             return; // 没加载文件，谈不上在播
         }
         if (LCNPMPVOriginalSetPropertyString(handle, "pause", "yes") == 0) {
+            LCNPMPVSetManualPaused(handle, NO);
             LCNPMPVSetAutoPaused(handle, YES);
         }
     } @catch (NSException *exception) {
@@ -340,7 +420,7 @@ static void LCNPMPVPausePlaying(void) {
         handles = LCNPMPVHandles.allKeys ?: @[];
     }
     for (NSValue *key in handles) {
-        LCNPMPVPauseHandle((LCNPMPVHandle *)key.pointerValue);
+        LCNPMPVPauseHandle((LCNPMPVHandle *)key.pointerValue, YES);
     }
 }
 
@@ -354,6 +434,7 @@ static void LCNPMPVResumeAutoPaused(void) {
         LCNPMPVHandle *handle = (LCNPMPVHandle *)key.pointerValue;
         if (!LCNPMPVIsAutoPaused(handle)) continue;
         LCNPMPVSetAutoPaused(handle, NO);
+        LCNPMPVSetManualPaused(handle, NO);
         @try {
             // 应用已自己恢复就按它当前状态走，不重复下命令。
             if (LCNPMPVIsPaused(handle) &&
@@ -365,28 +446,39 @@ static void LCNPMPVResumeAutoPaused(void) {
     }
 }
 
-// 盖着期间应用要解除暂停：拦下并保留/补记待恢复，进页面才真恢复。
+// 盖着期间应用要解除暂停：只拦插件自动暂停过的、或盖着期间
+// 新起播的真视频，保留/补记待恢复，进页面才真恢复。纯音频、
+// 画中画、手动暂停过的句柄一律放行且不记待恢复。
 // 返回 YES 表示已拦截，调用方直接报成功、不调原函数。
 static BOOL LCNPMPVBlockUnpauseWhileCovered(LCNPMPVHandle *handle) {
     if (!LCNPVideoHomePaused || handle == NULL) return NO;
+    if (LCNPMPVIsAutoPaused(handle)) return YES;
+    if (LCNPMPVIsManualPaused(handle) || LCNPHasActivePiP() ||
+        !LCNPMPVHasVideoTrack(handle)) {
+        return NO;
+    }
     LCNPMPVSetAutoPaused(handle, YES);
     return YES;
 }
 
-// 应用解除暂停的统一判定：盖着拦、没盖着清待恢复记录放行。
+// 应用解除暂停的统一判定：盖着按上面口径拦、没盖着清记录放行。
 static BOOL LCNPMPVHandleUnpauseAttempt(LCNPMPVHandle *handle) {
     LCNPMPVTrackHandle(handle);
     if (LCNPMPVBlockUnpauseWhileCovered(handle)) return YES;
-    LCNPMPVSetAutoPaused(handle, NO);
+    if (!LCNPVideoHomePaused) {
+        LCNPMPVSetAutoPaused(handle, NO);
+        LCNPMPVSetManualPaused(handle, NO);
+    }
     return NO;
 }
 
-// 应用主动暂停：没盖着是手动暂停，清待恢复；盖着时用户点不到页面，
-// 是应用自己暂停，不能清掉待恢复记录。
+// 应用主动暂停：没盖着是手动暂停，清待恢复并记手动；盖着时
+// 用户点不到页面，是应用自己暂停，不能清掉待恢复记录。
 static void LCNPMPVHandlePauseAttempt(LCNPMPVHandle *handle) {
     LCNPMPVTrackHandle(handle);
     if (!LCNPVideoHomePaused) {
         LCNPMPVSetAutoPaused(handle, NO);
+        LCNPMPVSetManualPaused(handle, YES);
     }
 }
 
@@ -418,7 +510,8 @@ static int LCNPMPVInitializeHook(LCNPMPVHandle *handle) {
         ? LCNPMPVOriginalInitialize(handle) : -1;
     // 盖着期间新建播放器自动起播：初始化完立刻按暂停口径停住。
     if (result == 0 && LCNPVideoHomePaused) {
-        LCNPMPVPauseHandle(handle);
+        // 新建句柄默认暂停不算手动暂停，之后应用起播仍要拦。
+        LCNPMPVPauseHandle(handle, NO);
     }
     return result;
 }
@@ -510,6 +603,11 @@ static BOOL LCNPMPVCommandIsBlockedUnpause(LCNPMPVHandle *handle,
     } else if (strcmp(args[0], "stop") == 0) {
         // 停播后进页面不许替用户恢复已停掉的视频。
         LCNPMPVSetAutoPaused(handle, NO);
+        LCNPMPVSetManualPaused(handle, NO);
+    } else if (strcmp(args[0], "loadfile") == 0) {
+        // 换了文件，旧文件的手动暂停记录作废；新文件盖着期间
+        // 起播按真视频口径重新判定。
+        LCNPMPVSetManualPaused(handle, NO);
     }
     return NO;
 }
@@ -1087,6 +1185,11 @@ static void LCNPVideoSignalCallback(CFNotificationCenterRef center,
     LCNPPausePlayingVideo();
 }
 
++ (void)cancelPauseAfterFailedClassicReturn {
+    LCNPVideoHomePaused = NO;
+    LCNPResumeAutoPausedVideo();
+}
+
 + (void)startClassic:(BOOL)classic {
     if (LCNPVideoAutoPauseStarted) return;
     LCNPVideoAutoPauseStarted = YES;
@@ -1221,6 +1324,10 @@ static void LCNPVideoSignalCallback(CFNotificationCenterRef center,
 - (BOOL)closeGuestState:(LCNPGuestState *)state
               iconFrame:(CGRect)iconFrame
              completion:(nullable void (^)(void))completion;
+- (BOOL)closeGuestState:(LCNPGuestState *)state
+              iconFrame:(CGRect)iconFrame
+   notifyHiddenFallback:(BOOL)notifyHiddenFallback
+             completion:(nullable void (^)(void))completion;
 - (void)syncDesktopAfterGuestRemoval;
 - (void)noteVisibleState:(LCNPGuestState *)state;
 - (NSArray<UIViewController *> *)discoverGuestViewControllers;
@@ -1243,11 +1350,16 @@ static void LCNPVideoSignalCallback(CFNotificationCenterRef center,
 - (BOOL)isGuestViewVisible:(UIView *)view;
 - (LCNPAppModel *)appForSwitcherState:(LCNPGuestState *)state;
 - (BOOL)isHostPiPActive;
-- (void)signalVideoAction:(NSString *)action
+- (BOOL)signalVideoAction:(NSString *)action
                  forState:(LCNPGuestState *)state;
 - (void)pauseVideoForState:(LCNPGuestState *)state;
 - (BOOL)isStateFullyEnteredForVideoResume:(LCNPGuestState *)state;
 - (void)resumeVideoForState:(LCNPGuestState *)state;
+- (BOOL)state:(LCNPGuestState *)state
+    hasStrongConflictWithApp:(LCNPAppModel *)app;
+- (BOOL)state:(LCNPGuestState *)state
+    looselyMatchesApp:(LCNPAppModel *)app;
+- (BOOL)state:(LCNPGuestState *)state matchesApp:(LCNPAppModel *)app;
 - (void)handleHostDidEnterBackground;
 - (void)handleHostDidBecomeActive;
 @end
@@ -1392,34 +1504,39 @@ static void LCNPVideoSignalCallback(CFNotificationCenterRef center,
     return NO;
 }
 
-- (void)signalVideoAction:(NSString *)action
+// 返回 YES 表示信号真发出了（容器+至少一个 bundle 名合法）。
+// 标识只用客体自己的，或强标识确证的应用模型的局部值，绝不把
+// 标题兜底配出的 folderName/dataUUID 写回客体身份。
+- (BOOL)signalVideoAction:(NSString *)action
                  forState:(LCNPGuestState *)state {
-    if (state == nil) return;
+    if (state == nil) return NO;
     @try {
         [self updateIdentifiersForState:state];
-        if (state.folderName.length == 0) {
+        NSString *container = state.dataUUID;
+        NSString *folderName = state.folderName;
+        if (container.length == 0 || folderName.length == 0) {
             LCNPAppModel *app = [self appForSwitcherState:state];
-            if (app.folderName.length > 0) {
-                state.folderName = app.folderName;
-            }
-            if (state.dataUUID.length == 0 &&
-                app.dataUUID.length > 0) {
-                state.dataUUID = app.dataUUID;
+            BOOL strongApp = app != nil &&
+                state.bundleId.length > 0 &&
+                [state.bundleId isEqualToString:app.bundleId];
+            if (strongApp) {
+                if (container.length == 0) container = app.dataUUID;
+                if (folderName.length == 0) folderName = app.folderName;
             }
         }
-        NSString *container = state.dataUUID;
-        if (!LCNPVideoSignalComponentOK(container)) return;
+        if (!LCNPVideoSignalComponentOK(container)) return NO;
         NSMutableSet<NSString *> *bundles = [NSMutableSet set];
-        if (state.folderName.length > 0) {
-            [bundles addObject:state.folderName];
-            if ([state.folderName hasSuffix:@".app"]) {
+        if (folderName.length > 0) {
+            [bundles addObject:folderName];
+            if ([folderName hasSuffix:@".app"]) {
                 [bundles addObject:
-                    [state.folderName stringByDeletingPathExtension]];
+                    [folderName stringByDeletingPathExtension]];
             }
         }
         if (state.bundleId.length > 0) {
             [bundles addObject:state.bundleId];
         }
+        BOOL posted = NO;
         for (NSString *bundle in bundles) {
             if (!LCNPVideoSignalComponentOK(bundle)) continue;
             NSString *name = [NSString stringWithFormat:
@@ -1428,8 +1545,11 @@ static void LCNPVideoSignalCallback(CFNotificationCenterRef center,
             CFNotificationCenterPostNotification(
                 CFNotificationCenterGetDarwinNotifyCenter(),
                 (__bridge CFStringRef)name, NULL, NULL, YES);
+            posted = YES;
         }
+        return posted;
     } @catch (NSException *exception) {
+        return NO;
     }
 }
 
@@ -1437,6 +1557,7 @@ static void LCNPVideoSignalCallback(CFNotificationCenterRef center,
     if (state == nil || [self isHostPiPActive]) return;
     // 暂停后必须重新完全进入应用页面才许续播，轮询据此判边沿。
     state.videoWasVisible = NO;
+    state.lastVideoResumeAttemptAt = 0;
     [self signalVideoAction:@"background" forState:state];
 }
 
@@ -1451,9 +1572,26 @@ static void LCNPVideoSignalCallback(CFNotificationCenterRef center,
 }
 
 - (void)resumeVideoForState:(LCNPGuestState *)state {
-    if (![self isStateFullyEnteredForVideoResume:state]) return;
-    state.videoWasVisible = YES;
-    [self signalVideoAction:@"playing" forState:state];
+    if (![self isStateFullyEnteredForVideoResume:state]) {
+        // 被桌面/任务卡盖着或动画中拒绝：保持未恢复，覆盖层
+        // 收起后的下一轮轮询再发，边沿不被消费掉。
+        if (state != nil) state.videoWasVisible = NO;
+        return;
+    }
+    // 信号真发出才记已恢复；容器标识不合法发不出时保持 NO，
+    // 轮询隔几秒重试，不再永久漏恢复。
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    if (state.lastVideoResumeAttemptAt > 0 &&
+        now - state.lastVideoResumeAttemptAt < 4.0) {
+        state.videoWasVisible = NO;
+        return;
+    }
+    state.lastVideoResumeAttemptAt = now;
+    state.videoWasVisible =
+        [self signalVideoAction:@"playing" forState:state];
+    if (state.videoWasVisible) {
+        state.lastVideoResumeAttemptAt = 0;
+    }
 }
 
 - (void)handleHostDidEnterBackground {
@@ -2091,10 +2229,10 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
             if ([self isStateFullyEnteredForVideoResume:state]) {
                 if (!state.videoWasVisible) {
                     // 客体已完全进入应用页面（启动链接带回等路径）：
-                    // 恢复被自动暂停的视频。
+                    // 恢复被自动暂停的视频。信号发不出时
+                    // resumeVideoForState 保持 NO，下一轮再试。
                     [self resumeVideoForState:state];
                 }
-                state.videoWasVisible = YES;
             } else {
                 // 桌面/任务卡盖着或进出动画中：几何可见也不算进入
                 // 应用页面，不续播、不记已可见，覆盖层收起后的
@@ -2102,13 +2240,17 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
                 state.videoWasVisible = NO;
             }
             [self noteVisibleState:state];
-            if (state.lastSnapshotAt <= 0.0) {
+            if (state.nextSnapshotAt <= 0.0) {
                 // 客体刚出现先不截快照：全屏渲染+空白检测是主线程
                 // 重活，压在启动动画上就是白雾卡顿。延后 5 秒再截，
                 // 最小化/切换器路径仍会即时截。
-                state.lastSnapshotAt = now;
+                state.nextSnapshotAt = now + 5.0;
             } else if (!state.transitioning &&
-                now - state.lastSnapshotAt > 5.0) {
+                !self.switcherPresented &&
+                ![[LCNPDesktopManager sharedManager] isDesktopVisible] &&
+                now >= state.nextSnapshotAt) {
+                // 桌面/任务卡盖着、进出动画中不截；失败退避由
+                // captureSnapshotForState 写 nextSnapshotAt。
                 [self captureSnapshotForState:state];
             }
         }
@@ -2169,6 +2311,10 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
 
 - (void)captureSnapshotForState:(LCNPGuestState *)state {
     UIView *guestView = state.guestView;
+    NSTimeInterval attemptAt = [NSDate timeIntervalSinceReferenceDate];
+    // 无论成败先记尝试并退避，成功后在下面改回 5 秒间隔；
+    // 截不到真画面时轮询不会每 0.8 秒反复全屏截图。
+    state.nextSnapshotAt = attemptAt + 20.0;
     if (guestView == nil || guestView.hidden ||
         CGRectIsEmpty(guestView.bounds)) {
         return;
@@ -2183,8 +2329,8 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
             state.snapshotView = liveSnapshot;
         }
         UIImage *image = [self renderedImageFromView:guestView];
-        if ([self snapshotImageLooksBlank:image] &&
-            guestView.window != nil) {
+        BOOL imageBlank = [self snapshotImageLooksBlank:image];
+        if (imageBlank && guestView.window != nil) {
             // 客体视图本身截不到远程画面时截整个窗口再裁客体区域。
             UIImage *windowImage =
                 [self renderedImageFromView:guestView.window];
@@ -2204,12 +2350,14 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
                 CGImageRelease(cropped);
                 if (![self snapshotImageLooksBlank:croppedImage]) {
                     image = croppedImage;
+                    imageBlank = NO;
                 }
             }
         }
-        if (image != nil && ![self snapshotImageLooksBlank:image]) {
+        if (image != nil && !imageBlank) {
             state.snapshotImage = image;
-            state.lastSnapshotAt = [NSDate timeIntervalSinceReferenceDate];
+            state.lastSnapshotAt = attemptAt;
+            state.nextSnapshotAt = attemptAt + 5.0;
         }
     } @catch (NSException *exception) {
         // 快照失败保留旧快照。
@@ -2628,26 +2776,45 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
 - (LCNPAppModel *)appForSwitcherState:(LCNPGuestState *)state {
     NSArray<LCNPAppModel *> *apps =
         [[LCNPDesktopManager sharedManager] installedAppsForSwitcherIconLookup];
+    // 只找模型供显示/启动，绝不把配出的 folderName 写回客体身份：
+    // 标题兜底配错时写回会让后续关闭/信号沿用错误身份。
+    NSMutableArray<LCNPAppModel *> *strongMatches = [NSMutableArray array];
     for (LCNPAppModel *app in apps) {
         if ([self state:state matchesApp:app]) {
-            if (app.folderName.length > 0) {
-                state.folderName = app.folderName;
-            }
-            return app;
+            [strongMatches addObject:app];
         }
     }
-    // 强标识对不上时再按标题兜底找图标（只用于显示/启动入口，
-    // 关闭仍按原客体对象，不会关错应用）。
-    if (state.title.length > 0) {
-        for (LCNPAppModel *app in apps) {
-            if ([app.displayName isEqualToString:state.title] ||
-                [app.folderName isEqualToString:state.title]) {
-                if (app.folderName.length > 0) {
-                    state.folderName = app.folderName;
-                }
+    if (strongMatches.count == 1) return strongMatches.firstObject;
+    if (strongMatches.count > 1) {
+        // 多个已装副本都对得上：优先容器 UUID / folderName
+        // 精确一致的；仍分不清就返回 nil，调用方按原客体对象
+        // 操作，不拿猜的模型去启动/关闭。
+        for (LCNPAppModel *app in strongMatches) {
+            if ((state.dataUUID.length > 0 &&
+                 [state.dataUUID isEqualToString:app.dataUUID]) ||
+                (state.folderName.length > 0 &&
+                 [state.folderName isEqualToString:app.folderName])) {
                 return app;
             }
         }
+        return nil;
+    }
+    // 强标识对不上时再按标题兜底找图标（只用于显示/启动入口，
+    // 关闭仍按原客体对象，不会关错应用）。同名已装应用不止一个
+    // 时不猜，返回 nil。
+    if (state.title.length > 0) {
+        LCNPAppModel *titleMatch = nil;
+        for (LCNPAppModel *app in apps) {
+            if ([self state:state hasStrongConflictWithApp:app]) {
+                continue;
+            }
+            if ([app.displayName isEqualToString:state.title] ||
+                [app.folderName isEqualToString:state.title]) {
+                if (titleMatch != nil) return nil;
+                titleMatch = app;
+            }
+        }
+        return titleMatch;
     }
     return nil;
 }
@@ -2742,17 +2909,11 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
                  [self isGuestViewVisible:loadedView]);
             if (!reallyVisible) continue;
             [self updateIdentifiersForState:state];
+            // 宽松匹配只在无强标识冲突时成立：当前可见的是同名/
+            // 同 bundle 的另一容器时不许认成目标。
             BOOL sameApp = [self state:state matchesApp:app] ||
-                (state.title.length > 0 &&
-                 ([state.title isEqualToString:app.displayName] ||
-                  [state.title isEqualToString:app.folderName])) ||
-                (state.bundleId.length > 0 &&
-                 ([state.bundleId isEqualToString:app.bundleId] ||
-                  [state.bundleId isEqualToString:app.folderName]));
+                [self state:state looselyMatchesApp:app];
             if (sameApp) {
-                if (app.folderName.length > 0) {
-                    state.folderName = app.folderName;
-                }
                 [self activateStateDirectly:state];
                 return;
             }
@@ -2771,36 +2932,33 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
         // 先强标识精确认，再宽松认：竖列模型按标题兜底配出时
         // bundleId/dataUUID 可能与客体对不上，matchesApp 会判不
         // 匹配，旧路 closeGuestForApp 找不到客体直接返回 NO，
-        // 红叉/长按看着就没反应。宽松口径与点竖列切换一致，
-        // 且只在已打开客体里认，不会关到未打开的应用。
-        LCNPGuestState *target = nil;
+        // 红叉/长按看着就没反应。宽松口径只在无强标识冲突时
+        // 成立，且候选必须唯一：同名/同 bundle 多容器分不清时
+        // 返回 NO 让用户去切换器按卡片关，绝不关错容器。
+        NSMutableArray<LCNPGuestState *> *strong = [NSMutableArray array];
         for (LCNPGuestState *state in states) {
-            if ([self state:state matchesApp:app] ||
-                (state.folderName.length > 0 &&
-                 [state.folderName isEqualToString:app.folderName])) {
-                target = state;
-                break;
+            if ([self state:state matchesApp:app]) {
+                [strong addObject:state];
             }
         }
-        if (target == nil) {
+        LCNPGuestState *target = strong.count == 1
+            ? strong.firstObject : nil;
+        if (target == nil && strong.count == 0) {
+            NSMutableArray<LCNPGuestState *> *loose =
+                [NSMutableArray array];
             for (LCNPGuestState *state in states) {
                 [self updateIdentifiersForState:state];
-                BOOL sameApp =
-                    (state.title.length > 0 &&
-                     ([state.title isEqualToString:app.displayName] ||
-                      [state.title isEqualToString:app.folderName])) ||
-                    (state.bundleId.length > 0 &&
-                     ([state.bundleId isEqualToString:app.bundleId] ||
-                      [state.bundleId isEqualToString:app.folderName]));
-                if (sameApp) {
-                    target = state;
-                    break;
+                if ([self state:state looselyMatchesApp:app]) {
+                    [loose addObject:state];
                 }
             }
+            if (loose.count == 1) target = loose.firstObject;
         }
         if (target == nil) return NO;
+        // 竖列 completion 只刷新列表，隐藏兜底也回调如实显示。
         return [self closeGuestState:target
                            iconFrame:CGRectZero
+                notifyHiddenFallback:YES
                           completion:completion];
     } @catch (NSException *exception) {
         return NO;
@@ -3246,7 +3404,6 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
 - (void)closeSwitcherStateAtIndex:(NSInteger)index {
     if (index < 0 || index >= (NSInteger)self.switcherStates.count) return;
     LCNPGuestState *state = self.switcherStates[index];
-    LCNPAppModel *app = [self appForSwitcherState:state];
     __weak typeof(self) weakSelf = self;
     void (^refresh)(void) = ^{
         __strong typeof(weakSelf) strongSelf = weakSelf;
@@ -3263,19 +3420,15 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
             strongSelf.switcherSelectedIndex, (NSInteger)states.count - 1));
         [strongSelf buildAppSwitcherAnimated:YES];
     };
-    if (app != nil &&
-        [self closeGuestForApp:app iconFrame:CGRectZero completion:refresh]) {
+    // 直接关卡片对应的原客体对象，不再换成应用模型重新查找，
+    // 同名/同 bundle 多容器不会关到另一个。刷新回调隐藏兜底
+    // 也发，卡片如实显示仍在运行；closeWindow 不可用返回 NO
+    // 时下面补一次延迟刷新。
+    if ([self closeGuestState:state
+                    iconFrame:CGRectZero
+         notifyHiddenFallback:YES
+                   completion:refresh]) {
         return;
-    }
-    BOOL closed = [self
-        callPluginGuestDismissalSelector:@"closeWindow"
-                      onViewController:state.guestViewController];
-    if (!closed) {
-        state.guestView.hidden = YES;
-        state.hiddenFallback = YES;
-        state.minimizedByPlugin = NO;
-    } else {
-        [self.states removeObject:state];
     }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                                  (int64_t)(0.35 * NSEC_PER_SEC)),
@@ -3385,6 +3538,66 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
 
 #pragma mark 匹配、关闭与恢复
 
+// 强标识冲突：双方都有 bundleId/dataUUID/folderName 且不一致。
+// 冲突时任何宽松匹配（标题/bundleId 交叉）都不许翻案，
+// 防同名、同 bundleId 多容器关错/恢复错应用。
+- (BOOL)state:(LCNPGuestState *)state
+    hasStrongConflictWithApp:(LCNPAppModel *)app {
+    if (state == nil || app == nil) return YES;
+    [self updateIdentifiersForState:state];
+    if ([app.folderName isEqualToString:@"builtinSideStore"]) {
+        return NO; // 内置 SideStore 合成模型不走强标识口径
+    }
+    if (state.dataUUID.length > 0 && app.dataUUID.length > 0) {
+        // 容器 UUID 是最硬的身份：一致即同一容器，不再被
+        // folderName/bundleId 的历史残值误伤；不一致即冲突。
+        return ![state.dataUUID isEqualToString:app.dataUUID];
+    }
+    if (state.bundleId.length > 0 && app.bundleId.length > 0 &&
+        ![state.bundleId isEqualToString:app.bundleId]) {
+        return YES;
+    }
+    if (state.folderName.length > 0 && app.folderName.length > 0 &&
+        ![state.folderName isEqualToString:app.folderName]) {
+        return YES;
+    }
+    return NO;
+}
+
+// 宽松匹配（标题/bundleId 交叉）：只在无强标识冲突时成立。
+- (BOOL)state:(LCNPGuestState *)state
+    looselyMatchesApp:(LCNPAppModel *)app {
+    if ([self state:state hasStrongConflictWithApp:app]) return NO;
+    return (state.title.length > 0 &&
+            ([state.title isEqualToString:app.displayName] ||
+             [state.title isEqualToString:app.folderName])) ||
+        (state.bundleId.length > 0 &&
+         ([state.bundleId isEqualToString:app.bundleId] ||
+          [state.bundleId isEqualToString:app.folderName]));
+}
+
+// 同一 bundleId/folderName 是否有多个运行客体（多容器/多副本）。
+// 有歧义时仅靠 bundleId/folderName 不能认准是哪一个容器。
+- (BOOL)hasAmbiguousGuestForState:(LCNPGuestState *)state {
+    // state 本人不在列表里时先算上自己，免得另一个同 bundle
+    // 客体被误判成唯一。
+    BOOL listed = [self.states containsObject:state];
+    NSInteger sameBundle = !listed && state.bundleId.length > 0 ? 1 : 0;
+    NSInteger sameFolder = !listed && state.folderName.length > 0 ? 1 : 0;
+    for (LCNPGuestState *other in self.states ?: @[]) {
+        [self updateIdentifiersForState:other];
+        if (state.bundleId.length > 0 &&
+            [other.bundleId isEqualToString:state.bundleId]) {
+            sameBundle += 1;
+        }
+        if (state.folderName.length > 0 &&
+            [other.folderName isEqualToString:state.folderName]) {
+            sameFolder += 1;
+        }
+    }
+    return sameBundle > 1 || sameFolder > 1;
+}
+
 - (BOOL)state:(LCNPGuestState *)state matchesApp:(LCNPAppModel *)app {
     if (state == nil || app == nil) {
         return NO;
@@ -3401,22 +3614,34 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
          [state.bundleId isEqualToString:@"builtinSideStore"])) {
         return YES;
     }
-    BOOL hasBundlePair = state.bundleId.length > 0 && app.bundleId.length > 0;
-    BOOL hasUUIDPair = state.dataUUID.length > 0 && app.dataUUID.length > 0;
-    // 双方都有 bundleId/dataUUID 且不一致，直接判不匹配，标题不能翻案（防同名关错应用）。
-    if ((hasBundlePair && ![state.bundleId isEqualToString:app.bundleId]) ||
-        (hasUUIDPair && ![state.dataUUID isEqualToString:app.dataUUID])) {
+    if ([self state:state hasStrongConflictWithApp:app]) {
         return NO;
     }
-    if (hasBundlePair || hasUUIDPair) {
-        // 可比的强标识都一致（不一致已在上面排除）。
-        return YES;
+    BOOL hasBundlePair = state.bundleId.length > 0 && app.bundleId.length > 0;
+    BOOL hasUUIDPair = state.dataUUID.length > 0 && app.dataUUID.length > 0;
+    BOOL hasFolderPair = state.folderName.length > 0 &&
+        app.folderName.length > 0;
+    if (hasUUIDPair) {
+        return YES; // 容器 UUID 一致即认准（冲突已排除）
     }
-    // 强标识缺失时才用标题兜底。
+    if (hasBundlePair || hasFolderPair) {
+        // bundleId/folderName 一致但容器没对上（一方缺 dataUUID）：
+        // 只有一个运行客体时照认（单容器/缺 UUID 的老应用不弄得
+        // 关不掉）；多容器多副本并存时认不准，判不匹配，宁可走
+        // 切换器按原客体对象操作，也不关错容器。
+        return ![self hasAmbiguousGuestForState:state];
+    }
+    // 强标识都缺失时才用标题兜底，且同名运行客体只能有一个。
     if (state.title.length > 0 &&
         ([state.title isEqualToString:app.displayName] ||
          [state.title isEqualToString:app.folderName])) {
-        return YES;
+        NSInteger sameTitle = [self.states containsObject:state] ? 0 : 1;
+        for (LCNPGuestState *other in self.states ?: @[]) {
+            if ([other.title isEqualToString:state.title]) {
+                sameTitle += 1;
+            }
+        }
+        return sameTitle <= 1;
     }
     return NO;
 }
@@ -3489,10 +3714,30 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
 }
 
 /// 按原客体对象真关闭（身份已在调用方认准，不再按模型强标识查找）。
+/// completion 只在真关闭时回调：桌面删除靠它删文件，隐藏兜底
+/// （客体还在运行）绝不能回调，否则会占着目录删文件。
 - (BOOL)closeGuestState:(LCNPGuestState *)state
               iconFrame:(CGRect)iconFrame
              completion:(void (^ _Nullable)(void))completion {
+    return [self closeGuestState:state
+                       iconFrame:iconFrame
+            notifyHiddenFallback:NO
+                      completion:completion];
+}
+
+/// notifyHiddenFallback=YES 只供切换器/竖列刷新界面用（隐藏兜底
+/// 也刷新、如实显示仍在运行），删除路径绝不能用。
+- (BOOL)closeGuestState:(LCNPGuestState *)state
+              iconFrame:(CGRect)iconFrame
+   notifyHiddenFallback:(BOOL)notifyHiddenFallback
+             completion:(void (^ _Nullable)(void))completion {
     if (state == nil || state.guestViewController == nil) {
+        return NO;
+    }
+    if (![state.guestViewController
+            respondsToSelector:NSSelectorFromString(@"closeWindow")]) {
+        // closeWindow 不可用就直接报没关掉，不隐藏冒充真关闭：
+        // 删除路径据此中止，竖列/切换器据此刷新。
         return NO;
     }
     UIView *guestView = state.guestView;
@@ -3505,6 +3750,9 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
     state.originalAlpha = guestView.alpha;
 
     void (^finishClose)(void) = ^{
+        // 关闭前先暂停视频：隐藏兜底时客体进程还在，不暂停会
+        // 继续出声；真关闭时发暂停信号也无害。
+        [self pauseVideoForState:state];
         BOOL closed = [self
             callPluginGuestDismissalSelector:@"closeWindow"
                           onViewController:state.guestViewController];
@@ -3518,7 +3766,9 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
         [self restoreGuestViewAppearance:state];
         state.transitioning = NO;
         [self syncDesktopAfterGuestRemoval];
-        if (completion != nil) completion();
+        if (completion != nil && (closed || notifyHiddenFallback)) {
+            completion();
+        }
     };
 
     if (!wasVisible || self.switcherPresented) {
@@ -3555,7 +3805,8 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
     // 原生列表盖住，看着像恢复失败。按官方恢复路径提父视图层级。
     [guestView.superview bringSubviewToFront:guestView];
     [self noteVisibleState:state];
-    state.videoWasVisible = YES;
+    // 不预置已恢复：桌面还没藏好/信号发不出时保持 NO，轮询补发。
+    state.videoWasVisible = NO;
     [[LCNPDesktopManager sharedManager] guestReturnedToForeground];
     [self resumeVideoForState:state];
 }
@@ -3575,13 +3826,10 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
                 // 容器 UUID 可能对不上），否则点当前软件会被
                 // 当别人收回桌面。
                 [self updateIdentifiersForState:state];
+                // 宽松匹配不许推翻强标识冲突：另一容器该最小化
+                // 就最小化，不能因同名被当目标留着。
                 BOOL isTarget = [self state:state matchesApp:app] ||
-                    (state.title.length > 0 &&
-                     ([state.title isEqualToString:app.displayName] ||
-                      [state.title isEqualToString:app.folderName])) ||
-                    (state.bundleId.length > 0 &&
-                     ([state.bundleId isEqualToString:app.bundleId] ||
-                      [state.bundleId isEqualToString:app.folderName]));
+                    [self state:state looselyMatchesApp:app];
                 if (isTarget) continue;
             }
             [self pauseVideoForState:state];
@@ -3661,7 +3909,7 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
         if (state.dismissGeneration != generation) return;
         if ([strongSelf isGuestViewVisible:guestView]) {
             [strongSelf noteVisibleState:state];
-            state.videoWasVisible = YES;
+            state.videoWasVisible = NO;
             [[LCNPDesktopManager sharedManager] guestReturnedToForeground];
             [strongSelf resumeVideoForState:state];
             return;
@@ -3679,6 +3927,28 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
 }
 
 #pragma mark 经典客体回首页（悬浮球触发）
+
+// 回首页失败/超时仍停在客体：统一收尾。清待露桌面标记（免得
+// 下次宿主回前台误锁桌面）、撤覆盖层、复位标志；应用在前台时
+// 解除视频盖着标记并恢复自动暂停的视频，手动播放不再被拦。
+// 应用不在前台（回首页多半已成功、进程被接管）时不动视频标记，
+// 切回前台的 DidBecomeActive 会恢复，绝不在后台出声。
+- (void)failClassicReturn {
+    self.classicOverlayWindow.hidden = YES;
+    self.classicOverlayWindow = nil;
+    self.classicReturning = NO;
+    @try {
+        NSUserDefaults *defaults = [LCNPEnv pluginDefaults];
+        [defaults removeObjectForKey:[LCNPDefaultsPrefix
+            stringByAppendingString:@"pendingHomeDesktop"]];
+        [defaults synchronize];
+    } @catch (NSException *exception) {
+    }
+    if ([UIApplication sharedApplication].applicationState ==
+        UIApplicationStateActive) {
+        [LCNPGuestVideoAutoPause cancelPauseAfterFailedClassicReturn];
+    }
+}
 
 - (BOOL)classicReturnHomeFromFloatingBall {
     if (self.classicReturning) {
@@ -3709,9 +3979,7 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
             !timeoutSelf.classicReturning) {
             return;
         }
-        timeoutSelf.classicOverlayWindow.hidden = YES;
-        timeoutSelf.classicOverlayWindow = nil;
-        timeoutSelf.classicReturning = NO;
+        [timeoutSelf failClassicReturn];
     });
     @try {
         UIWindowScene *scene = [LCNPEnv foregroundWindowScene];
@@ -3726,7 +3994,7 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
         if (scene == nil || snapshot == nil) {
             BOOL success = [LCNPEnv returnToHostHome];
             if (!success) {
-                self.classicReturning = NO;
+                [self failClassicReturn];
             }
             return success;
         }
@@ -3772,19 +4040,17 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
             }
             BOOL success = [LCNPEnv returnToHostHome];
             if (!success) {
-                overlay.hidden = YES;
-                strongSelf.classicOverlayWindow = nil;
-                strongSelf.classicReturning = NO;
+                [strongSelf failClassicReturn];
                 return;
             }
-            // 成功后进程通常被宿主接管；若仍停留，兜底撤掉覆盖层。
+            // 成功后进程通常被宿主接管；若仍停留，兜底撤掉覆盖层
+            // 并按失败收尾恢复视频（不在前台时 failClassicReturn
+            // 不动视频标记，不会在后台出声）。
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                                          (int64_t)(2.5 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
                 if (strongSelf.classicOverlayWindow == overlay) {
-                    overlay.hidden = YES;
-                    strongSelf.classicOverlayWindow = nil;
-                    strongSelf.classicReturning = NO;
+                    [strongSelf failClassicReturn];
                 }
             });
         }];
@@ -3793,7 +4059,7 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
         self.classicOverlayWindow = nil;
         BOOL success = [LCNPEnv returnToHostHome];
         if (!success) {
-            self.classicReturning = NO;
+            [self failClassicReturn];
         }
     }
     return YES;

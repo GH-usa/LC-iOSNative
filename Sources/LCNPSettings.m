@@ -62,6 +62,9 @@ static const BOOL LCNPSettingsShowSourceModuleEntries = NO;
 }
 + (BOOL)dockEnabled { return [self boolForKey:@"module.dock"]; }
 + (BOOL)searchEnabled { return [self boolForKey:@"module.search"]; }
++ (BOOL)cardSmartTintEnabled {
+    return [self boolForKey:@"appearance.cardSmartTint" defaultValue:YES];
+}
 
 + (void)setLaunchAnimationEnabled:(BOOL)enabled { [self setBool:enabled forKey:@"module.launchAnimation"]; }
 + (void)setFloatingBallEnabled:(BOOL)enabled { [self setBool:enabled forKey:@"module.floatingBall"]; }
@@ -173,6 +176,9 @@ static const BOOL LCNPSettingsShowSourceModuleEntries = NO;
 }
 + (void)setDockEnabled:(BOOL)enabled { [self setBool:enabled forKey:@"module.dock"]; }
 + (void)setSearchEnabled:(BOOL)enabled { [self setBool:enabled forKey:@"module.search"]; }
++ (void)setCardSmartTintEnabled:(BOOL)enabled {
+    [self setBool:enabled forKey:@"appearance.cardSmartTint"];
+}
 // 布局模式内存缓存：选完立即以缓存为准重建桌面，不等 defaults
 // 跨 suite 同步（宿主 appGroup 与 standard 可能读到旧值，表现为选了无效）。
 static NSInteger LCNPDesktopLayoutModeCache = -1;
@@ -733,6 +739,13 @@ static BOOL LCNPWallpaperThemeCacheLoaded = NO;
     return [self wallpaperThemeForID:[self selectedWallpaperThemeID]][@"colors"];
 }
 
++ (UIColor *)selectedWallpaperThemeAccentColor {
+    NSArray<UIColor *> *colors = [self selectedWallpaperThemeColors];
+    if (colors.count == 0) return nil;
+    // 渐变三色取中间色作代表：最接近主题整体色调。
+    return colors[colors.count / 2];
+}
+
 /// 程序绘制的风景主题图（按 id+尺寸缓存，预览与桌面共用）。
 + (UIImage *)wallpaperThemeImageForID:(NSString *)themeID size:(CGSize)size {
     NSDictionary *theme = [self wallpaperThemeForID:themeID];
@@ -1139,6 +1152,12 @@ didCompleteWithError:(NSError *)error {
     }
 }
 
+- (void)handleCardSmartTintSwitch:(UISwitch *)sender {
+    [LCNPSettings setCardSmartTintEnabled:sender.isOn];
+    // 即时生效：桌面按新口径重建卡片染色。
+    [[LCNPDesktopManager sharedManager] applyModuleSettings];
+}
+
 #pragma mark 表格
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
@@ -1168,7 +1187,7 @@ titleForFooterInSection:(NSInteger)section {
         return [self sourceModuleEntryCount] + 1
             + (NSInteger)[self switchRows].count + 2;
     }
-    if (section == 1) return 4;
+    if (section == 1) return 5;
     if (section == 2) return (NSInteger)[self updateRows].count;
     return 3;
 }
@@ -1258,6 +1277,17 @@ titleForFooterInSection:(NSInteger)section {
                         : @"选风景主题，或从相册选择图片"));
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         } else if (indexPath.row == 3) {
+            LCNPConfigureNativeCell(cell,
+                LCNPSymbolSquareImage(@"paintpalette.fill", [UIColor systemPurpleColor]),
+                @"卡片智能取色",
+                @"列表/网格/二次元卡片按应用图标主色染色，极简图标模式不受影响");
+            UISwitch *toggle = [[UISwitch alloc] init];
+            toggle.on = [LCNPSettings cardSmartTintEnabled];
+            [toggle addTarget:self action:@selector(handleCardSmartTintSwitch:)
+                forControlEvents:UIControlEventValueChanged];
+            cell.accessoryView = toggle;
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        } else if (indexPath.row == 4) {
             LCNPConfigureNativeCell(cell,
                 LCNPSymbolSquareImage(@"arrow.counterclockwise", [UIColor systemGrayColor]),
                 @"恢复默认背景", @"清除自定义图片与主题");
@@ -1480,7 +1510,7 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
                                                  animated:YES];
             return;
         }
-        if (indexPath.section == 1 && indexPath.row == 3) {
+        if (indexPath.section == 1 && indexPath.row == 4) {
             if ([LCNPSettings customWallpaperData].length == 0 &&
                 [LCNPSettings selectedWallpaperThemeID].length == 0) return;
             if ([LCNPSettings setCustomWallpaperData:nil]) {
@@ -1660,8 +1690,18 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
         info[@"size"] = chosen[@"size"];
     }
     NSString *digest = LCNPStringFromObject(chosen[@"digest"]);
-    if ([digest hasPrefix:@"sha256:"]) {
-        info[@"sha256"] = [digest substringFromIndex:@"sha256:".length];
+    // digest 前缀大小写不敏感；值必须是 64 位十六进制才认，
+    // 否则不写 sha256，安装时按无校验值拒绝（见 installUpdateInfo）。
+    if ([digest.lowercaseString hasPrefix:@"sha256:"]) {
+        NSString *hex = [[digest substringFromIndex:@"sha256:".length]
+            lowercaseString];
+        NSCharacterSet *nonHex = [[NSCharacterSet
+            characterSetWithCharactersInString:@"0123456789abcdef"]
+            invertedSet];
+        if (hex.length == 64 &&
+            [hex rangeOfCharacterFromSet:nonHex].location == NSNotFound) {
+            info[@"sha256"] = hex;
+        }
     }
     info[@"isNewer"] = @(LCNPVersionIsNewer(version, LCNPVersion));
     return info;
@@ -2079,6 +2119,38 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     return hex;
 }
 
+/// 更新包 SHA-256 必须是 64 位十六进制，缺失/格式不对一律不安装。
+- (BOOL)isValidUpdateSHA256:(NSString *)sha {
+    if (sha.length != 64) return NO;
+    NSCharacterSet *nonHex = [[NSCharacterSet
+        characterSetWithCharactersInString:@"0123456789abcdefABCDEF"]
+        invertedSet];
+    return [sha rangeOfCharacterFromSet:nonHex].location == NSNotFound;
+}
+
+/// 更新下载地址只认本仓库的 GitHub Release：API 资产地址
+/// （api.github.com/repos/<本仓库>/...）或网页下载地址
+/// （github.com/<本仓库>/releases/download/...）。GitHub 之后的
+/// 重定向目标不查，内容由 SHA-256 兜底校验。
+- (BOOL)isTrustedUpdateDownloadURLString:(NSString *)urlString {
+    NSURL *url = [NSURL URLWithString:urlString ?: @""];
+    if (url == nil ||
+        ![url.scheme.lowercaseString isEqualToString:@"https"]) {
+        return NO;
+    }
+    NSString *host = url.host.lowercaseString ?: @"";
+    NSString *path = url.path ?: @"";
+    if ([host isEqualToString:@"api.github.com"]) {
+        return [path hasPrefix:[NSString stringWithFormat:
+            @"/repos/%@/", LCNPUpdateRepo]];
+    }
+    if ([host isEqualToString:@"github.com"]) {
+        return [path hasPrefix:[NSString stringWithFormat:
+            @"/%@/releases/download/", LCNPUpdateRepo]];
+    }
+    return NO;
+}
+
 - (NSArray<NSURL *> *)updateTweakDirectoryURLs {
     NSMutableArray<NSURL *> *urls = [NSMutableArray array];
     NSMutableSet<NSString *> *seen = [NSMutableSet set];
@@ -2185,6 +2257,19 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
         LCNPShowAlert(self, @"更新失败", @"没有可安装的版本。请先检查更新。");
         return;
     }
+    // 无 SHA-256 不安装：API 没给 digest 时不跳过校验，
+    // 让用户重新检查更新（或等备用通道取到 digest）再装。
+    if (![self isValidUpdateSHA256:info[@"sha256"]]) {
+        LCNPShowAlert(self, @"更新失败",
+            @"这个版本没有可用的 SHA-256 校验值，已取消安装。"
+            @"请重新检查更新后再试。");
+        return;
+    }
+    if (![self isTrustedUpdateDownloadURLString:downloadURL]) {
+        LCNPShowAlert(self, @"更新失败",
+            @"下载地址不是本仓库的 GitHub Release，已取消安装。");
+        return;
+    }
     NSURL *destination = [self installedPluginURL];
     if (destination == nil) {
         LCNPShowAlert(self, @"更新失败",
@@ -2236,18 +2321,25 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
                         countStyle:NSByteCountFormatterCountStyleFile]];
             }
         };
+        __block BOOL downloadDelivered = NO;
         delegate.completion = ^(NSData *data, NSInteger status,
                                 NSError *error) {
             dispatch_async(dispatch_get_main_queue(), ^{
+                if (downloadDelivered) return;
+                downloadDelivered = YES;
                 __strong typeof(weakSelf) strongSelf = weakSelf;
                 [strongSelf.updateDownloadSession
                     finishTasksAndInvalidate];
                 strongSelf.updateDownloadSession = nil;
                 [wait dismissViewControllerAnimated:YES completion:^{
                     if (strongSelf == nil) return;
-                    strongSelf.installingUpdate = NO;
+                    // installingUpdate 不在这里清：下载完还要签名+替换，
+                    // 提前清会让第二次更新/恢复并发踩同一 staging。
+                    // 失败路径逐个清，成功路径由 replacePluginWithData
+                    // 的 finishInstall 真正结束时清。
                     if (error != nil || status >= 400 ||
                         data.length == 0) {
+                        strongSelf.installingUpdate = NO;
                         LCNPShowAlert(strongSelf, @"更新失败",
                             error.localizedDescription
                                 ?: [NSString stringWithFormat:
@@ -2255,6 +2347,7 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
                         return;
                     }
                     if (![strongSelf dataIsArm64Dylib:data]) {
+                        strongSelf.installingUpdate = NO;
                         LCNPShowAlert(strongSelf, @"更新失败",
                             @"下载内容不是有效的 arm64 Mach-O 插件，"
                             @"已取消替换。");
@@ -2263,16 +2356,18 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
                     NSNumber *size = info[@"size"];
                     if (size.longLongValue > 0 &&
                         (int64_t)data.length != size.longLongValue) {
+                        strongSelf.installingUpdate = NO;
                         LCNPShowAlert(strongSelf, @"更新失败",
                             @"下载大小与 GitHub Release 声明的不一致，"
                             @"已取消替换。");
                         return;
                     }
                     NSString *expectedSHA = info[@"sha256"];
-                    if (expectedSHA.length > 0 &&
+                    if (![strongSelf isValidUpdateSHA256:expectedSHA] ||
                         [[strongSelf sha256HexOfData:data]
                             caseInsensitiveCompare:expectedSHA]
                             != NSOrderedSame) {
+                        strongSelf.installingUpdate = NO;
                         LCNPShowAlert(strongSelf, @"更新失败",
                             @"下载内容与 GitHub Release 声明的 SHA-256 "
                             @"不一致，已取消替换。");
@@ -2303,6 +2398,7 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     struct stat statInfo;
     if (lstat(destination.path.fileSystemRepresentation, &statInfo) != 0 ||
         !S_ISREG(statInfo.st_mode)) {
+        self.installingUpdate = NO;
         LCNPShowAlert(self, @"更新失败", @"原插件不是普通文件，未进行替换。");
         return;
     }
@@ -2315,6 +2411,7 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     if (![data writeToURL:temporary options:NSDataWritingAtomic
                     error:NULL]) {
         [fileManager removeItemAtURL:stagingDirectory error:NULL];
+        self.installingUpdate = NO;
         LCNPShowAlert(self, @"更新失败", @"无法写入临时文件。");
         return;
     }
@@ -2343,35 +2440,47 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
                 backupPath = nil;
             }
             BOOL replaced = NO;
-            if (signedOK) {
+            BOOL temporaryReady = YES;
+            if (!signedOK) {
+                // 自动签名不可用/失败：原样替换，提示手动签名，
+                // 不拒绝更新（照三合一）。先把未签名原包重写回
+                // staging 临时文件，写失败绝不拿签名残留文件顶替。
+                temporaryReady = [data writeToURL:temporary
+                    options:NSDataWritingAtomic error:NULL];
+                if (temporaryReady) {
+                    chmod(temporary.path.fileSystemRepresentation,
+                          MAX(statInfo.st_mode & 0777, 0755));
+                    [strongSelf patchUpdateRPathAtURL:temporary];
+                }
+            }
+            if (temporaryReady) {
+                // staging 在 destination 同目录下，rename 原子覆盖：
+                // 成功才换掉旧版，失败旧版原样还在，绝不先删旧版。
                 replaced = rename(
                     temporary.path.fileSystemRepresentation,
                     destination.path.fileSystemRepresentation) == 0;
-            } else {
-                // 自动签名不可用/失败：原样替换，提示手动签名，
-                // 不拒绝更新（照三合一）。
-                [data writeToURL:temporary options:NSDataWritingAtomic
-                           error:NULL];
-                chmod(temporary.path.fileSystemRepresentation,
-                      MAX(statInfo.st_mode & 0777, 0755));
-                [strongSelf patchUpdateRPathAtURL:temporary];
-                if ([fileManager removeItemAtURL:destination error:NULL]) {
-                    replaced = rename(
-                        temporary.path.fileSystemRepresentation,
-                        destination.path.fileSystemRepresentation) == 0;
-                    if (!replaced) {
-                        replaced = [data writeToURL:destination
-                            options:NSDataWritingAtomic error:NULL];
-                        if (replaced) {
-                            [strongSelf patchUpdateRPathAtURL:destination];
-                        }
+                if (!replaced) {
+                    // 兜底原子写（内部同目录临时文件+改名），
+                    // 同样不先删 destination。
+                    replaced = [data writeToURL:destination
+                        options:NSDataWritingAtomic error:NULL];
+                    if (replaced) {
+                        chmod(destination.path.fileSystemRepresentation,
+                              MAX(statInfo.st_mode & 0777, 0755));
+                        [strongSelf patchUpdateRPathAtURL:destination];
                     }
                 }
             }
             [fileManager removeItemAtURL:stagingDirectory error:NULL];
             if (!replaced) {
+                strongSelf.installingUpdate = NO;
+                BOOL oldStillThere =
+                    [fileManager fileExistsAtPath:destination.path];
                 LCNPShowAlert(strongSelf, @"更新失败",
-                    @"替换插件文件失败，旧版本未被修改。");
+                    oldStillThere
+                        ? @"替换插件文件失败，旧版本未被修改。"
+                        : @"替换插件文件失败，旧插件文件已不存在，"
+                          @"请在模块页重新导入插件。");
                 return;
             }
             // 双目录镜像：另一份 Tweaks 同名副本一起换新。
@@ -2391,6 +2500,8 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
             if (restoring) {
                 [strongSelf setSkippedUpdateVersion:LCNPVersion];
             }
+            // 签名+替换+镜像全部结束，这时才放行下一次更新/恢复。
+            strongSelf.installingUpdate = NO;
             NSString *version = info[@"version"] ?: @"新版本";
             if (signedOK) {
                 [strongSelf presentUpdateRestartPrompt:
@@ -2446,6 +2557,13 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
             finishInstall(verified);
         });
     };
+    // 宿主签名永不回调时别把 installingUpdate 永久卡住：
+    // 超时按签名失败走未签名替换（signDelivered 防重复）。
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(120 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (!signDelivered) signCompletion(NO, nil);
+    });
     @try {
         ((id (*)(id, SEL, NSArray *, id))objc_msgSend)(
             (id)utilsClass, signSelector, @[temporary],
@@ -3784,32 +3902,73 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
         NSDictionary *infos = LCNPStoredSourceAppInfos();
         // 与更新页统一口径：只认源管理发布的更新候选（同包同源比对、
         // 已排除忽略/跳过），不再拿任意源的最高版本自己比一遍。
-        // 同包名多份拷贝只按最高版本那份算，避免重复报更新。
-        NSMutableDictionary<NSString *, LCNPAppModel *> *byBundle =
-            [NSMutableDictionary dictionary];
+        // 同包名多份拷贝按候选指定的那份（folderName）判定，
+        // 不只按最高版本那份算，低版本拷贝的更新不漏；
+        // 同版本新 build 按版本+build 判定，不二次误滤。
+        NSMutableDictionary<NSString *, NSMutableArray<LCNPAppModel *> *>
+            *copiesByBundle = [NSMutableDictionary dictionary];
         NSMutableArray<NSString *> *bundleOrder = [NSMutableArray array];
         for (LCNPAppModel *app in self.installedApps ?: @[]) {
             if (app.isPluginPseudoApp || app.folderMemberNames.count > 1 ||
                 app.bundleId.length == 0) continue;
-            LCNPAppModel *existing = byBundle[app.bundleId];
-            if (existing == nil) {
-                byBundle[app.bundleId] = app;
+            if (copiesByBundle[app.bundleId] == nil) {
+                copiesByBundle[app.bundleId] = [NSMutableArray array];
                 [bundleOrder addObject:app.bundleId];
-            } else if (LCNPVersionIsNewer(app.versionString,
-                                          existing.versionString)) {
-                byBundle[app.bundleId] = app;
             }
+            [copiesByBundle[app.bundleId] addObject:app];
         }
         NSMutableArray *available = [NSMutableArray array];
         for (NSString *bundleId in bundleOrder) {
-            LCNPAppModel *app = byBundle[bundleId];
             NSDictionary *info = infos[bundleId];
             if (![info[@"isUpdateCandidate"] boolValue]) continue;
             NSString *sourceVersion =
                 LCNPStringFromObject(info[@"version"]);
-            if (!LCNPVersionIsNewer(sourceVersion, app.versionString)) {
-                continue;
+            NSString *sourceBuild =
+                LCNPStringFromObject(info[@"buildVersion"]) ?: @"";
+            NSString *candidateFolder =
+                LCNPStringFromObject(info[@"folderName"]) ?: @"";
+            LCNPAppModel *app = nil;
+            for (LCNPAppModel *copy in copiesByBundle[bundleId]) {
+                if (candidateFolder.length > 0 &&
+                    [copy.folderName isEqualToString:candidateFolder]) {
+                    app = copy;
+                    break;
+                }
             }
+            if (app == nil) {
+                // 候选没带/对不上文件夹：挑确实有更新的那份
+                // （版本或 build 落后），多份都落后挑版本最低的。
+                for (LCNPAppModel *copy in copiesByBundle[bundleId]) {
+                    NSComparisonResult byVersion = LCNPCompareVersions(
+                        sourceVersion, copy.versionString);
+                    BOOL outdated = byVersion == NSOrderedDescending;
+                    if (!outdated && byVersion == NSOrderedSame &&
+                        sourceBuild.length > 0 &&
+                        copy.buildVersion.length > 0) {
+                        outdated = LCNPCompareVersions(
+                            sourceBuild, copy.buildVersion) ==
+                            NSOrderedDescending;
+                    }
+                    if (!outdated) continue;
+                    if (app == nil ||
+                        LCNPCompareVersions(copy.versionString,
+                                            app.versionString) ==
+                            NSOrderedAscending) {
+                        app = copy;
+                    }
+                }
+            }
+            if (app == nil) continue;
+            NSComparisonResult byVersion = LCNPCompareVersions(
+                sourceVersion, app.versionString);
+            BOOL isNewer = byVersion == NSOrderedDescending;
+            if (!isNewer && byVersion == NSOrderedSame &&
+                sourceBuild.length > 0 && app.buildVersion.length > 0) {
+                isNewer = LCNPCompareVersions(sourceBuild,
+                                              app.buildVersion) ==
+                    NSOrderedDescending;
+            }
+            if (!isNewer) continue;
             NSString *sourceName =
                 LCNPStringFromObject(info[@"sourceName"]);
             NSDate *date = LCNPParseSourceDate(
@@ -3819,11 +3978,17 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
             if (notes.length == 0) {
                 notes = LCNPStringFromObject(info[@"subtitle"]);
             }
-            // 简介第一行固定显示版本号和来源，跟更新页对得上。
+            // 简介第一行固定显示版本号和来源，跟更新页对得上；
+            // 同版本新 build 时带上 build，免得看着像没更新。
+            NSString *versionLabel = sourceVersion ?: @"";
+            if (byVersion == NSOrderedSame && sourceBuild.length > 0) {
+                versionLabel = [NSString stringWithFormat:@"%@ (%@)",
+                    versionLabel, sourceBuild];
+            }
             NSString *headline = sourceName.length > 0
                 ? [NSString stringWithFormat:@"版本 %@ · 来源 %@",
-                      sourceVersion, sourceName]
-                : [NSString stringWithFormat:@"版本 %@", sourceVersion];
+                      versionLabel, sourceName]
+                : [NSString stringWithFormat:@"版本 %@", versionLabel];
             NSString *description = notes.length > 0
                 ? [NSString stringWithFormat:@"%@\n%@", headline, notes]
                 : headline;
@@ -4258,7 +4423,7 @@ static UIImage *LCNPSideStoreIconImage(void) {
 - (void)handleImportModule;
 - (void)handleNewModuleFolder;
 - (NSURL *)primaryTweakDirectoryURL;
-- (void)syncModuleMirrors;
+- (NSArray<NSString *> *)syncModuleMirrors;
 - (void)signModuleFiles:(NSArray<NSURL *> *)files
              completion:(void (^)(BOOL success, NSString * _Nullable errorMessage))completion;
 - (void)patchImportedModuleAtURL:(NSURL *)url;
@@ -4288,8 +4453,17 @@ static UIImage *LCNPSideStoreIconImage(void) {
     [super viewWillAppear:animated];
     // 设置推入时也要显示右上角入口；每次出现都重装。
     [self installModuleBarButtons];
-    [self syncModuleMirrors];
+    NSArray<NSString *> *syncFailed = [self syncModuleMirrors];
     [self reloadModules];
+    if (syncFailed.count > 0) {
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            LCNPShowAlert(weakSelf, @"模块同步失败",
+                [NSString stringWithFormat:
+                    @"这些模块没同步到应用组，共享客体可能加载旧版：%@。",
+                    [syncFailed componentsJoinedByString:@"、"]]);
+        });
+    }
 }
 
 - (void)handleModuleBack {
@@ -4660,7 +4834,8 @@ static UIImage *LCNPSideStoreIconImage(void) {
     if (self.signingModules) return;
     // 签名前先把原生目录模块同步到应用组，两份一起签；应用组里
     // 原生目录没有的陌生模块不回同步、不参与签名。
-    [self syncModuleMirrors];
+    NSMutableArray<NSString *> *syncFailed =
+        [[self syncModuleMirrors] mutableCopy];
     NSArray<NSURL *> *files = [self moduleFilesToSign];
     if (files.count == 0) {
         LCNPShowAlert(self, @"没有可签名的模块",
@@ -4676,17 +4851,27 @@ static UIImage *LCNPSideStoreIconImage(void) {
         if (strongSelf == nil) return;
         strongSelf.signingModules = NO;
         [strongSelf installModuleBarButtons];
-        [strongSelf syncModuleMirrors];
+        for (NSString *name in [strongSelf syncModuleMirrors]) {
+            if (![syncFailed containsObject:name]) {
+                [syncFailed addObject:name];
+            }
+        }
         [strongSelf reloadModules];
+        NSString *syncText = syncFailed.count > 0
+            ? [NSString stringWithFormat:
+                @"\n这些模块没同步到应用组：%@。",
+                [syncFailed componentsJoinedByString:@"、"]] : @"";
         if (success) {
             LCNPShowAlert(strongSelf, @"已全部签名",
                 [NSString stringWithFormat:
-                    @"%lu 个模块已重新签名，下次打开 LC 或进应用时加载。",
-                    (unsigned long)files.count]);
+                    @"%lu 个模块已重新签名，下次打开 LC 或进应用时加载。%@",
+                    (unsigned long)files.count, syncText]);
         } else {
             LCNPShowAlert(strongSelf, @"签名失败",
-                errorMessage.length > 0 ? errorMessage
-                    : @"签名时出错，请回 LC 原生模块页点签名图标重试。");
+                [NSString stringWithFormat:@"%@%@",
+                    errorMessage.length > 0 ? errorMessage
+                        : @"签名时出错，请回 LC 原生模块页点签名图标重试。",
+                    syncText]);
         }
     }];
 }
@@ -4757,9 +4942,21 @@ static UIImage *LCNPSideStoreIconImage(void) {
                                                         : @"dylib"];
         NSURL *destination =
             [directory URLByAppendingPathComponent:storedName];
-        if ([fileManager fileExistsAtPath:destination.path] ||
-            [fileManager fileExistsAtPath:
-                [destination.path stringByAppendingString:@".disabled"]]) {
+        // 双目录都查重（含 .disabled）：应用组独有的同名陌生模块
+        // 也算已存在，绝不为了导入把它静默删掉。
+        BOOL nameTaken = NO;
+        for (NSURL *dir in directories) {
+            NSURL *candidate =
+                [dir URLByAppendingPathComponent:storedName];
+            if ([fileManager fileExistsAtPath:candidate.path] ||
+                [fileManager fileExistsAtPath:
+                    [candidate.path
+                        stringByAppendingString:@".disabled"]]) {
+                nameTaken = YES;
+                break;
+            }
+        }
+        if (nameTaken) {
             [failed addObject:[NSString stringWithFormat:@"%@（已存在）", name]];
             continue;
         }
@@ -4780,17 +4977,15 @@ static UIImage *LCNPSideStoreIconImage(void) {
         if (directories.count > 1) {
             NSURL *mirror = [directories[1]
                 URLByAppendingPathComponent:storedName];
-            NSString *mirrorDisabled =
-                [mirror.path stringByAppendingString:@".disabled"];
-            if ([fileManager fileExistsAtPath:mirror.path]) {
-                [fileManager removeItemAtURL:mirror error:NULL];
-            }
-            if ([fileManager fileExistsAtPath:mirrorDisabled]) {
-                [fileManager removeItemAtPath:mirrorDisabled error:NULL];
-            }
+            // 上面已双目录查重，mirror 必然不存在，直接复制；
+            // 复制失败计入 failed 提示，不静默当双写成功。
             if ([fileManager copyItemAtURL:destination
                                      toURL:mirror error:NULL]) {
                 [copies addObject:mirror];
+            } else {
+                [fileManager removeItemAtURL:mirror error:NULL];
+                [failed addObject:[NSString stringWithFormat:
+                    @"%@（应用组副本没写上）", name]];
             }
         }
         for (NSURL *copy in copies) {
@@ -4828,7 +5023,10 @@ static UIImage *LCNPSideStoreIconImage(void) {
         if (strongSelf == nil) return;
         strongSelf.signingModules = NO;
         [strongSelf installModuleBarButtons];
-        [strongSelf syncModuleMirrors];
+        for (NSString *name in [strongSelf syncModuleMirrors]) {
+            [failed addObject:[NSString stringWithFormat:
+                @"%@（没同步到应用组）", name]];
+        }
         [strongSelf reloadModules];
         if (!success) {
             NSMutableString *message = [NSMutableString stringWithFormat:
@@ -4979,6 +5177,161 @@ static UIImage *LCNPSideStoreIconImage(void) {
     }
 }
 
+/// 模块内容哈希：普通文件哈希内容；framework 目录按相对路径
+/// 排序后逐文件哈希（路径+内容）。读不到返回 nil。
+- (NSString *)moduleContentHashAtURL:(NSURL *)url {
+    @try {
+        NSFileManager *fileManager = [NSFileManager defaultManager];
+        BOOL isDirectory = NO;
+        if (![fileManager fileExistsAtPath:url.path
+                               isDirectory:&isDirectory]) {
+            return nil;
+        }
+        CC_SHA256_CTX context;
+        CC_SHA256_Init(&context);
+        if (!isDirectory) {
+            NSData *data = [NSData dataWithContentsOfURL:url];
+            if (data == nil) return nil;
+            CC_SHA256_Update(&context, data.bytes, (CC_LONG)data.length);
+        } else {
+            NSMutableArray<NSString *> *relativePaths =
+                [NSMutableArray array];
+            NSDirectoryEnumerator<NSURL *> *enumerator =
+                [fileManager enumeratorAtURL:url
+                  includingPropertiesForKeys:@[NSURLIsRegularFileKey]
+                                     options:0 errorHandler:nil];
+            for (NSURL *entry in enumerator) {
+                NSNumber *regular = nil;
+                [entry getResourceValue:&regular
+                                 forKey:NSURLIsRegularFileKey error:NULL];
+                if (![regular boolValue]) continue;
+                NSString *relative = [entry.path
+                    substringFromIndex:url.path.length];
+                [relativePaths addObject:relative];
+            }
+            [relativePaths sortUsingSelector:@selector(compare:)];
+            for (NSString *relative in relativePaths) {
+                NSData *pathData =
+                    [relative dataUsingEncoding:NSUTF8StringEncoding];
+                CC_SHA256_Update(&context, pathData.bytes,
+                                 (CC_LONG)pathData.length);
+                NSData *data = [NSData dataWithContentsOfURL:
+                    [url URLByAppendingPathComponent:relative]];
+                if (data == nil) return nil;
+                CC_SHA256_Update(&context, data.bytes,
+                                 (CC_LONG)data.length);
+            }
+        }
+        unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+        CC_SHA256_Final(digest, &context);
+        NSMutableString *hex = [NSMutableString string];
+        for (NSInteger i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
+            [hex appendFormat:@"%02x", digest[i]];
+        }
+        return hex;
+    } @catch (NSException *exception) {
+        return nil;
+    }
+}
+
+/// 两份模块内容是否一致：先比类型与大小，普通文件大小+修改
+/// 时间都一样就免哈希；其余情况哈希确认（同名新版大小相同
+/// 也能查出来）。
+- (BOOL)moduleContentEqualAtURL:(NSURL *)first
+                         andURL:(NSURL *)second {
+    @try {
+        NSFileManager *fileManager = [NSFileManager defaultManager];
+        BOOL firstIsDirectory = NO, secondIsDirectory = NO;
+        if (![fileManager fileExistsAtPath:first.path
+                               isDirectory:&firstIsDirectory] ||
+            ![fileManager fileExistsAtPath:second.path
+                               isDirectory:&secondIsDirectory] ||
+            firstIsDirectory != secondIsDirectory) {
+            return NO;
+        }
+        if (!firstIsDirectory) {
+            NSDictionary *firstAttrs =
+                [fileManager attributesOfItemAtPath:first.path error:NULL];
+            NSDictionary *secondAttrs =
+                [fileManager attributesOfItemAtPath:second.path error:NULL];
+            if (firstAttrs == nil || secondAttrs == nil) return NO;
+            if (![firstAttrs[NSFileSize]
+                    isEqualToNumber:secondAttrs[NSFileSize]]) {
+                return NO;
+            }
+            NSDate *firstDate = firstAttrs[NSFileModificationDate];
+            NSDate *secondDate = secondAttrs[NSFileModificationDate];
+            if (firstDate != nil && secondDate != nil &&
+                fabs(firstDate.timeIntervalSince1970 -
+                     secondDate.timeIntervalSince1970) < 1.0) {
+                return YES;
+            }
+        }
+        NSString *firstHash = [self moduleContentHashAtURL:first];
+        NSString *secondHash = [self moduleContentHashAtURL:second];
+        return firstHash.length > 0 &&
+            [firstHash isEqualToString:secondHash];
+    } @catch (NSException *exception) {
+        return NO;
+    }
+}
+
+/// 把原生模块原子替换到应用组：先复制到应用组内临时名，
+/// 再 rename 覆盖目标，失败时旧镜像原样保留。目标是
+/// framework 目录时先把旧目录改名让位、新目录就位后再删
+/// 旧目录，中途失败改回原名。oldName 是应用组旧启停名
+/// （与 name 不同时替换成功后清掉）。
+- (BOOL)replaceModuleMirrorFromURL:(NSURL *)source
+                       toDirectory:(NSURL *)directory
+                              name:(NSString *)name
+                           oldName:(NSString *)oldName {
+    NSFileManager *fileManager = [NSFileManager defaultManager];
+    NSURL *destination = [directory URLByAppendingPathComponent:name];
+    NSURL *temporary = [directory URLByAppendingPathComponent:
+        [NSString stringWithFormat:@".lc-sync-%@-%@",
+            [NSUUID UUID].UUIDString, name]];
+    if (![fileManager copyItemAtURL:source toURL:temporary error:NULL]) {
+        [fileManager removeItemAtURL:temporary error:NULL];
+        return NO;
+    }
+    BOOL destinationIsDirectory = NO;
+    BOOL destinationExists = [fileManager
+        fileExistsAtPath:destination.path
+             isDirectory:&destinationIsDirectory];
+    BOOL replaced = NO;
+    if (destinationExists && destinationIsDirectory) {
+        NSURL *backup = [directory URLByAppendingPathComponent:
+            [NSString stringWithFormat:@".lc-sync-old-%@",
+                [NSUUID UUID].UUIDString]];
+        if (rename(destination.path.fileSystemRepresentation,
+                   backup.path.fileSystemRepresentation) == 0) {
+            replaced = rename(temporary.path.fileSystemRepresentation,
+                              destination.path.fileSystemRepresentation) == 0;
+            if (replaced) {
+                [fileManager removeItemAtURL:backup error:NULL];
+            } else {
+                rename(backup.path.fileSystemRepresentation,
+                       destination.path.fileSystemRepresentation);
+            }
+        }
+    } else {
+        replaced = rename(temporary.path.fileSystemRepresentation,
+                          destination.path.fileSystemRepresentation) == 0;
+    }
+    if (!replaced) {
+        [fileManager removeItemAtURL:temporary error:NULL];
+        return NO;
+    }
+    if (oldName.length > 0 && ![oldName isEqualToString:name]) {
+        NSURL *old = [directory URLByAppendingPathComponent:oldName];
+        if ([fileManager fileExistsAtPath:old.path] &&
+            ![fileManager removeItemAtURL:old error:NULL]) {
+            return NO;
+        }
+    }
+    return YES;
+}
+
 /// 双目录镜像同步（顶层 .dylib/.framework，文件夹与 TweakLoader 不动）：
 /// 只单向以原生 Documents 为准同步到应用组：
 /// - 原生有、应用组缺失就补齐（原样复制保留签名，不改 Mach-O）；
@@ -4989,10 +5342,13 @@ static UIImage *LCNPSideStoreIconImage(void) {
 ///   是别的 LC/插件留在共享应用组的文件，回同步会让原生模块列表
 ///   突然多出用户没导入的模块（如 CZFKeychainBridge）。
 /// 本插件导入仍在导入时明确双写两份，重启后原生目录那份可见。
-- (void)syncModuleMirrors {
+/// 同名同启停也要比内容：原生目录里换了新版（同名）时，
+/// 应用组旧版一并换掉。返回同步失败的模块名，调用方上报。
+- (NSArray<NSString *> *)syncModuleMirrors {
+    NSMutableArray<NSString *> *failed = [NSMutableArray array];
     @try {
         NSArray<NSURL *> *directories = [self tweakDirectoryURLs];
-        if (directories.count < 2) return;
+        if (directories.count < 2) return failed;
         NSURL *nativeDirectory = directories.firstObject;
         NSURL *sharedDirectory = directories[1];
         NSFileManager *fileManager = [NSFileManager defaultManager];
@@ -5013,7 +5369,8 @@ static UIImage *LCNPSideStoreIconImage(void) {
                                  options:0 error:NULL];
             for (NSURL *entry in entries) {
                 NSString *name = entry.lastPathComponent;
-                if ([name hasPrefix:@".lc-sign-"]) continue;
+                if ([name hasPrefix:@".lc-sign-"] ||
+                    [name hasPrefix:@".lc-sync-"]) continue;
                 NSString *base = [name hasSuffix:@".disabled"]
                     ? [name substringToIndex:
                         name.length - @".disabled".length] : name;
@@ -5031,26 +5388,27 @@ static UIImage *LCNPSideStoreIconImage(void) {
         for (NSString *base in nativeByBase) {
             NSString *nativeName = nativeByBase[base];
             NSString *sharedName = sharedByBase[base];
-            if (sharedName != nil &&
-                [nativeName isEqualToString:sharedName]) {
-                continue;
-            }
-            // 原生为准：应用组缺失就补，状态不一致就换成原生那份。
             NSURL *source =
                 [nativeDirectory URLByAppendingPathComponent:nativeName];
-            NSURL *destination =
-                [sharedDirectory URLByAppendingPathComponent:nativeName];
-            if (sharedName != nil) {
-                [fileManager removeItemAtURL:
-                    [sharedDirectory
-                        URLByAppendingPathComponent:sharedName]
-                                       error:NULL];
+            if (sharedName != nil &&
+                [nativeName isEqualToString:sharedName] &&
+                [self moduleContentEqualAtURL:source
+                                       andURL:[sharedDirectory
+                    URLByAppendingPathComponent:sharedName]]) {
+                continue;
             }
-            [fileManager copyItemAtURL:source
-                                 toURL:destination error:NULL];
+            // 原生为准：应用组缺失就补，启停/内容不一致就原子
+            // 换成原生那份；失败保留旧镜像并记入失败名单。
+            if (![self replaceModuleMirrorFromURL:source
+                                      toDirectory:sharedDirectory
+                                             name:nativeName
+                                          oldName:sharedName]) {
+                [failed addObject:base];
+            }
         }
     } @catch (NSException *exception) {
     }
+    return failed;
 }
 
 - (void)reloadModules {
@@ -5077,7 +5435,8 @@ static UIImage *LCNPSideStoreIconImage(void) {
                                    error:NULL];
             for (NSURL *entry in entries) {
                 NSString *name = entry.lastPathComponent;
-                if ([name hasPrefix:@".lc-sign-"]) continue;
+                if ([name hasPrefix:@".lc-sign-"] ||
+                    [name hasPrefix:@".lc-sync-"]) continue;
                 BOOL disabled = [name hasSuffix:@".disabled"];
                 NSString *baseName = disabled
                     ? [name substringToIndex:name.length - @".disabled".length]
@@ -6130,35 +6489,63 @@ titleForFooterInSection:(NSInteger)section {
 - (void)confirmTitle:(NSString *)title
              message:(NSString *)message
              handler:(void (^)(void))handler {
+    [self confirmTitle:title message:message
+           actionTitle:@"删除" handler:handler];
+}
+
+- (void)confirmTitle:(NSString *)title
+             message:(NSString *)message
+         actionTitle:(NSString *)actionTitle
+             handler:(void (^)(void))handler {
     UIAlertController *alert = [UIAlertController
         alertControllerWithTitle:title message:message
                   preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"取消"
         style:UIAlertActionStyleCancel handler:nil]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"删除"
+    [alert addAction:[UIAlertAction actionWithTitle:actionTitle
         style:UIAlertActionStyleDestructive
         handler:^(UIAlertAction *action) { handler(); }]];
     [self presentViewController:alert animated:YES completion:nil];
 }
 
 /// 解绑/移除后更新 LCContainers 与默认容器（照原生 unbindContainer）。
-- (void)unbind {
-    NSMutableArray<NSDictionary *> *containers =
-        [LCNPRawContainers(_app) mutableCopy];
-    [containers removeAllObjects];
-    for (NSDictionary *item in LCNPRawContainers(_app)) {
+/// 执行时复查 inUse（列表可能是旧状态）；每步写都查结果，
+/// 默认容器写失败时把容器列表回滚，失败不 pop。
+- (BOOL)unbind {
+    if ([self inUse]) {
+        LCNPShowAlert(self, @"解绑不了",
+                      @"该容器当前正在使用，先关闭使用它的应用再试。");
+        [self rebuild];
+        return NO;
+    }
+    NSArray<NSDictionary *> *original = LCNPRawContainers(_app);
+    BOOL wasDefault = [self isDefault];
+    NSMutableArray<NSDictionary *> *containers = [NSMutableArray array];
+    for (NSDictionary *item in original) {
         if (![item[@"folderName"] isEqualToString:[self folderName]]) {
             [containers addObject:item];
         }
     }
-    LCNPSetContainers(_app, containers);
-    if ([self isDefault]) {
+    if (!LCNPSetContainers(_app, containers)) {
+        LCNPShowAlert(self, @"解绑失败",
+                      @"写入容器列表失败，容器未解绑。");
+        return NO;
+    }
+    if (wasDefault) {
         NSString *next = containers.firstObject[@"folderName"];
-        [LCNPEnv setAppInfoValue:next forKey:@"LCDataUUID" app:_app];
+        if (![LCNPEnv setAppInfoValue:next forKey:@"LCDataUUID"
+                                  app:_app]) {
+            // 回滚容器列表，避免列表与默认容器不一致。
+            LCNPSetContainers(_app, original);
+            LCNPShowAlert(self, @"解绑失败",
+                          @"写入默认容器失败，容器未解绑。");
+            return NO;
+        }
         _app.dataUUID = next ?: @"";
     }
     if (_onChanged != nil) _onChanged();
     [self.navigationController popViewControllerAnimated:YES];
+    return YES;
 }
 
 - (void)tableView:(UITableView *)tableView
@@ -6249,27 +6636,81 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
                 completionHandler:nil];
         }
     } else if ([kind isEqualToString:@"unbind"]) {
-        [self unbind];
+        [self confirmTitle:@"与App解绑"
+                   message:@"解绑后该容器不再绑定此 App，"
+                           @"数据文件夹保留，可之后重新添加。"
+               actionTitle:@"解绑"
+                   handler:^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (strongSelf == nil) return;
+            [strongSelf unbind];
+        }];
     } else if ([kind isEqualToString:@"deleteData"]) {
         [self confirmTitle:@"删除数据"
                    message:@"你确定要删除该容器的所有数据吗？"
                    handler:^{
             __strong typeof(weakSelf) strongSelf = weakSelf;
             if (strongSelf == nil) return;
+            if ([strongSelf inUse]) {
+                LCNPShowAlert(strongSelf, @"删不了",
+                              @"该容器当前正在使用，先关闭使用它的应用再试。");
+                [strongSelf rebuild];
+                return;
+            }
+            NSString *folder = [strongSelf folderName];
+            if ([folder isEqualToString:@"."] ||
+                [folder isEqualToString:@".."]) {
+                LCNPShowAlert(strongSelf, @"删不了",
+                              @"容器文件夹名异常，已取消删除。");
+                return;
+            }
             NSURL *url = LCNPContainerURL(strongSelf->_app, strongSelf->_container);
             NSFileManager *fm = [NSFileManager defaultManager];
-            for (NSString *name in
-                 [fm contentsOfDirectoryAtPath:url.path error:NULL]) {
+            NSError *listError = nil;
+            NSArray<NSString *> *names = url != nil
+                ? [fm contentsOfDirectoryAtPath:url.path error:&listError]
+                : nil;
+            if (names == nil) {
+                LCNPShowAlert(strongSelf, @"删除失败",
+                    listError.localizedDescription.length > 0
+                        ? listError.localizedDescription
+                        : @"读不到容器数据文件夹，数据未删除。");
+                return;
+            }
+            NSMutableArray<NSString *> *failedNames =
+                [NSMutableArray array];
+            for (NSString *name in names) {
                 if ([name isEqualToString:@"LCContainerInfo.plist"]) continue;
-                [fm removeItemAtURL:[url URLByAppendingPathComponent:name]
-                              error:NULL];
+                if (![fm removeItemAtURL:
+                        [url URLByAppendingPathComponent:name]
+                                   error:NULL]) {
+                    [failedNames addObject:name];
+                }
             }
             [strongSelf notifyChanged];
+            if (failedNames.count > 0) {
+                LCNPShowAlert(strongSelf, @"部分没删掉",
+                    [NSString stringWithFormat:
+                        @"这些数据没删掉：%@。",
+                        [failedNames componentsJoinedByString:@"、"]]);
+            } else {
+                LCNPShowAlert(strongSelf, @"已删除",
+                              @"该容器的数据已删除。");
+            }
         }];
     } else if ([kind isEqualToString:@"cleanKeychain"]) {
+        NSString *folderName = [self folderName];
         [self confirmTitle:@"清除钥匙串"
                    message:@"你确定要清除该容器的钥匙串吗？"
                    handler:^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (strongSelf == nil || folderName.length == 0) return;
+            if ([strongSelf inUse]) {
+                LCNPShowAlert(strongSelf, @"清不了",
+                              @"该容器当前正在使用，先关闭使用它的应用再试。");
+                [strongSelf rebuild];
+                return;
+            }
             // 照 LCUtils.removeAppKeychain：按 alis=容器文件夹名删五类钥匙串项。
             // Security 框架未链接本插件，运行时 dlsym 宿主已加载的 SecItemDelete，
             // kSecClass/kSecAttrLabel 及类值用其公开字符串值。
@@ -6277,16 +6718,30 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
             LCNPSecItemDelete deleteFn = (LCNPSecItemDelete)
                 dlsym(RTLD_DEFAULT, "SecItemDelete");
             if (deleteFn == NULL) {
-                LCNPShowAlert(weakSelf, @"清不了",
+                LCNPShowAlert(strongSelf, @"清不了",
                               @"宿主里找不到钥匙串删除入口，请回 LC 原生界面操作。");
                 return;
             }
+            NSMutableArray<NSString *> *failures = [NSMutableArray array];
             for (NSString *cls in @[@"genp", @"inet", @"cert", @"keys", @"idnt"]) {
                 NSDictionary *query = @{@"class": cls,
-                                        @"alis": [weakSelf folderName]};
-                deleteFn((__bridge CFDictionaryRef)query);
+                                        @"alis": folderName};
+                int status = deleteFn((__bridge CFDictionaryRef)query);
+                // errSecSuccess=0、errSecItemNotFound=-25300 都算清掉。
+                if (status != 0 && status != -25300) {
+                    [failures addObject:[NSString stringWithFormat:
+                        @"%@（%d）", cls, status]];
+                }
             }
-            LCNPShowAlert(weakSelf, @"已清除", @"该容器的钥匙串已清除。");
+            if (failures.count > 0) {
+                LCNPShowAlert(strongSelf, @"部分没清除",
+                    [NSString stringWithFormat:
+                        @"这些钥匙串项没清除：%@。请回 LC 原生界面重试。",
+                        [failures componentsJoinedByString:@"、"]]);
+            } else {
+                LCNPShowAlert(strongSelf, @"已清除",
+                              @"该容器的钥匙串已清除。");
+            }
         }];
     } else if ([kind isEqualToString:@"remove"]) {
         [self confirmTitle:@"移除容器"
@@ -6294,9 +6749,41 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
                    handler:^{
             __strong typeof(weakSelf) strongSelf = weakSelf;
             if (strongSelf == nil) return;
+            if ([strongSelf inUse]) {
+                LCNPShowAlert(strongSelf, @"移除不了",
+                              @"该容器当前正在使用，先关闭使用它的应用再试。");
+                [strongSelf rebuild];
+                return;
+            }
+            NSString *folder = [strongSelf folderName];
+            if ([folder isEqualToString:@"."] ||
+                [folder isEqualToString:@".."]) {
+                LCNPShowAlert(strongSelf, @"移除不了",
+                              @"容器文件夹名异常，已取消移除。");
+                return;
+            }
             NSURL *url = LCNPContainerURL(strongSelf->_app, strongSelf->_container);
-            if (url != nil) {
-                [[NSFileManager defaultManager] removeItemAtURL:url error:NULL];
+            NSFileManager *fm = [NSFileManager defaultManager];
+            if (url == nil &&
+                strongSelf->_container[@"bookmarkData"] == nil) {
+                // 非外部容器却定位不到文件夹：停下不解绑，
+                // 免得数据还在却以为已移除。外部容器书签
+                // 解析不到时 url 为 nil 是预期，只解绑。
+                LCNPShowAlert(strongSelf, @"移除失败",
+                              @"定位不到容器文件夹，容器未移除。");
+                return;
+            }
+            if (url != nil && [fm fileExistsAtPath:url.path]) {
+                NSError *removeError = nil;
+                if (![fm removeItemAtURL:url error:&removeError]) {
+                    // 删目录失败就停下不解绑，避免数据成孤儿
+                    // 还以为容器已移除。
+                    LCNPShowAlert(strongSelf, @"移除失败",
+                        removeError.localizedDescription.length > 0
+                            ? removeError.localizedDescription
+                            : @"删除容器文件夹失败，容器未移除。");
+                    return;
+                }
             }
             [strongSelf unbind];
         }];
@@ -6646,9 +7133,11 @@ titleForFooterInSection:(NSInteger)section {
         const uint32_t *words = data.bytes;
         NSUInteger offset = 0;
         if (words[0] == 0xcafebabe || words[0] == 0xbebafeca) {
-            // fat：找 arm64 切片（大端头）
+            // fat：找 arm64 切片（大端头）。count 封顶防乘法溢出。
             uint32_t count = CFSwapInt32BigToHost(words[1]);
-            for (uint32_t i = 0; i < count && data.length >= 8 + (i + 1) * 20; i++) {
+            if (count > 64) return 0;
+            for (uint32_t i = 0; i < count &&
+                     data.length >= 8 + (NSUInteger)(i + 1) * 20; i++) {
                 const uint32_t *arch = words + 2 + i * 5;
                 if (CFSwapInt32BigToHost(arch[0]) == 0x0100000c) {
                     offset = CFSwapInt32BigToHost(arch[2]);
@@ -6664,13 +7153,15 @@ titleForFooterInSection:(NSInteger)section {
         for (uint32_t i = 0; i < ncmds && cursor + 8 <= data.length; i++) {
             const uint32_t *cmd =
                 (const uint32_t *)((const uint8_t *)data.bytes + cursor);
-            if (cmd[0] == 0x32 && cmd[1] >= 24) { // LC_BUILD_VERSION
+            // cmdsize 必须完整落在文件内；读 cmd[3] 前还要
+            // 确认 cursor+16 不越界（截断文件 mapped 读取
+            // 越界是硬崩溃，@try 抓不住）。
+            if (cmd[1] < 8 || cmd[1] > data.length - cursor) break;
+            if ((cmd[0] == 0x32 && cmd[1] >= 24) || // LC_BUILD_VERSION
+                (cmd[0] == 0x24 && cmd[1] >= 16)) { // LC_VERSION_MIN_IPHONEOS
+                if (cursor + 16 > data.length) return 0;
                 return cmd[3]; // sdk
             }
-            if (cmd[0] == 0x24 && cmd[1] >= 16) { // LC_VERSION_MIN_IPHONEOS
-                return cmd[3];
-            }
-            if (cmd[1] < 8) break;
             cursor += cmd[1];
         }
         return 0;
@@ -6757,32 +7248,77 @@ titleForFooterInSection:(NSInteger)section {
 }
 
 /// 照 LC setDoUseLCBundleId：换 Info.plist 的 CFBundleIdentifier 并存原值。
+/// 多步写任一步失败都回滚到操作前状态，绝不丢原包名：
+/// 开启时当前已是 LC 包名不拿它覆盖已存原值；关闭时先写
+/// Info.plist 成功再清原值。
 - (BOOL)setUseLCBundleId:(BOOL)use {
     NSURL *infoURL = [self.app.appURL URLByAppendingPathComponent:@"Info.plist"];
     NSMutableDictionary *plist = LCNPReadPlistDict(infoURL);
     if (plist == nil) return NO;
+    NSString *current = LCNPStringFromObject(plist[@"CFBundleIdentifier"]);
+    NSString *lcBundleId = NSBundle.mainBundle.bundleIdentifier;
+    NSString *storedOriginal =
+        LCNPStringFromObject(self.info[@"LCOrignalBundleIdentifier"]);
+    if (current.length == 0 || lcBundleId.length == 0) return NO;
     if (use) {
-        NSString *original = LCNPStringFromObject(plist[@"CFBundleIdentifier"]);
-        if (original.length > 0 &&
-            ![LCNPEnv setAppInfoValue:original
-                               forKey:@"LCOrignalBundleIdentifier"
+        BOOL plistChanged = ![current isEqualToString:lcBundleId];
+        if (plistChanged) {
+            // 先存真原值（当前包名），存失败不动 plist。
+            if (![LCNPEnv setAppInfoValue:current
+                                   forKey:@"LCOrignalBundleIdentifier"
+                                      app:self.app]) {
+                return NO;
+            }
+            plist[@"CFBundleIdentifier"] = lcBundleId;
+            if (!LCNPWritePlistDict(plist, infoURL)) {
+                // 回滚已存原值到操作前。
+                [LCNPEnv setAppInfoValue:storedOriginal
+                                   forKey:@"LCOrignalBundleIdentifier"
+                                      app:self.app];
+                return NO;
+            }
+        }
+        // 当前已是 LC 包名：已存原值保持不动，只补开关标记。
+        if (![LCNPEnv setAppInfoValue:@YES forKey:@"doUseLCBundleId"
                                   app:self.app]) {
+            if (plistChanged) {
+                plist[@"CFBundleIdentifier"] = current;
+                LCNPWritePlistDict(plist, infoURL);
+                [LCNPEnv setAppInfoValue:storedOriginal
+                                   forKey:@"LCOrignalBundleIdentifier"
+                                      app:self.app];
+            }
             return NO;
         }
-        plist[@"CFBundleIdentifier"] =
-            NSBundle.mainBundle.bundleIdentifier ?: original;
-    } else {
-        NSString *original =
-            LCNPStringFromObject(self.info[@"LCOrignalBundleIdentifier"]);
-        if (original.length > 0) {
-            plist[@"CFBundleIdentifier"] = original;
-            [LCNPEnv setAppInfoValue:nil forKey:@"LCOrignalBundleIdentifier"
-                                 app:self.app];
-        }
+        return YES;
     }
+    // 关闭：没有已存原值时，只有当前本就不是 LC 包名才算已关；
+    // 当前是 LC 包名又找不到原值，报失败不假装关掉。
+    if (storedOriginal.length == 0) {
+        if ([current isEqualToString:lcBundleId]) return NO;
+        return [LCNPEnv setAppInfoValue:@NO forKey:@"doUseLCBundleId"
+                                     app:self.app];
+    }
+    plist[@"CFBundleIdentifier"] = storedOriginal;
     if (!LCNPWritePlistDict(plist, infoURL)) return NO;
-    return [LCNPEnv setAppInfoValue:@(use) forKey:@"doUseLCBundleId"
-                                app:self.app];
+    // plist 已恢复原包名，这时才清已存原值；清失败回滚 plist。
+    if (![LCNPEnv setAppInfoValue:nil
+                           forKey:@"LCOrignalBundleIdentifier"
+                              app:self.app]) {
+        plist[@"CFBundleIdentifier"] = current;
+        LCNPWritePlistDict(plist, infoURL);
+        return NO;
+    }
+    if (![LCNPEnv setAppInfoValue:@NO forKey:@"doUseLCBundleId"
+                              app:self.app]) {
+        plist[@"CFBundleIdentifier"] = current;
+        LCNPWritePlistDict(plist, infoURL);
+        [LCNPEnv setAppInfoValue:storedOriginal
+                           forKey:@"LCOrignalBundleIdentifier"
+                              app:self.app];
+        return NO;
+    }
+    return YES;
 }
 
 - (void)presentChoiceTitle:(NSString *)title

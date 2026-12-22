@@ -28,6 +28,9 @@ typedef NS_ENUM(NSInteger, LCNPDesktopLayoutMode) {
 + (BOOL)floatingBallEnabled;
 + (BOOL)dockEnabled;
 + (BOOL)searchEnabled;
+/// 卡片智能取色（原版列表/iOS 桌面网格/二次元游戏卡片的卡片底
+/// 按应用图标主色染色，极简图标模式无卡片不受影响）。默认开。
++ (BOOL)cardSmartTintEnabled;
 + (LCNPDesktopLayoutMode)desktopLayoutMode;
 + (NSString *)nameForDesktopLayoutMode:(LCNPDesktopLayoutMode)mode;
 /// 布局密度（三合一式）：0 标准 / 1 舒适 / 2 紧凑 / 3 超紧凑。
@@ -59,6 +62,7 @@ typedef NS_ENUM(NSInteger, LCNPDesktopLayoutMode) {
 + (void)setFloatingBallRedDotBlinkEnabled:(BOOL)enabled;
 + (void)setDockEnabled:(BOOL)enabled;
 + (void)setSearchEnabled:(BOOL)enabled;
++ (void)setCardSmartTintEnabled:(BOOL)enabled;
 + (void)setDesktopLayoutMode:(LCNPDesktopLayoutMode)mode;
 + (void)setDesktopLayoutDensity:(NSInteger)density;
 
@@ -69,6 +73,8 @@ typedef NS_ENUM(NSInteger, LCNPDesktopLayoutMode) {
 + (nullable NSString *)selectedWallpaperThemeName;
 /// 当前主题渐变色（未选主题返回 nil，桌面用默认渐变）。
 + (nullable NSArray<UIColor *> *)selectedWallpaperThemeColors;
+/// 当前主题代表色（渐变中间色）；未选主题返回 nil。
++ (nullable UIColor *)selectedWallpaperThemeAccentColor;
 + (void)setSelectedWallpaperThemeID:(nullable NSString *)themeID;
 /// 程序绘制的风景主题图（旧主题 id 自动映射）；未选/无效返回 nil。
 + (nullable UIImage *)wallpaperThemeImageForID:(nullable NSString *)themeID

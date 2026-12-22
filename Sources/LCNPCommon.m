@@ -704,6 +704,14 @@ NSComparisonResult LCNPCompareVersions(NSString *left, NSString *right) {
         long long bv = [bp longLongValue];
         if (av != bv) return av > bv ? NSOrderedDescending : NSOrderedAscending;
     }
+    // 数字段相等时，带 - 后缀的是预发布版（1.0-beta / 2.0-rc1），
+    // 判旧于无后缀正式版，不能把 beta 当更新推给正式版用户。
+    // 段内后缀（1.0b2）不含 -，走原字符串兜底，不受影响。
+    BOOL aPre = [a containsString:@"-"];
+    BOOL bPre = [b containsString:@"-"];
+    if (aPre != bPre) {
+        return aPre ? NSOrderedAscending : NSOrderedDescending;
+    }
     return [a compare:b options:NSNumericSearch];
 }
 
@@ -1736,6 +1744,8 @@ void LCNPMarkAppOpenedForUpdates(LCNPAppModel *app) {
         model.bundleId = LCNPStringFromObject(info[@"CFBundleIdentifier"]) ?: @"";
         model.versionString =
             LCNPStringFromObject(info[@"CFBundleShortVersionString"]) ?: @"";
+        model.buildVersion =
+            LCNPStringFromObject(info[@"CFBundleVersion"]) ?: @"";
         model.appURL = appURL;
         model.dataUUID = LCNPStringFromObject(lcInfo[@"LCDataUUID"]) ?: @"";
         id lastLaunched = lcInfo[@"lastLaunched"];

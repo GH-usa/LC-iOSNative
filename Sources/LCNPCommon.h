@@ -31,6 +31,8 @@ extern NSString *const LCNPDefaultsPrefix;
 @property (nonatomic, copy) NSString *bundleId;
 /// CFBundleShortVersionString，取不到为空串。
 @property (nonatomic, copy) NSString *versionString;
+/// CFBundleVersion（build 号），取不到为空串。同版本新 build 更新判定用。
+@property (nonatomic, copy) NSString *buildVersion;
 /// .app 包目录 URL。
 @property (nonatomic, copy) NSURL *appURL;
 /// LCAppInfo 里的 LCDataUUID，取不到为空串。

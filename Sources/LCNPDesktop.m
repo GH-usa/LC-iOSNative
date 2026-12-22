@@ -167,6 +167,91 @@ static NSArray<LCNPAppModel *> *LCNPAppsInCustomOrder(
     return result;
 }
 
+#pragma mark - 卡片智能取色（照三合一列表行口径）
+
+/// 卡片染色：玻璃卡底之上叠应用图标主色半透明渐变层
+/// （上 0.28 → 下 0.16），保留玻璃高光/亮边；极简图标模式
+/// 无卡片，永不染色。取色失败退当前主题代表色，再退系统蓝。
+static NSCache<NSString *, UIColor *> *LCNPCardTintCache(void) {
+    static NSCache<NSString *, UIColor *> *cache = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        cache = [NSCache new];
+        cache.countLimit = 200;
+    });
+    return cache;
+}
+
+/// 图标主色提取（照三合一 LCATExtractDominantColorForImage 口径）：
+/// 缩到 16×16 采样，偏好鲜艳中亮色，饱和/亮度夹取防发灰发黑。
+/// 纯像素运算，可在后台队列跑；失败返回 nil。
+static UIColor *LCNPExtractDominantColor(UIImage *image) {
+    if (image == nil || image.CGImage == NULL) return nil;
+    enum { kSampleDim = 16 };
+    const size_t dim = kSampleDim;
+    uint8_t pixels[kSampleDim * kSampleDim * 4];
+    memset(pixels, 0, sizeof(pixels));
+    CGColorSpaceRef colorSpace = CGColorSpaceCreateDeviceRGB();
+    CGContextRef context = CGBitmapContextCreate(
+        pixels, dim, dim, 8, dim * 4, colorSpace,
+        kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(colorSpace);
+    if (context == NULL) return nil;
+    CGContextSetInterpolationQuality(context, kCGInterpolationLow);
+    CGContextDrawImage(context, CGRectMake(0, 0, dim, dim), image.CGImage);
+    CGContextRelease(context);
+
+    double bestScore = -1.0;
+    double bestR = 0, bestG = 0, bestB = 0;
+    double sumR = 0, sumG = 0, sumB = 0, sumW = 0;
+    for (size_t i = 0; i < dim * dim; i++) {
+        if (pixels[i * 4 + 3] < 160) continue;
+        double r = pixels[i * 4 + 0] / 255.0;
+        double g = pixels[i * 4 + 1] / 255.0;
+        double b = pixels[i * 4 + 2] / 255.0;
+        double maxC = MAX(r, MAX(g, b));
+        double minC = MIN(r, MIN(g, b));
+        double sat = maxC > 0.001 ? (maxC - minC) / maxC : 0.0;
+        double lum = 0.299 * r + 0.587 * g + 0.114 * b;
+        double lumWeight = MAX(0.08, 1.0 - fabs(lum - 0.55) * 1.45);
+        double weight = (sat * sat * 2.4 + 0.12) * lumWeight;
+        sumR += r * weight;
+        sumG += g * weight;
+        sumB += b * weight;
+        sumW += weight;
+        if (sat > 0.22 && lum > 0.16 && lum < 0.88 && weight > bestScore) {
+            bestScore = weight;
+            bestR = r; bestG = g; bestB = b;
+        }
+    }
+    if (sumW <= 0.001) return nil;
+    UIColor *color = nil;
+    if (bestScore > 0.25) {
+        color = [UIColor colorWithRed:bestR * 0.65 + (sumR / sumW) * 0.35
+                                green:bestG * 0.65 + (sumG / sumW) * 0.35
+                                 blue:bestB * 0.65 + (sumB / sumW) * 0.35
+                                alpha:1.0];
+    } else {
+        color = [UIColor colorWithRed:sumR / sumW green:sumG / sumW
+                                 blue:sumB / sumW alpha:1.0];
+    }
+    CGFloat hue = 0, saturation = 0, brightness = 0, alpha = 1;
+    if ([color getHue:&hue saturation:&saturation
+           brightness:&brightness alpha:&alpha]) {
+        color = [UIColor colorWithHue:hue
+                           saturation:LCNPClamp(saturation * 1.15, 0.28, 0.86)
+                           brightness:LCNPClamp(brightness, 0.45, 0.92)
+                                alpha:1.0];
+    }
+    return color;
+}
+
+/// 取色兜底：当前主题代表色，没有主题用系统蓝。
+static UIColor *LCNPCardTintFallbackColor(void) {
+    return [LCNPSettings selectedWallpaperThemeAccentColor]
+        ?: [UIColor systemBlueColor];
+}
+
 #pragma mark - 图标格
 
 @class LCNPAppIconView;
@@ -214,6 +299,12 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 @property (nonatomic, strong) UIView *glassHighlightView;
 @property (nonatomic, strong) CAGradientLayer *glassGradient;
 @property (nonatomic, strong) UIVisualEffectView *cardView;
+/// 卡片智能取色染色层（玻璃卡底内、玻璃高光之下）。
+@property (nonatomic, strong) CAGradientLayer *cardTintLayer;
+/// 当前染色对应的应用键，异步取色回来核对防串色。
+@property (nonatomic, copy) NSString *cardTintKey;
+@property (nonatomic, strong) UIImage *cardTintSampleImage;
+@property (nonatomic, assign) NSUInteger cardTintGeneration;
 @property (nonatomic, strong) UILabel *nameLabel;
 @property (nonatomic, strong) UILabel *versionLabel;
 @property (nonatomic, strong) UIButton *minusButton;
@@ -238,6 +329,17 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     self.cardView.userInteractionEnabled = NO;
     self.cardView.hidden = YES;
     [self addSubview:self.cardView];
+    // 智能取色染色层插在玻璃高光之下、玻璃材质之上，
+    // 不挡图标/文字/手势；极简模式卡片隐藏，染色永不露出。
+    self.cardTintLayer = [CAGradientLayer layer];
+    self.cardTintLayer.startPoint = CGPointMake(0.0, 0.0);
+    self.cardTintLayer.endPoint = CGPointMake(0.0, 1.0);
+    self.cardTintLayer.cornerRadius = 26.0;
+    self.cardTintLayer.cornerCurve = kCACornerCurveContinuous;
+    self.cardTintLayer.masksToBounds = YES;
+    self.cardTintLayer.hidden = YES;
+    [self.cardView.contentView.layer insertSublayer:self.cardTintLayer
+                                           atIndex:0];
 
     self.iconImageView = [[UIImageView alloc] initWithFrame:CGRectZero];
     self.iconImageView.contentMode = UIViewContentModeScaleAspectFill;
@@ -397,6 +499,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     if (self.didSetup) {
         self.cardView.hidden = !self.cardStyle;
         self.versionLabel.hidden = !self.cardStyle;
+        [self updateCardTint];
         [self setNeedsLayout];
     }
 }
@@ -455,6 +558,85 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     [self.layer removeAnimationForKey:@"LCNPJiggle"];
 }
 
+
+/// 染色采样图与缓存键：文件夹取第一个成员，伪应用用自绘图标，
+/// 普通应用只用已缓存真图标（占位图不取色，先主题色兜底，
+/// 真图标回填时 refreshIconFromCache 再更新）。
+- (UIImage *)cardTintSampleImageWithKey:(NSString **)outKey {
+    LCNPAppModel *sampleApp = self.app;
+    if (self.folderDisplayName != nil && self.folderMembers.count > 0) {
+        sampleApp = self.folderMembers.firstObject;
+    }
+    if (outKey != NULL) {
+        *outKey = [NSString stringWithFormat:@"%@|%@",
+            sampleApp.folderName ?: @"", sampleApp.bundleId ?: @""];
+    }
+    if (sampleApp.isPluginPseudoApp) {
+        return sampleApp.customIconImage ?: [sampleApp cachedIconImage];
+    }
+    return [sampleApp cachedIconImage];
+}
+
+- (void)applyCardTintColor:(UIColor *)color {
+    self.cardTintLayer.colors = @[
+        (id)[color colorWithAlphaComponent:0.28].CGColor,
+        (id)[color colorWithAlphaComponent:0.16].CGColor,
+    ];
+    self.cardTintLayer.hidden = NO;
+}
+
+/// 按当前布局/开关/应用刷新卡片染色。极简模式或开关关：
+/// 染色层隐藏并作废在途取色，恢复改前玻璃卡底。
+- (void)updateCardTint {
+    if (!self.cardStyle || ![LCNPSettings cardSmartTintEnabled]) {
+        self.cardTintGeneration += 1;
+        self.cardTintLayer.hidden = YES;
+        self.cardTintKey = nil;
+        self.cardTintSampleImage = nil;
+        return;
+    }
+    NSString *key = nil;
+    UIImage *sample = [self cardTintSampleImageWithKey:&key];
+    // 同应用同样本重复刷新（图标分批回填/蓝点刷新）不重跑取色，
+    // 也不作废在途结果，防染色闪烁或永远等不到。
+    if (!self.cardTintLayer.hidden &&
+        [self.cardTintKey isEqualToString:key] &&
+        self.cardTintSampleImage == sample) {
+        return;
+    }
+    self.cardTintGeneration += 1;
+    self.cardTintKey = key;
+    self.cardTintSampleImage = sample;
+    UIColor *cached = key.length > 0
+        ? [LCNPCardTintCache() objectForKey:key] : nil;
+    if (cached != nil) {
+        [self applyCardTintColor:cached];
+        return;
+    }
+    // 先主题色兜底不闪白，后台取到主色再换。
+    [self applyCardTintColor:LCNPCardTintFallbackColor()];
+    if (sample == nil || key.length == 0) return;
+    NSUInteger generation = self.cardTintGeneration;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        UIColor *color = LCNPExtractDominantColor(sample);
+        if (color == nil) return;
+        [LCNPCardTintCache() setObject:color forKey:key];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            // 核对代次与应用键：格子已换应用/换布局/关开关时不串色。
+            if (strongSelf == nil ||
+                strongSelf.cardTintGeneration != generation ||
+                ![strongSelf.cardTintKey isEqualToString:key] ||
+                !strongSelf.cardStyle ||
+                ![LCNPSettings cardSmartTintEnabled]) {
+                return;
+            }
+            [strongSelf applyCardTintColor:color];
+        });
+    });
+}
+
 - (void)configureWithApp:(LCNPAppModel *)app showsLabel:(BOOL)showsLabel {
     [self setupIfNeeded];
     self.app = app;
@@ -499,6 +681,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         }
     }
     self.blueDotView.hidden = !showDot;
+    [self updateCardTint];
     [self setNeedsLayout];
 }
 
@@ -521,6 +704,8 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
                 mini.image = cached;
             }
         }
+        // 文件夹染色取第一个成员，真图标到了同步更新。
+        [self updateCardTint];
         return allCached;
     }
     UIImage *cached = self.app.isPluginPseudoApp
@@ -531,6 +716,8 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     }
     if (self.iconImageView.image != cached) {
         self.iconImageView.image = cached;
+        // 真图标回填：占位阶段的主题兜底色换成图标主色。
+        [self updateCardTint];
     }
     return YES;
 }
@@ -600,6 +787,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         }
     }
     self.cardView.frame = self.bounds;
+    self.cardTintLayer.frame = self.cardView.bounds;
     if (self.cardStyle &&
         self.layoutMode == LCNPDesktopLayoutModeAnimeCard) {
         // 二次元卡片：图标上、名称与版本居中在下。
@@ -948,9 +1136,14 @@ oppositeMultitask:(BOOL)currentlyMultitask;
 - (void)removeFolderMember:(LCNPAppModel *)member
                 fromFolder:(LCNPAppModel *)folder;
 - (void)deleteApp:(LCNPAppModel *)app;
+- (void)verifyGuestClosedThenDeleteApp:(LCNPAppModel *)app
+                              attempts:(NSInteger)attempts;
 - (void)performDeleteApp:(LCNPAppModel *)app;
 - (void)cleanupAfterDeletingApp:(LCNPAppModel *)app;
 - (BOOL)isSafeAppURLForDeletion:(NSURL *)appURL;
+- (BOOL)isSafeContainerFolderName:(id)folderName;
+- (NSURL *)safeDataURLForContainerFolderName:(NSString *)folderName
+                                        root:(NSURL *)root;
 - (NSArray<LCNPAppIconView *> *)allDragIconViews;
 - (NSInteger)indexOfApp:(LCNPAppModel *)app
                 inArray:(NSArray<LCNPAppModel *> *)array;
@@ -4416,21 +4609,107 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     if (app.isPluginPseudoApp) return;
     if (app == nil) return;
     // 运行中先真关闭，再删文件，避免客体占着目录删一半。
+    // closeGuestForApp 的 completion 不代表真关：closeWindow 失败时
+    // 客体层只隐藏客体（hiddenFallback）也回调。handled=NO 或回调后
+    // 复查仍在运行（确认不了已真关）一律中止删除，绝不直删文件。
+    // 菜单删、文件夹批量删、源管理删（deleteInstalledAppFromSourceManager）
+    // 都汇到这里，一处守住全部入口。
     if ([self safeIsGuestRunningForApp:app]) {
         __weak typeof(self) weakSelf = self;
-        BOOL handled = [[LCNPGuestManager sharedManager]
-            closeGuestForApp:app
-                   iconFrame:[self iconFrameForApp:app]
-                  completion:^{
+        __block BOOL closeCallbackFired = NO;
+        BOOL handled = NO;
+        @try {
+            handled = [[LCNPGuestManager sharedManager]
+                closeGuestForApp:app
+                       iconFrame:[self iconFrameForApp:app]
+                      completion:^{
+                closeCallbackFired = YES;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                             (int64_t)(0.35 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{
+                    [weakSelf verifyGuestClosedThenDeleteApp:app attempts:1];
+                });
+            }];
+        } @catch (NSException *exception) {
+            handled = NO;
+        }
+        if (!handled) {
+            [self showMessage:@"删除已取消：应用正在运行且未能关闭，"
+                              @"请先关闭应用再删除"];
+        } else {
+            // 客体层隐藏兜底（未真关）时可能不回调 completion：
+            // 超时未回调就主动复查，真关了照删、仍在运行中止并提示，
+            // 不让删除静默没下文。
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                         (int64_t)(0.35 * NSEC_PER_SEC)),
+                                         (int64_t)(3.0 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
-                [weakSelf performDeleteApp:app];
+                if (!closeCallbackFired) {
+                    [weakSelf verifyGuestClosedThenDeleteApp:app attempts:1];
+                }
             });
-        }];
-        if (handled) return;
+        }
+        return;
     }
     [self performDeleteApp:app];
+}
+
+// 关闭回调后复查客体是否已真关：真关后视图摘除可能稍有延迟，
+// 短暂重试；仍在运行（含 closeWindow 失败仅隐藏的兜底状态）或
+// 超时确认不了，就中止删除并提示，绝不带运行中客体删文件。
+- (void)verifyGuestClosedThenDeleteApp:(LCNPAppModel *)app
+                              attempts:(NSInteger)attempts {
+    if (app == nil || app.isPluginPseudoApp) return;
+    if (![self safeIsGuestRunningForApp:app]) {
+        [self performDeleteApp:app];
+        return;
+    }
+    if (attempts >= 6) {
+        [self showMessage:@"删除已取消：应用未能完全关闭，"
+                          @"请先关闭应用再删除"];
+        return;
+    }
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(0.4 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        [weakSelf verifyGuestClosedThenDeleteApp:app
+                                        attempts:attempts + 1];
+    });
+}
+
+// 容器名白名单：必须是单个路径分量。挡空、非字符串、"."、".."、
+// 含 "/"（含 "../" 穿越）与 NUL。"." 若放行，拼出的数据目录就是
+// Data/Application 根目录本身，删数据会整根误删全部容器。
+- (BOOL)isSafeContainerFolderName:(id)folderName {
+    if (![folderName isKindOfClass:[NSString class]]) return NO;
+    NSString *name = (NSString *)folderName;
+    if (name.length == 0 ||
+        [name isEqualToString:@"."] ||
+        [name isEqualToString:@".."] ||
+        [name containsString:@"/"] ||
+        [name containsString:@"\0"]) {
+        return NO;
+    }
+    return YES;
+}
+
+// 容器数据目录：名过白名单后，标准化路径的父目录必须正好等于
+// 标准化的数据根目录，否则返回 nil（防符号链接式/相对分量绕过）。
+- (NSURL *)safeDataURLForContainerFolderName:(NSString *)folderName
+                                        root:(NSURL *)root {
+    if (root == nil || ![self isSafeContainerFolderName:folderName]) {
+        return nil;
+    }
+    NSURL *dataURL = [root URLByAppendingPathComponent:folderName
+                                            isDirectory:YES];
+    NSString *standardRoot = root.path.stringByStandardizingPath;
+    NSString *standardData = dataURL.path.stringByStandardizingPath;
+    if (standardRoot.length == 0 ||
+        ![standardData.stringByDeletingLastPathComponent
+            isEqualToString:standardRoot]) {
+        return nil;
+    }
+    return [NSURL fileURLWithPath:standardData isDirectory:YES];
 }
 
 - (void)performDeleteApp:(LCNPAppModel *)app {
@@ -4476,21 +4755,30 @@ oppositeMultitask:(BOOL)currentlyMultitask {
         }
         BOOL dataFailed = NO;
         for (NSDictionary *container in containers) {
-            NSString *folderName = container[@"folderName"];
-            if (folderName.length == 0 ||
-                [folderName containsString:@"/"] ||
-                [folderName containsString:@".."]) {
+            // 容器名先过白名单（挡 "."/".."/空/含 "/"），不过的
+            // 不删数据、不清钥匙串，只记部分数据未删干净提示用户。
+            if (![container isKindOfClass:[NSDictionary class]] ||
+                ![self isSafeContainerFolderName:container[@"folderName"]]) {
+                dataFailed = YES;
                 continue;
             }
+            NSString *folderName = container[@"folderName"];
             for (NSURL *root in dataRoots) {
-                NSURL *dataURL = [root URLByAppendingPathComponent:folderName
-                                                       isDirectory:YES];
+                NSURL *dataURL =
+                    [self safeDataURLForContainerFolderName:folderName
+                                                       root:root];
+                if (dataURL == nil) {
+                    dataFailed = YES;
+                    continue;
+                }
                 if ([fileManager fileExistsAtPath:dataURL.path] &&
                     ![fileManager removeItemAtURL:dataURL error:&error]) {
                     dataFailed = YES;
                 }
             }
-            // 钥匙串残留走 LC 私有清理（防御调用，失败无害）。
+            // 钥匙串残留走 LC 私有清理（防御调用，失败无害）；
+            // 传参同样只用过白名单校验的容器名。
+            if (![self isSafeContainerFolderName:folderName]) continue;
             Class utilsClass = NSClassFromString(@"LCUtils");
             SEL keychainSelector =
                 NSSelectorFromString(@"removeAppKeychainWithDataUUID:");
