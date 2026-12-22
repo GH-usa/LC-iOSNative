@@ -34,6 +34,7 @@ build() {
   echo "Sources: ${sources[*]}"
 
   rm -f "$OUTPUT" dist/LC-iOSNative_v"${VERSION}"_open*.dylib dist/LC-iOSNative_v"${VERSION}"_switch*.dylib
+  local clang_status=0
   set -x
   xcrun --sdk iphoneos clang \
     -isysroot "$sdk_path" \
@@ -58,14 +59,16 @@ build() {
     -lz \
     -I Sources \
     "${sources[@]}" \
-    -o "$OUTPUT"
-  local clang_status=$?
+    -o "$OUTPUT" || clang_status=$?
   set +x
   if [[ $clang_status -ne 0 || ! -f "$OUTPUT" ]]; then
     echo "error: clang link failed (exit ${clang_status})" >&2
     return 1
   fi
-  strip -x "$OUTPUT" || true
+  if ! strip -x "$OUTPUT"; then
+    echo "error: strip failed for ${OUTPUT}" >&2
+    return 1
+  fi
   
   ls -l dist/
   echo "BUILD OK -> ${OUTPUT}"
@@ -82,4 +85,11 @@ if [[ $status -ne 0 ]]; then
   echo "----- build failed (exit ${status}), error lines -----" >&2
   grep -E 'error:' logs/build.log | head -n 20 >&2 || true
   exit "$status"
+fi
+
+# incomplete-implementation 曾对应真机问题，出现即判构建失败，不靠人工查日志。
+if grep -q 'incomplete-implementation' logs/build.log; then
+  echo "----- build failed: incomplete-implementation warnings -----" >&2
+  grep -E 'incomplete-implementation' logs/build.log | head -n 20 >&2 || true
+  exit 1
 fi
