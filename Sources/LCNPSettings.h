@@ -90,12 +90,9 @@ typedef NS_ENUM(NSInteger, LCNPDesktopLayoutMode) {
 
 /// 设置页（iOS 原生分组列表风）：功能开关（悬浮球入口、开关与原生设置入口）、检查更新、
 /// 当前版本与仓库地址、LC 原生界面。桌面「设置」图标点开，
-/// 软件源/模块桌面伪应用进入、返回回桌面；设置里的软件源/模块入口先不删，
-/// 代码保留但隐藏不显示（见 LCNPSettingsShowSourceModuleEntries）；左上角回桌面。
+/// 软件源/模块桌面伪应用进入、返回回桌面；左上角回桌面。
 @interface LCNPSettingsViewController : UITableViewController
 @property (nonatomic, copy, nullable) void (^onBackToDesktop)(void);
-@property (nonatomic, copy, nullable) void (^onOpenSources)(void);
-@property (nonatomic, copy, nullable) void (^onOpenModules)(void);
 @property (nonatomic, copy, nullable) void (^onOpenFloatingBall)(void);
 - (void)lcnp_refreshPage;
 @end

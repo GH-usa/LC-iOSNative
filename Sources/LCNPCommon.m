@@ -1,5 +1,5 @@
 // LCNPCommon.m
-// LC原生插件（LC-iOSNative）v1
+// LC原生插件（LC-iOSNative）v1.1
 
 #import "LCNPCommon.h"
 #import <objc/message.h>
@@ -7,7 +7,7 @@
 #import <QuartzCore/QuartzCore.h>
 #import <LocalAuthentication/LocalAuthentication.h>
 
-NSString *const LCNPVersion = @"1";
+NSString *const LCNPVersion = @"1.1";
 NSString *const LCNPDisplayName = @"LC原生插件（LC-iOSNative）";
 NSString *const LCNPDefaultsPrefix = @"LCNP.";
 
@@ -366,16 +366,6 @@ void LCNPApplyLiquidGlassEdge(UIView *view, CGFloat cornerRadius) {
     [view.layer insertSublayer:highlight atIndex:0];
 }
 
-void LCNPSetLiquidGlassCornerRadius(UIView *view, CGFloat cornerRadius) {
-    if ([view isKindOfClass:[LCNPLiquidGlassView class]]) {
-        LCNPLiquidGlassView *glass = (LCNPLiquidGlassView *)view;
-        glass.glassCornerRadius = cornerRadius;
-        glass.layer.cornerRadius = cornerRadius;
-        [glass setNeedsLayout];
-        return;
-    }
-    LCNPApplyLiquidGlassEdge(view, cornerRadius);
-}
 
 #pragma mark - 图标缓存
 

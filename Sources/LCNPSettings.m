@@ -1,5 +1,5 @@
 // LCNPSettings.m
-// LC原生插件（LC-iOSNative）v1
+// LC原生插件（LC-iOSNative）v1.1
 // 功能开关 + 设置/源/模块三页。风格照 iOS 原生（系统设置式分组列表、系统字体、
 // SF Symbols），不照抄 LC 界面。全部防御性：读不到 LC 数据给中文空状态，绝不闪退。
 
@@ -16,9 +16,6 @@
 static NSString *const LCNPRepoURLString = @"https://github.com/boshao1996/LC-iOSNative";
 static NSString *const LCNPSanHeYiRepoURLString = @"https://github.com/boshao1996/LC-SanHeYi";
 static NSString *const LCNPUpdateRepo = @"boshao1996/LC-iOSNative";
-/// 设置里的软件源/模块入口先不删：代码保留，隐藏不显示。
-/// 桌面「软件源」「模块」伪应用是当前入口；要恢复设置入口改 YES 即可。
-static const BOOL LCNPSettingsShowSourceModuleEntries = NO;
 
 #pragma mark - 功能开关
 
@@ -1140,24 +1137,6 @@ didCompleteWithError:(NSError *)error {
     ];
 }
 
-- (NSArray<NSDictionary *> *)sourceModuleEntryRows {
-    return @[
-        @{@"title": @"软件源",
-          @"detail": @"SourceBox 式软件源、应用、更新与下载管理",
-          @"symbol": @"books.vertical.fill",
-          @"color": [UIColor systemTealColor]},
-        @{@"title": @"模块",
-          @"detail": @"导入、启用/停用与签名 Tweaks 模块",
-          @"symbol": @"puzzlepiece.extension.fill",
-          @"color": [UIColor systemPurpleColor]},
-    ];
-}
-
-- (NSInteger)sourceModuleEntryCount {
-    return LCNPSettingsShowSourceModuleEntries
-        ? (NSInteger)[self sourceModuleEntryRows].count : 0;
-}
-
 - (BOOL)valueForSwitchKey:(NSString *)key {
     if ([key isEqualToString:@"launchAnimation"]) return [LCNPSettings launchAnimationEnabled];
     if ([key isEqualToString:@"dock"]) return [LCNPSettings dockEnabled];
@@ -1214,8 +1193,7 @@ titleForFooterInSection:(NSInteger)section {
  numberOfRowsInSection:(NSInteger)section {
     if (section == 0) {
         // 悬浮球入口 + 功能开关 + 隐藏应用说明 + 原生设置入口。
-        return [self sourceModuleEntryCount] + 1
-            + (NSInteger)[self switchRows].count + 2;
+        return 1 + (NSInteger)[self switchRows].count + 2;
     }
     if (section == 1) return 5;
     if (section == 2) return (NSInteger)[self updateRows].count;
@@ -1230,26 +1208,15 @@ titleForFooterInSection:(NSInteger)section {
     cell.accessoryType = UITableViewCellAccessoryNone;
     cell.selectionStyle = UITableViewCellSelectionStyleDefault;
     if (indexPath.section == 0) {
-        // 软件源/模块入口代码保留但隐藏（count 为 0 时不占行）；
-        // 其后悬浮球入口，其余为开关行。
-        NSInteger entryCount = [self sourceModuleEntryCount];
-        if (indexPath.row < entryCount) {
-            NSDictionary *entry = [self sourceModuleEntryRows][indexPath.row];
-            LCNPConfigureNativeCell(cell,
-                LCNPSymbolSquareImage(entry[@"symbol"], entry[@"color"]),
-                entry[@"title"], entry[@"detail"]);
-            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-            return cell;
-        }
-        if (indexPath.row == entryCount) {
+        // 首行悬浮球入口，其余为开关行（软件源/模块走桌面伪应用）。
+        if (indexPath.row == 0) {
             LCNPConfigureNativeCell(cell,
                 LCNPSymbolSquareImage(@"circle.circle.fill", [UIColor systemOrangeColor]),
                 @"悬浮球", @"单击竖列、双击切换卡、长按关闭全部");
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
             return cell;
         }
-        if (indexPath.row == entryCount + 1
-                + (NSInteger)[self switchRows].count) {
+        if (indexPath.row == 1 + (NSInteger)[self switchRows].count) {
             LCNPConfigureNativeCell(cell,
                 LCNPSymbolSquareImage(@"eye.slash.fill",
                     [UIColor systemGrayColor]),
@@ -1257,8 +1224,7 @@ titleForFooterInSection:(NSInteger)section {
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
             return cell;
         }
-        if (indexPath.row == entryCount + 2
-                + (NSInteger)[self switchRows].count) {
+        if (indexPath.row == 2 + (NSInteger)[self switchRows].count) {
             LCNPConfigureNativeCell(cell,
                 LCNPSymbolSquareImage(@"gearshape.2.fill",
                     [UIColor systemBlueColor]),
@@ -1268,12 +1234,12 @@ titleForFooterInSection:(NSInteger)section {
             return cell;
         }
         NSDictionary *row =
-            [self switchRows][indexPath.row - entryCount - 1];
+            [self switchRows][indexPath.row - 1];
         LCNPConfigureNativeCell(cell,
             LCNPSymbolSquareImage(row[@"symbol"], row[@"color"]),
             row[@"title"], row[@"detail"]);
         UISwitch *toggle = [[UISwitch alloc] init];
-        toggle.tag = indexPath.row - entryCount - 1;
+        toggle.tag = indexPath.row - 1;
         toggle.on = [self valueForSwitchKey:row[@"key"]];
         [toggle addTarget:self action:@selector(handleSwitch:)
             forControlEvents:UIControlEventValueChanged];
@@ -1414,7 +1380,10 @@ titleForFooterInSection:(NSInteger)section {
         LCNPConfigureNativeCell(cell,
             LCNPSymbolSquareImage(@"app.badge.fill",
                 [UIColor systemTealColor]),
-            @"LC-iOSNative", @"照 iOS 原生效果的桌面、进应用与关闭应用");
+            @"LC-iOSNative",
+            [NSString stringWithFormat:
+                @"v%@ · 照 iOS 原生效果的桌面、进应用与关闭应用",
+                LCNPVersion]);
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
     } else {
         // 版权行照 LC三合一：c 图标 + 反馈Bug联系VX，微信号红字，
@@ -1452,17 +1421,9 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     @try {
         if (indexPath.section == 0) {
-            NSInteger entryCount = [self sourceModuleEntryCount];
-            if (indexPath.row < entryCount) {
-                if (indexPath.row == 0 && self.onOpenSources != nil) {
-                    self.onOpenSources();
-                } else if (indexPath.row == 1 && self.onOpenModules != nil) {
-                    self.onOpenModules();
-                }
-            } else if (indexPath.row == entryCount
-                       && self.onOpenFloatingBall != nil) {
+            if (indexPath.row == 0 && self.onOpenFloatingBall != nil) {
                 self.onOpenFloatingBall();
-            } else if (indexPath.row == entryCount + 1
+            } else if (indexPath.row == 1
                        + (NSInteger)[self switchRows].count) {
                 LCNPShowAlert(self, @"隐藏应用",
                     @"长按桌面应用，点「隐藏应用」即可隐藏并锁定，"
@@ -1472,7 +1433,7 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
                     @"点「解锁隐藏应用」只恢复这一个，其他隐藏应用仍保持隐藏。\n\n"
                     @"想完全不露入口，可到「功能开关 → 原生设置 → 杂项」"
                     @"打开「严格隐藏模式」。");
-            } else if (indexPath.row == entryCount + 2
+            } else if (indexPath.row == 2
                        + (NSInteger)[self switchRows].count) {
                 LCNPNativeSettingsViewController *native =
                     [[LCNPNativeSettingsViewController alloc] init];
@@ -3213,12 +3174,6 @@ didFinishPickingMediaWithInfo:(NSDictionary *)info {
     return [value isKindOfClass:[NSNumber class]]
         ? [value boolValue] : [row[@"default"] boolValue];
 }
-- (NSInteger)integerForRow:(NSDictionary *)row {
-    id value = [[self defaultsForStore:row[@"store"]]
-        objectForKey:row[@"key"]];
-    return [value isKindOfClass:[NSNumber class]]
-        ? [value integerValue] : [row[@"default"] integerValue];
-}
 - (void)setValue:(id)value forRow:(NSDictionary *)row {
     NSUserDefaults *defaults = [self defaultsForStore:row[@"store"]];
     if (value != nil) [defaults setObject:value forKey:row[@"key"]];
@@ -3236,68 +3191,46 @@ didFinishPickingMediaWithInfo:(NSDictionary *)info {
 }
 - (NSArray<NSDictionary *> *)nativeSections {
     NSMutableArray<NSDictionary *> *sections = [NSMutableArray array];
-    // 多任务（LCMultitaskSettingView 逐项）
+    // 多任务（LCMultitaskSettingView 逐项）。多任务模式（虚拟窗口）、
+    // 默认以多任务模式启动、默认最大化多任务窗口、隐藏折叠 Dock
+    // 四项由插件固定：桌面/切换卡/最大化只在虚拟窗口成立、原生灰坞
+    // 由悬浮竖列替代，ensureMultitaskLaunchDefaults 会强制写回，
+    // 这里不再提供改了也会被写回的假开关入口。
     NSMutableArray<NSDictionary *> *multitaskRows = [NSMutableArray array];
-    if ([UIApplication sharedApplication].supportsMultipleScenes) {
-        [multitaskRows addObject:@{
-            @"kind": @"picker", @"title": @"多任务模式",
-            @"detail": @"虚拟窗口 / 原生窗口",
-            @"key": @"LCMultitaskMode", @"store": @"group",
-            @"default": @0, @"symbol": @"macwindow",
-            @"color": [UIColor systemBlueColor],
-            @"options": @[@{@"title": @"虚拟窗口", @"value": @0},
-                          @{@"title": @"原生窗口", @"value": @1}]}];
+    if ([[self defaultsForStore:@"standard"]
+            boolForKey:@"LCLaunchMultitaskMaximized"]) {
+        [multitaskRows addObject:[self toggleRow:@"单窗口模式"
+            detail:@"" key:@"LCMaxOneAppOnStage" store:@"group"
+            default:NO symbol:@"rectangle.on.rectangle"
+            color:[UIColor systemPurpleColor]]];
     }
-    NSDictionary *launchRow = [self toggleRow:@"默认以多任务模式启动"
-        detail:@""
-        key:@"LCLaunchInMultitaskMode" store:@"standard" default:NO
-        symbol:@"macwindow.badge.plus" color:[UIColor systemBlueColor]];
-    [multitaskRows addObject:launchRow];
-    NSInteger multitaskMode = [[self defaultsForStore:@"group"]
-        integerForKey:@"LCMultitaskMode"];
-    if (multitaskMode == 0) {
-        NSDictionary *maxRow = [self toggleRow:@"默认最大化多任务窗口"
-            detail:@"" key:@"LCLaunchMultitaskMaximized"
-            store:@"standard" default:NO symbol:@"arrow.up.left.and.arrow.down.right"
-            color:[UIColor systemPurpleColor]];
-        [multitaskRows addObject:maxRow];
-        if ([self boolForRow:maxRow]) {
-            [multitaskRows addObject:[self toggleRow:@"单窗口模式"
-                detail:@"" key:@"LCMaxOneAppOnStage" store:@"group"
-                default:NO symbol:@"rectangle.on.rectangle"
-                color:[UIColor systemPurpleColor]]];
-        }
-        [multitaskRows addObject:[self toggleRow:@"自动结束画中画模式"
-            detail:@"" key:@"LCAutoEndPiP" store:@"group" default:NO
-            symbol:@"pip.exit" color:[UIColor systemPinkColor]]];
-        NSDictionary *skipRow = [self toggleRow:@"跳过终止提示"
-            detail:@"" key:@"LCSkipTerminatedScreen" store:@"group"
-            default:NO symbol:@"exclamationmark.triangle"
-            color:[UIColor systemOrangeColor]];
-        [multitaskRows addObject:skipRow];
-        if ([self boolForRow:skipRow]) {
-            [multitaskRows addObject:[self
-                toggleRow:@"终止后自动重新启动应用" detail:@""
-                key:@"LCRestartTerminatedApp" store:@"group" default:NO
-                symbol:@"arrow.clockwise" color:[UIColor systemGreenColor]]];
-        }
-        [multitaskRows addObject:[self toggleRow:@"底部窗口栏"
-            detail:@"" key:@"LCMultitaskBottomWindowBar" store:@"group"
-            default:NO symbol:@"dock.rectangle"
-            color:[UIColor systemTealColor]]];
-        [multitaskRows addObject:[self toggleRow:@"重定向URL到LiveContainer"
-            detail:@"" key:@"LCRedirectURLToHost" store:@"group"
-            default:NO symbol:@"link" color:[UIColor systemIndigoColor]]];
+    [multitaskRows addObject:[self toggleRow:@"自动结束画中画模式"
+        detail:@"" key:@"LCAutoEndPiP" store:@"group" default:NO
+        symbol:@"pip.exit" color:[UIColor systemPinkColor]]];
+    NSDictionary *skipRow = [self toggleRow:@"跳过终止提示"
+        detail:@"" key:@"LCSkipTerminatedScreen" store:@"group"
+        default:NO symbol:@"exclamationmark.triangle"
+        color:[UIColor systemOrangeColor]];
+    [multitaskRows addObject:skipRow];
+    if ([self boolForRow:skipRow]) {
+        [multitaskRows addObject:[self
+            toggleRow:@"终止后自动重新启动应用" detail:@""
+            key:@"LCRestartTerminatedApp" store:@"group" default:NO
+            symbol:@"arrow.clockwise" color:[UIColor systemGreenColor]]];
     }
+    [multitaskRows addObject:[self toggleRow:@"底部窗口栏"
+        detail:@"" key:@"LCMultitaskBottomWindowBar" store:@"group"
+        default:NO symbol:@"dock.rectangle"
+        color:[UIColor systemTealColor]]];
+    [multitaskRows addObject:[self toggleRow:@"重定向URL到LiveContainer"
+        detail:@"" key:@"LCRedirectURLToHost" store:@"group"
+        default:NO symbol:@"link" color:[UIColor systemIndigoColor]]];
     [multitaskRows addObject:@{
         @"kind": @"slider", @"title": @"快捷栏宽度",
         @"detail": @"多任务快捷栏宽度（20–120）",
         @"key": @"LCDockWidth", @"store": @"group", @"default": @80,
         @"min": @20, @"max": @120, @"symbol": @"sidebar.left",
         @"color": [UIColor systemGrayColor]}];
-    [multitaskRows addObject:[self toggleRow:@"隐藏折叠 Dock"
-        detail:@"" key:@"LCHideCollapsedDock" store:@"group" default:NO
-        symbol:@"eye.slash" color:[UIColor systemGrayColor]]];
     [sections addObject:@{
         @"title": @"多任务",
         @"footer": @"通过多任务模式可以同时打开多个 App。",
@@ -3362,18 +3295,6 @@ didFinishPickingMediaWithInfo:(NSDictionary *)info {
 
 - (NSString *)detailForRow:(NSDictionary *)row {
     NSString *detail = row[@"detail"] ?: @"";
-    if ([row[@"kind"] isEqualToString:@"picker"]) {
-        id current = @([self integerForRow:row]);
-        for (NSDictionary *option in row[@"options"]) {
-            if ([option[@"value"] isEqual:current]) {
-                return detail.length > 0
-                    ? [NSString stringWithFormat:@"%@ · %@",
-                        option[@"title"], detail]
-                    : option[@"title"];
-            }
-        }
-        return detail;
-    }
     if ([row[@"kind"] isEqualToString:@"slider"]) {
         double value = [[self defaultsForStore:row[@"store"]]
             objectForKey:row[@"key"]] != nil
@@ -3440,7 +3361,7 @@ didFinishPickingMediaWithInfo:(NSDictionary *)info {
     NSDictionary *row = [self rowForTag:sender.tag];
     if (row == nil) return;
     [self setValue:@(sender.isOn) forRow:row];
-    // 条件行（单窗口/重启等）随开关显隐。
+    // 条件行（终止后重启等）随开关显隐。
     [self.tableView reloadData];
 }
 
@@ -3454,35 +3375,6 @@ didFinishPickingMediaWithInfo:(NSDictionary *)info {
 - (void)tableView:(UITableView *)tableView
     didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    NSDictionary *row =
-        [self nativeSections][indexPath.section][@"rows"][indexPath.row];
-    NSString *kind = row[@"kind"];
-    if ([kind isEqualToString:@"picker"]) {
-        UIAlertController *sheet = [UIAlertController
-            alertControllerWithTitle:row[@"title"] message:nil
-                preferredStyle:UIAlertControllerStyleActionSheet];
-        id current = @([self integerForRow:row]);
-        __weak typeof(self) weakSelf = self;
-        for (NSDictionary *option in row[@"options"]) {
-            NSString *title = option[@"title"];
-            if ([option[@"value"] isEqual:current]) {
-                title = [@"✓ " stringByAppendingString:title];
-            }
-            [sheet addAction:[UIAlertAction actionWithTitle:title
-                style:UIAlertActionStyleDefault
-                handler:^(UIAlertAction *action) {
-                    [weakSelf setValue:option[@"value"] forRow:row];
-                    [weakSelf.tableView reloadData];
-                }]];
-        }
-        [sheet addAction:[UIAlertAction actionWithTitle:@"取消"
-            style:UIAlertActionStyleCancel handler:nil]];
-        sheet.popoverPresentationController.sourceView = tableView;
-        sheet.popoverPresentationController.sourceRect =
-            [tableView rectForRowAtIndexPath:indexPath];
-        [self presentViewController:sheet animated:YES completion:nil];
-        return;
-    }
 }
 
 @end
@@ -4045,6 +3937,21 @@ static dispatch_queue_t LCNPAppUpdatesRefreshQueue(void) {
 /// 按文件夹+包名唯一匹配取得，状态字典本身不带 jobID；
 /// 实现在 SourceBox，只取消未交安装的任务。
 - (void)cancelUpdateJobID:(nullable NSString *)jobID;
+/// 长按忽略/跳过：与源页同一可见候选快照定位条目（带
+/// updateKey/文件夹精确找，认不到不动作），completion 回
+/// nil 表示已生效、回文案表示没找到。实现在 SourceBox。
+- (void)ignoreVisibleUpdateForBundleID:(NSString *)bundleID
+                               version:(nullable NSString *)version
+                             updateKey:(nullable NSString *)updateKey
+                            folderName:(nullable NSString *)folderName
+                            completion:(nullable void (^)(
+                                NSString *_Nullable errorMessage))completion;
+- (void)skipVisibleUpdateForBundleID:(NSString *)bundleID
+                             version:(nullable NSString *)version
+                           updateKey:(nullable NSString *)updateKey
+                          folderName:(nullable NSString *)folderName
+                          completion:(nullable void (^)(
+                              NSString *_Nullable errorMessage))completion;
 @end
 
 @interface LCNPAppUpdatesViewController ()
@@ -5303,9 +5210,13 @@ heightForRowAtIndexPath:(NSIndexPath *)indexPath {
             : @"同包名有多份应用，无法确定打开哪一份，请从桌面打开对应应用。");
 }
 
-/// 商店长按行菜单：有进行中任务时给暂停/继续（走现有
-/// performUpdateAction 语义）与取消更新。状态字典不带
-/// jobID，取消靠桌面安装快照按文件夹+包名唯一匹配
+/// 商店长按行菜单：可用更新行都给「跳过此版本/忽略此
+/// 应用」（走 SourceBox 桥，与源页同一可见候选定位与
+/// 身份键记录，成功后整页重组行、该行移出可用更新）；
+/// 有进行中任务时另给暂停/继续（走现有
+/// performUpdateAction 语义）与取消更新，此时忽略/跳过
+/// 禁用防任务与候选脱节（先取消再忽略/跳过）。状态字典
+/// 不带 jobID，取消靠桌面安装快照按文件夹+包名唯一匹配
 /// jobID 再走桥 cancelUpdateJobID；匹配不唯一时取消项
 /// 禁用并说明，不硬造取消。安装中不给取消（已交宿主）。
 - (UIContextMenuConfiguration *)tableView:(UITableView *)tableView
@@ -5326,14 +5237,18 @@ heightForRowAtIndexPath:(NSIndexPath *)indexPath {
         ([kind isEqualToString:@"installing"] &&
          ([dispatchState isEqualToString:@"deferred"] ||
           [dispatchState isEqualToString:@"pausedDispatch"]));
-    if (!cancellable) return nil;
     NSString *bundleID = LCNPStringFromObject(row[@"bundleID"]) ?: @"";
+    // 没包名又没进行中任务：忽略/跳过无从定位，不出空菜单。
+    if (!cancellable && bundleID.length == 0) return nil;
     NSString *folderName =
         LCNPStringFromObject(row[@"folderName"]) ?: @"";
     NSString *version = LCNPStringFromObject(row[@"version"]) ?: @"";
+    NSString *updateKey =
+        LCNPStringFromObject(row[@"updateKey"]) ?: @"";
     NSMutableArray<NSString *> *jobIDs = [NSMutableArray array];
-    NSArray<NSDictionary *> *snapshot =
-        [LCNPSourcesViewController desktopInstallStatesSnapshot] ?: @[];
+    NSArray<NSDictionary *> *snapshot = cancellable
+        ? ([LCNPSourcesViewController desktopInstallStatesSnapshot] ?: @[])
+        : @[];
     for (NSDictionary *item in snapshot) {
         NSString *itemFolder =
             LCNPStringFromObject(item[@"folderName"]) ?: @"";
@@ -5374,49 +5289,123 @@ heightForRowAtIndexPath:(NSIndexPath *)indexPath {
                          NSArray<UIMenuElement *> *suggestedActions) {
         NSMutableArray<UIMenuElement *> *actions =
             [NSMutableArray array];
-        BOOL paused = [kind isEqualToString:@"paused"] ||
-            [dispatchState isEqualToString:@"pausedDispatch"] ||
-            [dispatchState isEqualToString:@"deferred"];
-        [actions addObject:[UIAction
-            actionWithTitle:paused ? @"继续更新" : @"暂停更新"
-                      image:[UIImage systemImageNamed:
-                                 paused ? @"play.fill" : @"pause.fill"]
-                 identifier:nil
-                    handler:^(UIAction *action) {
-            [weakSelf startUpdateRow:row];
-        }]];
-        UIAction *cancel = [UIAction
-            actionWithTitle:@"取消更新"
-                      image:[UIImage systemImageNamed:@"xmark.circle"]
+        if (cancellable) {
+            BOOL paused = [kind isEqualToString:@"paused"] ||
+                [dispatchState isEqualToString:@"pausedDispatch"] ||
+                [dispatchState isEqualToString:@"deferred"];
+            [actions addObject:[UIAction
+                actionWithTitle:paused ? @"继续更新" : @"暂停更新"
+                          image:[UIImage systemImageNamed:
+                                     paused ? @"play.fill" : @"pause.fill"]
+                     identifier:nil
+                        handler:^(UIAction *action) {
+                [weakSelf startUpdateRow:row];
+            }]];
+            UIAction *cancel = [UIAction
+                actionWithTitle:@"取消更新"
+                          image:[UIImage systemImageNamed:@"xmark.circle"]
+                     identifier:nil
+                        handler:^(UIAction *action) {
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                if (strongSelf == nil || jobID.length == 0) return;
+                [[strongSelf sourceUpdateBridge] cancelUpdateJobID:jobID];
+                NSString *rowKey = LCNPStringFromObject(row[@"key"]) ?:
+                    bundleID;
+                [strongSelf.pendingUpdateBundleIDs removeObject:rowKey];
+                [strongSelf.pendingUpdateTokens removeObjectForKey:rowKey];
+                [strongSelf.optimisticStates removeObjectForKey:rowKey];
+                [strongSelf clearFailedForRowKey:rowKey];
+                [strongSelf refreshVisibleProgressCells];
+                [strongSelf updateAllUpdatesButtonTitle];
+                for (NSNumber *delay in @[@0.4, @1.2]) {
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                        (int64_t)([delay doubleValue] * NSEC_PER_SEC)),
+                        dispatch_get_main_queue(), ^{
+                        __strong typeof(weakSelf) delayedSelf = weakSelf;
+                        [delayedSelf refreshVisibleProgressCells];
+                        [delayedSelf updateAllUpdatesButtonTitle];
+                    });
+                }
+            }];
+            cancel.attributes = UIMenuElementAttributesDestructive |
+                (jobID.length > 0 ? 0 : UIMenuElementAttributesDisabled);
+            if (jobID.length == 0) {
+                cancel.subtitle = @"无法确定对应任务，请到软件源取消";
+            }
+            [actions addObject:cancel];
+        }
+        // 跳过/忽略与源页同文案同图标；进行中禁用（见上方
+        // 注释），空闲时带版本/updateKey/文件夹精确转交桥，
+        // 同包名多份不串。成功整页重组行（候选发布通知到
+        // 时还会再重组一轮），失败弹桥回的文案不假装生效。
+        BOOL ignoreSkipEnabled = !cancellable && bundleID.length > 0;
+        void (^finishIgnoreSkip)(NSString *, NSString *) =
+            ^(NSString *title, NSString *errorMessage) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                if (strongSelf == nil) return;
+                if (errorMessage.length > 0) {
+                    LCNPShowAlert(strongSelf, title, errorMessage);
+                    return;
+                }
+                NSString *rowKey =
+                    LCNPStringFromObject(row[@"key"]) ?: bundleID;
+                [strongSelf.pendingUpdateBundleIDs removeObject:rowKey];
+                [strongSelf.pendingUpdateTokens removeObjectForKey:rowKey];
+                [strongSelf.optimisticStates removeObjectForKey:rowKey];
+                [strongSelf clearFailedForRowKey:rowKey];
+                [strongSelf lcnp_refreshPage];
+                [strongSelf updateAllUpdatesButtonTitle];
+            });
+        };
+        UIAction *skip = [UIAction
+            actionWithTitle:@"跳过此版本"
+                      image:[UIImage systemImageNamed:@"forward.end"]
                  identifier:nil
                     handler:^(UIAction *action) {
             __strong typeof(weakSelf) strongSelf = weakSelf;
-            if (strongSelf == nil || jobID.length == 0) return;
-            [[strongSelf sourceUpdateBridge] cancelUpdateJobID:jobID];
-            NSString *rowKey = LCNPStringFromObject(row[@"key"]) ?:
-                bundleID;
-            [strongSelf.pendingUpdateBundleIDs removeObject:rowKey];
-            [strongSelf.pendingUpdateTokens removeObjectForKey:rowKey];
-            [strongSelf.optimisticStates removeObjectForKey:rowKey];
-            [strongSelf clearFailedForRowKey:rowKey];
-            [strongSelf refreshVisibleProgressCells];
-            [strongSelf updateAllUpdatesButtonTitle];
-            for (NSNumber *delay in @[@0.4, @1.2]) {
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                    (int64_t)([delay doubleValue] * NSEC_PER_SEC)),
-                    dispatch_get_main_queue(), ^{
-                    __strong typeof(weakSelf) delayedSelf = weakSelf;
-                    [delayedSelf refreshVisibleProgressCells];
-                    [delayedSelf updateAllUpdatesButtonTitle];
-                });
-            }
+            if (strongSelf == nil) return;
+            [[strongSelf sourceUpdateBridge]
+                skipVisibleUpdateForBundleID:bundleID
+                                     version:version.length > 0
+                                                 ? version : nil
+                                   updateKey:updateKey.length > 0
+                                                 ? updateKey : nil
+                                  folderName:folderName.length > 0
+                                                 ? folderName : nil
+                                  completion:^(NSString *errorMessage) {
+                finishIgnoreSkip(@"无法跳过此版本", errorMessage);
+            }];
         }];
-        cancel.attributes = UIMenuElementAttributesDestructive |
-            (jobID.length > 0 ? 0 : UIMenuElementAttributesDisabled);
-        if (jobID.length == 0) {
-            cancel.subtitle = @"无法确定对应任务，请到软件源取消";
+        UIAction *ignore = [UIAction
+            actionWithTitle:@"忽略此应用"
+                      image:[UIImage systemImageNamed:@"eye.slash"]
+                 identifier:nil
+                    handler:^(UIAction *action) {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (strongSelf == nil) return;
+            [[strongSelf sourceUpdateBridge]
+                ignoreVisibleUpdateForBundleID:bundleID
+                                       version:version.length > 0
+                                                   ? version : nil
+                                     updateKey:updateKey.length > 0
+                                                   ? updateKey : nil
+                                    folderName:folderName.length > 0
+                                                   ? folderName : nil
+                                    completion:^(NSString *errorMessage) {
+                finishIgnoreSkip(@"无法忽略此应用", errorMessage);
+            }];
+        }];
+        if (!ignoreSkipEnabled) {
+            skip.attributes = UIMenuElementAttributesDisabled;
+            ignore.attributes = UIMenuElementAttributesDisabled;
+            if (cancellable) {
+                skip.subtitle = @"更新进行中，请先取消更新";
+                ignore.subtitle = @"更新进行中，请先取消更新";
+            }
         }
-        [actions addObject:cancel];
+        [actions addObject:skip];
+        [actions addObject:ignore];
         return [UIMenu menuWithTitle:@"" children:actions];
     }];
 }

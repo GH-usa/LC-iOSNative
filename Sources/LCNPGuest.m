@@ -186,8 +186,10 @@ static void (*LCNPOriginalSetRate)(id, SEL, float);
 // 回桌面自然还在播。这里照同一口径接管 libmpv 的 C API：
 // 拦截 create/initialize 及日常 set/get/command 调用登记 mpv_handle，
 // 回桌面/任务卡/后台时对真正在播的视频 set pause yes，盖着期间
-// 应用自己 set pause no / cycle pause 一律拦下并保留待恢复记录，
-// 完全进入应用页面收到 playing 信号才 set pause no 恢复。
+// 应用自己 set pause no / cycle pause（含 command_node 形态）一律
+// 拦下并保留待恢复记录，单扫漏掉的（轨道未就绪/新句柄/新起播）
+// 靠有限次复查补暂停，完全进入应用页面收到 playing 信号才停
+// 复查并 set pause no 恢复。
 // 纯音频（vid=no）、空闲（idle-active）、画中画、手动暂停不动。
 // 拦截靠改写应用镜像的 GOT 指针（fishhook 式），只动 .app 内镜像，
 // 不动 libmpv 自身与系统库；原函数一律 dlsym/GOT 原值直调，不递归。
@@ -220,6 +222,30 @@ typedef int (*LCNPMPVCommandStringIMP)(LCNPMPVHandle *, const char *);
 typedef int (*LCNPMPVCommandIMP)(LCNPMPVHandle *, const char **);
 typedef int (*LCNPMPVCommandAsyncIMP)(LCNPMPVHandle *, uint64_t,
                                        const char **);
+// mpv_node 与 libmpv client.h 布局一致（只读判定用，绝不改应用的
+// 节点；拦截时只把 result 置 MPV_FORMAT_NONE）。format：
+// STRING=1、FLAG=3、INT64=4、DOUBLE=5、NODE_ARRAY=7。
+typedef struct LCNPMPVNode LCNPMPVNode;
+typedef struct LCNPMPVNodeList {
+    int num;
+    LCNPMPVNode *values;
+    char **keys;
+} LCNPMPVNodeList;
+struct LCNPMPVNode {
+    union {
+        char *string;
+        int flag;
+        int64_t int64;
+        double double_;
+        LCNPMPVNodeList *list;
+        void *ba;
+    } u;
+    int format;
+};
+typedef int (*LCNPMPVCommandNodeIMP)(LCNPMPVHandle *, LCNPMPVNode *,
+                                      LCNPMPVNode *);
+typedef int (*LCNPMPVCommandNodeAsyncIMP)(LCNPMPVHandle *, uint64_t,
+                                           LCNPMPVNode *);
 typedef void *(*LCNPMPVWaitEventIMP)(LCNPMPVHandle *, double);
 typedef int (*LCNPMPVObserveIMP)(LCNPMPVHandle *, uint64_t, const char *,
                                   int);
@@ -238,6 +264,8 @@ static LCNPMPVGetPropertyIMP LCNPMPVOriginalGetProperty = NULL;
 static LCNPMPVCommandStringIMP LCNPMPVOriginalCommandString = NULL;
 static LCNPMPVCommandIMP LCNPMPVOriginalCommand = NULL;
 static LCNPMPVCommandAsyncIMP LCNPMPVOriginalCommandAsync = NULL;
+static LCNPMPVCommandNodeIMP LCNPMPVOriginalCommandNode = NULL;
+static LCNPMPVCommandNodeAsyncIMP LCNPMPVOriginalCommandNodeAsync = NULL;
 static LCNPMPVWaitEventIMP LCNPMPVOriginalWaitEvent = NULL;
 static LCNPMPVObserveIMP LCNPMPVOriginalObserveProperty = NULL;
 static LCNPMPVSetStringIMP LCNPMPVOriginalSetOptionString = NULL;
@@ -421,14 +449,65 @@ static void LCNPMPVPauseHandle(LCNPMPVHandle *handle,
     }
 }
 
-static void LCNPMPVPausePlaying(void) {
+static void LCNPMPVPausePlayingMarked(BOOL markManualIfAlreadyPaused) {
     if (LCNPHasActivePiP()) return; // 画中画浮窗播放绝不碰
     NSArray<NSValue *> *handles = nil;
     @synchronized (LCNPGuestVideoAutoPause.class) {
         handles = LCNPMPVHandles.allKeys ?: @[];
     }
     for (NSValue *key in handles) {
-        LCNPMPVPauseHandle((LCNPMPVHandle *)key.pointerValue, YES);
+        LCNPMPVPauseHandle((LCNPMPVHandle *)key.pointerValue,
+                           markManualIfAlreadyPaused);
+    }
+}
+
+static void LCNPMPVPausePlaying(void) {
+    LCNPMPVPausePlayingMarked(YES);
+}
+
+// 有限次复查：盖着那一刻只扫一次会漏——轨道未就绪（track-list
+// 空、vid/宽高还没出来）、idle-active 未清、句柄盖着后才新建、
+// loadfile 后自动起播，单扫都判成纯音频/空闲放过，之后真播起来
+// 又不一定再走 set pause no，桌面/任务卡下就一直出声。盖着期间
+// 按固定间隔有限次复扫全部句柄（新句柄靠各钩子登记进表），真在
+// 播的视频补暂停并记待恢复；完全进入（playing/回前台/取消盖着）
+// 立刻作废整批复查再恢复。复查不记手动暂停：盖着后才见到/才
+// 暂停的句柄不能记 manual，否则之后解除暂停会被当手动放行。
+// 盖着期间新建播放器、loadfile/切集、轨道未就绪时解除暂停被
+// 放行，都会再排一批新的有限复查，盖多久都有新起播被复扫到，
+// 但每批次数固定、不常驻轮询耗电。
+static NSUInteger LCNPMPVRecheckGeneration = 0;
+
+static void LCNPMPVStopRechecks(void) {
+    @synchronized (LCNPGuestVideoAutoPause.class) {
+        LCNPMPVRecheckGeneration += 1;
+    }
+}
+
+static void LCNPMPVScheduleRechecks(void) {
+    if (!LCNPVideoHomePaused) return;
+    NSUInteger generation = 0;
+    @synchronized (LCNPGuestVideoAutoPause.class) {
+        generation = ++LCNPMPVRecheckGeneration;
+    }
+    // 累计延迟（秒）：先密后疏共 13 次，盖住轨道就绪与起播的
+    // 常见窗口；新一批排上会作废旧批，不叠加。
+    static const NSTimeInterval delays[] = {
+        0.25, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0,
+        5.0, 7.0, 10.0, 14.0, 20.0, 30.0,
+    };
+    for (size_t i = 0; i < sizeof(delays) / sizeof(delays[0]); i++) {
+        dispatch_after(
+            dispatch_time(DISPATCH_TIME_NOW,
+                          (int64_t)(delays[i] * NSEC_PER_SEC)),
+            dispatch_get_main_queue(), ^{
+            NSUInteger current = 0;
+            @synchronized (LCNPGuestVideoAutoPause.class) {
+                current = LCNPMPVRecheckGeneration;
+            }
+            if (current != generation || !LCNPVideoHomePaused) return;
+            LCNPMPVPausePlayingMarked(NO);
+        });
     }
 }
 
@@ -461,8 +540,13 @@ static void LCNPMPVResumeAutoPaused(void) {
 static BOOL LCNPMPVBlockUnpauseWhileCovered(LCNPMPVHandle *handle) {
     if (!LCNPVideoHomePaused || handle == NULL) return NO;
     if (LCNPMPVIsAutoPaused(handle)) return YES;
-    if (LCNPMPVIsManualPaused(handle) || LCNPHasActivePiP() ||
-        !LCNPMPVHasVideoTrack(handle)) {
+    if (LCNPMPVIsManualPaused(handle) || LCNPHasActivePiP()) {
+        return NO;
+    }
+    if (!LCNPMPVHasVideoTrack(handle)) {
+        // 轨道未就绪判不准：这次放行，但排一批复查，轨道出来后
+        // 若真在播视频就补暂停（纯音频复查仍不动）。
+        LCNPMPVScheduleRechecks();
         return NO;
     }
     LCNPMPVSetAutoPaused(handle, YES);
@@ -519,7 +603,10 @@ static int LCNPMPVInitializeHook(LCNPMPVHandle *handle) {
     // 盖着期间新建播放器自动起播：初始化完立刻按暂停口径停住。
     if (result == 0 && LCNPVideoHomePaused) {
         // 新建句柄默认暂停不算手动暂停，之后应用起播仍要拦。
+        // 初始化时多半还没加载文件/轨道未就绪，单停会漏，再排
+        // 一批有限复查盯它 loadfile 后是否真播起来。
         LCNPMPVPauseHandle(handle, NO);
+        LCNPMPVScheduleRechecks();
     }
     return result;
 }
@@ -612,10 +699,16 @@ static BOOL LCNPMPVCommandIsBlockedUnpause(LCNPMPVHandle *handle,
         // 停播后进页面不许替用户恢复已停掉的视频。
         LCNPMPVSetAutoPaused(handle, NO);
         LCNPMPVSetManualPaused(handle, NO);
-    } else if (strcmp(args[0], "loadfile") == 0) {
+    } else if (strcmp(args[0], "loadfile") == 0 ||
+               strcmp(args[0], "playlist-next") == 0 ||
+               strcmp(args[0], "playlist-prev") == 0 ||
+               strcmp(args[0], "playlist-play-index") == 0) {
         // 换了文件，旧文件的手动暂停记录作废；新文件盖着期间
-        // 起播按真视频口径重新判定。
+        // 起播按真视频口径重新判定。命令放行执行（pause=yes 跨
+        // 文件保留时不会起播），但句柄此前没被自动暂停过时新
+        // 文件会直接播，排一批有限复查在轨道就绪后补暂停。
         LCNPMPVSetManualPaused(handle, NO);
+        if (LCNPVideoHomePaused) LCNPMPVScheduleRechecks();
     }
     return NO;
 }
@@ -661,6 +754,65 @@ static int LCNPMPVCommandAsyncHook(LCNPMPVHandle *handle,
     LCNPMPVTrackHandle(handle);
     return LCNPMPVOriginalCommandAsync != NULL
         ? LCNPMPVOriginalCommandAsync(handle, replyUserdata, args) : -1;
+}
+// command_node 的参数是节点数组（如 ["set","pause","no"]，暂停值
+// 也可能是 flag/int64/double）。转成字符串数组复用同一判定；
+// 形状不认（非数组、命令名非字符串）一律放行原函数，绝不误拦。
+static const char *LCNPMPVNodeArgString(LCNPMPVNode *node) {
+    if (node == NULL) return NULL;
+    switch (node->format) {
+        case 1: // MPV_FORMAT_STRING
+        case 2: // MPV_FORMAT_OSD_STRING
+            return node->u.string;
+        case 3: // MPV_FORMAT_FLAG
+            return node->u.flag != 0 ? "yes" : "no";
+        case 4: // MPV_FORMAT_INT64
+            return node->u.int64 != 0 ? "yes" : "no";
+        case 5: // MPV_FORMAT_DOUBLE
+            return node->u.double_ != 0 ? "yes" : "no";
+        default:
+            return NULL;
+    }
+}
+static BOOL LCNPMPVCommandNodeIsBlockedUnpause(LCNPMPVHandle *handle,
+                                                LCNPMPVNode *args) {
+    if (handle == NULL || args == NULL || args->format != 7 ||
+        args->u.list == NULL || args->u.list->values == NULL ||
+        args->u.list->num < 1 || args->u.list->num > 64) {
+        return NO;
+    }
+    const char *converted[4] = {NULL, NULL, NULL, NULL};
+    int count = MIN(args->u.list->num, 3);
+    for (int i = 0; i < count; i++) {
+        converted[i] = LCNPMPVNodeArgString(&args->u.list->values[i]);
+    }
+    if (converted[0] == NULL) return NO;
+    return LCNPMPVCommandIsBlockedUnpause(handle, converted);
+}
+static int LCNPMPVCommandNodeHook(LCNPMPVHandle *handle,
+                                   LCNPMPVNode *args,
+                                   LCNPMPVNode *result) {
+    if (LCNPMPVCommandNodeIsBlockedUnpause(handle, args)) {
+        // 拦截报成功：result 置空节点，应用 mpv_free_node_contents
+        // 对 MPV_FORMAT_NONE 不释放任何东西，不会崩。
+        if (result != NULL) {
+            result->format = 0;
+            result->u.string = NULL;
+        }
+        return 0;
+    }
+    LCNPMPVTrackHandle(handle);
+    return LCNPMPVOriginalCommandNode != NULL
+        ? LCNPMPVOriginalCommandNode(handle, args, result) : -1;
+}
+static int LCNPMPVCommandNodeAsyncHook(LCNPMPVHandle *handle,
+                                        uint64_t replyUserdata,
+                                        LCNPMPVNode *args) {
+    if (LCNPMPVCommandNodeIsBlockedUnpause(handle, args)) return 0;
+    LCNPMPVTrackHandle(handle);
+    return LCNPMPVOriginalCommandNodeAsync != NULL
+        ? LCNPMPVOriginalCommandNodeAsync(handle, replyUserdata, args)
+        : -1;
 }
 static void *LCNPMPVWaitEventHook(LCNPMPVHandle *handle, double timeout) {
     LCNPMPVTrackHandle(handle);
@@ -722,6 +874,10 @@ static struct LCNPMPVRebind LCNPMPVRebinds[] = {
      (void **)&LCNPMPVOriginalCommand},
     {"mpv_command_async", (void *)LCNPMPVCommandAsyncHook,
      (void **)&LCNPMPVOriginalCommandAsync},
+    {"mpv_command_node", (void *)LCNPMPVCommandNodeHook,
+     (void **)&LCNPMPVOriginalCommandNode},
+    {"mpv_command_node_async", (void *)LCNPMPVCommandNodeAsyncHook,
+     (void **)&LCNPMPVOriginalCommandNodeAsync},
     {"mpv_wait_event", (void *)LCNPMPVWaitEventHook,
      (void **)&LCNPMPVOriginalWaitEvent},
     {"mpv_observe_property", (void *)LCNPMPVObservePropertyHook,
@@ -1179,8 +1335,11 @@ static void LCNPVideoSignalCallback(CFNotificationCenterRef center,
         if ([signal containsString:@".guest-video-background."]) {
             LCNPVideoHomePaused = YES;
             LCNPPausePlayingVideo();
+            LCNPMPVScheduleRechecks();
         } else if ([signal containsString:@".guest-video-playing."]) {
+            // 完全进入才停复查并恢复，顺序不能反。
             LCNPVideoHomePaused = NO;
+            LCNPMPVStopRechecks();
             LCNPResumeAutoPausedVideo();
         }
     });
@@ -1191,10 +1350,12 @@ static void LCNPVideoSignalCallback(CFNotificationCenterRef center,
 + (void)pauseNow {
     LCNPVideoHomePaused = YES;
     LCNPPausePlayingVideo();
+    LCNPMPVScheduleRechecks();
 }
 
 + (void)cancelPauseAfterFailedClassicReturn {
     LCNPVideoHomePaused = NO;
+    LCNPMPVStopRechecks();
     LCNPResumeAutoPausedVideo();
 }
 
@@ -1247,6 +1408,7 @@ static void LCNPVideoSignalCallback(CFNotificationCenterRef center,
                     usingBlock:^(NSNotification *note) {
             LCNPVideoHomePaused = YES;
             LCNPPausePlayingVideo();
+            LCNPMPVScheduleRechecks();
         }];
         [[NSNotificationCenter defaultCenter]
             addObserverForName:UIApplicationDidBecomeActiveNotification
@@ -1254,6 +1416,7 @@ static void LCNPVideoSignalCallback(CFNotificationCenterRef center,
                          queue:[NSOperationQueue mainQueue]
                     usingBlock:^(NSNotification *note) {
             LCNPVideoHomePaused = NO;
+            LCNPMPVStopRechecks();
             LCNPResumeAutoPausedVideo();
         }];
         return;

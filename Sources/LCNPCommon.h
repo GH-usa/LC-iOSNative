@@ -1,5 +1,5 @@
 // LCNPCommon.h
-// LC原生插件（LC-iOSNative）v1
+// LC原生插件（LC-iOSNative）v1.1
 // 宿主判定、私有 API 防御调用、应用模型与扫描、启动与回首页。
 // 只用公开 UIKit/Foundation API；私有 API 一律运行时防御调用。
 
@@ -148,6 +148,8 @@ extern NSString *const LCNPDefaultsPrefix;
 /// 再把 LCMultitaskMode 写 0（虚拟窗口）：桌面/切换卡/最大化只在
 /// 虚拟窗口成立，原生窗口模式下客体不归插件管。只在插件桌面
 /// 启动应用前传 YES，宿主入口传 NO 不改用户模式选择。
+/// 多任务模式/默认多任务/默认最大化/隐藏折叠 Dock 四项由插件
+/// 固定写回，原生设置不再提供入口（改了也会被写回）。
 + (void)ensureMultitaskLaunchDefaultsWithVirtualWindow:(BOOL)virtualWindow;
 
 /// 前台 UIWindowScene，取不到返回 nil。
@@ -215,8 +217,6 @@ UIVisualEffectView *LCNPCreateLiquidGlassViewWithoutBorder(CGFloat cornerRadius)
 UIVisualEffectView *LCNPCreateLiquidGlassBackdropView(void);
 /// 给普通视图套同一套细亮边/折射高光（按钮、胶囊、卡片用）。
 void LCNPApplyLiquidGlassEdge(UIView *view, CGFloat cornerRadius);
-/// 改玻璃视图圆角并同步高光层。
-void LCNPSetLiquidGlassCornerRadius(UIView *view, CGFloat cornerRadius);
 
 #pragma mark - 防御式私有调用工具（供各模块复用）
 

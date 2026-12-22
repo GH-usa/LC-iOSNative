@@ -1,5 +1,5 @@
 // LCNPDesktop.m
-// LC原生插件（LC-iOSNative）v1
+// LC原生插件（LC-iOSNative）v1.1
 // 桌面：分页图标、Dock、搜索、进应用放大动画、回原生界面逃生口。
 
 #import "LCNPDesktop.h"
@@ -293,6 +293,36 @@ static UIColor *LCNPCardTintFallbackColor(void) {
         ?: [UIColor systemBlueColor];
 }
 
+#pragma mark - 可用更新角标（与商店同一候选口径）
+
+/// 桌面两种更新提示严格区分，不共用一个点：
+/// - 可用更新（还没装）：图标右上角红色数字角标，口径与商店
+///   「可用更新」完全一致——只认源管理发布的 isUpdateCandidate
+///   候选、锁定（需解锁）不算、不二次比版本过滤（同版本新
+///   build、beta 后缀候选商店出行桌面就亮角标）。普通应用
+///   角标为 1，文件夹汇总成员数，App Store 伪应用显示总数
+///   （与商店 availableUpdateCount 同数）。
+/// - 已装未打开：标题左侧蓝色小圆点（hasUpdatedBlueDot，
+///   原生 iOS 口径），Dock 无标题时放图标下方居中。
+/// 两者可同时出现（刚更新完又出新版）；下载/安装中角标让位
+/// 进度环，装完/取消后按最新候选恢复。
+/// 注册表由桌面控制器 computeAvailableUpdateBadges 在主线程
+/// 刷新（applyApps / LCNPSourceVersionsUpdated 时），图标格
+/// configure 只查表，不读 defaults、不现算候选。
+static NSDictionary<NSString *, NSNumber *> *
+    LCNPAvailableUpdateCountsByFolderName = nil;
+static NSInteger LCNPAvailableUpdateTotalCount = 0;
+
+static NSInteger LCNPAvailableUpdateCountForApp(LCNPAppModel *app) {
+    if (app == nil) return 0;
+    if (app.isPluginAppStore) {
+        return MAX(0, LCNPAvailableUpdateTotalCount);
+    }
+    if (app.isPluginPseudoApp || app.folderName.length == 0) return 0;
+    return MAX(0, [LCNPAvailableUpdateCountsByFolderName[app.folderName]
+                      integerValue]);
+}
+
 #pragma mark - 图标格
 
 @class LCNPAppIconView;
@@ -310,7 +340,6 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 /// 是否桌面极简格（只有它用原生大图标几何；Dock/文件夹成员保持原样）。
 @property (nonatomic, assign) BOOL isNativeDesktopIcon;
 @property (nonatomic, assign, readonly) BOOL cardStyle;
-/// 是否 Dock 里的图标（与桌面一样抖动、减号删除、可拖动进出 Dock）。
 /// 显式文件夹显示名：非 nil 才按文件夹渲染（桌面/Dock 代表格）；
 /// nil 一律按普通应用渲染。成员模型与代表共用同一对象，绝不能靠
 /// app.folderMemberNames 判断，否则面板里代表成员会变成空白“文件夹”。
@@ -353,6 +382,8 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 @property (nonatomic, strong) UILabel *versionLabel;
 @property (nonatomic, strong) UIButton *minusButton;
 @property (nonatomic, strong) UIView *blueDotView;
+/// 可用更新红色数字角标（图标右上角；与标题左蓝点区分）。
+@property (nonatomic, strong) UILabel *updateBadgeLabel;
 @property (nonatomic, strong) UIView *installOverlayView;
 @property (nonatomic, strong) CAShapeLayer *installRingTrackLayer;
 @property (nonatomic, strong) CAShapeLayer *installRingLayer;
@@ -514,7 +545,24 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     self.blueDotView.layer.cornerRadius = 3.5;
     self.blueDotView.hidden = YES;
     self.blueDotView.userInteractionEnabled = NO;
+    self.blueDotView.isAccessibilityElement = NO;
     [self addSubview:self.blueDotView];
+    // 可用更新角标：iOS 原生红色胶囊 + 白色数字，压图标右上角。
+    self.updateBadgeLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    self.updateBadgeLabel.font =
+        [UIFont systemFontOfSize:12.0 weight:UIFontWeightSemibold];
+    self.updateBadgeLabel.textColor = [UIColor whiteColor];
+    self.updateBadgeLabel.textAlignment = NSTextAlignmentCenter;
+    self.updateBadgeLabel.backgroundColor = [UIColor systemRedColor];
+    self.updateBadgeLabel.layer.cornerRadius = 9.0;
+    self.updateBadgeLabel.layer.borderWidth = 0.5;
+    self.updateBadgeLabel.layer.borderColor =
+        [UIColor colorWithWhite:1.0 alpha:0.35].CGColor;
+    self.updateBadgeLabel.clipsToBounds = YES;
+    self.updateBadgeLabel.hidden = YES;
+    self.updateBadgeLabel.userInteractionEnabled = NO;
+    self.updateBadgeLabel.isAccessibilityElement = NO;
+    [self addSubview:self.updateBadgeLabel];
 
     UILongPressGestureRecognizer *longPress =
         [[UILongPressGestureRecognizer alloc] initWithTarget:self
@@ -573,8 +621,81 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     _showsLabel = showsLabel;
     if (self.didSetup) {
         self.nameLabel.hidden = !showsLabel;
+        // 桌面↔Dock 互拖只改 showsLabel：蓝点位置（标题左 /
+        // 图标下）与角标随之切换，不能等下次 configure。
+        [self updateUpdateIndicators];
         [self setNeedsLayout];
     }
+}
+
+- (void)setFolderMembers:(NSArray<LCNPAppModel *> *)folderMembers {
+    _folderMembers = [folderMembers copy];
+    if (self.didSetup && self.app != nil) {
+        [self updateUpdateIndicators];
+        [self setNeedsLayout];
+    }
+}
+
+/// 已装未打开蓝点：普通应用认自己，文件夹任一成员未打开就亮
+/// （Dock 文件夹同口径，不再因无标题被挡掉）。
+- (BOOL)resolvedHasUpdatedBlueDot {
+    if (self.app == nil || self.app.isPluginPseudoApp) return NO;
+    if (self.app.hasUpdatedBlueDot) return YES;
+    if (self.folderDisplayName != nil) {
+        for (LCNPAppModel *member in self.folderMembers ?: @[]) {
+            if (member.hasUpdatedBlueDot) return YES;
+        }
+    }
+    return NO;
+}
+
+/// 可用更新角标数：文件夹汇总成员，App Store 显示总数，
+/// 其余认自己那份候选（同包名多份按文件夹精确计数）。
+- (NSInteger)resolvedAvailableUpdateCount {
+    if (self.app == nil) return 0;
+    if (self.folderDisplayName != nil && self.folderMembers.count > 0) {
+        NSInteger total = 0;
+        for (LCNPAppModel *member in self.folderMembers) {
+            // 成员里的伪应用不计：App Store 成员的总数角标
+            // 不能整包算进文件夹，与成员逐份计数重复。
+            if (member.isPluginPseudoApp ||
+                member.folderName.length == 0) {
+                continue;
+            }
+            total += MAX(0,
+                [LCNPAvailableUpdateCountsByFolderName[member.folderName]
+                    integerValue]);
+        }
+        return total;
+    }
+    return LCNPAvailableUpdateCountForApp(self.app);
+}
+
+/// 统一刷新蓝点/角标显隐：下载安装中角标让位进度环（商店行
+/// 同口径只显进度），蓝点不受影响；无标题（Dock）蓝点照亮，
+/// 位置在 layoutSubviews 放图标下方。
+- (void)updateUpdateIndicators {
+    if (!self.didSetup) return;
+    BOOL showDot = [self resolvedHasUpdatedBlueDot];
+    self.blueDotView.hidden = !showDot;
+    NSInteger badgeCount = [self resolvedAvailableUpdateCount];
+    BOOL showBadge = badgeCount > 0 && self.installState == nil;
+    self.updateBadgeLabel.hidden = !showBadge;
+    if (showBadge) {
+        self.updateBadgeLabel.text =
+            badgeCount > 99 ? @"99+" : [NSString stringWithFormat:@"%ld",
+                                          (long)badgeCount];
+    }
+    if (self.app != nil) {
+        NSString *name = self.folderDisplayName ?: self.app.displayName;
+        NSMutableString *label =
+            [NSMutableString stringWithString:name ?: @""];
+        if (badgeCount > 0) [label appendString:@"，有可用更新"];
+        if (showDot) [label appendString:@"，已更新未打开"];
+        self.accessibilityLabel = label;
+        self.accessibilityTraits = UIAccessibilityTraitButton;
+    }
+    [self setNeedsLayout];
 }
 
 - (BOOL)cardStyle {
@@ -733,6 +854,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     _installState = [installState copy];
     [self setupIfNeeded];
     [self updateInstallOverlay];
+    [self updateUpdateIndicators];
     if (self.installState != nil) {
         self.minusButton.hidden = YES;
         self.dragPan.enabled = NO;
@@ -820,13 +942,9 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         : (app.versionString.length > 0 ? app.versionString : app.bundleId);
     self.versionLabel.hidden = !self.cardStyle || !showsLabel;
     self.cardView.hidden = !self.cardStyle;
-    BOOL showDot = showsLabel && app.hasUpdatedBlueDot;
-    if (showsLabel && isFolder) {
-        for (LCNPAppModel *member in self.folderMembers) {
-            if (member.hasUpdatedBlueDot) { showDot = YES; break; }
-        }
-    }
-    self.blueDotView.hidden = !showDot;
+    // 蓝点/角标统一刷新：Dock 无标题也亮蓝点（图标下方），
+    // 不再用 showsLabel 把 Dock 更新提示整段挡掉。
+    [self updateUpdateIndicators];
     [self updateCardTint];
     [self updateInstallOverlay];
     [self setNeedsLayout];
@@ -1006,90 +1124,96 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     self.minusButton.frame = CGRectMake(CGRectGetMinX(iconFrame) - 8.0,
                                         CGRectGetMinY(iconFrame) - 8.0,
                                         22.0, 22.0);
+    // 可用更新角标压图标右上角（中心对齐图标角，略向外探，
+    // 同 iOS 原生角标）；下载中已隐藏，不与进度环叠。
+    if (!self.updateBadgeLabel.hidden) {
+        CGFloat badgeHeight = 18.0;
+        CGSize badgeTextSize = [self.updateBadgeLabel.text
+            sizeWithAttributes:@{NSFontAttributeName:
+                                     self.updateBadgeLabel.font}];
+        CGFloat badgeWidth = MAX(18.0, ceil(badgeTextSize.width) + 10.0);
+        CGFloat badgeCenterX = CGRectGetMaxX(iconFrame) - 1.0;
+        CGFloat badgeCenterY = CGRectGetMinY(iconFrame) + 1.0;
+        self.updateBadgeLabel.frame = CGRectMake(
+            badgeCenterX - badgeWidth / 2.0,
+            badgeCenterY - badgeHeight / 2.0, badgeWidth, badgeHeight);
+        self.updateBadgeLabel.layer.cornerRadius = badgeHeight / 2.0;
+        [self bringSubviewToFront:self.updateBadgeLabel];
+    }
     if (!self.blueDotView.hidden) {
         CGFloat dotSide = 7.0;
-        CGFloat dotGap = 4.0;
-        // 点心对齐字形视觉中心，不对齐行高中心：行高含升部/降部
-        // 留白，拉丁字形（iPadn 等无降部）视觉中心比行高中心高
-        // 约 (lineHeight-capHeight)/2，按行高算蓝点就偏下贴着
-        // 文字下沿。中文名 glyph 占满字身，偏移小得多，按
-        // (lineHeight-pointSize)/2 算，免得点跑到中文上方。
-        // 三套布局（极简/网格居中、二次元居中、列表左对齐）共用。
-        UIFont *dotFont = self.nameLabel.font;
-        BOOL nameHasCJK = NO;
-        NSString *dotName = self.nameLabel.text ?: @"";
-        for (NSUInteger i = 0; i < dotName.length; i++) {
-            unichar ch = [dotName characterAtIndex:i];
-            if ((ch >= 0x4E00 && ch <= 0x9FFF) ||
-                (ch >= 0x3400 && ch <= 0x4DBF) ||
-                (ch >= 0x3040 && ch <= 0x30FF) ||
-                (ch >= 0xAC00 && ch <= 0xD7AF)) {
-                nameHasCJK = YES;
-                break;
-            }
-        }
-        CGFloat dotCenterYOffset = nameHasCJK
-            ? MAX(0.0, (dotFont.lineHeight - dotFont.pointSize) / 2.0)
-            : MAX(0.0, (dotFont.lineHeight - dotFont.capHeight) / 2.0);
-        if (self.cardStyle &&
-            !(self.layoutMode == LCNPDesktopLayoutModeAnimeCard)) {
-            // 左对齐卡片：蓝点占标题原左端，标题右移点宽+间距，
-            // 点心与标题首行文字垂直居中对齐（按文字实际矩形算，
-            // 不按标题框中线，免得字号/框高变化时点偏上偏下）。
-            CGRect nameFrame = self.nameLabel.frame;
-            CGRect textRect = [self.nameLabel
-                textRectForBounds:self.nameLabel.bounds
-                limitedToNumberOfLines:self.nameLabel.numberOfLines];
-            CGFloat firstLineHeight = textRect.size.height > 0.0
-                ? MIN(textRect.size.height, self.nameLabel.font.lineHeight)
-                : self.nameLabel.font.lineHeight;
-            CGFloat dotCenterY = CGRectGetMinY(nameFrame) +
-                textRect.origin.y + firstLineHeight / 2.0 -
-                dotCenterYOffset;
+        CGFloat dotGap = 3.0;
+        if (!self.showsLabel) {
+            // Dock 无标题：蓝点放图标下方居中（Dock 高 84、
+            // 图标 60，图标下有约 12pt，点不溢出 Dock）。
+            CGFloat dotY = MIN(CGRectGetHeight(self.bounds) - dotSide - 1.0,
+                               CGRectGetMaxY(iconFrame) + 2.0);
             self.blueDotView.frame = CGRectMake(
-                CGRectGetMinX(nameFrame) - textRect.origin.x,
-                dotCenterY - dotSide / 2.0,
+                CGRectGetMidX(iconFrame) - dotSide / 2.0, dotY,
                 dotSide, dotSide);
-            nameFrame.origin.x += dotSide + dotGap;
-            nameFrame.size.width = MAX(30.0,
-                nameFrame.size.width - dotSide - dotGap);
-            self.nameLabel.frame = nameFrame;
         } else {
-            // 居中标题（极简/网格桌面、二次元卡片）：蓝点紧贴标题左侧，
-            // 点+标题居中成组。标题框先收窄到文字实宽，再按文字实际
-            // 矩形（textRect）定组宽与点心：sizeThatFits 含内边距时
-            // 点也不会离字太远，标题框比文字高时（极简两行框、单行字
-            // 在框内垂直居中）点心跟首行文字走，不再写死框顶偏移偏上。
-            // 长名称截断时文字实宽封顶 maxTextWidth，整组仍居中不跑偏。
-            CGFloat sideInset = self.cardStyle ? 20.0 : 8.0;
-            CGFloat maxTextWidth = MAX(20.0,
-                CGRectGetWidth(self.bounds) - dotSide - dotGap - sideInset);
-            CGSize fitted = [self.nameLabel sizeThatFits:
-                CGSizeMake(maxTextWidth, CGFLOAT_MAX)];
-            CGFloat textWidth = MIN(ceil(fitted.width), maxTextWidth);
+            // 有标题：蓝点紧贴标题首行文字左侧，点心与首行
+            // 文字矩形垂直居中对齐。不再叠字形视觉中心偏移
+            // 修正——中文/拉丁混排时偏移口径不一，点反而
+            // 上下漂移对不齐文字；按文字矩形算三套布局一致。
             CGRect nameFrame = self.nameLabel.frame;
-            nameFrame.size.width = textWidth;
-            self.nameLabel.frame = nameFrame;
             CGRect textRect = [self.nameLabel
                 textRectForBounds:self.nameLabel.bounds
                 limitedToNumberOfLines:self.nameLabel.numberOfLines];
-            CGFloat glyphWidth = textRect.size.width > 0.0
-                ? MIN(ceil(textRect.size.width), maxTextWidth)
-                : textWidth;
-            CGFloat groupWidth = dotSide + dotGap + glyphWidth;
-            CGFloat groupX = (CGRectGetWidth(self.bounds) - groupWidth) / 2.0;
-            // 标题框左端回退文字内边距，使字形左端正好落在点+间距之后。
-            nameFrame.origin.x = groupX + dotSide + dotGap -
-                textRect.origin.x;
-            self.nameLabel.frame = nameFrame;
             CGFloat firstLineHeight = textRect.size.height > 0.0
                 ? MIN(textRect.size.height, self.nameLabel.font.lineHeight)
                 : self.nameLabel.font.lineHeight;
             CGFloat dotCenterY = CGRectGetMinY(nameFrame) +
-                textRect.origin.y + firstLineHeight / 2.0 -
-                dotCenterYOffset;
-            self.blueDotView.frame = CGRectMake(
-                groupX, dotCenterY - dotSide / 2.0, dotSide, dotSide);
+                textRect.origin.y + firstLineHeight / 2.0;
+            if (self.cardStyle &&
+                !(self.layoutMode == LCNPDesktopLayoutModeAnimeCard)) {
+                // 左对齐卡片：蓝点占标题原左端，标题右移
+                // 点宽+间距，点右缘紧贴字形左缘。
+                self.blueDotView.frame = CGRectMake(
+                    CGRectGetMinX(nameFrame) - textRect.origin.x,
+                    dotCenterY - dotSide / 2.0, dotSide, dotSide);
+                nameFrame.origin.x += dotSide + dotGap;
+                nameFrame.size.width = MAX(30.0,
+                    nameFrame.size.width - dotSide - dotGap);
+                self.nameLabel.frame = nameFrame;
+            } else {
+                // 居中标题（极简/网格桌面、二次元卡片）：
+                // 点+标题居中成组，标题框收窄到文字实宽后
+                // 按文字实际矩形定组宽，点右缘紧贴字形左缘；
+                // 长名称截断时文字实宽封顶，整组仍居中。
+                CGFloat sideInset = self.cardStyle ? 20.0 : 8.0;
+                CGFloat maxTextWidth = MAX(20.0,
+                    CGRectGetWidth(self.bounds) - dotSide - dotGap -
+                        sideInset);
+                CGSize fitted = [self.nameLabel sizeThatFits:
+                    CGSizeMake(maxTextWidth, CGFLOAT_MAX)];
+                CGFloat textWidth = MIN(ceil(fitted.width), maxTextWidth);
+                nameFrame.size.width = textWidth;
+                self.nameLabel.frame = nameFrame;
+                textRect = [self.nameLabel
+                    textRectForBounds:self.nameLabel.bounds
+                    limitedToNumberOfLines:self.nameLabel.numberOfLines];
+                CGFloat glyphWidth = textRect.size.width > 0.0
+                    ? MIN(ceil(textRect.size.width), maxTextWidth)
+                    : textWidth;
+                CGFloat groupWidth = dotSide + dotGap + glyphWidth;
+                CGFloat groupX =
+                    (CGRectGetWidth(self.bounds) - groupWidth) / 2.0;
+                // 标题框左端回退文字内边距，使字形左端正好
+                // 落在点+间距之后，点与字之间只留 dotGap。
+                nameFrame.origin.x = groupX + dotSide + dotGap -
+                    textRect.origin.x;
+                self.nameLabel.frame = nameFrame;
+                firstLineHeight = textRect.size.height > 0.0
+                    ? MIN(textRect.size.height,
+                          self.nameLabel.font.lineHeight)
+                    : self.nameLabel.font.lineHeight;
+                dotCenterY = CGRectGetMinY(nameFrame) +
+                    textRect.origin.y + firstLineHeight / 2.0;
+                self.blueDotView.frame = CGRectMake(
+                    groupX, dotCenterY - dotSide / 2.0,
+                    dotSide, dotSide);
+            }
         }
         [self bringSubviewToFront:self.blueDotView];
     }
@@ -1271,7 +1395,6 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 @property (nonatomic, assign) CGFloat gridOriginY;
 @property (nonatomic, assign) CGFloat gridItemWidth;
 @property (nonatomic, assign) CGFloat gridItemHeight;
-@property (nonatomic, strong) UILongPressGestureRecognizer *blankLongPressGesture;
 @property (nonatomic, strong) NSArray<LCNPAppModel *> *allApps;
 /// LC 隐藏应用：未解锁时桌面/Dock/搜索/文件夹/更新页都不露，
 /// 严格隐藏（LCStrictHiding）时连占位/入口都不露；双击数量验证后显示在桌面。
@@ -1303,6 +1426,8 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 - (void)selectTab:(NSInteger)tab;
 - (void)reloadCustomWallpaper;
 - (void)refreshBlueDots;
+- (void)computeBlueDots;
+- (void)computeAvailableUpdateBadges;
 - (void)openFolderForIconView:(LCNPAppIconView *)iconView;
 - (void)applyModuleSettings;
 /// 长按图标全程处理（菜单 / 拖进编辑）。
@@ -1579,7 +1704,6 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     blankLongPress.allowableMovement = 24.0;
     blankLongPress.cancelsTouchesInView = YES;
     blankLongPress.delegate = self;
-    self.blankLongPressGesture = blankLongPress;
     [self.view addGestureRecognizer:blankLongPress];
     // 空白触摸实际落在分页滚动区上：同一处理再挂一份到滚动区，
     // 图标/控件触摸仍由 delegate 挡掉，不抢图标长按与翻页。
@@ -1632,15 +1756,17 @@ oppositeMultitask:(BOOL)currentlyMultitask;
             strongSelf.versionNoticePresented = NO;
             return;
         }
+        // 只写本版相对上一版的新改，不重复上一版更新内容。
         NSString *updateText =
             @"更新内容\n"
-            @"• iOS 原生桌面\n"
-            @"• 进应用关闭动画\n"
-            @"• 悬浮按钮竖列切换卡\n"
-            @"• 软件源 / 模块 / 设置 / 商店\n"
-            @"• 风景主题\n"
-            @"• 检查更新\n"
-            @"• 保活恢复\n\n";
+            @"• 商店全部更新 / 全部暂停\n"
+            @"• 商店与桌面安装进度百分比\n"
+            @"• 更新检测与最近更新同步修复\n"
+            @"• 手动绑定已装应用，更新认得准\n"
+            @"• 搜索全目录，源解锁自动认回\n"
+            @"• 每页布局与卡片智能取色\n"
+            @"• 切换器滑动，打开更顺\n"
+            @"• 检查更新双目录修复\n\n";
         NSString *floatingText =
             @"悬浮按钮使用说明\n"
             @"• 单击：展开竖列\n"
@@ -2117,15 +2243,6 @@ oppositeMultitask:(BOOL)currentlyMultitask;
         self.settingsViewController = settings;
         __weak typeof(self) weakSelf = self;
         settings.onBackToDesktop = ^{ [weakSelf selectTab:0]; };
-        // 设置里软件源/模块入口隐藏保留，回调仍接好，恢复显示即可用。
-        settings.onOpenSources = ^{
-            __strong typeof(weakSelf) strongSelf = weakSelf;
-            if (strongSelf != nil) [strongSelf openSourcesPage];
-        };
-        settings.onOpenModules = ^{
-            __strong typeof(weakSelf) strongSelf = weakSelf;
-            if (strongSelf != nil) [strongSelf openModulesPage];
-        };
         settings.onOpenFloatingBall = ^{
             __strong typeof(weakSelf) strongSelf = weakSelf;
             if (strongSelf == nil) return;
@@ -2899,16 +3016,35 @@ oppositeMultitask:(BOOL)currentlyMultitask;
 
 #pragma mark 下载/安装中桌面效果
 
-/// 任务状态优先级：同一应用多任务时安装中优先，其次下载中，
-/// 排队/暂停靠后，桌面只显示最靠前那条的进度。
-- (NSInteger)installStatePriority:(NSDictionary *)state {
+/// 桌面选 job 与商店同一规则（照 SourceBox
+/// installStateForEntry 的 rank 口径，不在桌面另定一套）：
+/// 安装中（待发送/等待确认/已派发）最优先，其次下载中与
+/// 准备中同级，再排队，暂停靠后；同级多任务比目标版本，
+/// 高版本胜，版本相同保留快照里先出现的那条（快照顺序与
+/// 商店遍历 jobsSnapshot 一致）。旧口径下载中恒压准备中、
+/// 同级先到先得，桌面进度会与商店行显示的任务不是同一条。
+- (NSInteger)installStateRank:(NSDictionary *)state {
     NSString *kind = state[@"kind"] ?: @"";
-    if ([kind isEqualToString:@"installing"]) return 5;
-    if ([kind isEqualToString:@"downloading"]) return 4;
-    if ([kind isEqualToString:@"preparing"]) return 3;
+    if ([kind isEqualToString:@"installing"]) return 0;
+    if ([kind isEqualToString:@"downloading"] ||
+        [kind isEqualToString:@"preparing"]) return 1;
     if ([kind isEqualToString:@"queued"]) return 2;
-    if ([kind isEqualToString:@"paused"]) return 1;
-    return 0;
+    if ([kind isEqualToString:@"paused"]) return 3;
+    return 4;
+}
+
+- (BOOL)installState:(NSDictionary *)candidate
+    shouldReplaceState:(NSDictionary *)existing {
+    if (candidate == nil) return NO;
+    if (existing == nil) return YES;
+    NSInteger candidateRank = [self installStateRank:candidate];
+    NSInteger existingRank = [self installStateRank:existing];
+    if (candidateRank != existingRank) {
+        return candidateRank < existingRank;
+    }
+    return LCNPCompareVersions(candidate[@"version"],
+                               existing[@"version"]) ==
+        NSOrderedDescending;
 }
 
 /// 把任务快照对到已装应用：带 targetFolderName 只认那份拷贝
@@ -2933,14 +3069,20 @@ oppositeMultitask:(BOOL)currentlyMultitask;
         [NSMutableDictionary dictionary];
     for (LCNPAppModel *app in realApps) {
         if (app.folderName.length > 0) byFolder[app.folderName] = app;
-        if (app.bundleId.length > 0) {
+        // 改名包拷贝同时按原包名索引：任务 target 带原包名
+        // （商店入队口径），只按现包名索引会认不到这份、
+        // 进度落到占位格与原格并排。候选收集已去重，
+        // 同一份不会因双键被算成多份。
+        for (NSString *bundleKey in @[app.bundleId ?: @"",
+                                      app.originalBundleId ?: @""]) {
+            if (bundleKey.length == 0) continue;
             NSMutableArray<LCNPAppModel *> *copies =
-                byBundle[app.bundleId];
+                byBundle[bundleKey];
             if (copies == nil) {
                 copies = [NSMutableArray array];
-                byBundle[app.bundleId] = copies;
+                byBundle[bundleKey] = copies;
             }
-            [copies addObject:app];
+            if (![copies containsObject:app]) [copies addObject:app];
         }
     }
     NSMutableDictionary<NSString *, NSDictionary *> *matched =
@@ -2956,13 +3098,21 @@ oppositeMultitask:(BOOL)currentlyMultitask;
                 // 文件夹会被复用：包名对不上且名称也对不上时
                 // 不是这份任务的应用，不认领防进度压到别格；
                 // 签名改包名时名称对上仍认（原文件夹那份）。
-                BOOL bundleMatches = folderCopy.bundleId.length > 0 &&
-                    ([folderCopy.bundleId isEqualToString:
-                         state[@"bundleId"] ?: @""] ||
-                     [folderCopy.bundleId isEqualToString:
-                         state[@"realBundleId"] ?: @""] ||
-                     [folderCopy.bundleId isEqualToString:
-                         state[@"sourceBundleId"] ?: @""]);
+                BOOL bundleMatches =
+                    (folderCopy.bundleId.length > 0 &&
+                     ([folderCopy.bundleId isEqualToString:
+                          state[@"bundleId"] ?: @""] ||
+                      [folderCopy.bundleId isEqualToString:
+                          state[@"realBundleId"] ?: @""] ||
+                      [folderCopy.bundleId isEqualToString:
+                          state[@"sourceBundleId"] ?: @""])) ||
+                    (folderCopy.originalBundleId.length > 0 &&
+                     ([folderCopy.originalBundleId isEqualToString:
+                          state[@"bundleId"] ?: @""] ||
+                      [folderCopy.originalBundleId isEqualToString:
+                          state[@"realBundleId"] ?: @""] ||
+                      [folderCopy.originalBundleId isEqualToString:
+                          state[@"sourceBundleId"] ?: @""]));
                 NSString *stateName = [state[@"appName"] ?: @""
                     stringByTrimmingCharactersInSet:
                         [NSCharacterSet whitespaceAndNewlineCharacterSet]];
@@ -3010,9 +3160,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
         }
         if (target != nil && target.folderName.length > 0) {
             NSDictionary *existing = matched[target.folderName];
-            if (existing == nil ||
-                [self installStatePriority:state] >
-                    [self installStatePriority:existing]) {
+            if ([self installState:state shouldReplaceState:existing]) {
                 matched[target.folderName] = state;
             }
             [signatureParts addObject:
@@ -3075,10 +3223,15 @@ oppositeMultitask:(BOOL)currentlyMultitask;
                     state[@"folderName"] ?: @""]) {
                 continue;
             }
-            BOOL sameBundle = app.bundleId.length > 0 &&
-                ([app.bundleId isEqualToString:state[@"bundleId"] ?: @""] ||
-                 [app.bundleId isEqualToString:state[@"realBundleId"] ?: @""] ||
-                 [app.bundleId isEqualToString:state[@"sourceBundleId"] ?: @""]);
+            BOOL sameBundle =
+                (app.bundleId.length > 0 &&
+                 ([app.bundleId isEqualToString:state[@"bundleId"] ?: @""] ||
+                  [app.bundleId isEqualToString:state[@"realBundleId"] ?: @""] ||
+                  [app.bundleId isEqualToString:state[@"sourceBundleId"] ?: @""])) ||
+                (app.originalBundleId.length > 0 &&
+                 ([app.originalBundleId isEqualToString:state[@"bundleId"] ?: @""] ||
+                  [app.originalBundleId isEqualToString:state[@"realBundleId"] ?: @""] ||
+                  [app.originalBundleId isEqualToString:state[@"sourceBundleId"] ?: @""]));
             BOOL sameNameVersion =
                 [app.displayName caseInsensitiveCompare:
                     state[@"appName"] ?: @""] == NSOrderedSame &&
@@ -3105,17 +3258,16 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     return self.installStatesByFolderName[app.folderName];
 }
 
-/// 格子状态：普通应用认自己；文件夹认成员里优先级最高那条
-/// （成员在下载，文件夹图标同样压暗带环，打开面板成员格各自显示）。
+/// 格子状态：普通应用认自己；文件夹认成员里按商店同一
+/// 选 job 规则胜出的那条（成员在下载，文件夹图标同样压暗
+/// 带环，打开面板成员格各自显示）。
 - (NSDictionary *)installStateForIconView:(LCNPAppIconView *)iconView {
     NSDictionary *own = [self installStateForApp:iconView.app];
     if (iconView.folderDisplayName == nil) return own;
     NSDictionary *best = own;
     for (LCNPAppModel *member in iconView.folderMembers ?: @[]) {
         NSDictionary *state = [self installStateForApp:member];
-        if (state != nil && (best == nil ||
-            [self installStatePriority:state] >
-                [self installStatePriority:best])) {
+        if ([self installState:state shouldReplaceState:best]) {
             best = state;
         }
     }
@@ -3567,6 +3719,120 @@ oppositeMultitask:(BOOL)currentlyMultitask;
 }
 - (void)computeBlueDots {
     LCNPReconcileInstalledAppsForUpdates(self.allApps ?: self.apps ?: @[]);
+    [self computeAvailableUpdateBadges];
+}
+
+/// 可用更新角标计算：与商店 computeUpdateRows 同一候选口径
+/// （照 LCNPSettings 的组行规则，不在桌面重比版本）——只认
+/// 已发布源信息里 isUpdateCandidate 的候选，updateKey 键与
+/// 包名兼容键是同一份只算一次，锁定（需解锁）不算可用更新；
+/// 候选认份先按文件夹精确对上那份拷贝，对不上时同包名只有
+/// 一份才认那份，多份再按已装版本唯一命中认，绝不回落同
+/// 包名第一份串角标。总数按候选条数计（商店每候选一行、
+/// availableUpdateCount 同数），App Store 角标用总数；
+/// 逐份计数按认到的拷贝文件夹记，文件夹角标汇总成员。
+/// 只读已发布源信息查表，不拉源、不扫目录。
+- (void)computeAvailableUpdateBadges {
+    @try {
+        NSDictionary *infos = LCNPStoredSourceAppInfos();
+        NSMutableDictionary<NSString *,
+            NSMutableArray<LCNPAppModel *> *> *copiesByBundle =
+            [NSMutableDictionary dictionary];
+        NSMutableSet<NSString *> *seenFolders = [NSMutableSet set];
+        for (LCNPAppModel *app in self.allApps ?: self.apps ?: @[]) {
+            if (app.isPluginPseudoApp || app.bundleId.length == 0) {
+                continue;
+            }
+            NSString *folderKey = [NSString stringWithFormat:@"%@|%@",
+                app.bundleId, app.folderName ?: @""];
+            if ([seenFolders containsObject:folderKey]) continue;
+            [seenFolders addObject:folderKey];
+            if (copiesByBundle[app.bundleId] == nil) {
+                copiesByBundle[app.bundleId] = [NSMutableArray array];
+            }
+            [copiesByBundle[app.bundleId] addObject:app];
+        }
+        NSMutableDictionary<NSString *, NSNumber *> *counts =
+            [NSMutableDictionary dictionary];
+        NSMutableSet<NSString *> *seenCandidates = [NSMutableSet set];
+        NSInteger total = 0;
+        for (NSString *infoKey in infos) {
+            NSDictionary *info = infos[infoKey];
+            if (![info isKindOfClass:[NSDictionary class]] ||
+                ![info[@"isUpdateCandidate"] boolValue]) {
+                continue;
+            }
+            NSString *updateKey =
+                LCNPStringFromObject(info[@"updateKey"]) ?: @"";
+            if (updateKey.length > 0 &&
+                ![infoKey isEqualToString:updateKey]) {
+                continue;
+            }
+            NSString *bundleId =
+                LCNPStringFromObject(info[@"bundleId"]) ?: @"";
+            if (bundleId.length == 0 && updateKey.length > 0) {
+                NSRange sep = [updateKey rangeOfString:@"|"];
+                bundleId = sep.location != NSNotFound
+                    ? [updateKey substringToIndex:sep.location]
+                    : updateKey;
+            }
+            NSString *candidateFolder =
+                LCNPStringFromObject(info[@"folderName"]) ?: @"";
+            NSString *dedupeKey = updateKey.length > 0 ? updateKey
+                : [NSString stringWithFormat:@"%@|%@",
+                      bundleId.length > 0 ? bundleId : infoKey,
+                      candidateFolder];
+            if ([seenCandidates containsObject:dedupeKey]) continue;
+            [seenCandidates addObject:dedupeKey];
+            // 锁定候选商店显示「需解锁」且不计入可用更新数，
+            // 桌面角标同口径不亮，免得点了也下不了。
+            if ([info[@"locked"] boolValue]) continue;
+            if (bundleId.length == 0) continue;
+            total += 1;
+            NSArray<LCNPAppModel *> *copies =
+                copiesByBundle[bundleId] ?: @[];
+            LCNPAppModel *app = nil;
+            if (candidateFolder.length > 0) {
+                for (LCNPAppModel *copy in copies) {
+                    if ([copy.folderName
+                            isEqualToString:candidateFolder]) {
+                        app = copy;
+                        break;
+                    }
+                }
+            }
+            if (app == nil && copies.count == 1) {
+                app = copies.firstObject;
+            }
+            if (app == nil) {
+                NSString *installedVersion =
+                    LCNPStringFromObject(info[@"installedVersion"]) ?: @"";
+                if (installedVersion.length > 0) {
+                    LCNPAppModel *match = nil;
+                    NSInteger matches = 0;
+                    for (LCNPAppModel *copy in copies) {
+                        if (LCNPCompareVersions(copy.versionString,
+                                                installedVersion) ==
+                            NSOrderedSame) {
+                            match = copy;
+                            matches += 1;
+                        }
+                    }
+                    if (matches == 1) app = match;
+                }
+            }
+            if (app != nil && app.folderName.length > 0) {
+                counts[app.folderName] =
+                    @([counts[app.folderName] integerValue] + 1);
+            }
+        }
+        LCNPAvailableUpdateCountsByFolderName = [counts copy];
+        LCNPAvailableUpdateTotalCount = total;
+    } @catch (NSException *exception) {
+        // 角标算失败宁可不亮，不挡桌面、不用旧数误报。
+        LCNPAvailableUpdateCountsByFolderName = nil;
+        LCNPAvailableUpdateTotalCount = 0;
+    }
 }
 - (void)refreshBlueDots {
     [self computeBlueDots];
@@ -3583,6 +3849,24 @@ oppositeMultitask:(BOOL)currentlyMultitask;
         }
         [v configureWithApp:v.app showsLabel:NO];
         [self applyInstallStateToIconView:v];
+    }
+    // 打开中的文件夹面板成员格同步蓝点/角标（源刷新或刚
+    // 打开应用清蓝点时面板还开着，不等关了重开才对）。
+    if (self.folderOverlayView != nil) {
+        NSMutableArray<UIView *> *stack = [NSMutableArray
+            arrayWithArray:self.folderOverlayView.subviews];
+        while (stack.count > 0) {
+            UIView *subview = stack.lastObject;
+            [stack removeLastObject];
+            if ([subview isKindOfClass:[LCNPAppIconView class]]) {
+                LCNPAppIconView *memberView =
+                    (LCNPAppIconView *)subview;
+                [memberView configureWithApp:memberView.app
+                                  showsLabel:YES];
+                [self applyInstallStateToIconView:memberView];
+            }
+            [stack addObjectsFromArray:subview.subviews];
+        }
     }
     if (self.appUpdatesViewController != nil && self.selectedTab == 4) {
         self.appUpdatesViewController.installedApps = self.allApps ?: @[];
@@ -7297,12 +7581,39 @@ heightForRowAtIndexPath:(NSIndexPath *)indexPath {
     cell.textLabel.font = [UIFont systemFontOfSize:16.0];
     cell.imageView.image = [self thumbnailForApp:app];
     cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-    if (app.hasUpdatedBlueDot) {
-        UIView *dot = [[UIView alloc]
-            initWithFrame:CGRectMake(0.0, 0.0, 8.0, 8.0)];
-        dot.backgroundColor = [UIColor systemBlueColor];
-        dot.layer.cornerRadius = 4.0;
-        cell.accessoryView = dot;
+    // 搜索行同桌面口径：蓝点=已装未打开，红角标=有可用
+    // 更新，两者可并存（蓝点在左、角标在右）。
+    NSInteger searchBadgeCount = LCNPAvailableUpdateCountForApp(app);
+    if (app.hasUpdatedBlueDot || searchBadgeCount > 0) {
+        CGFloat accessoryWidth = (app.hasUpdatedBlueDot &&
+                                  searchBadgeCount > 0) ? 34.0 : 20.0;
+        UIView *accessory = [[UIView alloc] initWithFrame:
+            CGRectMake(0.0, 0.0, accessoryWidth, 20.0)];
+        CGFloat badgeX = accessoryWidth - 20.0;
+        if (app.hasUpdatedBlueDot) {
+            UIView *dot = [[UIView alloc] initWithFrame:
+                CGRectMake(searchBadgeCount > 0 ? 0.0 : 6.0, 6.0,
+                           8.0, 8.0)];
+            dot.backgroundColor = [UIColor systemBlueColor];
+            dot.layer.cornerRadius = 4.0;
+            [accessory addSubview:dot];
+        }
+        if (searchBadgeCount > 0) {
+            UILabel *badge = [[UILabel alloc] initWithFrame:
+                CGRectMake(badgeX, 1.0, 20.0, 18.0)];
+            badge.font = [UIFont systemFontOfSize:12.0
+                                           weight:UIFontWeightSemibold];
+            badge.textColor = [UIColor whiteColor];
+            badge.textAlignment = NSTextAlignmentCenter;
+            badge.backgroundColor = [UIColor systemRedColor];
+            badge.layer.cornerRadius = 9.0;
+            badge.clipsToBounds = YES;
+            badge.text = searchBadgeCount > 99 ? @"99+"
+                : [NSString stringWithFormat:@"%ld",
+                      (long)searchBadgeCount];
+            [accessory addSubview:badge];
+        }
+        cell.accessoryView = accessory;
     } else {
         cell.accessoryView = nil;
     }
