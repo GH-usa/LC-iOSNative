@@ -14,6 +14,7 @@
 #import <sys/stat.h>
 
 static NSString *const LCNPRepoURLString = @"https://github.com/boshao1996/LC-iOSNative";
+static NSString *const LCNPSanHeYiRepoURLString = @"https://github.com/boshao1996/LC-SanHeYi";
 static NSString *const LCNPUpdateRepo = @"boshao1996/LC-iOSNative";
 /// 设置里的软件源/模块入口先不删：代码保留，隐藏不显示。
 /// 桌面「软件源」「模块」伪应用是当前入口；要恢复设置入口改 YES 即可。
@@ -1390,6 +1391,12 @@ titleForFooterInSection:(NSInteger)section {
                     [UIColor systemBlueColor]),
                 @"当前版本", [@"v" stringByAppendingString:LCNPVersion]);
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        } else if ([kind isEqualToString:@"sanheyi"]) {
+            LCNPConfigureNativeCell(cell,
+                LCNPSymbolSquareImage(@"link", [UIColor systemPurpleColor]),
+                @"LC-SanHeYi（三合一）",
+                @"二次元主题+微珠悬浮菜单+软件源更新三合一 · github.com/boshao1996/LC-SanHeYi");
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         } else {
             LCNPConfigureNativeCell(cell,
                 LCNPSymbolSquareImage(@"link", [UIColor systemIndigoColor]),
@@ -1567,8 +1574,11 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
                 [self presentRestorePreviousVersion];
             } else if ([kind isEqualToString:@"notes"]) {
                 [self presentFullUpdateNotes];
-            } else if ([kind isEqualToString:@"repo"]) {
-                NSURL *url = [NSURL URLWithString:LCNPRepoURLString];
+            } else if ([kind isEqualToString:@"repo"] ||
+                       [kind isEqualToString:@"sanheyi"]) {
+                NSURL *url = [NSURL URLWithString:
+                    [kind isEqualToString:@"sanheyi"]
+                        ? LCNPSanHeYiRepoURLString : LCNPRepoURLString];
                 __weak typeof(self) weakSelf = self;
                 [[UIApplication sharedApplication] openURL:url options:@{}
                     completionHandler:^(BOOL opened) {
@@ -1624,6 +1634,7 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [rows addObject:@"restore"];
     [rows addObject:@"version"];
     [rows addObject:@"repo"];
+    [rows addObject:@"sanheyi"];
     if ([self.latestUpdateInfo[@"isNewer"] boolValue] &&
         [self.latestUpdateInfo[@"notes"] length] > 0) {
         [rows addObject:@"notes"];
