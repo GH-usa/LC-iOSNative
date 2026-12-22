@@ -2697,14 +2697,19 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                                  (int64_t)(0.6 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), finish);
-    [UIView animateWithDuration:0.34 delay:0.0
-         usingSpringWithDamping:0.86 initialSpringVelocity:0.08
-                        options:UIViewAnimationOptionBeginFromCurrentState |
+    // 打开（展开到全屏）照三合一：0.45 秒、阻尼 0.85、初速 0、
+    // EaseOut，圆角收平到 0；关闭收回保持原参数不动。
+    BOOL opening = CGRectGetWidth(toFrame) >= 120.0;
+    [UIView animateWithDuration:opening ? 0.45 : 0.34 delay:0.0
+         usingSpringWithDamping:opening ? 0.85 : 0.86
+          initialSpringVelocity:opening ? 0.0 : 0.08
+                        options:(opening ? UIViewAnimationOptionCurveEaseOut : 0) |
+                                UIViewAnimationOptionBeginFromCurrentState |
                                 UIViewAnimationOptionAllowUserInteraction
                      animations:^{
         clone.frame = toFrame;
         clone.layer.cornerRadius =
-            CGRectGetWidth(toFrame) < 120.0 ? 13.2 : 28.0;
+            CGRectGetWidth(toFrame) < 120.0 ? 13.2 : 0.0;
         if (CGRectGetWidth(toFrame) < 120.0) {
             clone.alpha = 0.0;
         }
@@ -4479,10 +4484,13 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
     CGRect toFrame = [guestView convertRect:guestView.bounds toView:nil];
     if (CGRectIsEmpty(toFrame)) toFrame = [UIScreen mainScreen].bounds;
     __weak typeof(self) weakSelf = self;
+    CGRect openingStartFrame = CGRectMake(CGRectGetMidX(fromFrame) - 28.0,
+                                          CGRectGetMidY(fromFrame) - 28.0,
+                                          56.0, 56.0);
     [self animateTransitionCloneForState:state
-                               fromFrame:fromFrame
+                               fromFrame:openingStartFrame
                                  toFrame:toFrame
-                            cornerRadius:13.2
+                            cornerRadius:56.0 * 0.22
                               completion:^{
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (strongSelf == nil) return;

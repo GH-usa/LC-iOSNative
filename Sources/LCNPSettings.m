@@ -3683,11 +3683,10 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
         [kind isEqualToString:@"paused"] ||
         [kind isEqualToString:@"preparing"] ||
         [kind isEqualToString:@"installing"]) {
-        // 下载/准备/安装中圈旁必带百分比：准备中从 0% 起，
-        // 安装中用源内估算进度（25% 起爬、封顶 92%），
-        // 不再只转圈看不出进度。
-        double shown = [kind isEqualToString:@"installing"]
-            ? MAX(progress, 0.25) : progress;
+        // 下载/准备/安装中圈旁必带百分比：源内已给全程
+        // 连续进度（下载 0–90%、安装 90–99%），原样显示，
+        // 不再给安装段垫 25% 地板把进度打回去重走。
+        double shown = progress;
         // 百分比放圈正下方居中，圈内只留暂停/播放图标可点。
         NSString *percentTitle = [NSString stringWithFormat:@"%ld%%",
             (long)lround(shown * 100.0)];
@@ -3756,11 +3755,13 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
         [self setNeedsLayout];
         return;
     }
-    BOOL indeterminate = [kind isEqualToString:@"queued"] ||
-        (([kind isEqualToString:@"preparing"] ||
-          [kind isEqualToString:@"downloading"]) && progress <= 0.0);
-    double shownProgress = [kind isEqualToString:@"installing"]
-        ? MAX(progress, 0.25) : progress;
+    // 排队带已下进度时圈停在该进度，不归零转圈；
+    // 一点没下才是不定转圈。
+    BOOL indeterminate = progress <= 0.0 &&
+        ([kind isEqualToString:@"queued"] ||
+         [kind isEqualToString:@"preparing"] ||
+         [kind isEqualToString:@"downloading"]);
+    double shownProgress = progress;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     self.progressLayer.strokeEnd = indeterminate
@@ -4580,30 +4581,26 @@ static dispatch_queue_t LCNPAppUpdatesRefreshQueue(void) {
         result[@"available"] = available;
 
         NSMutableArray *recent = [NSMutableArray array];
-        // 最近更新同一份拷贝只留最新一条：身份=包名+文件夹
-        // +规范名，不带版本号；同包名多份拷贝各留一条，
-        // 不互相吞。没文件夹的旧记录退回包名+规范名。
+        // 最近更新同一应用只留最新一条：身份=规范名，不带
+        // 包名/文件夹/版本号。同一更新显式记录与对账记录
+        // 文件夹不同时按文件夹身份会出两行一模一样的（果多
+        // 2.0 同来源重复，真机截图）；同名多份拷贝行面也
+        // 无法区分，合并成一行。不同名同包名（抖多/果多）
+        // 规范名不同，各留一条不互相吞。没名称的旧记录
+        // 退回包名+文件夹身份。
         // 记录不保证新在前（旧包重装记录更新），先按身份
         // 选日期最新一条，同日选版本更高一条，再组行。
         NSArray<NSDictionary *> *updateRecords = LCNPUpdateRecords();
         NSMutableDictionary<NSString *, NSDictionary *> *bestRecent =
             [NSMutableDictionary dictionary];
         for (NSDictionary *record in updateRecords) {
-            NSString *identityName = LCNPStoreNormalizedName(
+            NSString *identityName = LCNPStoreCleanedName(
                 LCNPStringFromObject(record[@"name"]));
-            if (identityName.length == 0) {
-                identityName = LCNPStringFromObject(
-                    record[@"folderName"]) ?: @"";
-            }
-            NSString *identityFolder =
-                LCNPStringFromObject(record[@"folderName"]) ?: @"";
-            NSString *identity = identityFolder.length > 0
-                ? [NSString stringWithFormat:@"%@|%@|%@",
-                      LCNPStringFromObject(record[@"bundleId"]) ?: @"",
-                      identityFolder, identityName]
+            NSString *identity = identityName.length > 0
+                ? identityName
                 : [NSString stringWithFormat:@"%@|%@",
                       LCNPStringFromObject(record[@"bundleId"]) ?: @"",
-                      identityName];
+                      LCNPStringFromObject(record[@"folderName"]) ?: @""];
             NSDictionary *best = bestRecent[identity];
             if (best == nil) {
                 bestRecent[identity] = record;
@@ -5626,7 +5623,7 @@ heightForRowAtIndexPath:(NSIndexPath *)indexPath {
         NSString *dispatchState =
             LCNPStringFromObject(current[@"dispatchState"]) ?: @"";
         // 待发送/已暂停派发点按是催派发/恢复，乐观状态保持
-        // 安装中 100%，不误显暂停；等待确认点按才是暂停等待。
+        // 等待安装的 90%，不误显暂停；等待确认点按才是暂停等待。
         BOOL urgingDispatch =
             [currentKind isEqualToString:@"installing"] &&
             ([dispatchState isEqualToString:@"deferred"] ||
@@ -5639,7 +5636,7 @@ heightForRowAtIndexPath:(NSIndexPath *)indexPath {
                 : (pausing ? @"paused" : @"downloading"),
             @"dispatchState": urgingDispatch ? @"deferred"
                 : dispatchState,
-            @"progress": @(urgingDispatch ? 1.0 : progress),
+            @"progress": @(urgingDispatch ? 0.90 : progress),
             @"until": @([NSDate date].timeIntervalSince1970 + 4.0),
         };
         [self refreshVisibleProgressCells];

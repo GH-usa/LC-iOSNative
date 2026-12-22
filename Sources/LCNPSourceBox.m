@@ -212,6 +212,18 @@ static NSString *LCNPSBSpeed(double value) {
                                        countStyle:NSByteCountFormatterCountStyleFile]];
 }
 
+/// 全程一次连续进度（商店/源页/桌面同口径）：下载占
+/// 0–90%，下载完等待安装停 90%，安装占 90–99% 按派发
+/// 时长估算爬升，装完行移出即 100%。不再下载先冲
+/// 100%、安装又从 25% 重走一遍。
+static double LCNPSBOverallDownloadProgress(double rawProgress) {
+    return MIN(1.0, MAX(0.0, rawProgress)) * 0.90;
+}
+static double LCNPSBOverallInstallProgress(NSTimeInterval elapsed) {
+    return MIN(0.99, 0.91 + MAX(0.0, elapsed) * 0.0015);
+}
+static const double LCNPSBOverallWaitingProgress = 0.90;
+
 static NSString *LCNPSBElapsed(NSTimeInterval seconds) {
     NSInteger total = MAX(0, (NSInteger)seconds);
     if (total < 60) return [NSString stringWithFormat:@"%lds", (long)total];
@@ -1821,7 +1833,7 @@ static const void *LCNPSBEngineQueueKey = &LCNPSBEngineQueueKey;
                 [self saveJobs];
             }
             // 已下载完的旧任务被单行更新合并进来：必须触发派发，
-            // 只 pumpQueue（下载队列）会停在 deferred 显示 100%
+            // 只 pumpQueue（下载队列）会停在 deferred 显示等待安装
             // 没反应、不覆盖、不进最近更新。queueDispatch 自带
             // waiting/succeeded 守卫，不会重复派发。
             if (self.onJobCompleted != nil) {
@@ -7172,7 +7184,7 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
             [dispatch isEqualToString:@"waitingResult"];
         // 更新候选下旧任务不再认领，行回更新判定显示更新；
         // 但任务版本已达候选最新版（含同版本/build-only 真
-        // 更新）必须认领，待发送 100% 点按才能催派发、不另
+        // 更新）必须认领，待发送点按才能催派发、不另
         // 开重复任务。等待确认/已暂停派发始终认领收尾。
         if (candidate != nil && targetInstalled != nil && !waiting &&
             ![dispatch isEqualToString:@"pausedDispatch"]) {
@@ -7216,15 +7228,17 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         if ([state isEqualToString:@"completed"] &&
             ([dispatch isEqualToString:@"deferred"] ||
              [dispatch isEqualToString:@"pausedDispatch"])) {
-            // 待发送/已暂停派发不套安装中百分比：下载已完成、
-            // 还没交宿主（或已暂停等待），显示 100% 等待安装；
+            // 待发送/已暂停派发：下载已完成、还没交宿主
+            // （或已暂停等待），全程进度停在下载段终点
+            // 90% 等待安装，不先冲 100% 再回头；
             // dispatchState 带出去，点按分催派发/暂停口径。
             return @{@"kind": @"installing",
                      @"message": [dispatch
                          isEqualToString:@"pausedDispatch"]
                          ? @"已暂停安装" : @"等待安装",
                      @"dispatchState": dispatch ?: @"",
-                     @"progress": @1.0, @"job": job};
+                     @"progress": @(LCNPSBOverallWaitingProgress),
+                     @"job": job};
         }
         if ([state isEqualToString:@"completed"]) {
             NSTimeInterval since = [job[@"dispatchStartedAt"] doubleValue];
@@ -7233,17 +7247,21 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
                 MAX(0, [NSDate date].timeIntervalSince1970 - since);
             return @{@"kind": @"installing", @"since": @(since),
                      @"dispatchState": dispatch ?: @"",
-                     @"progress": @(MIN(0.92, 0.25 + elapsed / 180.0)),
+                     @"progress": @(LCNPSBOverallInstallProgress(elapsed)),
                      @"job": job};
         }
         if ([state isEqualToString:@"preparing"]) {
             return @{@"kind": @"preparing",
-                     @"progress": @([engine progressForJob:job]),
+                     @"progress": @(LCNPSBOverallDownloadProgress(
+                         [engine progressForJob:job])),
                      @"speed": @([engine speedForJob:job]), @"job": job};
         }
         if ([state isEqualToString:@"queued"]) {
-            NSMutableDictionary *queued =
-                [@{@"kind": @"queued", @"job": job} mutableCopy];
+            NSMutableDictionary *queued = [@{
+                @"kind": @"queued", @"job": job,
+                @"progress": @(LCNPSBOverallDownloadProgress(
+                    [engine progressForJob:job])),
+            } mutableCopy];
             if (job[@"errorMessage"] != nil) {
                 queued[@"message"] = job[@"errorMessage"];
             }
@@ -7251,11 +7269,13 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         }
         if ([state isEqualToString:@"paused"]) {
             return @{@"kind": @"paused",
-                     @"progress": @([engine progressForJob:job]),
+                     @"progress": @(LCNPSBOverallDownloadProgress(
+                         [engine progressForJob:job])),
                      @"speed": @([engine speedForJob:job]), @"job": job};
         }
         return @{@"kind": @"downloading",
-                 @"progress": @([engine progressForJob:job]),
+                 @"progress": @(LCNPSBOverallDownloadProgress(
+                     [engine progressForJob:job])),
                  @"speed": @([engine speedForJob:job]), @"job": job};
     }
     if (bestFailed != nil) {
@@ -7677,12 +7697,13 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
 - (NSArray<NSDictionary *> *)ignoredEntries { return [self updateSummary][@"ignored"]; }
 
 /// 最近更新行：与商店同一份 LCNPUpdateRecords、同一去重
-/// （同一份拷贝只留最新一条，身份=包名+文件夹+规范名）、
-/// 同一过滤（同包名一份都不剩才隐藏）、同一排序（日期
-/// 降序/同日版本降序/名称）。源页更新页与商店最近更新
-/// 同步显示，不各记一份。认拷贝口径同商店：文件夹精确
-/// （包名/名称核对）> 同包名+名称/版本唯一，认不准 app
-/// 为空只显示「已更新」，不串别份图标/打开目标。
+/// （同一应用只留最新一条，身份=规范名；同名同版本重复
+/// 记录读时已在 Common 合并）、同一过滤（同包名一份都
+/// 不剩才隐藏）、同一排序（日期降序/同日版本降序/名称）。
+/// 源页更新页与商店最近更新同步显示，不各记一份。认拷贝
+/// 口径同商店：文件夹精确（包名/名称核对）> 同包名+名称/
+/// 版本唯一，认不准 app 为空只显示「已更新」，不串别份
+/// 图标/打开目标。
 - (NSArray<NSDictionary *> *)recentUpdateRows {
     NSArray<NSDictionary *> *records = LCNPUpdateRecords() ?: @[];
     if (records.count == 0) return @[];
@@ -7690,17 +7711,11 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         [NSMutableDictionary dictionary];
     for (NSDictionary *record in records) {
         NSString *identityName = LCNPSBNormalizedName(record[@"name"]);
-        if (identityName.length == 0) {
-            identityName = LCNPSBString(record[@"folderName"]) ?: @"";
-        }
-        NSString *folder = LCNPSBString(record[@"folderName"]) ?: @"";
-        NSString *identity = folder.length > 0
-            ? [NSString stringWithFormat:@"%@|%@|%@",
-                  LCNPSBString(record[@"bundleId"]) ?: @"",
-                  folder, identityName]
+        NSString *identity = identityName.length > 0
+            ? identityName
             : [NSString stringWithFormat:@"%@|%@",
                   LCNPSBString(record[@"bundleId"]) ?: @"",
-                  identityName];
+                  LCNPSBString(record[@"folderName"]) ?: @""];
         NSDictionary *best = bestByIdentity[identity];
         if (best == nil) {
             bestByIdentity[identity] = record;
@@ -10113,23 +10128,24 @@ didCompleteWithError:(NSError *)error {
             kind = @"installing";
         }
         if (kind == nil) continue;
-        // 与商店同口径：待安装（deferred）100%，已派发安装中
-        // 估算 25% 起爬封顶 92%，下载/暂停真实进度。
+        // 与商店同口径全程连续：下载 0–90%，待安装停
+        // 90%，安装 90–99% 估算爬升，不回头重走。
         double progress = 0.0;
         if ([kind isEqualToString:@"installing"]) {
             if ([dispatch isEqualToString:@"deferred"] ||
                 [dispatch isEqualToString:@"pausedDispatch"]) {
-                progress = 1.0;
+                progress = LCNPSBOverallWaitingProgress;
             } else {
                 NSTimeInterval since =
                     [job[@"dispatchStartedAt"] doubleValue];
                 NSTimeInterval elapsed = since > 0
                     ? MAX(0, [NSDate date].timeIntervalSince1970 - since)
                     : 0;
-                progress = MIN(0.92, 0.25 + elapsed / 180.0);
+                progress = LCNPSBOverallInstallProgress(elapsed);
             }
         } else {
-            progress = [engine progressForJob:job];
+            progress = LCNPSBOverallDownloadProgress(
+                [engine progressForJob:job]);
         }
         progress = MIN(1.0, MAX(0.0, progress));
         NSMutableDictionary *item = [@{
@@ -10432,7 +10448,7 @@ didCompleteWithError:(NSError *)error {
     } else if ([kind isEqualToString:@"installFailed"]) {
         [self queueDispatchForJob:job manual:YES];
     } else if ([kind isEqualToString:@"installing"]) {
-        // 商店/更新页与桌面同一口径：待发送 100% 点按催派发
+        // 商店/更新页与桌面同一口径：待发送点按催派发
         // （排最前、位空立刻派，不打失败）；已暂停派发点按
         // 恢复；等待确认点按暂停等待（不打失败、放行后面
         // 更新），宿主已接住的安装本身停不了。
@@ -11040,7 +11056,7 @@ didCompleteWithError:(NSError *)error {
         return;
     }
     if (_dispatching) {
-        // 派发占用中新任务只能 deferred 100% 等：确保对账
+        // 派发占用中新任务只能 deferred 等待安装：确保对账
         // 看门狗在跑，占用卡死/装完能自愈放行，不永久堵。
         if (_dispatchTimer == nil) {
             _dispatchTimer = [NSTimer scheduledTimerWithTimeInterval:2.0
@@ -12581,22 +12597,26 @@ static void LCNPSBStyleCard(UIView *card) {
         fraction = stateProgress;
     } else if ([kind isEqualToString:@"queued"]) {
         title = @"等待中"; color = [UIColor systemGrayColor];
+        fraction = stateProgress;
     } else if ([kind isEqualToString:@"installing"]) {
         if ([job[@"dispatchState"] isEqualToString:@"pausedDispatch"] ||
             [state[@"dispatchState"] isEqualToString:@"pausedDispatch"] ||
             [state[@"message"] isEqualToString:@"已暂停安装"]) {
             title = @"已暂停安装"; color = [UIColor systemGrayColor];
-            fraction = 1.0;
+            fraction = LCNPSBOverallWaitingProgress;
         } else if ([job[@"dispatchState"] isEqualToString:@"deferred"] ||
             [state[@"message"] isEqualToString:@"等待安装"]) {
-            // 待发送还没交宿主：等待安装，不套安装中百分比。
+            // 待发送还没交宿主：等待安装，停在下载段终点。
             title = @"等待安装"; color = [UIColor systemGrayColor];
-            fraction = 1.0;
+            fraction = LCNPSBOverallWaitingProgress;
         } else {
             NSTimeInterval started = [job[@"dispatchStartedAt"] doubleValue];
             NSTimeInterval elapsed = started > 0
                 ? [[NSDate date] timeIntervalSince1970] - started : 0;
-            fraction = MIN(0.92, 0.25 + elapsed / 180.0);
+            // state 已带全程进度时以它为准，与商店/桌面同数。
+            fraction = state[@"progress"] != nil
+                ? stateProgress
+                : LCNPSBOverallInstallProgress(elapsed);
             title = [NSString stringWithFormat:@"安装中 %ld%%",
                 (long)llround(fraction * 100)];
         }
@@ -15656,7 +15676,10 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
                 : [state isEqualToString:@"preparing"] ? @"connecting"
                 : @"downloading",
             @"job": job,
-            @"progress": @([engine progressForJob:job]),
+            // 下载页与商店同口径全程进度（下载段 0–90%），
+            // 不在下载页先冲 100% 再到商店回头。
+            @"progress": @(LCNPSBOverallDownloadProgress(
+                [engine progressForJob:job])),
             @"speed": @([engine speedForJob:job]),
         };
         CGFloat pillX = compact ? sideMargin : textX;

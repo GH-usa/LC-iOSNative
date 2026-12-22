@@ -847,7 +847,8 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 
 
 /// 下载/安装中状态上格：压暗 + 进度环/百分比（与商店同
-/// 口径，安装估算、待安装 100%），圈内暂停/播放图标，
+/// 口径全程连续：下载 0–90%、待安装 90%、安装 90–99%），
+/// 圈内暂停/播放图标，
 /// 排队显示「等待」。置 nil 立刻恢复正常图标（去压暗），
 /// 装完/失败/取消都走这里清掉。
 - (void)setInstallState:(NSDictionary *)installState {
@@ -878,8 +879,8 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     self.installOverlayView.hidden = NO;
     self.installOverlayView.backgroundColor = [UIColor
         colorWithWhite:0.0 alpha:paused ? 0.55 : 0.45];
-    // 与商店同口径：全程进度环+百分比（下载真实进度、安装
-    // 估算进度、待安装 100%），不再安装中只转圈没百分比；
+    // 与商店同口径：全程一次连续进度环+百分比（下载
+    // 0–90%、待安装 90%、安装估算 90–99%），不回头重走；
     // 圈内暂停图标、已暂停播放图标，点按暂停/续传不变。
     self.installRingTrackLayer.hidden = NO;
     self.installRingLayer.hidden = NO;
@@ -1152,19 +1153,31 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
                 CGRectGetMidX(iconFrame) - dotSide / 2.0, dotY,
                 dotSide, dotSide);
         } else {
-            // 有标题：蓝点紧贴标题首行文字左侧，点心与首行
-            // 文字矩形垂直居中对齐。不再叠字形视觉中心偏移
-            // 修正——中文/拉丁混排时偏移口径不一，点反而
-            // 上下漂移对不齐文字；按文字矩形算三套布局一致。
+            // 有标题：蓝点紧贴标题首字左侧，点心与首行文字
+            // 同高居中。不能按 textRect.origin.y 算：它给的
+            // 是贴顶矩形，UILabel 实际把文字块在框内垂直
+            // 居中绘制（单行字在两行高框里下沉半行），按
+            // textRect 算点就浮在标题上方（真机反馈）。改按
+            // 文字实高算居中后的首行基线，点心对齐字形
+            // 视觉中心（基线 - capHeight/2），三套布局一致。
             CGRect nameFrame = self.nameLabel.frame;
             CGRect textRect = [self.nameLabel
                 textRectForBounds:self.nameLabel.bounds
                 limitedToNumberOfLines:self.nameLabel.numberOfLines];
-            CGFloat firstLineHeight = textRect.size.height > 0.0
-                ? MIN(textRect.size.height, self.nameLabel.font.lineHeight)
-                : self.nameLabel.font.lineHeight;
-            CGFloat dotCenterY = CGRectGetMinY(nameFrame) +
-                textRect.origin.y + firstLineHeight / 2.0;
+            CGFloat (^dotCenterYForFrame)(CGRect) =
+                ^CGFloat(CGRect frame) {
+                UIFont *font = self.nameLabel.font;
+                CGSize fitted = [self.nameLabel sizeThatFits:
+                    CGSizeMake(MAX(1.0, CGRectGetWidth(frame)),
+                               CGFLOAT_MAX)];
+                CGFloat blockHeight = fitted.height > 0.0
+                    ? MIN(ceil(fitted.height), CGRectGetHeight(frame))
+                    : MIN(font.lineHeight, CGRectGetHeight(frame));
+                CGFloat textTop = CGRectGetMinY(frame) +
+                    MAX(0.0, (CGRectGetHeight(frame) - blockHeight) / 2.0);
+                return textTop + font.ascender - font.capHeight / 2.0;
+            };
+            CGFloat dotCenterY = dotCenterYForFrame(nameFrame);
             if (self.cardStyle &&
                 !(self.layoutMode == LCNPDesktopLayoutModeAnimeCard)) {
                 // 左对齐卡片：蓝点占标题原左端，标题右移
@@ -1204,12 +1217,9 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
                 nameFrame.origin.x = groupX + dotSide + dotGap -
                     textRect.origin.x;
                 self.nameLabel.frame = nameFrame;
-                firstLineHeight = textRect.size.height > 0.0
-                    ? MIN(textRect.size.height,
-                          self.nameLabel.font.lineHeight)
-                    : self.nameLabel.font.lineHeight;
-                dotCenterY = CGRectGetMinY(nameFrame) +
-                    textRect.origin.y + firstLineHeight / 2.0;
+                // 框宽收窄后行数可能变（长名折两行），按新框
+                // 重算首行字形中心，点不浮在标题上方。
+                dotCenterY = dotCenterYForFrame(nameFrame);
                 self.blueDotView.frame = CGRectMake(
                     groupX, dotCenterY - dotSide / 2.0,
                     dotSide, dotSide);
@@ -7153,16 +7163,17 @@ oppositeMultitask:(BOOL)currentlyMultitask {
             [[LCNPDesktopManager sharedManager] isDesktopVisible]];
     });
 
-    // iOS 原生打开动画：图标位置的圆角矩形窗口展开成全屏，
-    // 图标随展开同步放大、晚段才淡出，桌面同步缩小+变淡退后
-    // （alpha/transform 模拟原生退后模糊感），客体出来直接接内容。
-    // 窗口内部透明（透出退后的桌面），不建整屏玻璃克隆、不截
-    // 桌面快照、不加任何全屏模糊/白层——旧版叠加就是整屏白。
+    // 打开效果照三合一（见下），不加全屏模糊/白层。
     [self.launchCloneView removeFromSuperview];
-    UIView *clone = [[UIView alloc] initWithFrame:iconFrame];
+    // 打开效果照三合一：目标窗从 56pt 方框弹簧展开到全屏，
+    // 圆角 56*0.22 收平；不播图标单独放大，桌面不退后不变淡。
+    CGRect launchStartFrame = CGRectMake(CGRectGetMidX(iconFrame) - 28.0,
+                                         CGRectGetMidY(iconFrame) - 28.0,
+                                         56.0, 56.0);
+    UIView *clone = [[UIView alloc] initWithFrame:launchStartFrame];
     clone.backgroundColor = [UIColor clearColor];
     clone.clipsToBounds = YES;
-    clone.layer.cornerRadius = CGRectGetWidth(iconFrame) * 0.225;
+    clone.layer.cornerRadius = 56.0 * 0.22;
     clone.layer.cornerCurve = kCACornerCurveContinuous;
     // 不挂 shadow：clipsToBounds 下阴影本就被裁掉，留着只增加
     // 展开逐帧的离屏渲染负担。
@@ -7172,12 +7183,10 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     cloneIcon.image = [app iconImage];
     cloneIcon.contentMode = UIViewContentModeScaleAspectFill;
     cloneIcon.clipsToBounds = YES;
-    cloneIcon.layer.cornerRadius = CGRectGetWidth(iconFrame) * 0.225;
+    cloneIcon.layer.cornerRadius = 56.0 * 0.22;
     cloneIcon.layer.cornerCurve = kCACornerCurveContinuous;
-    cloneIcon.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin |
-                                 UIViewAutoresizingFlexibleRightMargin |
-                                 UIViewAutoresizingFlexibleTopMargin |
-                                 UIViewAutoresizingFlexibleBottomMargin;
+    cloneIcon.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                                 UIViewAutoresizingFlexibleHeight;
     cloneIcon.tag = 2001;
     [clone addSubview:cloneIcon];
     [window addSubview:clone];
@@ -7217,38 +7226,18 @@ oppositeMultitask:(BOOL)currentlyMultitask {
             }
         });
     }
-    // 图标随展开放大、晚段淡出（不再 0.16 秒早消失留空框）：
-    // 放大与窗口展开共用同一弹簧参数完全同步；淡出延后 0.05 秒、
-    // EaseIn 前慢后快，约 0.37 秒淡完，贴近弹簧落定时刻。
-    CGFloat iconZoom = LCNPClamp(CGRectGetWidth(window.bounds) /
-                                     MAX(CGRectGetWidth(iconFrame), 1.0) * 0.45,
-                                 2.2, 3.0);
-    [UIView animateWithDuration:0.32
-                          delay:0.05
-                        options:UIViewAnimationOptionCurveEaseIn |
-                                UIViewAnimationOptionBeginFromCurrentState
-                     animations:^{
-        cloneIcon.alpha = 0.0;
-    } completion:nil];
-    // 圆角窗口弹簧展开全屏（原生手感：0.45 秒、阻尼 0.82 带轻微
-    // 过冲落定、初速 0.3 起步不拖沓），圆角同弹簧连续过渡到
-    // 屏角半径；桌面只缩到 0.94 并淡到 0.45、壁纸缩 0.97 淡到
-    // 0.80，模拟原生退后变糊/压暗，不加全屏白层。
-    LCNPAnimateLaunchCornerRadius(clone, 48.0, 0.45, 0.82);
+    // 三合一打开参数：0.45 秒、弹簧阻尼 0.85、初速 0、EaseOut，
+    // 圆角同程收平到 0；图标随窗口整体展开，客体出来直接接内容。
+    LCNPAnimateLaunchCornerRadius(clone, 0.0, 0.45, 0.85);
     [UIView animateWithDuration:0.45
                           delay:0.0
-         usingSpringWithDamping:0.82
-          initialSpringVelocity:0.3
-                        options:UIViewAnimationOptionBeginFromCurrentState
+         usingSpringWithDamping:0.85
+          initialSpringVelocity:0.0
+                        options:UIViewAnimationOptionCurveEaseOut |
+                                UIViewAnimationOptionBeginFromCurrentState |
+                                UIViewAnimationOptionAllowUserInteraction
                      animations:^{
         clone.frame = window.bounds;
-        cloneIcon.transform = CGAffineTransformMakeScale(iconZoom, iconZoom);
-        weakSelf.contentView.transform =
-            CGAffineTransformMakeScale(0.94, 0.94);
-        weakSelf.contentView.alpha = 0.45;
-        weakSelf.wallpaperView.transform =
-            CGAffineTransformMakeScale(0.97, 0.97);
-        weakSelf.wallpaperView.alpha = 0.80;
     } completion:nil];
 }
 

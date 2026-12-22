@@ -745,6 +745,114 @@ static NSMutableDictionary *LCNPMutableDefaultsDictionary(NSString *suffix) {
     return [NSMutableDictionary dictionary];
 }
 
+/// 最近更新去重键：规范名+目标版本。同一更新会被记两条——
+/// 安装成功显式记一条（新文件夹/带来源说明），随后版本对账
+/// 又按旧文件夹/旧键记一条（无来源、说明常为空），两条包名/
+/// 文件夹/来源字段都可能不同，按文件夹身份去重挡不住，商店
+/// 最近更新就出两行一模一样的（果多 2.0 同来源重复，真机
+/// 截图）。同名同版本在最近更新里本就无法区分，按同一条合并；
+/// 不同名同包名（抖多/果多）键不同，不互相吞。
+static NSString *LCNPUpdateRecordDedupeKey(NSDictionary *record) {
+    NSString *name = LCNPStringFromObject(record[@"name"]) ?: @"";
+    NSMutableString *normalized = [NSMutableString string];
+    NSString *lower = name.lowercaseString;
+    NSCharacterSet *allowed = [NSCharacterSet alphanumericCharacterSet];
+    for (NSUInteger i = 0; i < lower.length; i++) {
+        unichar c = [lower characterAtIndex:i];
+        if ([allowed characterIsMember:c]) {
+            [normalized appendFormat:@"%C", c];
+        }
+    }
+    NSString *version = [[LCNPStringFromObject(record[@"toVersion"]) ?: @""
+        stringByTrimmingCharactersInSet:
+            [NSCharacterSet whitespaceAndNewlineCharacterSet]]
+        lowercaseString];
+    if (version.length > 1 &&
+        ([version hasPrefix:@"v"] || [version hasPrefix:@"V"]) &&
+        [version characterAtIndex:1] >= '0' &&
+        [version characterAtIndex:1] <= '9') {
+        version = [version substringFromIndex:1];
+    }
+    if (normalized.length == 0 || version.length == 0) {
+        // 没名/没版本无法判重，按原身份逐条保留不误吞。
+        return [NSString stringWithFormat:@"%@|%@|%@|%@",
+            LCNPStringFromObject(record[@"key"]) ?: @"",
+            LCNPStringFromObject(record[@"bundleId"]) ?: @"",
+            LCNPStringFromObject(record[@"folderName"]) ?: @"",
+            version];
+    }
+    return [NSString stringWithFormat:@"%@|%@", normalized, version];
+}
+
+/// 合并同名同版本重复记录：保留信息最全的一条（说明/来源/
+/// 文件夹优先），缺的字段从被合并条补，日期取最新，任一条
+/// 未打开则合并后仍未打开（蓝点不被合并吞掉）。
+static NSMutableArray *LCNPDedupedUpdateRecords(NSMutableArray *records) {
+    NSMutableDictionary<NSString *, NSMutableDictionary *> *byKey =
+        [NSMutableDictionary dictionary];
+    NSMutableArray<NSMutableDictionary *> *result = [NSMutableArray array];
+    BOOL merged = NO;
+    for (NSMutableDictionary *record in records) {
+        NSString *key = LCNPUpdateRecordDedupeKey(record);
+        NSMutableDictionary *kept = byKey[key];
+        if (kept == nil) {
+            byKey[key] = record;
+            [result addObject:record];
+            continue;
+        }
+        merged = YES;
+        // 信息完整度：有说明/来源/文件夹的条作主体，字段不丢。
+        NSInteger keptScore =
+            (LCNPStringFromObject(kept[@"description"]).length > 0) +
+            (LCNPStringFromObject(kept[@"sourceName"]).length > 0) +
+            (LCNPStringFromObject(kept[@"folderName"]).length > 0);
+        NSInteger recordScore =
+            (LCNPStringFromObject(record[@"description"]).length > 0) +
+            (LCNPStringFromObject(record[@"sourceName"]).length > 0) +
+            (LCNPStringFromObject(record[@"folderName"]).length > 0);
+        NSMutableDictionary *primary = recordScore > keptScore ? record : kept;
+        NSMutableDictionary *secondary = primary == record ? kept : record;
+        for (NSString *field in @[@"key", @"bundleId", @"folderName",
+                                  @"name", @"fromVersion", @"description",
+                                  @"sourceName"]) {
+            if (LCNPStringFromObject(primary[field]).length == 0 &&
+                LCNPStringFromObject(secondary[field]).length > 0) {
+                primary[field] = secondary[field];
+            }
+        }
+        NSDate *primaryDate =
+            [primary[@"date"] isKindOfClass:[NSDate class]]
+                ? primary[@"date"] : nil;
+        NSDate *secondaryDate =
+            [secondary[@"date"] isKindOfClass:[NSDate class]]
+                ? secondary[@"date"] : nil;
+        if (secondaryDate != nil &&
+            (primaryDate == nil ||
+             [secondaryDate compare:primaryDate] == NSOrderedDescending)) {
+            primary[@"date"] = secondaryDate;
+        }
+        primary[@"opened"] =
+            @([primary[@"opened"] boolValue] &&
+              [secondary[@"opened"] boolValue]);
+        if (primary != kept) {
+            NSUInteger index = [result indexOfObject:kept];
+            if (index != NSNotFound) result[index] = primary;
+            byKey[key] = primary;
+        }
+    }
+    if (!merged) return records;
+    // 合并后按日期新到旧排，主体条位置不代表更新时刻。
+    [result sortUsingComparator:
+        ^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        NSDate *dateA = [a[@"date"] isKindOfClass:[NSDate class]]
+            ? a[@"date"] : [NSDate distantPast];
+        NSDate *dateB = [b[@"date"] isKindOfClass:[NSDate class]]
+            ? b[@"date"] : [NSDate distantPast];
+        return [dateB compare:dateA];
+    }];
+    return result;
+}
+
 static NSMutableArray *LCNPMutableUpdateRecords(void) {
     id stored = [[LCNPEnv pluginDefaults]
         objectForKey:LCNPUpdateDefaultsKey(@"updateRecords")];
@@ -757,7 +865,8 @@ static NSMutableArray *LCNPMutableUpdateRecords(void) {
             }
         }
     }
-    return records;
+    // 读时去重：存量重复记录立刻只显一条，下次保存落盘清掉。
+    return LCNPDedupedUpdateRecords(records);
 }
 
 static void LCNPSaveUpdateRecords(NSArray *records) {
