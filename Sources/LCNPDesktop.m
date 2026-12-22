@@ -1420,11 +1420,19 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 @property (nonatomic, strong) NSMutableSet<NSString *> *revealedHiddenNames;
 @property (nonatomic, weak) LCNPAppIconView *folderCandidateView;
 @property (nonatomic, assign) CGPoint folderCandidateCenter;
-/// 候选判定半径（x/y 分开，按格步距算，只认目标原始槽位中心）。
+/// 候选判定半径（x/y 分开，按格步距算；原始槽位与让位后
+/// 可见位置双锚点，见 folderCandidateAtPoint）。
 @property (nonatomic, assign) CGPoint folderCandidateRadii;
 @property (nonatomic, assign) BOOL folderArmed;
 @property (nonatomic, assign) NSTimeInterval folderCandidateSince;
 @property (nonatomic, assign) NSInteger folderCandidateToken;
+/// 停留起算点：区内移动超过阈值就重置停留计时（划过不武装，
+/// 停住才武装）；最近距离用于识别穿过中心继续拖的换位意图。
+@property (nonatomic, assign) CGPoint folderCandidateDwellPoint;
+@property (nonatomic, assign) CGFloat folderCandidateClosest;
+/// 穿过目标中心继续拖后抑制该目标再进候选，直到拖出其判定区，
+/// 免得换位途中反复冻结让位布局。
+@property (nonatomic, copy) NSString *folderSuppressedFolderName;
 @property (nonatomic, assign) CGPoint lastDragPoint;
 @property (nonatomic, assign) BOOL sourcesPrefetchStarted;
 /// 桌面安装中状态缓存：folderName -> 状态（已装那份），
@@ -6446,6 +6454,7 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     self.dragPreviewGridApps = self.dragOriginalGridApps;
     self.dragPreviewDockApps = self.dragOriginalDockApps;
     self.lastEdgeFlipTime = 0;
+    self.folderSuppressedFolderName = nil;
     [self clearFolderCandidate];
     // 原位隐藏只留空位，克隆跟手，避免重叠出两个图标。
     iconView.alpha = 0.0;
@@ -6589,59 +6598,55 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     }
 }
 
-/// 文件夹候选：被拖图标中心进入目标原始槽位的中心区才算。
-/// 中心区取步距约三分之一（椭圆），槽位边缘与缝隙留给换位：
-/// 划过邻居、拖到缝隙照常让位，只有叠准中心才进候选。
-/// 已进候选后带 10pt 粘滞：区内小幅移动/手指抖动不换候选、
-/// 不重置停留计时；拖出粘滞区才取消，恢复换位。
+/// 文件夹候选：被拖图标中心进入目标判定区才算。双锚点取近者：
+/// 目标原始槽位中心 + 让位预览后目标可见图标中心。只认原始槽位
+/// 时，让位一触发目标就被挤走一格，用户自然追着可见图标叠，
+/// 叠准了判定圈里却没有目标（原位是空位），停再久也不武装；
+/// 只认可见位置时，目标随预览反复逃，候选身份/中心跟着漂。
+/// 双锚点下叠原位停住、追可见图标停住都认同一目标，候选身份
+/// 按应用稳定，停留计时不因锚点切换重置。
+/// 判定区取步距约 0.44 倍（椭圆）：叠上图标大半即进候选，
+/// 是否成文件夹由停住判定决定（见 updateDragAtPoint），
+/// 划过不停照常换位。
 - (LCNPAppIconView *)folderCandidateAtPoint:(CGPoint)point
                                      center:(CGPoint *)outCenter {
-    if (self.folderCandidateView != nil) {
-        CGFloat rx = MAX(1.0, self.folderCandidateRadii.x + 10.0);
-        CGFloat ry = MAX(1.0, self.folderCandidateRadii.y + 10.0);
-        CGFloat nd = hypot((point.x - self.folderCandidateCenter.x) / rx,
-                           (point.y - self.folderCandidateCenter.y) / ry);
-        if (nd <= 1.0) {
-            if (outCenter != NULL) *outCenter = self.folderCandidateCenter;
-            return self.folderCandidateView;
-        }
-    }
-    CGRect dockFrame = [self.dockView convertRect:self.dockView.bounds
-                                           toView:self.view];
-    BOOL overDock = [LCNPSettings dockEnabled] && !self.dockView.hidden &&
-        CGRectContainsPoint(CGRectInset(dockFrame, -6.0, -12.0), point);
-    NSArray<LCNPAppModel *> *apps = overDock
-        ? (self.dragOriginalDockApps ?: @[])
-        : (self.dragOriginalGridApps ?: @[]);
-    CGFloat radiusX = overDock
-        ? MIN(40.0, MAX(30.0, CGRectGetWidth(dockFrame) / 4.0 * 0.34))
-        : MIN(46.0, MAX(30.0, self.gridCellWidth * 0.34));
-    CGFloat radiusY = overDock
-        ? MIN(40.0, MAX(30.0, CGRectGetHeight(dockFrame) * 0.34))
-        : MIN(46.0, MAX(30.0, self.gridCellHeight * 0.34));
+    CGFloat radiusX = MIN(52.0, MAX(36.0, self.gridCellWidth * 0.44));
+    CGFloat radiusY = MIN(52.0, MAX(36.0, self.gridCellHeight * 0.44));
     LCNPAppIconView *candidate = nil;
     CGPoint candidateCenter = CGPointZero;
     CGFloat bestDistance = 1.0;
+    NSMutableArray<LCNPAppModel *> *apps = [NSMutableArray array];
+    [apps addObjectsFromArray:self.dragOriginalGridApps ?: @[]];
+    [apps addObjectsFromArray:self.dragOriginalDockApps ?: @[]];
     for (LCNPAppModel *app in apps) {
         if (app == nil ||
             [app.folderName isEqualToString:self.draggingApp.folderName] ||
             [app.folderName hasPrefix:@"__LCNPInstalling__"]) {
             continue;
         }
-        CGPoint center = [self originalIconCenterForApp:app isDock:overDock];
-        if (!overDock &&
-            !CGRectContainsPoint(CGRectInset(self.scrollView.frame, -2.0, -2.0),
-                                 center)) {
-            continue;
-        }
-        CGFloat distance = hypot((point.x - center.x) / radiusX,
-                                 (point.y - center.y) / radiusY);
-        if (distance >= bestDistance) continue;
         LCNPAppIconView *view = [self dragIconViewForApp:app];
         if (view == nil) continue;
-        bestDistance = distance;
-        candidate = view;
-        candidateCenter = center;
+        BOOL isDock = [self indexOfApp:app
+                               inArray:self.dragOriginalDockApps ?: @[]] !=
+            NSNotFound &&
+            [self indexOfApp:app
+                     inArray:self.dragOriginalGridApps ?: @[]] == NSNotFound;
+        CGPoint anchors[2];
+        anchors[0] = [self originalIconCenterForApp:app isDock:isDock];
+        CGRect visibleIcon = [view convertRect:[view iconImageFrameInBounds]
+                                        toView:self.view];
+        anchors[1] = CGPointMake(CGRectGetMidX(visibleIcon),
+                                 CGRectGetMidY(visibleIcon));
+        for (NSInteger i = 0; i < 2; i++) {
+            CGPoint center = anchors[i];
+            if (center.x < -500.0 || center.y < -500.0) continue;
+            CGFloat distance = hypot((point.x - center.x) / radiusX,
+                                     (point.y - center.y) / radiusY);
+            if (distance >= bestDistance) continue;
+            bestDistance = distance;
+            candidate = view;
+            candidateCenter = center;
+        }
     }
     if (candidate != nil) {
         self.folderCandidateRadii = CGPointMake(radiusX, radiusY);
@@ -6658,12 +6663,14 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     self.folderCandidateRadii = CGPointZero;
     self.folderArmed = NO;
     self.folderCandidateSince = 0;
+    self.folderCandidateDwellPoint = CGPointZero;
+    self.folderCandidateClosest = CGFLOAT_MAX;
     self.folderCandidateToken++;
 }
 
-/// 候选停留 0.30 秒武装。计时只在进候选时起算，区内移动不重置；
-/// 武装时目标已在候选进入时回到原始槽位（见 updateDrag），
-/// 中心固定不漂，松手判定与武装判定用同一中心同一半径。
+/// 候选停住 0.30 秒武装。停留计时在进候选/区内大幅移动时
+/// 起算（见 updateDragAtPoint），划过不停不武装；武装时画面
+/// 回原始布局，目标滑回克隆正下方放大，松手成文件夹。
 - (void)scheduleFolderArmForCandidate:(LCNPAppIconView *)candidate {
     NSInteger token = ++self.folderCandidateToken;
     __weak typeof(self) weakSelf = self;
@@ -6683,13 +6690,17 @@ oppositeMultitask:(BOOL)currentlyMultitask {
         }
         CGPoint ctr = strongSelf.folderCandidateCenter;
         CGPoint last = strongSelf.lastDragPoint;
-        CGFloat rx = MAX(1.0, strongSelf.folderCandidateRadii.x + 10.0);
-        CGFloat ry = MAX(1.0, strongSelf.folderCandidateRadii.y + 10.0);
+        CGFloat rx = MAX(1.0, strongSelf.folderCandidateRadii.x + 14.0);
+        CGFloat ry = MAX(1.0, strongSelf.folderCandidateRadii.y + 14.0);
         if (hypot((last.x - ctr.x) / rx,
                   (last.y - ctr.y) / ry) > 1.0) return;
         strongSelf.folderArmed = YES;
         c.alpha = 0.78;
         c.transform = CGAffineTransformMakeScale(1.18, 1.18);
+        [strongSelf layoutDragPreviewAnimatedWithGrid:
+                        strongSelf.dragOriginalGridApps ?: @[]
+                                                 dock:
+                        strongSelf.dragOriginalDockApps ?: @[]];
         [[[UIImpactFeedbackGenerator alloc]
             initWithStyle:UIImpactFeedbackStyleMedium]
             impactOccurred];
@@ -6735,39 +6746,75 @@ oppositeMultitask:(BOOL)currentlyMultitask {
         }
     }
 
-    // 原生拖叠：叠准目标原始槽位中心区进候选，画面立刻回原始
-    // 布局让目标回到克隆下方（不再被让位预览挤走），目标微放大
-    // 提示停住；停满 0.30 秒武装，松手成文件夹。区内移动不
-    // 重置计时；拖出候选区取消并恢复让位换位。未武装松手按
-    // 已存的换位预览落位（快速叠过松手仍是换位，不回原位）。
+    // 原生拖叠：叠上目标判定区进候选（双锚点，见
+    // folderCandidateAtPoint），画面冻结在当前让位布局、目标
+    // 微放大提示；停住 0.30 秒武装，画面回原始布局目标滑回
+    // 克隆下方，松手成文件夹。区内大幅移动重置停留计时
+    // （划过不停不武装）；穿过中心继续拖远判定为换位意图，
+    // 抑制该目标并恢复让位；拖出判定区取消候选恢复换位。
+    // 未武装松手按已存换位预览落位。
     CGPoint dragPoint = [self dragIconCenter];
     self.lastDragPoint = dragPoint;
     CGPoint candidateCenter = CGPointZero;
     LCNPAppIconView *candidate =
         [self folderCandidateAtPoint:dragPoint center:&candidateCenter];
     BOOL hadFolderCandidate = self.folderCandidateView != nil;
+    if (candidate != nil &&
+        [candidate.app.folderName
+            isEqualToString:self.folderSuppressedFolderName]) {
+        // 穿过中心后的抑制期：当无候选，照常让位换位；拖出
+        // 该目标判定区（candidate 变 nil 或换人）才解除抑制。
+        candidate = nil;
+    } else if (self.folderSuppressedFolderName != nil) {
+        self.folderSuppressedFolderName = nil;
+    }
     if (candidate != nil) {
+        CGFloat centerDistance = hypot(dragPoint.x - candidateCenter.x,
+                                       dragPoint.y - candidateCenter.y);
         if (self.folderCandidateView != candidate) {
             [self clearFolderCandidate];
             self.folderCandidateView = candidate;
             self.folderCandidateCenter = candidateCenter;
             self.folderCandidateSince =
                 [NSDate timeIntervalSinceReferenceDate];
+            self.folderCandidateDwellPoint = dragPoint;
+            self.folderCandidateClosest = centerDistance;
             self.folderArmed = NO;
             candidate.alpha = 0.90;
             candidate.transform = CGAffineTransformMakeScale(1.08, 1.08);
             [self scheduleFolderArmForCandidate:candidate];
-            [self layoutDragPreviewAnimatedWithGrid:
-                      self.dragOriginalGridApps ?: @[]
-                                               dock:
-                      self.dragOriginalDockApps ?: @[]];
+        } else {
+            self.folderCandidateCenter = candidateCenter;
+            self.folderCandidateClosest =
+                MIN(self.folderCandidateClosest, centerDistance);
+            if (!self.folderArmed &&
+                self.folderCandidateClosest < 20.0 &&
+                centerDistance > 34.0) {
+                // 已叠准中心又继续拖远：是换位不是建文件夹。
+                self.folderSuppressedFolderName =
+                    candidate.app.folderName;
+                [self clearFolderCandidate];
+                candidate = nil;
+            } else if (!self.folderArmed &&
+                       hypot(dragPoint.x -
+                                 self.folderCandidateDwellPoint.x,
+                             dragPoint.y -
+                                 self.folderCandidateDwellPoint.y) >
+                           18.0) {
+                // 还在移动：停留计时从当前位置重新起算，
+                // 停住满 0.30 秒才武装。
+                self.folderCandidateSince =
+                    [NSDate timeIntervalSinceReferenceDate];
+                self.folderCandidateDwellPoint = dragPoint;
+                [self scheduleFolderArmForCandidate:candidate];
+            }
         }
-        if (self.folderArmed) {
+        if (candidate != nil && self.folderArmed) {
             // 已武装：冻结原始布局，目标稳定不动等松手成文件夹。
             return;
         }
-        // 未武装：往下照常算换位预览存着，但不布局（画面保持
-        // 原始布局、目标不逃），停住等计时武装。
+        // 未武装：往下照常算换位预览存着，但不布局（画面冻结，
+        // 目标不逃），停住等计时武装。
     } else if (hadFolderCandidate) {
         [self clearFolderCandidate];
     }
@@ -6937,8 +6984,8 @@ oppositeMultitask:(BOOL)currentlyMultitask {
         self.folderCandidateView != nil) {
         CGPoint iconCenter = [self dragIconCenter];
         CGPoint ctr = self.folderCandidateCenter;
-        CGFloat rx = MAX(1.0, self.folderCandidateRadii.x + 10.0);
-        CGFloat ry = MAX(1.0, self.folderCandidateRadii.y + 10.0);
+        CGFloat rx = MAX(1.0, self.folderCandidateRadii.x + 14.0);
+        CGFloat ry = MAX(1.0, self.folderCandidateRadii.y + 14.0);
         armedInRange = hypot((iconCenter.x - ctr.x) / rx,
                              (iconCenter.y - ctr.y) / ry) <= 1.0;
     }
