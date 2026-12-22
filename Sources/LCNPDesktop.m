@@ -1165,9 +1165,14 @@ oppositeMultitask:(BOOL)currentlyMultitask;
 - (void)handleEditSettingsTap;
 - (void)handleEditNativeTap;
 - (void)scheduleIconLoading;
+- (NSString *)iconLoadKeyForApp:(LCNPAppModel *)app;
 - (void)loadNextIconBatchWithToken:(NSUInteger)token
-                             queue:(NSMutableArray<LCNPAppModel *> *)queue;
-- (void)refreshIconViewsFromCache;
+                             queue:(NSMutableArray<LCNPAppModel *> *)queue
+                        viewsByKey:(NSDictionary<NSString *,
+                                        NSArray<LCNPAppIconView *> *> *)viewsByKey;
+- (void)refreshIconViewsForLoadedKeys:(NSSet<NSString *> *)loadedKeys
+                           viewsByKey:(NSDictionary<NSString *,
+                                        NSArray<LCNPAppIconView *> *> *)viewsByKey;
 - (void)showMessage:(NSString *)message attempt:(NSInteger)attempt;
 - (void)showMessage:(NSString *)message;
 - (void)reverseLaunchAnimationToRect:(CGRect)iconFrame;
@@ -3533,10 +3538,13 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     [self scheduleIconLoading];
 }
 
-#pragma mark 图标分片加载（主线程）
+#pragma mark 图标分片加载（主线程时间预算）
 
-/// 图标在主线程分片加载：Dock 与当前页优先，其余随后；每批少量、批间让出主线程，
-/// 桌面先用占位图显示，图标到了再刷新对应格子，不卡死刷新、图标最终能显示。
+/// 图标分片加载：Dock 与当前页优先，其余随后；桌面先用占位图显示，
+/// 图标到了只刷新本批涉及的格子。私有 generateIconForBundleURL 没有
+/// 可后台调用的证据，iconImage 也明确只在主线程真正加载，所以生成仍留
+/// 主线程，但每批按约 8ms 时间预算截断、批间隔 0.05 秒让出 runloop，
+/// 滚动/拖动中整批推迟，不跟触摸抢主线程；应用再多桌面也能点、能滑。
 - (void)scheduleIconLoading {
     self.iconLoadToken += 1;
     NSUInteger token = self.iconLoadToken;
@@ -3598,25 +3606,134 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     }
 
     if (queue.count == 0) {
-        [self refreshIconViewsFromCache];
+        // 全部已缓存：重建时 configureWithApp 已按缓存上图，
+        // 不再全量遍历格子刷新一遍。
         return;
     }
+
+    // 一次性建「应用键 -> 显示它的格子」索引（只收本轮待加载的键）：
+    // 之后每批只刷本批格子，不再每批遍历全部桌面/Dock/文件夹格。
+    // 文件夹格同时挂在前 9 个成员键下，任一成员图标到了就刷迷你网格
+    // 与智能取色（取色样本是第一个成员，refreshIconFromCache 内处理）。
+    NSMutableSet<NSString *> *queuedKeys = [NSMutableSet set];
+    for (LCNPAppModel *app in queue) {
+        NSString *key = [self iconLoadKeyForApp:app];
+        if (key.length > 0) [queuedKeys addObject:key];
+    }
+    NSMutableDictionary<NSString *,
+        NSMutableArray<LCNPAppIconView *> *> *mutableViewsByKey =
+        [NSMutableDictionary dictionary];
+    void (^indexView)(LCNPAppIconView *) = ^(LCNPAppIconView *view) {
+        if (view == nil) return;
+        NSMutableSet<NSString *> *keys = [NSMutableSet set];
+        NSString *ownKey = [self iconLoadKeyForApp:view.app];
+        if (ownKey.length > 0) [keys addObject:ownKey];
+        if (view.folderDisplayName != nil) {
+            NSInteger limit = MIN((NSInteger)view.folderMembers.count, 9);
+            for (NSInteger index = 0; index < limit; index++) {
+                NSString *memberKey =
+                    [self iconLoadKeyForApp:view.folderMembers[index]];
+                if (memberKey.length > 0) [keys addObject:memberKey];
+            }
+        }
+        for (NSString *key in keys) {
+            if (![queuedKeys containsObject:key]) continue;
+            NSMutableArray<LCNPAppIconView *> *views =
+                mutableViewsByKey[key];
+            if (views == nil) {
+                views = [NSMutableArray array];
+                mutableViewsByKey[key] = views;
+            }
+            if (![views containsObject:view]) [views addObject:view];
+        }
+    };
+    for (LCNPAppIconView *view in self.pageIconViews) indexView(view);
+    for (LCNPAppIconView *view in self.dockIconViews) indexView(view);
+    if (self.folderOverlayView != nil) {
+        for (UIView *subview in self.folderOverlayView.subviews) {
+            for (UIView *nested in subview.subviews) {
+                for (UIView *scrollSubview in nested.subviews) {
+                    if ([scrollSubview
+                            isKindOfClass:[LCNPAppIconView class]]) {
+                        indexView((LCNPAppIconView *)scrollSubview);
+                    }
+                }
+            }
+        }
+    }
+    NSDictionary<NSString *, NSArray<LCNPAppIconView *> *> *viewsByKey =
+        [mutableViewsByKey copy];
+
+    // 首批也等 0.05 秒：重建刚结束，先让首帧上屏、触摸能进来，
+    // 不紧接着再占一截主线程生成图标。
     __weak typeof(self) weakSelf = self;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [weakSelf loadNextIconBatchWithToken:token queue:queue];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(0.05 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        [weakSelf loadNextIconBatchWithToken:token
+                                       queue:queue
+                                  viewsByKey:viewsByKey];
     });
 }
 
+/// 图标加载的格子匹配键：folderName 为主（桌面/Dock/文件夹成员可能是
+/// 不同模型对象，靠它对齐）；缺失时退应用包路径，仍没有返回 nil
+/// （该应用照常生成，只是没有格子可定向刷新，等下次重建上图）。
+- (NSString *)iconLoadKeyForApp:(LCNPAppModel *)app {
+    if (app == nil) return nil;
+    if (app.folderName.length > 0) return app.folderName;
+    if (app.appURL.path.length > 0) {
+        return [@"url:" stringByAppendingString:app.appURL.path];
+    }
+    return nil;
+}
+
 - (void)loadNextIconBatchWithToken:(NSUInteger)token
-                             queue:(NSMutableArray<LCNPAppModel *> *)queue {
+                             queue:(NSMutableArray<LCNPAppModel *> *)queue
+                        viewsByKey:(NSDictionary<NSString *,
+                                        NSArray<LCNPAppIconView *> *> *)viewsByKey {
     if (token != self.iconLoadToken) {
+        // 已有新一轮调度（重建/开文件夹）：旧队列与旧格子索引整批作废，
+        // 不生成、不刷新，防旧批次覆盖新桌面。
         return;
     }
-    NSInteger loaded = 0;
-    while (queue.count > 0 && loaded < 4) {
+    __weak typeof(self) weakSelf = self;
+    void (^scheduleNextBatch)(void) = ^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                     (int64_t)(0.05 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            [weakSelf loadNextIconBatchWithToken:token
+                                           queue:queue
+                                      viewsByKey:viewsByKey];
+        });
+    };
+    // 触摸优先：翻页滚动/惯性/编辑拖动中整批推迟，等手停了再生成，
+    // 不在滑动帧里插入图标生成抢主线程。
+    if (self.scrollView.isDragging || self.scrollView.isDecelerating ||
+        self.dragCloneView != nil) {
+        if (queue.count > 0) scheduleNextBatch();
+        return;
+    }
+    // 时间预算截断：每批主线程生成约 ≤8ms（单个图标生成不可打断，
+    // 至少生成一个保证队列推进，超时在下一个之前让出）；另设每批
+    // 至多 8 个键的硬上限，图标生成很快时也不连刷一大片格子。
+    NSTimeInterval batchStart = CACurrentMediaTime();
+    NSInteger generated = 0;
+    NSInteger scanned = 0;
+    NSMutableSet<NSString *> *loadedKeys = [NSMutableSet set];
+    while (queue.count > 0 && loadedKeys.count < 8) {
+        if ((generated > 0 || scanned >= 16) &&
+            CACurrentMediaTime() - batchStart >= 0.008) {
+            break;
+        }
         LCNPAppModel *app = queue.firstObject;
         [queue removeObjectAtIndex:0];
+        scanned += 1;
+        NSString *key = [self iconLoadKeyForApp:app];
         if ([app cachedIconImage] != nil) {
+            // 已被别的路径生成好：不用再生成，但格子可能还挂占位图，
+            // 仍登记本批定向刷新。
+            if (key.length > 0) [loadedKeys addObject:key];
             continue;
         }
         @try {
@@ -3624,36 +3741,43 @@ oppositeMultitask:(BOOL)currentlyMultitask;
         } @catch (NSException *exception) {
             // 单个图标失败不挡其余图标，占位图继续显示。
         }
-        loaded += 1;
+        generated += 1;
+        if (key.length > 0) [loadedKeys addObject:key];
     }
-    [self refreshIconViewsFromCache];
-    if (queue.count == 0) {
-        return;
+    if (loadedKeys.count > 0) {
+        [self refreshIconViewsForLoadedKeys:loadedKeys
+                                 viewsByKey:viewsByKey];
     }
-    __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.01 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        [weakSelf loadNextIconBatchWithToken:token queue:queue];
-    });
+    if (queue.count > 0) {
+        scheduleNextBatch();
+    }
 }
 
-- (void)refreshIconViewsFromCache {
-    for (LCNPAppIconView *iconView in self.pageIconViews) {
-        [iconView refreshIconFromCache];
-    }
-    for (LCNPAppIconView *iconView in self.dockIconViews) {
-        [iconView refreshIconFromCache];
-    }
-    for (UIView *overlay in @[self.folderOverlayView ?: [NSNull null]]) {
-        if (![overlay isKindOfClass:[UIView class]]) continue;
-        for (UIView *subview in overlay.subviews) {
-            for (UIView *nested in subview.subviews) {
-                for (UIView *scrollSubview in nested.subviews) {
-                    if ([scrollSubview isKindOfClass:[LCNPAppIconView class]]) {
-                        [(LCNPAppIconView *)scrollSubview refreshIconFromCache];
-                    }
+/// 只刷新本批图标涉及的格子（桌面/Dock/文件夹迷你格/文件夹面板），
+/// 同一格被多个成员键命中只刷一次；刷新前核对格子仍显示该应用或
+/// 其文件夹成员，防索引建好后格子已换应用时串格。
+/// refreshIconFromCache 内部照旧换真图标并更新智能取色，不动取色逻辑。
+- (void)refreshIconViewsForLoadedKeys:(NSSet<NSString *> *)loadedKeys
+                           viewsByKey:(NSDictionary<NSString *,
+                                        NSArray<LCNPAppIconView *> *> *)viewsByKey {
+    NSMutableSet<LCNPAppIconView *> *refreshed = [NSMutableSet set];
+    for (NSString *key in loadedKeys) {
+        for (LCNPAppIconView *view in viewsByKey[key] ?: @[]) {
+            if ([refreshed containsObject:view]) continue;
+            BOOL matches =
+                [[self iconLoadKeyForApp:view.app] isEqualToString:key];
+            if (!matches && view.folderDisplayName != nil) {
+                NSInteger limit =
+                    MIN((NSInteger)view.folderMembers.count, 9);
+                for (NSInteger index = 0; index < limit && !matches;
+                     index++) {
+                    matches = [[self iconLoadKeyForApp:
+                        view.folderMembers[index]] isEqualToString:key];
                 }
             }
+            if (!matches) continue;
+            [refreshed addObject:view];
+            [view refreshIconFromCache];
         }
     }
 }

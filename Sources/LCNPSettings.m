@@ -23,6 +23,9 @@ static const BOOL LCNPSettingsShowSourceModuleEntries = NO;
 
 @interface LCNPSettings ()
 + (NSURL *)customWallpaperFileURL;
+/// 是否已设置自定义背景图片：只查文件大小/旧存值长度，
+/// 不把整张图读进内存（设置页每行配置都要问一次）。
++ (BOOL)hasCustomWallpaper;
 @end
 
 @implementation LCNPSettings
@@ -806,6 +809,26 @@ static BOOL LCNPWallpaperThemeCacheLoaded = NO;
         return nil;
     }
 }
++ (BOOL)hasCustomWallpaper {
+    @try {
+        NSURL *fileURL = [self customWallpaperFileURL];
+        if (fileURL != nil) {
+            NSDictionary *attributes = [[NSFileManager defaultManager]
+                attributesOfItemAtPath:fileURL.path error:NULL];
+            if ([attributes[NSFileSize] unsignedLongLongValue] > 0) {
+                return YES;
+            }
+        }
+        // 旧版塞在 defaults 里的图片也算已设置（迁移在读图时做）。
+        id legacy = [[LCNPEnv pluginDefaults] objectForKey:
+            [LCNPDefaultsPrefix
+                stringByAppendingString:@"wallpaper.imageData"]];
+        return [legacy isKindOfClass:[NSData class]] &&
+            [(NSData *)legacy length] > 0;
+    } @catch (NSException *exception) {
+        return NO;
+    }
+}
 + (NSData *)customWallpaperData {
     @try {
         NSURL *fileURL = [self customWallpaperFileURL];
@@ -837,6 +860,12 @@ static BOOL LCNPWallpaperThemeCacheLoaded = NO;
         if (fileURL == nil) return NO;
         NSFileManager *fileManager = [NSFileManager defaultManager];
         if (data.length == 0) {
+            // 旧版 defaults 里的图片一并清掉，否则文件删了旧图
+            // 又被 customWallpaperData 读回来、恢复默认像没生效。
+            NSUserDefaults *defaults = [LCNPEnv pluginDefaults];
+            [defaults removeObjectForKey:[LCNPDefaultsPrefix
+                stringByAppendingString:@"wallpaper.imageData"]];
+            [defaults synchronize];
             if ([fileManager fileExistsAtPath:fileURL.path]) {
                 NSError *error = nil;
                 if (![fileManager removeItemAtURL:fileURL error:&error]) {
@@ -1270,7 +1299,7 @@ titleForFooterInSection:(NSInteger)section {
             LCNPConfigureNativeCell(cell,
                 LCNPSymbolSquareImage(@"photo.fill", [UIColor systemPinkColor]),
                 @"自定义背景",
-                [LCNPSettings customWallpaperData].length > 0
+                [LCNPSettings hasCustomWallpaper]
                     ? @"已设置图片，点按更换主题或图片"
                     : (themeName.length > 0
                         ? [NSString stringWithFormat:@"主题 · %@", themeName]
@@ -1291,7 +1320,7 @@ titleForFooterInSection:(NSInteger)section {
             LCNPConfigureNativeCell(cell,
                 LCNPSymbolSquareImage(@"arrow.counterclockwise", [UIColor systemGrayColor]),
                 @"恢复默认背景", @"清除自定义图片与主题");
-            if ([LCNPSettings customWallpaperData].length == 0 &&
+            if (![LCNPSettings hasCustomWallpaper] &&
                 [LCNPSettings selectedWallpaperThemeID].length == 0) {
                 cell.selectionStyle = UITableViewCellSelectionStyleNone;
             }
@@ -1511,7 +1540,7 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
             return;
         }
         if (indexPath.section == 1 && indexPath.row == 4) {
-            if ([LCNPSettings customWallpaperData].length == 0 &&
+            if (![LCNPSettings hasCustomWallpaper] &&
                 [LCNPSettings selectedWallpaperThemeID].length == 0) return;
             if ([LCNPSettings setCustomWallpaperData:nil]) {
                 [LCNPSettings setSelectedWallpaperThemeID:nil];
@@ -2664,7 +2693,7 @@ heightForRowAtIndexPath:(NSIndexPath *)indexPath {
         }
         NSArray<NSDictionary *> *themes = [LCNPSettings wallpaperThemes];
         NSString *selectedID = [LCNPSettings selectedWallpaperThemeID];
-        BOOL hasPhoto = [LCNPSettings customWallpaperData].length > 0;
+        BOOL hasPhoto = [LCNPSettings hasCustomWallpaper];
         CGFloat cellWidth = [self themeCellWidth];
         CGFloat previewHeight = cellWidth * 1.3;
         for (NSUInteger index = 0; index < themes.count; index++) {
@@ -2736,7 +2765,7 @@ heightForRowAtIndexPath:(NSIndexPath *)indexPath {
             LCNPSymbolSquareImage(@"photo.on.rectangle.angled",
                 [UIColor systemPinkColor]),
             @"从相册选择图片",
-            [LCNPSettings customWallpaperData].length > 0
+            [LCNPSettings hasCustomWallpaper]
                 ? @"已设置图片，点按更换" : @"用自己的图片作桌面背景");
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
     } else {
@@ -2744,7 +2773,7 @@ heightForRowAtIndexPath:(NSIndexPath *)indexPath {
             LCNPSymbolSquareImage(@"arrow.counterclockwise",
                 [UIColor systemGrayColor]),
             @"恢复默认背景", @"清除自定义图片与主题");
-        if ([LCNPSettings customWallpaperData].length == 0 &&
+        if (![LCNPSettings hasCustomWallpaper] &&
             [LCNPSettings selectedWallpaperThemeID].length == 0) {
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
         }
@@ -2757,7 +2786,7 @@ heightForRowAtIndexPath:(NSIndexPath *)indexPath {
         NSArray<NSDictionary *> *themes = [LCNPSettings wallpaperThemes];
         if (sender.tag < 0 || sender.tag >= (NSInteger)themes.count) return;
         // 主题与相册图二选一：选主题先清图片，清不掉不假装已换。
-        if ([LCNPSettings customWallpaperData].length > 0 &&
+        if ([LCNPSettings hasCustomWallpaper] &&
             ![LCNPSettings setCustomWallpaperData:nil]) {
             LCNPShowAlert(self, @"设置失败", @"清除相册图片失败，请重试。");
             return;
@@ -2787,7 +2816,7 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
         [self presentViewController:picker animated:YES completion:nil];
         return;
     }
-    if ([LCNPSettings customWallpaperData].length == 0 &&
+    if (![LCNPSettings hasCustomWallpaper] &&
         [LCNPSettings selectedWallpaperThemeID].length == 0) return;
     if ([LCNPSettings setCustomWallpaperData:nil]) {
         [LCNPSettings setSelectedWallpaperThemeID:nil];
@@ -3692,6 +3721,19 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
 
 @end
 
+/// 商店页行数据计算队列（串行）：对账/读已发布源信息/组行都在
+/// 这里跑，主线程只赋值刷新；串行保证日期格式化器等共享件不并发。
+static dispatch_queue_t LCNPAppUpdatesRefreshQueue(void) {
+    static dispatch_queue_t queue = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        queue = dispatch_queue_create("LCNPAppUpdatesRefresh",
+            dispatch_queue_attr_make_with_qos_class(
+                DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
+    });
+    return queue;
+}
+
 @interface LCNPAppUpdatesViewController ()
     <UITableViewDataSource, UITableViewDelegate>
 @property (nonatomic, strong) UITableView *tableView;
@@ -3706,6 +3748,13 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
 @property (nonatomic, strong) NSMutableSet<NSString *> *pendingUpdateBundleIDs;
 /// 入队失败原地变「重试」，不弹框。
 @property (nonatomic, strong) NSMutableSet<NSString *> *failedUpdateBundleIDs;
+/// 后台组行进行中标记与合并重跑的完成回调（只在主线程读写）。
+@property (nonatomic, assign) BOOL refreshInFlight;
+@property (nonatomic, strong) NSMutableArray *refreshRerunCompletions;
+- (void)lcnp_refreshPageWithCompletion:(void (^)(void))completion;
+- (void)startUpdateRowsRefreshWithCompletions:(NSArray *)completions;
+- (NSDictionary *)computeUpdateRowsForInstalledApps:
+    (NSArray<LCNPAppModel *> *)installedApps;
 @end
 
 @implementation LCNPAppUpdatesViewController
@@ -3839,28 +3888,36 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
         if (strongSelf == nil) return;
         strongSelf.refreshing = NO;
         strongSelf.didRefreshOnce = YES;
+        // 首批结果已回来：先收转圈，组行后台算完再刷新列表
+        // 与状态文案，不让行组装拖住下拉指示器。
         [sender endRefreshing];
-        [strongSelf lcnp_refreshPage];
-        if (!success) {
-            strongSelf.refreshStatusText = errorMessage.length > 0
-                ? [NSString stringWithFormat:@"刷新失败：%@", errorMessage]
-                : @"刷新失败，检查网络后重试";
-        } else if (strongSelf.availableRows.count == 0) {
-            strongSelf.refreshStatusText = errorMessage.length > 0
-                ? [NSString stringWithFormat:@"已是最新（%@）", errorMessage]
-                : @"已是最新";
-        } else {
-            strongSelf.refreshStatusText = errorMessage.length > 0
-                ? [NSString stringWithFormat:@"有 %ld 个可用更新（%@）",
-                    (long)strongSelf.availableRows.count, errorMessage]
-                : [NSString stringWithFormat:@"有 %ld 个可用更新",
-                    (long)strongSelf.availableRows.count];
-        }
-        [strongSelf.tableView reloadData];
+        [strongSelf lcnp_refreshPageWithCompletion:^{
+            __strong typeof(weakSelf) doneSelf = weakSelf;
+            if (doneSelf == nil) return;
+            if (!success) {
+                doneSelf.refreshStatusText = errorMessage.length > 0
+                    ? [NSString stringWithFormat:@"刷新失败：%@",
+                          errorMessage]
+                    : @"刷新失败，检查网络后重试";
+            } else if (doneSelf.availableRows.count == 0) {
+                doneSelf.refreshStatusText = errorMessage.length > 0
+                    ? [NSString stringWithFormat:@"已是最新（%@）",
+                          errorMessage]
+                    : @"已是最新";
+            } else {
+                doneSelf.refreshStatusText = errorMessage.length > 0
+                    ? [NSString stringWithFormat:@"有 %ld 个可用更新（%@）",
+                        (long)doneSelf.availableRows.count, errorMessage]
+                    : [NSString stringWithFormat:@"有 %ld 个可用更新",
+                        (long)doneSelf.availableRows.count];
+            }
+            [doneSelf.tableView reloadData];
+        }];
     });
 }
 
-- (LCNPAppModel *)installedAppForRecord:(NSDictionary *)record {
+- (LCNPAppModel *)installedAppForRecord:(NSDictionary *)record
+                         installedApps:(NSArray<LCNPAppModel *> *)installedApps {
     NSString *key = LCNPStringFromObject(record[@"key"]);
     NSString *bundleId = LCNPStringFromObject(record[@"bundleId"]);
     NSString *folderName = LCNPStringFromObject(record[@"folderName"]);
@@ -3869,14 +3926,14 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
     // 最后才 key。旧版三条件 OR 会跨字段误配到别的应用，
     // 图标和打开目标都串成同一个。
     if (folderName.length > 0) {
-        for (LCNPAppModel *app in self.installedApps ?: @[]) {
+        for (LCNPAppModel *app in installedApps) {
             if (!app.isPluginPseudoApp &&
                 [app.folderName isEqualToString:folderName]) return app;
         }
     }
     if (bundleId.length > 0) {
         LCNPAppModel *fallback = nil;
-        for (LCNPAppModel *app in self.installedApps ?: @[]) {
+        for (LCNPAppModel *app in installedApps) {
             if (app.isPluginPseudoApp ||
                 ![app.bundleId isEqualToString:bundleId]) continue;
             if (toVersion.length == 0 ||
@@ -3887,7 +3944,7 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
         if (fallback != nil) return fallback;
     }
     if (key.length > 0) {
-        for (LCNPAppModel *app in self.installedApps ?: @[]) {
+        for (LCNPAppModel *app in installedApps) {
             if (!app.isPluginPseudoApp &&
                 [LCNPUpdateKeyForApp(app) isEqualToString:key]) return app;
         }
@@ -3896,9 +3953,79 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
 }
 
 - (void)lcnp_refreshPage {
-    if (!self.isViewLoaded) return;
+    [self lcnp_refreshPageWithCompletion:nil];
+}
+
+/// 商店页刷新：页面先显示现有列表，对账/读已发布信息/组行挪
+/// 后台串行队列，算完回主线程赋值刷新。正在算时新请求不叠加，
+/// 合并成算完后再跑一轮（用最新已装列表），完成回调挂在后一轮
+/// 上。只读软件源已发布的更新候选，不在这里重算候选。
+- (void)lcnp_refreshPageWithCompletion:(void (^)(void))completion {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self lcnp_refreshPageWithCompletion:completion];
+        });
+        return;
+    }
+    if (!self.isViewLoaded) {
+        if (completion != nil) completion();
+        return;
+    }
+    if (self.refreshInFlight) {
+        if (self.refreshRerunCompletions == nil) {
+            self.refreshRerunCompletions = [NSMutableArray array];
+        }
+        if (completion != nil) {
+            [self.refreshRerunCompletions addObject:[completion copy]];
+        }
+        return;
+    }
+    [self startUpdateRowsRefreshWithCompletions:
+        completion != nil ? @[[completion copy]] : @[]];
+}
+
+- (void)startUpdateRowsRefreshWithCompletions:(NSArray *)completions {
+    self.refreshInFlight = YES;
+    // 已装列表在主线程拍快照，后台只读快照里的模型字段。
+    NSArray<LCNPAppModel *> *installedApps =
+        [self.installedApps copy] ?: @[];
+    dispatch_async(LCNPAppUpdatesRefreshQueue(), ^{
+        NSDictionary *result =
+            [self computeUpdateRowsForInstalledApps:installedApps];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.refreshInFlight = NO;
+            if (result[@"available"] != nil) {
+                self.availableRows = result[@"available"];
+            }
+            if (result[@"recent"] != nil) {
+                self.recentRows = result[@"recent"];
+            }
+            if (self.isViewLoaded) [self.tableView reloadData];
+            for (void (^completion)(void) in completions) {
+                completion();
+            }
+            NSArray *rerun = self.refreshRerunCompletions;
+            self.refreshRerunCompletions = nil;
+            if (rerun != nil) {
+                if (self.refreshInFlight) {
+                    // 回调里又触发了新一轮：合并请求挂到它后面再跑。
+                    self.refreshRerunCompletions =
+                        [NSMutableArray arrayWithArray:rerun];
+                } else {
+                    [self startUpdateRowsRefreshWithCompletions:rerun];
+                }
+            }
+        });
+    });
+}
+
+- (NSDictionary *)computeUpdateRowsForInstalledApps:
+    (NSArray<LCNPAppModel *> *)installedApps {
+    // 后台队列执行：对账、读已发布源信息、遍历已装组行都在这里，
+    // 不碰界面；算到哪组算哪组，没算完的那组不回传，页面保留现有列表。
+    NSMutableDictionary *result = [NSMutableDictionary dictionary];
     @try {
-        LCNPReconcileInstalledAppsForUpdates(self.installedApps ?: @[]);
+        LCNPReconcileInstalledAppsForUpdates(installedApps);
         NSDictionary *infos = LCNPStoredSourceAppInfos();
         // 与更新页统一口径：只认源管理发布的更新候选（同包同源比对、
         // 已排除忽略/跳过），不再拿任意源的最高版本自己比一遍。
@@ -3908,7 +4035,7 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
         NSMutableDictionary<NSString *, NSMutableArray<LCNPAppModel *> *>
             *copiesByBundle = [NSMutableDictionary dictionary];
         NSMutableArray<NSString *> *bundleOrder = [NSMutableArray array];
-        for (LCNPAppModel *app in self.installedApps ?: @[]) {
+        for (LCNPAppModel *app in installedApps) {
             if (app.isPluginPseudoApp || app.folderMemberNames.count > 1 ||
                 app.bundleId.length == 0) continue;
             if (copiesByBundle[app.bundleId] == nil) {
@@ -4006,11 +4133,11 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
                     LCNPUpdateKeyForApp(app)],
             }];
         }
-        self.availableRows = available;
+        result[@"available"] = available;
 
         NSMutableArray *recent = [NSMutableArray array];
         for (NSDictionary *record in LCNPUpdateRecords()) {
-            LCNPAppModel *app = [self installedAppForRecord:record];
+            LCNPAppModel *app = [self installedAppForRecord:record installedApps:installedApps];
             if (app == nil) continue;
             NSDictionary *info = app.bundleId.length > 0
                 ? infos[app.bundleId] : nil;
@@ -4054,11 +4181,11 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
                     LCNPStringFromObject(record[@"toVersion"]) ?: @""],
             }];
         }
-        self.recentRows = recent;
-        [self.tableView reloadData];
+        result[@"recent"] = recent;
     } @catch (NSException *exception) {
-        [self.tableView reloadData];
+        // 已算完的那组照常回传，没算完的保留页面现有列表。
     }
+    return result;
 }
 
 - (NSArray<NSDictionary *> *)rowsForSection:(NSInteger)section {
@@ -4410,9 +4537,25 @@ static UIImage *LCNPSideStoreIconImage(void) {
     return cached;
 }
 
+/// 模块镜像同步队列（串行）：哈希/复制都在这里跑，主线程只
+/// 刷新列表；串行保证两轮同步不互相覆盖应用组副本。
+static dispatch_queue_t LCNPModuleSyncQueue(void) {
+    static dispatch_queue_t queue = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        queue = dispatch_queue_create("LCNPModuleSync",
+            dispatch_queue_attr_make_with_qos_class(
+                DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
+    });
+    return queue;
+}
+
 @interface LCNPModulesViewController () <UIDocumentPickerDelegate>
 @property (nonatomic, strong) NSArray<NSDictionary *> *modules;
 @property (nonatomic, assign) BOOL signingModules;
+/// 后台同步进行中标记与合并重跑的完成回调（只在主线程读写）。
+@property (nonatomic, assign) BOOL moduleSyncInFlight;
+@property (nonatomic, strong) NSMutableArray *moduleSyncRerunCompletions;
 - (void)reloadModules;
 - (NSArray<NSURL *> *)tweakDirectoryURLs;
 - (void)installModuleBarButtons;
@@ -4423,7 +4566,10 @@ static UIImage *LCNPSideStoreIconImage(void) {
 - (void)handleImportModule;
 - (void)handleNewModuleFolder;
 - (NSURL *)primaryTweakDirectoryURL;
-- (NSArray<NSString *> *)syncModuleMirrors;
+- (void)syncModuleMirrorsAsyncWithCompletion:
+    (void (^)(NSArray<NSString *> *syncFailed))completion;
+- (void)startModuleSyncWithCompletions:(NSArray *)completions;
+- (NSArray<NSString *> *)performSyncModuleMirrors;
 - (void)signModuleFiles:(NSArray<NSURL *> *)files
              completion:(void (^)(BOOL success, NSString * _Nullable errorMessage))completion;
 - (void)patchImportedModuleAtURL:(NSURL *)url;
@@ -4453,17 +4599,26 @@ static UIImage *LCNPSideStoreIconImage(void) {
     [super viewWillAppear:animated];
     // 设置推入时也要显示右上角入口；每次出现都重装。
     [self installModuleBarButtons];
-    NSArray<NSString *> *syncFailed = [self syncModuleMirrors];
+    // 先显示现有列表，镜像同步（哈希/复制）挪后台串行队列，
+    // 同步完回主线程刷新；页面已离开就不刷新/弹窗，
+    // 下次出现时 viewWillAppear 会再刷再同步。
     [self reloadModules];
-    if (syncFailed.count > 0) {
-        __weak typeof(self) weakSelf = self;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            LCNPShowAlert(weakSelf, @"模块同步失败",
+    __weak typeof(self) weakSelf = self;
+    [self syncModuleMirrorsAsyncWithCompletion:
+        ^(NSArray<NSString *> *syncFailed) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf == nil || !strongSelf.isViewLoaded ||
+            strongSelf.view.window == nil) {
+            return;
+        }
+        [strongSelf reloadModules];
+        if (syncFailed.count > 0) {
+            LCNPShowAlert(strongSelf, @"模块同步失败",
                 [NSString stringWithFormat:
                     @"这些模块没同步到应用组，共享客体可能加载旧版：%@。",
                     [syncFailed componentsJoinedByString:@"、"]]);
-        });
-    }
+        }
+    }];
 }
 
 - (void)handleModuleBack {
@@ -4832,47 +4987,62 @@ static UIImage *LCNPSideStoreIconImage(void) {
 
 - (void)handleSignAllModules {
     if (self.signingModules) return;
-    // 签名前先把原生目录模块同步到应用组，两份一起签；应用组里
-    // 原生目录没有的陌生模块不回同步、不参与签名。
-    NSMutableArray<NSString *> *syncFailed =
-        [[self syncModuleMirrors] mutableCopy];
-    NSArray<NSURL *> *files = [self moduleFilesToSign];
-    if (files.count == 0) {
-        LCNPShowAlert(self, @"没有可签名的模块",
-            @"Tweaks 目录里没有 .dylib / .framework 模块。");
-        return;
-    }
     self.signingModules = YES;
     [self installModuleBarButtons];
     __weak typeof(self) weakSelf = self;
-    [self signModuleFiles:files
-               completion:^(BOOL success, NSString *errorMessage) {
+    // 签名前先把原生目录模块同步到应用组，两份一起签；应用组里
+    // 原生目录没有的陌生模块不回同步、不参与签名。同步在后台
+    // 跑，同步完才收集文件开签，不挡主线程哈希/复制。
+    [self syncModuleMirrorsAsyncWithCompletion:
+        ^(NSArray<NSString *> *preSyncFailed) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (strongSelf == nil) return;
-        strongSelf.signingModules = NO;
-        [strongSelf installModuleBarButtons];
-        for (NSString *name in [strongSelf syncModuleMirrors]) {
-            if (![syncFailed containsObject:name]) {
-                [syncFailed addObject:name];
-            }
+        NSMutableArray<NSString *> *syncFailed =
+            [preSyncFailed mutableCopy] ?: [NSMutableArray array];
+        NSArray<NSURL *> *files = [strongSelf moduleFilesToSign];
+        if (files.count == 0) {
+            strongSelf.signingModules = NO;
+            [strongSelf installModuleBarButtons];
+            LCNPShowAlert(strongSelf, @"没有可签名的模块",
+                @"Tweaks 目录里没有 .dylib / .framework 模块。");
+            return;
         }
-        [strongSelf reloadModules];
-        NSString *syncText = syncFailed.count > 0
-            ? [NSString stringWithFormat:
-                @"\n这些模块没同步到应用组：%@。",
-                [syncFailed componentsJoinedByString:@"、"]] : @"";
-        if (success) {
-            LCNPShowAlert(strongSelf, @"已全部签名",
-                [NSString stringWithFormat:
-                    @"%lu 个模块已重新签名，下次打开 LC 或进应用时加载。%@",
-                    (unsigned long)files.count, syncText]);
-        } else {
-            LCNPShowAlert(strongSelf, @"签名失败",
-                [NSString stringWithFormat:@"%@%@",
-                    errorMessage.length > 0 ? errorMessage
-                        : @"签名时出错，请回 LC 原生模块页点签名图标重试。",
-                    syncText]);
-        }
+        [strongSelf signModuleFiles:files
+                         completion:^(BOOL success, NSString *errorMessage) {
+            __strong typeof(weakSelf) signingSelf = weakSelf;
+            if (signingSelf == nil) return;
+            // 签名后两份内容都变了，再后台同步一轮对齐应用组
+            // 副本，同步完才报结果，失败名单合并上报。
+            [signingSelf syncModuleMirrorsAsyncWithCompletion:
+                ^(NSArray<NSString *> *postSyncFailed) {
+                __strong typeof(weakSelf) doneSelf = weakSelf;
+                if (doneSelf == nil) return;
+                doneSelf.signingModules = NO;
+                [doneSelf installModuleBarButtons];
+                for (NSString *name in postSyncFailed) {
+                    if (![syncFailed containsObject:name]) {
+                        [syncFailed addObject:name];
+                    }
+                }
+                [doneSelf reloadModules];
+                NSString *syncText = syncFailed.count > 0
+                    ? [NSString stringWithFormat:
+                        @"\n这些模块没同步到应用组：%@。",
+                        [syncFailed componentsJoinedByString:@"、"]] : @"";
+                if (success) {
+                    LCNPShowAlert(doneSelf, @"已全部签名",
+                        [NSString stringWithFormat:
+                            @"%lu 个模块已重新签名，下次打开 LC 或进应用时加载。%@",
+                            (unsigned long)files.count, syncText]);
+                } else {
+                    LCNPShowAlert(doneSelf, @"签名失败",
+                        [NSString stringWithFormat:@"%@%@",
+                            errorMessage.length > 0 ? errorMessage
+                                : @"签名时出错，请回 LC 原生模块页点签名图标重试。",
+                            syncText]);
+                }
+            }];
+        }];
     }];
 }
 
@@ -5021,28 +5191,36 @@ static UIImage *LCNPSideStoreIconImage(void) {
                completion:^(BOOL success, NSString *errorMessage) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (strongSelf == nil) return;
-        strongSelf.signingModules = NO;
-        [strongSelf installModuleBarButtons];
-        for (NSString *name in [strongSelf syncModuleMirrors]) {
-            [failed addObject:[NSString stringWithFormat:
-                @"%@（没同步到应用组）", name]];
-        }
-        [strongSelf reloadModules];
-        if (!success) {
-            NSMutableString *message = [NSMutableString stringWithFormat:
-                @"%@ 已导入。", [imported componentsJoinedByString:@"、"]];
-            if (failed.count > 0) {
-                [message appendFormat:@"\n没导入：%@。",
-                    [failed componentsJoinedByString:@"、"]];
+        // 签名后后台同步一轮对齐应用组副本，同步完才报结果。
+        [strongSelf syncModuleMirrorsAsyncWithCompletion:
+            ^(NSArray<NSString *> *syncFailed) {
+            __strong typeof(weakSelf) doneSelf = weakSelf;
+            if (doneSelf == nil) return;
+            doneSelf.signingModules = NO;
+            [doneSelf installModuleBarButtons];
+            for (NSString *name in syncFailed) {
+                [failed addObject:[NSString stringWithFormat:
+                    @"%@（没同步到应用组）", name]];
             }
-            [message appendFormat:@"\n自动签名失败：%@\n模块还在，可点右上角签名图标重试。",
-                errorMessage.length > 0 ? errorMessage : @"签名时出错。"];
-            LCNPShowAlert(strongSelf, @"已导入，签名失败", message);
-        } else if (failed.count > 0) {
-            LCNPShowAlert(strongSelf, @"部分没导入",
-                [NSString stringWithFormat:@"没导入：%@。",
-                    [failed componentsJoinedByString:@"、"]]);
-        }
+            [doneSelf reloadModules];
+            if (!success) {
+                NSMutableString *message =
+                    [NSMutableString stringWithFormat:
+                        @"%@ 已导入。",
+                        [imported componentsJoinedByString:@"、"]];
+                if (failed.count > 0) {
+                    [message appendFormat:@"\n没导入：%@。",
+                        [failed componentsJoinedByString:@"、"]];
+                }
+                [message appendFormat:@"\n自动签名失败：%@\n模块还在，可点右上角签名图标重试。",
+                    errorMessage.length > 0 ? errorMessage : @"签名时出错。"];
+                LCNPShowAlert(doneSelf, @"已导入，签名失败", message);
+            } else if (failed.count > 0) {
+                LCNPShowAlert(doneSelf, @"部分没导入",
+                    [NSString stringWithFormat:@"没导入：%@。",
+                        [failed componentsJoinedByString:@"、"]]);
+            }
+        }];
     }];
 }
 
@@ -5107,7 +5285,7 @@ static UIImage *LCNPSideStoreIconImage(void) {
 /// 客体的全局模块目录是应用组那份，且 LC 容器重签/重装后 Documents
 /// 可能换新、应用组还在。只落一份就会出现「添加签名成功、重启模块
 /// 没了/不加载」：导入必须双写，打开模块页只把原生目录同步到
-/// 应用组（见 syncModuleMirrors）。应用组里原生目录没有的陌生模块
+/// 应用组（见 performSyncModuleMirrors）。应用组里原生目录没有的陌生模块
 /// 不回同步、不进列表/签名，避免别的 LC/插件留在应用组的文件
 /// 被镜像回原生目录后突然显形；已在原生目录的模块启停/删除仍
 /// 双目录一起处理。
@@ -5177,8 +5355,38 @@ static UIImage *LCNPSideStoreIconImage(void) {
     }
 }
 
-/// 模块内容哈希：普通文件哈希内容；framework 目录按相对路径
-/// 排序后逐文件哈希（路径+内容）。读不到返回 nil。
+/// 流式把文件内容喂给哈希：分块读，不整份读进内存
+/// （大 dylib/framework 主二进制整份读入会顶内存峰值）。
+/// 读不到/读出错返回 NO，空文件返回 YES（哈希为空内容）。
+- (BOOL)updateModuleHash:(CC_SHA256_CTX *)context
+           withFileAtURL:(NSURL *)url {
+    NSInputStream *stream = [NSInputStream inputStreamWithURL:url];
+    if (stream == nil) return NO;
+    [stream open];
+    const NSUInteger chunkSize = 256 * 1024;
+    uint8_t *buffer = malloc(chunkSize);
+    if (buffer == NULL) {
+        [stream close];
+        return NO;
+    }
+    BOOL ok = YES;
+    while (YES) {
+        NSInteger read = [stream read:buffer maxLength:chunkSize];
+        if (read < 0) {
+            ok = NO;
+            break;
+        }
+        if (read == 0) break;
+        CC_SHA256_Update(context, buffer, (CC_LONG)read);
+    }
+    if (stream.streamError != nil) ok = NO;
+    free(buffer);
+    [stream close];
+    return ok;
+}
+
+/// 模块内容哈希：普通文件流式哈希内容；framework 目录按相对
+/// 路径排序后逐文件流式哈希（路径+内容）。读不到返回 nil。
 - (NSString *)moduleContentHashAtURL:(NSURL *)url {
     @try {
         NSFileManager *fileManager = [NSFileManager defaultManager];
@@ -5190,9 +5398,9 @@ static UIImage *LCNPSideStoreIconImage(void) {
         CC_SHA256_CTX context;
         CC_SHA256_Init(&context);
         if (!isDirectory) {
-            NSData *data = [NSData dataWithContentsOfURL:url];
-            if (data == nil) return nil;
-            CC_SHA256_Update(&context, data.bytes, (CC_LONG)data.length);
+            if (![self updateModuleHash:&context withFileAtURL:url]) {
+                return nil;
+            }
         } else {
             NSMutableArray<NSString *> *relativePaths =
                 [NSMutableArray array];
@@ -5215,11 +5423,11 @@ static UIImage *LCNPSideStoreIconImage(void) {
                     [relative dataUsingEncoding:NSUTF8StringEncoding];
                 CC_SHA256_Update(&context, pathData.bytes,
                                  (CC_LONG)pathData.length);
-                NSData *data = [NSData dataWithContentsOfURL:
-                    [url URLByAppendingPathComponent:relative]];
-                if (data == nil) return nil;
-                CC_SHA256_Update(&context, data.bytes,
-                                 (CC_LONG)data.length);
+                if (![self updateModuleHash:&context
+                              withFileAtURL:[url
+                    URLByAppendingPathComponent:relative]]) {
+                    return nil;
+                }
             }
         }
         unsigned char digest[CC_SHA256_DIGEST_LENGTH];
@@ -5294,6 +5502,13 @@ static UIImage *LCNPSideStoreIconImage(void) {
         [fileManager removeItemAtURL:temporary error:NULL];
         return NO;
     }
+    // 复制期间原生那份被删/改名（开关/删除在主线程并发发生）：
+    // 这份镜像已过期，丢弃临时副本不落盘，免得删掉的模块在
+    // 应用组复活；新状态由后续同步对齐，不算同步失败。
+    if (![fileManager fileExistsAtPath:source.path]) {
+        [fileManager removeItemAtURL:temporary error:NULL];
+        return YES;
+    }
     BOOL destinationIsDirectory = NO;
     BOOL destinationExists = [fileManager
         fileExistsAtPath:destination.path
@@ -5332,6 +5547,56 @@ static UIImage *LCNPSideStoreIconImage(void) {
     return YES;
 }
 
+/// 镜像同步入口：哈希/复制在后台串行队列跑，完成回调回
+/// 主线程。正在同步时新请求不叠加：合并成当前轮结束后再跑
+/// 一轮，回调挂在后一轮上，拿到的是最新目录状态的结果
+/// （开关/签名刚改完文件时尤其重要）。
+- (void)syncModuleMirrorsAsyncWithCompletion:
+    (void (^)(NSArray<NSString *> *syncFailed))completion {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self syncModuleMirrorsAsyncWithCompletion:completion];
+        });
+        return;
+    }
+    if (self.moduleSyncInFlight) {
+        if (self.moduleSyncRerunCompletions == nil) {
+            self.moduleSyncRerunCompletions = [NSMutableArray array];
+        }
+        if (completion != nil) {
+            [self.moduleSyncRerunCompletions addObject:[completion copy]];
+        }
+        return;
+    }
+    [self startModuleSyncWithCompletions:
+        completion != nil ? @[[completion copy]] : @[]];
+}
+
+- (void)startModuleSyncWithCompletions:(NSArray *)completions {
+    self.moduleSyncInFlight = YES;
+    dispatch_async(LCNPModuleSyncQueue(), ^{
+        NSArray<NSString *> *syncFailed = [self performSyncModuleMirrors];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.moduleSyncInFlight = NO;
+            for (void (^completion)(NSArray<NSString *> *)
+                     in completions) {
+                completion(syncFailed);
+            }
+            NSArray *rerun = self.moduleSyncRerunCompletions;
+            self.moduleSyncRerunCompletions = nil;
+            if (rerun != nil) {
+                if (self.moduleSyncInFlight) {
+                    // 回调里又触发了新一轮：合并请求挂到它后面再跑。
+                    self.moduleSyncRerunCompletions =
+                        [NSMutableArray arrayWithArray:rerun];
+                } else {
+                    [self startModuleSyncWithCompletions:rerun];
+                }
+            }
+        });
+    });
+}
+
 /// 双目录镜像同步（顶层 .dylib/.framework，文件夹与 TweakLoader 不动）：
 /// 只单向以原生 Documents 为准同步到应用组：
 /// - 原生有、应用组缺失就补齐（原样复制保留签名，不改 Mach-O）；
@@ -5344,7 +5609,9 @@ static UIImage *LCNPSideStoreIconImage(void) {
 /// 本插件导入仍在导入时明确双写两份，重启后原生目录那份可见。
 /// 同名同启停也要比内容：原生目录里换了新版（同名）时，
 /// 应用组旧版一并换掉。返回同步失败的模块名，调用方上报。
-- (NSArray<NSString *> *)syncModuleMirrors {
+/// 只在 LCNPModuleSyncQueue 上跑（哈希/复制耗时），不要主线程直调，
+/// 入口走 syncModuleMirrorsAsyncWithCompletion:。
+- (NSArray<NSString *> *)performSyncModuleMirrors {
     NSMutableArray<NSString *> *failed = [NSMutableArray array];
     @try {
         NSArray<NSURL *> *directories = [self tweakDirectoryURLs];
@@ -5356,12 +5623,12 @@ static UIImage *LCNPSideStoreIconImage(void) {
             [fileManager createDirectoryAtURL:directory
                   withIntermediateDirectories:YES attributes:nil error:NULL];
         }
-        // baseName -> 实际文件名（含 .disabled 后缀区分启停）
+        // baseName -> 实际文件名（含 .disabled 后缀区分启停）；
+        // 应用组同名启停两份都在时全记下，同步后只留原生那份状态。
         NSMutableDictionary<NSString *, NSString *> *nativeByBase =
             [NSMutableDictionary dictionary];
-        NSMutableDictionary<NSString *, NSString *> *sharedByBase =
-            [NSMutableDictionary dictionary];
-        NSArray<NSMutableDictionary *> *maps = @[nativeByBase, sharedByBase];
+        NSMutableDictionary<NSString *, NSMutableArray<NSString *> *>
+            *sharedByBase = [NSMutableDictionary dictionary];
         for (NSUInteger index = 0; index < 2; index++) {
             NSArray<NSURL *> *entries = [fileManager
                 contentsOfDirectoryAtURL:directories[index]
@@ -5380,30 +5647,71 @@ static UIImage *LCNPSideStoreIconImage(void) {
                      ![lowerBase hasSuffix:@".framework"])) {
                     continue;
                 }
-                maps[index][base] = name;
+                if (index == 0) {
+                    // 原生同名启停两份都在时以启用份为准，
+                    // 与列表显示口径一致，不随枚举顺序飘。
+                    NSString *existing = nativeByBase[base];
+                    if (existing == nil ||
+                        ([existing hasSuffix:@".disabled"] &&
+                         ![name hasSuffix:@".disabled"])) {
+                        nativeByBase[base] = name;
+                    }
+                } else {
+                    NSMutableArray<NSString *> *names = sharedByBase[base];
+                    if (names == nil) {
+                        names = [NSMutableArray array];
+                        sharedByBase[base] = names;
+                    }
+                    if (![names containsObject:name]) {
+                        [names addObject:name];
+                    }
+                }
             }
         }
         // 只遍历原生目录已有的模块。sharedByBase 仅用于判断应用组
         // 副本是否缺失/启停状态是否一致，绝不反向复制陌生模块。
         for (NSString *base in nativeByBase) {
             NSString *nativeName = nativeByBase[base];
-            NSString *sharedName = sharedByBase[base];
+            NSArray<NSString *> *sharedNames = sharedByBase[base] ?: @[];
+            NSString *sharedName =
+                [sharedNames containsObject:nativeName]
+                    ? nativeName : sharedNames.firstObject;
             NSURL *source =
                 [nativeDirectory URLByAppendingPathComponent:nativeName];
-            if (sharedName != nil &&
+            // 同步期间原生那份被删/改名：跳过不报失败，
+            // 新状态由后续同步对齐。
+            if (![fileManager fileExistsAtPath:source.path]) continue;
+            BOOL equal = sharedName != nil &&
                 [nativeName isEqualToString:sharedName] &&
                 [self moduleContentEqualAtURL:source
                                        andURL:[sharedDirectory
-                    URLByAppendingPathComponent:sharedName]]) {
-                continue;
+                    URLByAppendingPathComponent:sharedName]];
+            if (!equal) {
+                // 原生为准：应用组缺失就补，启停/内容不一致就原子
+                // 换成原生那份；失败保留旧镜像并记入失败名单。
+                if (![self replaceModuleMirrorFromURL:source
+                                          toDirectory:sharedDirectory
+                                                 name:nativeName
+                                              oldName:sharedName]) {
+                    [failed addObject:base];
+                    continue;
+                }
             }
-            // 原生为准：应用组缺失就补，启停/内容不一致就原子
-            // 换成原生那份；失败保留旧镜像并记入失败名单。
-            if (![self replaceModuleMirrorFromURL:source
-                                      toDirectory:sharedDirectory
-                                             name:nativeName
-                                          oldName:sharedName]) {
-                [failed addObject:base];
+            // 以原生为准应用组只留一份：清掉同名另一启停状态的
+            // 残留副本（并发开关或旧残留），免得停用的模块在
+            // 共享客体里还被加载。
+            for (NSString *extraName in sharedNames) {
+                if ([extraName isEqualToString:nativeName] ||
+                    [extraName isEqualToString:sharedName]) {
+                    continue;
+                }
+                NSURL *extra = [sharedDirectory
+                    URLByAppendingPathComponent:extraName];
+                if ([fileManager fileExistsAtPath:extra.path] &&
+                    ![fileManager removeItemAtURL:extra error:NULL] &&
+                    ![failed containsObject:base]) {
+                    [failed addObject:base];
+                }
             }
         }
     } @catch (NSException *exception) {
@@ -5805,9 +6113,9 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
             [self reloadModules];
             return;
         }
-        // 双目录都落到目标状态；应用组副本缺失时由单向同步从原生
-        // 目录补齐（文件夹不镜像），再刷新开关。
-        [self syncModuleMirrors];
+        // 双目录都落到目标状态；应用组副本缺失/残留由后台单向
+        // 同步补齐清理（文件夹不镜像），不挡开关当下反馈。
+        [self syncModuleMirrorsAsyncWithCompletion:nil];
         sender.on = wantEnabled;
         [self reloadModules];
     } @catch (NSException *exception) {

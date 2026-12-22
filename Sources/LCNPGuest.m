@@ -61,12 +61,14 @@ static BOOL LCNPSuppressingNativeChrome = NO;
 @property (nonatomic, strong) UIImage *snapshotImage;
 @property (nonatomic, strong) UIView *snapshotView;
 @property (nonatomic, assign) NSTimeInterval lastSnapshotAt;
-/// 轮询下一次可截快照的时间。成功后 +5 秒、失败/空白后
-/// +20 秒退避，远程场景截不到时不再每 0.8 秒全屏截图。
-/// 最小化/切换器/关闭等显式调用不受此限。
+/// 下一次允许把快照渲染成图的时间。轮询不再截图；只在
+/// 最小化/打开切换器/关闭等显式入口截，成功后 2 秒内用
+/// 稍旧图、失败/空白后 3 秒内不重复全屏渲染，防连点堵
+/// 主线程。活快照视图（afterScreenUpdates:NO）不受此限，
+/// 显式入口仍可刷新给切换器卡片用。
 @property (nonatomic, assign) NSTimeInterval nextSnapshotAt;
 /// 上次发 playing 信号尝试时间：容器标识缺失发不出时轮询
-/// 重试要节流，免得每 0.8 秒扫一遍已装应用找标识。
+/// 重试要节流，免得每轮轮询扫一遍已装应用找标识。
 @property (nonatomic, assign) NSTimeInterval lastVideoResumeAttemptAt;
 @end
 
@@ -1718,7 +1720,7 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
         [self forceNativeDockCollapsed];
         [self hideNativeChromeViewsForViewController:viewController];
         // 提前登记客体状态：addRunningApp 异步 showDock 被拦时轮询
-        // 兜底已有客体可依，不等 0.8 秒轮询发现。
+        // 兜底已有客体可依，不等下一轮轮询发现。
         [self installStateForViewController:viewController];
         // setupDecoratedView 里那次 updateVerticalConstraints 是在
         // 未折叠状态下算的（标题栏 44 高）；现已置折叠，同步无动画
@@ -1814,7 +1816,7 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
 - (void)noteNativeGuestDismissalForViewController:(UIViewController *)viewController
                                          minimize:(BOOL)minimize {
     // 原生最小化/关闭/客体退出：动作前同步露并锁定插件桌面，
-    // 不等 0.8 秒轮询，客体一缩/一关只露插件桌面不闪 LC 原生列表。
+    // 不等下一轮轮询，客体一缩/一关只露插件桌面不闪 LC 原生列表。
     // 插件自己切换/关闭时深度 >0 跳过；逃生回原生界面时桌面模块
     // 自己拒绝抢回（prepareDesktopForNativeGuestDismissal 返回 NO）。
     @try {
@@ -1831,6 +1833,10 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
         for (LCNPGuestState *state in self.states) {
             if (state.guestViewController == viewController) {
                 if (minimize) {
+                    // 原生最小化保活前截一张（不等客体渲染，见
+                    // captureSnapshotForState），切换器卡片才有
+                    // 预览；轮询已不再定期截图兜底。
+                    [self captureSnapshotForState:state];
                     [self pauseVideoForState:state];
                     state.minimizedByPlugin = YES;
                     state.hiddenFallback = NO;
@@ -2179,7 +2185,10 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
                        name:UIApplicationDidBecomeActiveNotification
                      object:nil];
             [self pollTick];
-            self.pollTimer = [NSTimer scheduledTimerWithTimeInterval:0.8
+            // 轮询只做可见性/状态判断（发现客体、藏原生装饰、
+            // 桌面与悬浮球同步、视频恢复边沿），不再截图；
+            // 2 秒一轮足够兜底，显式路径不等轮询。
+            self.pollTimer = [NSTimer scheduledTimerWithTimeInterval:2.0
                                                               target:self
                                                             selector:@selector(pollTick)
                                                             userInfo:nil
@@ -2211,7 +2220,6 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
     }
     @try {
         BOOL anyVisible = NO;
-        NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
         for (LCNPGuestState *state in self.states) {
             // 标记自愈：非过渡中且真实视图已可见，旧最小化标记
             // 必是 launch URL 官方带回后残留，清掉免得桌面盖客体。
@@ -2240,19 +2248,10 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
                 state.videoWasVisible = NO;
             }
             [self noteVisibleState:state];
-            if (state.nextSnapshotAt <= 0.0) {
-                // 客体刚出现先不截快照：全屏渲染+空白检测是主线程
-                // 重活，压在启动动画上就是白雾卡顿。延后 5 秒再截，
-                // 最小化/切换器路径仍会即时截。
-                state.nextSnapshotAt = now + 5.0;
-            } else if (!state.transitioning &&
-                !self.switcherPresented &&
-                ![[LCNPDesktopManager sharedManager] isDesktopVisible] &&
-                now >= state.nextSnapshotAt) {
-                // 桌面/任务卡盖着、进出动画中不截；失败退避由
-                // captureSnapshotForState 写 nextSnapshotAt。
-                [self captureSnapshotForState:state];
-            }
+            // 轮询绝不截图：旧版每 5 秒在主线程同步等客体渲染
+            // 截一张，客体卡时单次堵数秒。快照只在最小化、
+            // 打开切换器、关闭等真正需要预览时显式截，预览
+            // 用稍旧图即可。
         }
         [[LCNPDesktopManager sharedManager]
             guestVisibilityChanged:anyVisible];
@@ -2265,12 +2264,17 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
 - (UIImage *)renderedImageFromView:(UIView *)view {
     if (view == nil || CGRectIsEmpty(view.bounds)) return nil;
     // 客体是远程场景视图：drawViewHierarchy 经常只得到空白/纯色。
-    // snapshotViewAfterScreenUpdates 走系统合成，快照视图再渲染成图。
-    UIView *snapshotView = [view snapshotViewAfterScreenUpdates:YES];
+    // snapshotView 走系统合成、快照视图再渲染成图。必须用
+    // afterScreenUpdates:NO 只取已合成的画面：YES 会在主线程
+    // 同步等客体渲染新帧，客体卡时单次堵数秒；没新帧就用
+    // 上一帧，预览稍旧可接受，绝不为一张预览图堵主线程。
+    UIView *snapshotView = [view snapshotViewAfterScreenUpdates:NO];
     if (snapshotView == nil) return nil;
     UIGraphicsImageRendererFormat *format =
         [UIGraphicsImageRendererFormat defaultFormat];
     CGFloat width = CGRectGetWidth(view.bounds);
+    // 渲染尺寸封顶：图宽最多 540px，预览/收回动画够用，
+    // 不按客体全分辨率在主线程光栅化。
     format.scale = width > 0 ? MIN(1.0, 540.0 / width) : 1.0;
     format.opaque = YES;
     UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc]
@@ -2309,16 +2313,17 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
     return different < 4;
 }
 
+/// 只在最小化/打开切换器/关闭等真正需要预览时显式调用，
+/// 轮询不调用。全程 afterScreenUpdates:NO，不同步等客体
+/// 渲染；渲染成图另有节流（见 nextSnapshotAt），节流期内
+/// 只刷新活快照视图，图用稍旧的旧图，预览始终有图可用。
 - (void)captureSnapshotForState:(LCNPGuestState *)state {
     UIView *guestView = state.guestView;
-    NSTimeInterval attemptAt = [NSDate timeIntervalSinceReferenceDate];
-    // 无论成败先记尝试并退避，成功后在下面改回 5 秒间隔；
-    // 截不到真画面时轮询不会每 0.8 秒反复全屏截图。
-    state.nextSnapshotAt = attemptAt + 20.0;
     if (guestView == nil || guestView.hidden ||
         CGRectIsEmpty(guestView.bounds)) {
         return;
     }
+    NSTimeInterval attemptAt = [NSDate timeIntervalSinceReferenceDate];
     @try {
         // 远程场景渲染成图常空白，但 snapshotView 本体带真画面，
         // 留住它给切换器卡片直接缩放显示。
@@ -2328,6 +2333,13 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
             [liveSnapshot removeFromSuperview];
             state.snapshotView = liveSnapshot;
         }
+        if (attemptAt < state.nextSnapshotAt) {
+            // 刚截过（成功图还新鲜，或刚失败/空白）：活快照
+            // 已刷新，成图用旧图，不连点反复全屏渲染。
+            return;
+        }
+        // 先记失败退避，成功后在下面改成 2 秒新鲜期。
+        state.nextSnapshotAt = attemptAt + 3.0;
         UIImage *image = [self renderedImageFromView:guestView];
         BOOL imageBlank = [self snapshotImageLooksBlank:image];
         if (imageBlank && guestView.window != nil) {
@@ -2357,7 +2369,7 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
         if (image != nil && !imageBlank) {
             state.snapshotImage = image;
             state.lastSnapshotAt = attemptAt;
-            state.nextSnapshotAt = attemptAt + 5.0;
+            state.nextSnapshotAt = attemptAt + 2.0;
         }
     } @catch (NSException *exception) {
         // 快照失败保留旧快照。
@@ -2709,8 +2721,8 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
 // 应用名左对齐，底部不放图标排。横滑吸附切换、点卡进入、上滑卡关闭、点空白回
 // 应用页。只列已打开/运行中的客体（含最小化保活），未打开的已安装
 // 应用绝不进卡片；已安装列表仅用于给运行客体匹配图标/名称。
-// 预览用客体快照（前台定期保存、最小化前再截），没有快照用桌面
-// 绝不放图标海报。
+// 预览用客体快照（最小化前截、打开切换器时给前台客体补截，
+// 轮询不定期截），没有快照用桌面绝不放图标海报。
 
 - (BOOL)isStateOpenedForSwitcher:(LCNPGuestState *)state {
     @try {
