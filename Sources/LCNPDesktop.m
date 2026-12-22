@@ -1151,9 +1151,11 @@ oppositeMultitask:(BOOL)currentlyMultitask;
 - (void)removeFolderMember:(LCNPAppModel *)member
                 fromFolder:(LCNPAppModel *)folder;
 - (void)deleteApp:(LCNPAppModel *)app;
+- (void)deleteApp:(LCNPAppModel *)app keepData:(BOOL)keepData;
 - (void)verifyGuestClosedThenDeleteApp:(LCNPAppModel *)app
-                              attempts:(NSInteger)attempts;
-- (void)performDeleteApp:(LCNPAppModel *)app;
+                              attempts:(NSInteger)attempts
+                              keepData:(BOOL)keepData;
+- (void)performDeleteApp:(LCNPAppModel *)app keepData:(BOOL)keepData;
 - (void)cleanupAfterDeletingApp:(LCNPAppModel *)app;
 - (BOOL)isSafeAppURLForDeletion:(NSURL *)appURL;
 - (BOOL)isSafeContainerFolderName:(id)folderName;
@@ -4682,17 +4684,25 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     UIAlertController *alert = [UIAlertController
         alertControllerWithTitle:@"删除文件夹内全部应用？"
                          message:[NSString stringWithFormat:
-                             @"将删除文件夹内 %ld 个应用及其数据，"
-                             @"此操作无法撤销。",
+                             @"文件夹内共 %ld 个应用。保留数据只删"
+                             @"应用包体，容器数据与钥匙串保留，"
+                             @"重装同包名可认回；删除应用和数据"
+                             @"无法撤销。",
                              (long)members.count]
                   preferredStyle:UIAlertControllerStyleAlert];
     __weak typeof(self) weakSelf = self;
     [alert addAction:[UIAlertAction actionWithTitle:@"取消"
         style:UIAlertActionStyleCancel handler:nil]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"删除"
+    [alert addAction:[UIAlertAction actionWithTitle:@"保留数据删除"
+        style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        for (LCNPAppModel *member in members) {
+            [weakSelf deleteApp:member keepData:YES];
+        }
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"删除应用和数据"
         style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
         for (LCNPAppModel *member in members) {
-            [weakSelf deleteApp:member];
+            [weakSelf deleteApp:member keepData:NO];
         }
     }]];
     [self presentViewController:alert animated:YES completion:nil];
@@ -4711,14 +4721,20 @@ oppositeMultitask:(BOOL)currentlyMultitask {
         alertControllerWithTitle:[NSString stringWithFormat:
                                      @"删除「%@」？",
                                      app.displayName ?: @"应用"]
-                         message:@"将删除应用及其数据，此操作无法撤销。"
+                         message:@"保留数据只删应用包体，容器数据与"
+                                 @"钥匙串保留，重装同包名可认回；"
+                                 @"删除应用和数据无法撤销。"
                   preferredStyle:UIAlertControllerStyleAlert];
     __weak typeof(self) weakSelf = self;
     [alert addAction:[UIAlertAction actionWithTitle:@"取消"
         style:UIAlertActionStyleCancel handler:nil]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"删除"
+    [alert addAction:[UIAlertAction actionWithTitle:@"保留数据删除"
+        style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        [weakSelf deleteApp:app keepData:YES];
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"删除应用和数据"
         style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
-        [weakSelf deleteApp:app];
+        [weakSelf deleteApp:app keepData:NO];
     }]];
     [self presentViewController:alert animated:YES completion:nil];
 }
@@ -4744,7 +4760,12 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     return NO;
 }
 
+// 源管理删等旧入口走全删口径不变；桌面弹窗才给保留数据选项。
 - (void)deleteApp:(LCNPAppModel *)app {
+    [self deleteApp:app keepData:NO];
+}
+
+- (void)deleteApp:(LCNPAppModel *)app keepData:(BOOL)keepData {
     if (app.isPluginPseudoApp) return;
     if (app == nil) return;
     // 运行中先真关闭，再删文件，避免客体占着目录删一半。
@@ -4766,7 +4787,8 @@ oppositeMultitask:(BOOL)currentlyMultitask {
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                                              (int64_t)(0.35 * NSEC_PER_SEC)),
                                dispatch_get_main_queue(), ^{
-                    [weakSelf verifyGuestClosedThenDeleteApp:app attempts:1];
+                    [weakSelf verifyGuestClosedThenDeleteApp:app attempts:1
+                                        keepData:keepData];
                 });
             }];
         } @catch (NSException *exception) {
@@ -4783,23 +4805,25 @@ oppositeMultitask:(BOOL)currentlyMultitask {
                                          (int64_t)(3.0 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
                 if (!closeCallbackFired) {
-                    [weakSelf verifyGuestClosedThenDeleteApp:app attempts:1];
+                    [weakSelf verifyGuestClosedThenDeleteApp:app attempts:1
+                                        keepData:keepData];
                 }
             });
         }
         return;
     }
-    [self performDeleteApp:app];
+    [self performDeleteApp:app keepData:keepData];
 }
 
 // 关闭回调后复查客体是否已真关：真关后视图摘除可能稍有延迟，
 // 短暂重试；仍在运行（含 closeWindow 失败仅隐藏的兜底状态）或
 // 超时确认不了，就中止删除并提示，绝不带运行中客体删文件。
 - (void)verifyGuestClosedThenDeleteApp:(LCNPAppModel *)app
-                              attempts:(NSInteger)attempts {
+                              attempts:(NSInteger)attempts
+                              keepData:(BOOL)keepData {
     if (app == nil || app.isPluginPseudoApp) return;
     if (![self safeIsGuestRunningForApp:app]) {
-        [self performDeleteApp:app];
+        [self performDeleteApp:app keepData:keepData];
         return;
     }
     if (attempts >= 6) {
@@ -4812,7 +4836,8 @@ oppositeMultitask:(BOOL)currentlyMultitask {
                                  (int64_t)(0.4 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         [weakSelf verifyGuestClosedThenDeleteApp:app
-                                        attempts:attempts + 1];
+                                        attempts:attempts + 1
+                                        keepData:keepData];
     });
 }
 
@@ -4851,7 +4876,7 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     return [NSURL fileURLWithPath:standardData isDirectory:YES];
 }
 
-- (void)performDeleteApp:(LCNPAppModel *)app {
+- (void)performDeleteApp:(LCNPAppModel *)app keepData:(BOOL)keepData {
     if (app.isPluginPseudoApp) return;
     @try {
         // 容器信息在 LCAppInfo.plist 里，必须删应用目录前先取。
@@ -4866,6 +4891,15 @@ oppositeMultitask:(BOOL)currentlyMultitask {
         if ([fileManager fileExistsAtPath:app.appURL.path] &&
             ![fileManager removeItemAtURL:app.appURL error:&error]) {
             [self showMessage:@"删除失败，请回 LC 原生界面删除"];
+            return;
+        }
+        if (keepData) {
+            // 保留数据：只删 .app 包体（含包内 LCAppInfo.plist），
+            // 私有/共享两处容器数据目录与钥匙串全保留，
+            // 重装同包名认回。桌面落位/排序等插件存值照常清理。
+            [self cleanupAfterDeletingApp:app];
+            [self showMessage:@"应用已删除，数据已保留，"
+                              @"重装同包名可认回"];
             return;
         }
         // 删数据：私有 Documents/Data/Application 与共享

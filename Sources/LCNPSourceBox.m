@@ -3154,6 +3154,9 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
 /// 已装比源新。只供按钮显示「打开」与点按打开；更新候选与
 /// 覆盖派发目标仍走 installedAppForEntry: 严格口径，不认错覆盖。
 - (nullable LCNPAppModel *)displayInstalledAppForEntry:(NSDictionary *)entry;
+/// 已是最新行钉住的已装拷贝：按文件夹精确回查当前已装名单，
+/// 同包名多份/包名不一致不回落别份，查不到返回 nil 等重算。
+- (nullable LCNPAppModel *)installedCopyForUpToDateEntry:(NSDictionary *)entry;
 /// 统一更新候选（更新页与商店 App 更新共用同一口径）：
 /// member/installed/latest/exactIdentity；同包精确匹配优先，
 /// 商店占位包名只按同名同版本系匹配，不跨源张冠李戴。
@@ -3207,53 +3210,9 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
 /// 更新批量（全部更新）：candidate/installed 认不准就跳过报错，
 /// 绝不生成无 target 任务派发装成第二份。
 - (NSInteger)enqueueUpdateBatchEntries:(NSArray<NSDictionary *> *)entries;
-/// 商店全部更新批量入队：visibleUpdates 一次进
-/// enqueueBatchEntries（跳锁定、已有任务去重），不再逐行
-/// 连点单行切换动作（逐行会把排队/下载中的行点成优先/
-/// 暂停，且每行等一次入队回调转圈）。批量在源管理串行
-/// 队列跑，候选复用派生缓存，主线程不扫目录不现算；
-/// 目录没建好先等加载/已装扫描/重建完再批量。
 - (void)enqueueAllVisibleUpdatesWithCompletion:
-    (void (^)(NSInteger, NSString *))completion {
-    void (^finish)(NSInteger, NSString *) =
-        ^(NSInteger queued, NSString *errorMessage) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (completion != nil) completion(queued, errorMessage);
-        });
-    };
-    __weak typeof(self) weakSelf = self;
-    void (^runBatch)(void) = ^{
-        __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (strongSelf == nil) {
-            finish(0, @"源管理未就绪");
-            return;
-        }
-        NSArray<NSDictionary *> *updates = [strongSelf visibleUpdates];
-        dispatch_async(strongSelf->_workQueue, ^{
-            NSInteger queued =
-                [strongSelf enqueueUpdateBatchEntries:updates];
-            LCNPSBPostChanged();
-            finish(queued, nil);
-        });
-    };
-    if ([self visibleUpdates].count > 0) {
-        runBatch();
-        return;
-    }
-    [self loadIfNeededWithCompletion:^{
-        __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (strongSelf == nil) {
-            finish(0, @"源管理未就绪");
-            return;
-        }
-        [strongSelf refreshInstalledWithCompletion:^{
-            [strongSelf rebuildCatalogWithCompletion:^{
-                runBatch();
-            }];
-        }];
-    }];
-}
-
+    (nullable void (^)(NSInteger queued,
+                       NSString *_Nullable errorMessage))completion;
 - (void)enqueueLinkURL:(NSURL *)url name:(NSString *)name
                version:(nullable NSString *)version isAPK:(BOOL)isAPK;
 - (NSInteger)enqueueLocalFiles:(NSArray<NSURL *> *)fileURLs;
@@ -3427,6 +3386,54 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     BOOL _incrementalRebuildScheduled;
     NSTimeInterval _lastIncrementalRebuildAt;
 }
+
+/// 商店全部更新批量入队：visibleUpdates 一次进
+/// enqueueBatchEntries（跳锁定、已有任务去重），不再逐行
+/// 连点单行切换动作（逐行会把排队/下载中的行点成优先/
+/// 暂停，且每行等一次入队回调转圈）。批量在源管理串行
+/// 队列跑，候选复用派生缓存，主线程不扫目录不现算；
+/// 目录没建好先等加载/已装扫描/重建完再批量。
+- (void)enqueueAllVisibleUpdatesWithCompletion:
+    (void (^)(NSInteger, NSString *))completion {
+    void (^finish)(NSInteger, NSString *) =
+        ^(NSInteger queued, NSString *errorMessage) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (completion != nil) completion(queued, errorMessage);
+        });
+    };
+    __weak typeof(self) weakSelf = self;
+    void (^runBatch)(void) = ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf == nil) {
+            finish(0, @"源管理未就绪");
+            return;
+        }
+        NSArray<NSDictionary *> *updates = [strongSelf visibleUpdates];
+        dispatch_async(strongSelf->_workQueue, ^{
+            NSInteger queued =
+                [strongSelf enqueueUpdateBatchEntries:updates];
+            LCNPSBPostChanged();
+            finish(queued, nil);
+        });
+    };
+    if ([self visibleUpdates].count > 0) {
+        runBatch();
+        return;
+    }
+    [self loadIfNeededWithCompletion:^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf == nil) {
+            finish(0, @"源管理未就绪");
+            return;
+        }
+        [strongSelf refreshInstalledWithCompletion:^{
+            [strongSelf rebuildCatalogWithCompletion:^{
+                runBatch();
+            }];
+        }];
+    }];
+}
+
 
 + (instancetype)sharedStore {
     static LCNPSBStore *store = nil;
@@ -4491,9 +4498,10 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     NSMutableDictionary *byKey = [NSMutableDictionary dictionary];
     NSMutableDictionary *candidateByKey = [NSMutableDictionary dictionary];
     NSMutableArray *order = [NSMutableArray array];
-    NSMutableArray *upToDate = [NSMutableArray array];
-    NSMutableDictionary *upToDateKeyByEntry = [NSMutableDictionary dictionary];
-    NSMutableSet *seenUp = [NSMutableSet set];
+    NSMutableDictionary *upToDateByKey = [NSMutableDictionary dictionary];
+    NSMutableDictionary *upToDateScoreByKey =
+        [NSMutableDictionary dictionary];
+    NSMutableArray *upToDateOrder = [NSMutableArray array];
     NSMutableArray *ignoredList = [NSMutableArray array];
     NSMutableSet *ignoredKeysSeen = [NSMutableSet set];
 
@@ -4926,11 +4934,86 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
             [groups addObject:entry[@"groupKey"]];
         }
         if (candidate == nil) {
-            if (![seenUp containsObject:key]) {
-                [seenUp addObject:key];
-                [upToDate addObject:entry];
-                upToDateKeyByEntry[[NSValue valueWithPointer:
-                    (__bridge const void *)entry]] = key;
+            // 已是最新行必须钉住已装那份的身份（包名+文件夹+
+            // 版本），卡片再按文件夹回查当前已装取图标/版本。
+            // 旧口径只存源条目，卡片图标/名称/版本全取源
+            // best 成员：源包名与已装不一致、同包名多份时
+            // 显示的是另一份/源上旧版，装完也不跟已装同步。
+            // 同一已装多组条目只留最贴合的一组（成员认到同一
+            // 文件夹拷贝、包名/名称/版本对得上优先，手动绑定
+            // 最高），不再先到先得被错组占行。
+            NSDictionary *matchedMember = nil;
+            NSInteger matchedScore = -1;
+            for (NSDictionary *member in [self membersForEntry:entry]) {
+                BOOL memberExact = NO;
+                LCNPAppModel *memberInstalled =
+                    [self installedAppForMember:member
+                                  exactIdentity:&memberExact
+                                        context:context];
+                NSDictionary *memberLatest =
+                    [self downloadableVersionForApp:member[@"app"]] ?:
+                    [self latestVersionForApp:member[@"app"]];
+                NSInteger score = 0;
+                if (memberInstalled != nil &&
+                    [memberInstalled.bundleId
+                        isEqualToString:installed.bundleId ?: @""] &&
+                    [memberInstalled.folderName
+                        isEqualToString:installed.folderName ?: @""]) {
+                    score += 8;
+                }
+                NSString *memberBundle = [self
+                    realBundleIDForSourceBundleID:
+                        member[@"app"][@"bundleIdentifier"] ?: @""
+                    aliases:context[@"aliases"]];
+                if (memberBundle.length > 0 &&
+                    [memberBundle isEqualToString:installed.bundleId]) {
+                    score += 4;
+                }
+                if ([LCNPSBLooseNameKey(member[@"app"][@"name"])
+                        isEqualToString:
+                            LCNPSBLooseNameKey(installed.displayName)]) {
+                    score += 2;
+                }
+                if (memberLatest[@"version"] != nil &&
+                    LCNPCompareVersions(memberLatest[@"version"],
+                                        installed.versionString) ==
+                        NSOrderedSame) {
+                    score += 2;
+                    if (LCNPSBString(memberLatest[@"buildVersion"]).length > 0 &&
+                        [memberLatest[@"buildVersion"]
+                            isEqualToString:installed.buildVersion ?: @""]) {
+                        score += 1;
+                    }
+                }
+                if (score > matchedScore) {
+                    matchedScore = score;
+                    matchedMember = member;
+                }
+            }
+            if ([self bindingForEntry:entry context:context] != nil) {
+                matchedScore += 16;
+            }
+            NSMutableDictionary *annotated = [entry mutableCopy];
+            annotated[@"preferredMemberID"] =
+                matchedMember[@"id"] ?: @"";
+            annotated[@"upToDateInstalled"] = @{
+                @"bundleId": installed.bundleId ?: @"",
+                @"folderName": installed.folderName ?: @"",
+                @"version": installed.versionString ?: @"",
+                @"buildVersion": installed.buildVersion ?: @"",
+                @"name": installed.displayName ?: @"",
+            };
+            NSString *upKey = key.length > 0 ? key :
+                [NSString stringWithFormat:@"folder:%@",
+                    installed.folderName ?: @""];
+            if (upToDateByKey[upKey] == nil) {
+                [upToDateOrder addObject:upKey];
+                upToDateByKey[upKey] = annotated;
+                upToDateScoreByKey[upKey] = @(matchedScore);
+            } else if (matchedScore >
+                       [upToDateScoreByKey[upKey] integerValue]) {
+                upToDateByKey[upKey] = annotated;
+                upToDateScoreByKey[upKey] = @(matchedScore);
             }
             continue;
         }
@@ -5065,10 +5148,10 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     NSMutableSet *busyKeys = [NSMutableSet setWithArray:order];
     [busyKeys unionSet:ignoredKeysSeen];
     NSMutableArray *filteredUpToDate = [NSMutableArray array];
-    for (NSDictionary *entry in upToDate) {
-        NSString *key = upToDateKeyByEntry[[NSValue valueWithPointer:
-            (__bridge const void *)entry]];
-        if (![busyKeys containsObject:key]) [filteredUpToDate addObject:entry];
+    for (NSString *key in upToDateOrder) {
+        if (![busyKeys containsObject:key]) {
+            [filteredUpToDate addObject:upToDateByKey[key]];
+        }
     }
     NSDictionary *summary = @{@"updates": [updates copy],
                               @"upToDate": [filteredUpToDate copy],
@@ -6247,6 +6330,32 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     return nil;
 }
 
+- (LCNPAppModel *)installedCopyForUpToDateEntry:(NSDictionary *)entry {
+    NSDictionary *info = entry[@"upToDateInstalled"];
+    if (![info isKindOfClass:[NSDictionary class]]) return nil;
+    NSString *folderName = LCNPSBString(info[@"folderName"]);
+    NSString *bundleID = LCNPSBString(info[@"bundleId"]);
+    NSMutableArray<LCNPAppModel *> *copies = [NSMutableArray array];
+    if (bundleID.length > 0) {
+        [copies addObjectsFromArray:_installedByBundleID[bundleID] ?: @[]];
+    }
+    NSString *nameKey = LCNPSBNormalizedName(info[@"name"]);
+    if (nameKey.length > 0) {
+        for (LCNPAppModel *copy in _installedByNameKey[nameKey] ?: @[]) {
+            if (![copies containsObject:copy]) [copies addObject:copy];
+        }
+    }
+    if (folderName.length > 0) {
+        for (LCNPAppModel *copy in copies) {
+            if ([copy.folderName isEqualToString:folderName]) return copy;
+        }
+        // 文件夹对不上绝不拿同包名/同名另一份顶替：那份可能
+        // 已被删/覆盖成新文件夹，等已装重扫+派生重算换新行。
+        return nil;
+    }
+    return copies.count == 1 ? copies.firstObject : nil;
+}
+
 - (NSDictionary *)cardStateForEntry:(NSDictionary *)entry {
     // 版本串任一输入变了整表失效：派生代次、已装名单代次、
     // 任务快照指针（进度发布换新快照）、目录指针。
@@ -6262,9 +6371,11 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         [_cardStateCache removeAllObjects];
         _cardStateCacheVersion = version;
     }
-    NSString *key = [NSString stringWithFormat:@"%@|%@",
+    NSDictionary *upToDateInfo = entry[@"upToDateInstalled"];
+    NSString *key = [NSString stringWithFormat:@"%@|%@|%@",
         entry[@"groupKey"] ?: entry[@"id"] ?: @"",
-        entry[@"preferredMemberID"] ?: @""];
+        entry[@"preferredMemberID"] ?: @"",
+        upToDateInfo[@"folderName"] ?: @""];
     NSDictionary *cached = _cardStateCache[key];
     if (cached != nil) return cached;
     NSDictionary *best = [self bestEntryForEntry:entry];
@@ -6272,14 +6383,22 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         [self downloadableVersionForApp:best[@"app"]] ?:
         [self latestVersionForApp:best[@"app"]];
     NSDictionary *state = [self installStateForEntry:entry];
-    LCNPAppModel *installed = [self displayInstalledAppForEntry:entry
-        candidate:nil candidateComputed:YES];
+    // 已是最新行只认钉住文件夹的那份已装，不走宽松显示识别
+    // （宽松会按包名前缀/同名挑最高版，同包多份串到别份）。
+    LCNPAppModel *installed = upToDateInfo != nil
+        ? [self installedCopyForUpToDateEntry:entry]
+        : [self displayInstalledAppForEntry:entry
+            candidate:nil candidateComputed:YES];
     NSMutableDictionary *snapshot = [@{
         @"best": best ?: entry,
         @"state": state ?: @{},
         @"memberCount": @([self membersForEntry:entry].count),
         @"bound": @([self isManuallyBoundEntry:entry]),
+        @"upToDate": @(upToDateInfo != nil),
     } mutableCopy];
+    if (upToDateInfo != nil) {
+        snapshot[@"upToDateInstalledInfo"] = upToDateInfo;
+    }
     if (latest != nil) snapshot[@"latest"] = latest;
     if (installed != nil) snapshot[@"installed"] = installed;
     NSDictionary *result = [snapshot copy];
@@ -10255,6 +10374,117 @@ static void LCNPSBStyleCard(UIView *card) {
 
 @end
 
+
+/// 已装包当前图标：绕开 LCNPAppModel 按包路径键的强缓存——
+/// 覆盖更新后包路径不变，旧缓存会一直给旧图标，装完刷新也
+/// 不同步。这里按 路径+版本+build+安装日期+深浅 键缓存，
+/// 更新装完任一变化即重新生成/直读包内图标文件。
+static UIImage *LCNPSBFreshInstalledIconImage(LCNPAppModel *app,
+                                              NSInteger style) {
+    if (app == nil) return nil;
+    if (app.customIconImage != nil) return app.customIconImage;
+    static NSMutableDictionary<NSString *, UIImage *> *cache = nil;
+    static NSMutableArray<NSString *> *order = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        cache = [NSMutableDictionary dictionary];
+        order = [NSMutableArray array];
+    });
+    NSString *key = [NSString stringWithFormat:@"%@|%@|%@|%@|%.0f|%ld",
+        app.appURL.path ?: @"", app.folderName ?: @"",
+        app.versionString ?: @"", app.buildVersion ?: @"",
+        app.installationDate.timeIntervalSince1970, (long)style];
+    @synchronized (cache) {
+        UIImage *hit = cache[key];
+        if (hit != nil) return hit;
+    }
+    UIImage *image = nil;
+    @try {
+        SEL selector =
+            NSSelectorFromString(@"generateIconForBundleURL:style:hasBorder:");
+        if (app.appURL != nil && [UIImage respondsToSelector:selector]) {
+            id (*function)(id, SEL, NSURL *, NSInteger, BOOL) =
+                (id (*)(id, SEL, NSURL *, NSInteger, BOOL))objc_msgSend;
+            id result = function((id)[UIImage class], selector,
+                                 app.appURL, style, NO);
+            if ([result isKindOfClass:[UIImage class]] &&
+                [(UIImage *)result size].width > 0) {
+                image = result;
+            }
+        }
+    } @catch (NSException *exception) {
+        image = nil;
+    }
+    if (image == nil && app.appURL != nil) {
+        // 私有生成不可用时直读当前包 Info.plist 图标文件，
+        // 同样是装完后的新包内容，不吃旧缓存。
+        NSString *infoPath =
+            [[app.appURL URLByAppendingPathComponent:@"Info.plist"] path];
+        NSDictionary *info =
+            [NSDictionary dictionaryWithContentsOfFile:infoPath];
+        NSMutableArray<NSString *> *names = [NSMutableArray array];
+        NSDictionary *icons = [info[@"CFBundleIcons"]
+            isKindOfClass:[NSDictionary class]]
+            ? info[@"CFBundleIcons"] : nil;
+        NSDictionary *primary = [icons[@"CFBundlePrimaryIcon"]
+            isKindOfClass:[NSDictionary class]]
+            ? icons[@"CFBundlePrimaryIcon"] : nil;
+        if ([primary[@"CFBundleIconFiles"] isKindOfClass:[NSArray class]]) {
+            [names addObjectsFromArray:primary[@"CFBundleIconFiles"]];
+        }
+        if ([info[@"CFBundleIconFiles"] isKindOfClass:[NSArray class]]) {
+            [names addObjectsFromArray:info[@"CFBundleIconFiles"]];
+        }
+        if ([info[@"CFBundleIconFile"] isKindOfClass:[NSString class]]) {
+            [names addObject:info[@"CFBundleIconFile"]];
+        }
+        CGFloat bestPixels = 0;
+        for (NSString *name in
+                 [names subarrayWithRange:
+                     NSMakeRange(0, MIN(names.count, (NSUInteger)32))]) {
+            if (![name isKindOfClass:[NSString class]] ||
+                name.length == 0) continue;
+            NSString *base = [name stringByDeletingPathExtension];
+            for (NSString *candidate in @[
+                     [NSString stringWithFormat:@"%@@3x.png", base],
+                     [NSString stringWithFormat:@"%@@2x.png", base],
+                     [NSString stringWithFormat:@"%@.png", base], name]) {
+                NSString *path = [[app.appURL
+                    URLByAppendingPathComponent:candidate] path];
+                NSDictionary *attrs = [[NSFileManager defaultManager]
+                    attributesOfItemAtPath:path error:NULL];
+                if (attrs == nil || [attrs fileSize] > 8 * 1024 * 1024) {
+                    continue;
+                }
+                UIImage *candidateImage =
+                    [UIImage imageWithContentsOfFile:path];
+                if (candidateImage == nil ||
+                    candidateImage.size.width > 1024 ||
+                    candidateImage.size.height > 1024) continue;
+                CGFloat pixels =
+                    candidateImage.size.width * candidateImage.scale;
+                if (pixels > bestPixels) {
+                    bestPixels = pixels;
+                    image = candidateImage;
+                }
+                break;
+            }
+        }
+    }
+    if (image != nil) {
+        @synchronized (cache) {
+            if (cache[key] == nil) [order addObject:key];
+            cache[key] = image;
+            while (order.count > 200) {
+                NSString *oldest = order.firstObject;
+                [order removeObjectAtIndex:0];
+                [cache removeObjectForKey:oldest];
+            }
+        }
+    }
+    return image;
+}
+
 /// 应用图标：远程图标异步加载，失败显示首字母+源色。
 @interface LCNPSBIconView : UIView
 @property (nonatomic, strong) UIImageView *imageView;
@@ -10264,6 +10494,10 @@ static void LCNPSBStyleCard(UIView *card) {
                           name:(NSString *)name
                           tint:(UIColor *)tint
                    localPath:(NSString *)localPath;
+/// 已是最新行：显示已装那份当前包图标，不用源 iconURL。
+- (void)configureWithInstalledApp:(LCNPAppModel *)app
+                             name:(NSString *)name
+                             tint:(UIColor *)tint;
 @end
 
 @implementation LCNPSBIconView
@@ -10321,6 +10555,19 @@ static void LCNPSBStyleCard(UIView *card) {
         if (strongSelf == nil || strongSelf.loadToken != token || image == nil) return;
         strongSelf.imageView.image = image;
     }];
+}
+
+- (void)configureWithInstalledApp:(LCNPAppModel *)app
+                             name:(NSString *)name
+                             tint:(UIColor *)tint {
+    _loadToken++;
+    self.backgroundColor = tint ?: [UIColor systemBlueColor];
+    _letterLabel.text = name.length > 0 ? [name substringToIndex:1] : @"?";
+    NSInteger style =
+        self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark
+            ? 1 : 0;
+    _imageView.image = LCNPSBFreshInstalledIconImage(app, style) ?:
+        app.iconImage;
 }
 
 @end
@@ -12394,8 +12641,11 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
 }
 
 - (void)openInstalledForEntry:(NSDictionary *)entry {
-    // 打开宽松认到的那份，与按钮「打开」显示口径一致。
-    LCNPAppModel *installed = [_store displayInstalledAppForEntry:entry];
+    // 已是最新行打开钉住文件夹的那份，与图标/版本同一份；
+    // 其余打开宽松认到的那份，与按钮「打开」显示口径一致。
+    LCNPAppModel *installed = entry[@"upToDateInstalled"] != nil
+        ? [_store installedCopyForUpToDateEntry:entry]
+        : [_store displayInstalledAppForEntry:entry];
     if (installed == nil) {
         [self showToast:@"没找到已安装的应用，可能已被卸载"];
         [_store refreshInstalled];
@@ -12422,11 +12672,40 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
         sourceText = [sourceText stringByAppendingString:@" · 已绑定"];
     }
     UIColor *tint = LCNPSBColorFromHex(app[@"tintColor"] ?: best[@"sourceTint"]);
+    // 已是最新行以已装包为准：名称/图标/版本都认钉住文件夹
+    // 的那份已装，源版本只作标注。旧口径全取源 best 成员，
+    // 源包名与已装不一致/同包多份时图标版本跟桌面那份对不上，
+    // 更新装完源版本没变看着也像没同步。
+    BOOL isUpToDate = [snapshot[@"upToDate"] boolValue];
+    NSDictionary *upToDateInfo = snapshot[@"upToDateInstalledInfo"];
+    NSString *displayName = app[@"name"];
+    if (isUpToDate) {
+        if (installed.displayName.length > 0) {
+            displayName = installed.displayName;
+        } else if (LCNPSBString(upToDateInfo[@"name"]).length > 0) {
+            displayName = upToDateInfo[@"name"];
+        }
+    }
     NSString *versionText = nil;
     if (isUpdate && installed != nil) {
         versionText = [NSString stringWithFormat:@"%@ → %@ · %@",
             installed.versionString ?: @"?", latest[@"version"] ?: @"?",
             LCNPSBBytes([latest[@"size"] longLongValue])];
+    } else if (isUpToDate) {
+        NSString *installedVersion =
+            installed.versionString.length > 0
+                ? installed.versionString
+                : (LCNPSBString(upToDateInfo[@"version"]) ?: @"?");
+        NSString *sourceVersion = LCNPSBString(latest[@"version"]);
+        if (sourceVersion.length > 0 &&
+            LCNPCompareVersions(sourceVersion, installedVersion) !=
+                NSOrderedSame) {
+            versionText = [NSString stringWithFormat:@"已装 %@ · 源 %@",
+                installedVersion, sourceVersion];
+        } else {
+            versionText = [NSString stringWithFormat:@"%@ · 源同版",
+                installedVersion];
+        }
     } else {
         versionText = [NSString stringWithFormat:@"%@ · %@",
             latest[@"version"] ?: @"?",
@@ -12441,12 +12720,17 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
     if (!compact) {
         LCNPSBIconView *icon = [[LCNPSBIconView alloc]
             initWithFrame:CGRectMake(12.0, (height - 56.0) / 2.0, 56.0, 56.0)];
-        [icon configureWithURLString:app[@"iconURL"] name:app[@"name"]
-                                tint:tint localPath:nil];
+        if (isUpToDate && installed != nil) {
+            [icon configureWithInstalledApp:installed name:displayName
+                                       tint:tint];
+        } else {
+            [icon configureWithURLString:app[@"iconURL"] name:displayName
+                                    tint:tint localPath:nil];
+        }
         [card addSubview:icon];
         CGFloat textX = 80.0;
         CGFloat textWidth = width - textX - 116.0;
-        UILabel *name = LCNPSBLabel(app[@"name"], 16.0, UIFontWeightSemibold,
+        UILabel *name = LCNPSBLabel(displayName, 16.0, UIFontWeightSemibold,
                                     [UIColor labelColor]);
         name.frame = CGRectMake(textX, 12.0, textWidth, 21.0);
         [card addSubview:name];
@@ -12510,8 +12794,13 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
     } else {
         LCNPSBIconView *icon = [[LCNPSBIconView alloc]
             initWithFrame:CGRectMake(10.0, 9.0, 56.0, 56.0)];
-        [icon configureWithURLString:app[@"iconURL"] name:app[@"name"]
-                                tint:tint localPath:nil];
+        if (isUpToDate && installed != nil) {
+            [icon configureWithInstalledApp:installed name:displayName
+                                       tint:tint];
+        } else {
+            [icon configureWithURLString:app[@"iconURL"] name:displayName
+                                    tint:tint localPath:nil];
+        }
         [card addSubview:icon];
         // 状态环与胶囊同基线：胶囊贴卡底（y=height-35，高 26，
         // 中心 height-22），环中心跟同一值。更新卡比应用卡高，
@@ -12523,7 +12812,7 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
         [card addSubview:ring];
         CGFloat textX = 74.0;
         CGFloat textWidth = width - textX - 10.0;
-        UILabel *name = LCNPSBLabel(app[@"name"], 15.0, UIFontWeightSemibold,
+        UILabel *name = LCNPSBLabel(displayName, 15.0, UIFontWeightSemibold,
                                     [UIColor labelColor]);
         name.frame = CGRectMake(textX, 10.0, textWidth, 20.0);
         [card addSubview:name];
@@ -12635,7 +12924,7 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
             [children addObject:uninstall];
         }
         return children.count > 0
-            ? [UIMenu menuWithTitle:app[@"name"] children:children] : nil;
+            ? [UIMenu menuWithTitle:displayName children:children] : nil;
     };
     return card;
 }
