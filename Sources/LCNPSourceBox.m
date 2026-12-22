@@ -3194,6 +3194,10 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
 - (NSArray<NSString *> *)sortModeNames;
 - (UIMenu *)sortMenu;
 - (NSArray<NSDictionary *> *)catalogEntries;
+- (NSArray<NSDictionary *> *)visibleSortedCatalog:(NSArray<NSDictionary *> *)catalog
+                                          sortMode:(NSInteger)mode
+                                         ascending:(BOOL)ascending
+                                      showFiltered:(BOOL)showFiltered;
 /// 全目录含已过滤组：搜索时用，被垃圾过滤藏起来的条目
 /// 用户明确搜了就要找得到（搜「果」少一半就是它挡的）。
 - (NSArray<NSDictionary *> *)allCatalogEntries;
@@ -4727,6 +4731,11 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     }
     NSMutableDictionary *candidateByGroupKey =
         [NSMutableDictionary dictionary];
+    // 同一已装多组候选的全部 groupKey：去重只留赢家进更新页，
+    // 但落选组按钮也要显示「更新/需解锁」指向同一候选，
+    // 不许回落「打开」（绑定组落选时尤其明显）。
+    NSMutableDictionary *candidateGroupsByKey =
+        [NSMutableDictionary dictionary];
     NSMutableDictionary *effectiveContext = [context mutableCopy];
     effectiveContext[@"confirmedByGroupKey"] =
         [confirmedByGroupKey copy];
@@ -4747,6 +4756,17 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         if (installed == nil) continue;
         NSString *key = installed.bundleId.length > 0
             ? installed.bundleId : entry[@"groupKey"];
+        // 绑定组本身版本不新（绑的 1.3.2 组）也要记下：
+        // 新版组（2.0）候选定稿后回填本组按钮显示「更新」。
+        if (entry[@"groupKey"] != nil &&
+            [self bindingForEntry:entry context:context] != nil) {
+            NSMutableSet *groups = candidateGroupsByKey[key];
+            if (groups == nil) {
+                groups = [NSMutableSet set];
+                candidateGroupsByKey[key] = groups;
+            }
+            [groups addObject:entry[@"groupKey"]];
+        }
         if (candidate == nil) {
             if (![seenUp containsObject:key]) {
                 [seenUp addObject:key];
@@ -4759,14 +4779,27 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         NSDictionary *latest = candidate[@"latest"];
         NSMutableDictionary *preferred = [entry mutableCopy];
         preferred[@"preferredMemberID"] = candidate[@"member"][@"id"] ?: @"";
-        BOOL isIgnored = [ignored containsObject:entry[@"groupKey"]] ||
-            [skipped[entry[@"groupKey"]] isEqualToString:latest[@"version"]];
+        // 手动绑定是用户刚确证要认的更新，旧忽略/跳过记录
+        // 不许再把绑定候选吞掉（绑了还不进更新页、按钮回落
+        // 「打开」，run #75 真机）。
+        BOOL isIgnored = ![candidate[@"manualBinding"] boolValue] &&
+            ([ignored containsObject:entry[@"groupKey"]] ||
+             [skipped[entry[@"groupKey"]]
+                 isEqualToString:latest[@"version"]]);
         if (isIgnored) {
             if (![ignoredKeysSeen containsObject:key]) {
                 [ignoredKeysSeen addObject:key];
                 [ignoredList addObject:preferred];
             }
             continue;
+        }
+        if (entry[@"groupKey"] != nil) {
+            NSMutableSet *groups = candidateGroupsByKey[key];
+            if (groups == nil) {
+                groups = [NSMutableSet set];
+                candidateGroupsByKey[key] = groups;
+            }
+            [groups addObject:entry[@"groupKey"]];
         }
         NSDictionary *existingCandidate = candidateByKey[key];
         if (existingCandidate == nil) {
@@ -4808,6 +4841,11 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         if (preferred[@"groupKey"] != nil) {
             candidateByGroupKey[preferred[@"groupKey"]] =
                 candidateByKey[key];
+        }
+        for (NSString *groupKey in candidateGroupsByKey[key] ?: @[]) {
+            if (candidateByGroupKey[groupKey] == nil) {
+                candidateByGroupKey[groupKey] = candidateByKey[key];
+            }
         }
     }
     // 已在更新/已忽略里的应用不再同时出现在已是最新。
@@ -5117,41 +5155,46 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
 - (NSArray<NSDictionary *> *)sortedEntries:(NSArray<NSDictionary *> *)entries
                                   sortMode:(NSInteger)mode
                                  ascending:(BOOL)ascending {
+    if (entries.count < 2) return entries;
     if (mode == 0 && ascending) return entries;
-    // 每条先算好最佳成员（多源合并取可下载/版本最高那份），
-    // 比较器里不重复算。
-    NSMutableDictionary<NSValue *, NSDictionary *> *bestByEntry =
-        [NSMutableDictionary dictionary];
+    // 装饰排序：每条的排序键只算一次（best 成员、日期、显示名、
+    // nameKey、flatIndex、id），比较器只读预计算键，不再逐次
+    // 查字典链/算 bestEntry。几千条主线程同步重排也在预算内，
+    // 切换排序可立刻生效，不必等后台算完再刷新。
+    NSMutableArray<NSDictionary *> *decorated =
+        [NSMutableArray arrayWithCapacity:entries.count];
     for (NSDictionary *entry in entries) {
-        bestByEntry[[NSValue valueWithPointer:(__bridge const void *)entry]] =
-            [self bestEntryForEntry:entry];
+        NSDictionary *best = [self bestEntryForEntry:entry];
+        [decorated addObject:@{
+            @"entry": entry,
+            @"flatIndex": entry[@"flatIndex"] ?: @0,
+            @"latestDate": @([best[@"latestDate"] doubleValue]),
+            @"name": best[@"app"][@"name"] ?: @"",
+            @"nameKey": best[@"nameKey"] ?: @"",
+            @"id": entry[@"id"] ?: @"",
+        }];
     }
-    return [entries sortedArrayUsingComparator:
+    [decorated sortUsingComparator:
         ^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
-        NSDictionary *bestA =
-            bestByEntry[[NSValue valueWithPointer:(__bridge const void *)a]] ?: a;
-        NSDictionary *bestB =
-            bestByEntry[[NSValue valueWithPointer:(__bridge const void *)b]] ?: b;
         NSComparisonResult primary = NSOrderedSame;
         if (mode == 0) {
             primary = [a[@"flatIndex"] compare:b[@"flatIndex"]];
         } else if (mode == 1) {
             // 最新发布：按最新版本日期。
-            NSTimeInterval da = [bestA[@"latestDate"] doubleValue];
-            NSTimeInterval db = [bestB[@"latestDate"] doubleValue];
+            NSTimeInterval da = [a[@"latestDate"] doubleValue];
+            NSTimeInterval db = [b[@"latestDate"] doubleValue];
             if (da != db) primary = da < db ? NSOrderedAscending
                                             : NSOrderedDescending;
         } else if (mode == 2) {
             // 名称排序按卡片实际显示的 best 成员名，不按主成员名。
-            primary = [(bestA[@"app"][@"name"] ?: @"")
-                localizedStandardCompare:(bestB[@"app"][@"name"] ?: @"")];
+            primary = [a[@"name"] localizedStandardCompare:b[@"name"]];
         }
         if (primary != NSOrderedSame) {
             return ascending ? primary
                 : (primary == NSOrderedAscending ? NSOrderedDescending
                                                  : NSOrderedAscending);
         }
-        NSComparisonResult byName = [bestA[@"nameKey"] compare:bestB[@"nameKey"]];
+        NSComparisonResult byName = [a[@"nameKey"] compare:b[@"nameKey"]];
         if (byName != NSOrderedSame) {
             // 名称模式固定 A-Z，同名次序恒升序（ascending 恒真）。
             if (mode == 2 && !ascending) {
@@ -5162,6 +5205,10 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         }
         return [a[@"id"] compare:b[@"id"]];
     }];
+    NSMutableArray<NSDictionary *> *sorted =
+        [NSMutableArray arrayWithCapacity:decorated.count];
+    for (NSDictionary *item in decorated) [sorted addObject:item[@"entry"]];
+    return sorted;
 }
 
 - (NSArray<NSDictionary *> *)entriesForRecord:(NSDictionary *)record newest:(BOOL)newest {
@@ -5291,7 +5338,31 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
 /// 一份，计算中途主线程换索引/别名不影响这一轮（代次会让
 /// 下一轮用新输入重算），后台不直接读主线程 ivar 防竞态。
 /// 索引字典建好后只整体替换、从不原地改，捕获指针即不可变。
+/// 绑定的跨组别名键：新绑定存 looseKeys（绑定时全组成员+
+/// 已装名的别名键并集）；旧绑定没存，退回已装名别名键。
+/// 占位 groupKey 带主版本（果多 1.3.2 组与 2.0 组是两组），
+/// 只认 groupKey 时绑了旧版组、新版组不认，更新永远不出现
+/// （run #75 真机）。靠别名键让绑定跨组生效：同名/拼音别名
+/// 的组都认同一份已装。
+- (NSArray<NSString *> *)looseKeysForBinding:(NSDictionary *)binding {
+    NSArray *stored = binding[@"looseKeys"];
+    if ([stored isKindOfClass:[NSArray class]] && stored.count > 0) {
+        return stored;
+    }
+    return LCNPSBLooseNameAliasKeys(LCNPSBString(binding[@"name"]));
+}
+- (NSDictionary *)bindingsByLooseKey:(NSDictionary *)bindings {
+    NSMutableDictionary *index = [NSMutableDictionary dictionary];
+    for (NSDictionary *binding in bindings.allValues) {
+        if (![binding isKindOfClass:[NSDictionary class]]) continue;
+        for (NSString *key in [self looseKeysForBinding:binding]) {
+            if (key.length > 0 && index[key] == nil) index[key] = binding;
+        }
+    }
+    return index;
+}
 - (NSDictionary *)candidateContext {
+    NSDictionary *bindings = [self manualBindingsSnapshot];
     return @{@"byBundle": _installedByBundleID ?: @{},
              @"byName": _installedByNameKey ?: @{},
              @"byLooseName": _installedByLooseNameKey ?: @{},
@@ -5300,7 +5371,9 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
                  _confirmedInstalledByGroupKey ?: @{},
              @"confirmedMemberByGroupKey":
                  _confirmedMemberByGroupKey ?: @{},
-             @"bindings": [self manualBindingsSnapshot],
+             @"bindings": bindings,
+             @"bindingsByLooseKey":
+                 [self bindingsByLooseKey:bindings],
              @"aliases": [self aliasesSnapshot]};
 }
 
@@ -6176,12 +6249,29 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
 /// 但同包名还在（删了重装文件夹名会变）认同包名最高版；
 /// 同包名也没有（真被删）返回 nil，调用方回退自动匹配，
 /// 绑定记录保留，用户重装回来自动认回。
+/// 条目对应的绑定：先认 groupKey 直绑；没有再按成员别名键
+/// 跨组认（绑旧版组、新版组同名/拼音别名命中同一绑定）。
+- (NSDictionary *)bindingForEntry:(NSDictionary *)entry
+                          context:(NSDictionary *)context {
+    NSString *groupKey = entry[@"groupKey"];
+    NSDictionary *binding = groupKey.length > 0
+        ? context[@"bindings"][groupKey] : nil;
+    if ([binding isKindOfClass:[NSDictionary class]]) return binding;
+    NSDictionary *byLoose = context[@"bindingsByLooseKey"];
+    if (byLoose.count == 0) return nil;
+    for (NSDictionary *member in [self membersForEntry:entry]) {
+        for (NSString *key in
+                 LCNPSBLooseNameAliasKeys(member[@"app"][@"name"])) {
+            NSDictionary *hit = byLoose[key];
+            if ([hit isKindOfClass:[NSDictionary class]]) return hit;
+        }
+    }
+    return nil;
+}
 - (LCNPAppModel *)boundInstalledForEntry:(NSDictionary *)entry
                                  context:(NSDictionary *)context {
-    NSString *groupKey = entry[@"groupKey"];
-    if (groupKey.length == 0) return nil;
-    NSDictionary *binding = context[@"bindings"][groupKey];
-    if (![binding isKindOfClass:[NSDictionary class]]) return nil;
+    NSDictionary *binding = [self bindingForEntry:entry context:context];
+    if (binding == nil) return nil;
     NSString *bundleID = LCNPSBString(binding[@"bundleId"]);
     if (bundleID.length == 0) return nil;
     NSString *folderName = LCNPSBString(binding[@"folderName"]);
@@ -6203,9 +6293,8 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
                                 context:[self candidateContext]];
 }
 - (BOOL)isManuallyBoundEntry:(NSDictionary *)entry {
-    NSString *groupKey = entry[@"groupKey"];
-    return groupKey.length > 0 &&
-        [self manualBindingsSnapshot][groupKey] != nil;
+    return [self bindingForEntry:entry
+                          context:[self candidateContext]] != nil;
 }
 - (void)bindEntry:(NSDictionary *)entry
       toInstalled:(LCNPAppModel *)installed {
@@ -6213,10 +6302,20 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     if (groupKey.length == 0 || installed.bundleId.length == 0) return;
     NSMutableDictionary *bindings =
         [[self manualBindingsSnapshot] mutableCopy];
+    // 存别名键并集：占位 groupKey 带主版本，绑旧版组要能
+    // 认到新版组（果多 1.3.2 组绑、2.0 组出更新）。
+    NSMutableSet<NSString *> *looseKeys = [NSMutableSet set];
+    for (NSDictionary *member in [self membersForEntry:entry]) {
+        [looseKeys addObjectsFromArray:
+            LCNPSBLooseNameAliasKeys(member[@"app"][@"name"])];
+    }
+    [looseKeys addObjectsFromArray:
+        LCNPSBLooseNameAliasKeys(installed.displayName)];
     bindings[groupKey] = @{
         @"bundleId": installed.bundleId,
         @"folderName": installed.folderName ?: @"",
         @"name": installed.displayName ?: @"",
+        @"looseKeys": [looseKeys allObjects],
     };
     _bindingsCache = [bindings copy];
     [self storeObject:bindings forKey:LCNPSBBindingsKey];
@@ -6231,6 +6330,21 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     NSMutableDictionary *bindings =
         [[self manualBindingsSnapshot] mutableCopy];
     [bindings removeObjectForKey:groupKey];
+    // 跨组认到的绑定一并解除：别名键与本组相交的都删，
+    // 免得解了这组、另一组还绑着。
+    NSMutableSet<NSString *> *entryKeys = [NSMutableSet set];
+    for (NSDictionary *member in [self membersForEntry:entry]) {
+        [entryKeys addObjectsFromArray:
+            LCNPSBLooseNameAliasKeys(member[@"app"][@"name"])];
+    }
+    for (NSString *key in [bindings.allKeys copy]) {
+        for (NSString *loose in [self looseKeysForBinding:bindings[key]]) {
+            if ([entryKeys containsObject:loose]) {
+                [bindings removeObjectForKey:key];
+                break;
+            }
+        }
+    }
     _bindingsCache = [bindings copy];
     [self storeObject:bindings forKey:LCNPSBBindingsKey];
     [self scheduleDerivedRecomputePublishInfos:_catalog.count > 0
@@ -6860,9 +6974,18 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         ? [self savedActivations][activationKey] : nil;
     BOOL hasActivation = activation != nil;
     if (udid.length == 0) udid = LCNPSBString(activation[@"udid"]);
+    // 已知商店源（payload 带 unlockURL/isStore）但本插件没存
+    // UDID/码/登记：多半在官网或别的插件解锁过。用记住的/
+    // 自动获取的本机 UDID 认回，只发给已知商店源，不试探
+    // 普通源。旧口径此处 entitled 为假，91Sign 永远不带
+    // UDID、永远锁定列表。
+    BOOL knownStore = [self isStoreRecord:record];
+    if (udid.length == 0 && knownStore) {
+        udid = [self prefillUDIDForRecord:record autoDetected:NULL];
+    }
     BOOL entitled = ![url.scheme.lowercaseString isEqualToString:@"http"] &&
         (LCNPSBString(record[@"unlockCode"]).length > 0 ||
-         udid.length > 0 || hasActivation);
+         udid.length > 0 || hasActivation || knownStore);
     if (entitled && udid.length > 0) {
         [items addObject:[NSURLQueryItem queryItemWithName:@"udid"
                                                       value:udid]];
@@ -7181,8 +7304,10 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         [self saveRecords];
     }
     [self bumpFetchGenerationForRecordID:recordID];
+    target[@"prevFetchUsedUDID"] = target[@"lastFetchUsedUDID"] ?: @NO;
     _fetchUsedUDID[recordID] = @([fetchURL.query ?: @""
         containsString:@"udid="]);
+    target[@"lastFetchUsedUDID"] = _fetchUsedUDID[recordID];
     [_refreshing addObject:recordID];
     _refreshProgress[recordID] = @0;
     @synchronized (self) {
@@ -7248,6 +7373,13 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     BOOL canConditional = isDirect ||
         [[NSURL URLWithString:urlString].host
             isEqualToString:LCNPSBString(record[@"preferredFetchHost"])];
+    // 上次没带 UDID 拉到锁定列表、这次带 UDID 认回：旧 ETag
+    // 是锁定响应的，带上可能 304 继续锁定。身份变了不带
+    // 条件头，真拉一次。
+    if ([urlString containsString:@"udid="] &&
+        !LCNPSBBool(record[@"prevFetchUsedUDID"], NO)) {
+        canConditional = NO;
+    }
     if (canConditional && LCNPSBString(record[@"etag"]).length > 0) {
         [request setValue:record[@"etag"] forHTTPHeaderField:@"If-None-Match"];
     }
@@ -7453,9 +7585,32 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
                         [self scheduleIncrementalCatalogRebuild];
                     }
                     // 不再首刷后立刻带 UDID 补拉一次：一轮刷新同源
-                    // 只拉一次。已绑定解锁码的首刷本就带 UDID；
-                    // 未解锁的等绑定后再读已解锁内容。
+                    // 只拉一次。例外：已知商店源拉回锁定列表且
+                    // 这次没带 UDID（官网/别的插件解锁过），带
+                    // 本机 UDID 真拉一次认回，绕 60 秒节流；
+                    // 下一次已带 UDID，不会循环。
+                    BOOL reclaim = LCNPSBBool(payload[@"isStore"], NO) &&
+                        !LCNPSBBool(record[@"lastFetchUsedUDID"], NO) &&
+                        [self prefillUDIDForRecord:record
+                                      autoDetected:NULL].length > 0;
+                    if (reclaim) {
+                        NSInteger lockedApps = 0;
+                        for (NSDictionary *app in payload[@"apps"] ?: @[]) {
+                            if ([self downloadableVersionForApp:app] == nil) {
+                                lockedApps++;
+                            }
+                        }
+                        reclaim = lockedApps > 0;
+                    }
                     [self->_fetchUsedUDID removeObjectForKey:recordID];
+                    if (reclaim) {
+                        [record removeObjectForKey:@"etag"];
+                        [record removeObjectForKey:@"lastModified"];
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            [self refreshRecord:record force:YES
+                                bypassStoreThrottle:YES completion:nil];
+                        });
+                    }
                 } else if (blacklistMessage.length > 0) {
                     [self->_fetchUsedUDID removeObjectForKey:recordID];
                     [self markBlacklistCooldownForRecord:record
@@ -9086,12 +9241,14 @@ static BOOL LCNPSBHostSupportsAutoReplaceInstall(void) {
     return [self sortedEntries:visible sortMode:mode ascending:ascending];
 }
 - (NSArray<NSDictionary *> *)catalogEntries {
-    // 应用页入口：垃圾组默认不显示。排序在目录重建的后台
-    // 队列预计算好（见 rebuildCatalogNow），主线程只读缓存；
-    // 排序/过滤开关刚变时先返回上一份列表、后台算完发通知
-    // 自动刷新，绝不在点进应用页那一刻主线程全目录排序
-    // （几千条逐条算 bestEntry+本地化比较，通知重刷时反复
-    // 叠加就是点应用页卡住的主因）。
+    // 应用页入口：垃圾组默认不显示。目录重建时后台预计算排序
+    // 缓存，点进应用页只读缓存；但切换排序必须立刻生效——
+    // 旧实现缓存键一变就先返回上一份旧顺序、后台算完发通知
+    // 才刷新，真机表现为排序不是马上生效。现改为：同一目录、
+    // 同一过滤口径下只是排序变了时，对已缓存的可见列表当场
+    // 同步重排（排序键预计算，几千条也在主线程预算内），
+    // 按钮状态与列表顺序同帧一致；过滤口径变了仍走后台，
+    // 先给上一份不卡首帧。
     BOOL showFiltered = [self showFilteredEntries];
     NSInteger mode = [self sortMode];
     BOOL ascending = [self sortAscending];
@@ -9100,6 +9257,30 @@ static BOOL LCNPSBHostSupportsAutoReplaceInstall(void) {
     if (_sortedCatalogCache != nil &&
         [_sortedCatalogKey isEqualToString:key]) {
         return _sortedCatalogCache;
+    }
+    NSString *catalogPrefix =
+        [NSString stringWithFormat:@"%p|", _catalog];
+    NSString *filterSuffix =
+        [NSString stringWithFormat:@"|%d", showFiltered];
+    BOOL onlySortChanged = _sortedCatalogCache != nil &&
+        [_sortedCatalogKey hasPrefix:catalogPrefix] &&
+        [_sortedCatalogKey hasSuffix:filterSuffix];
+    if (onlySortChanged ||
+        (_sortedCatalogCache == nil && _catalog.count > 0)) {
+        // 切回默认顺序不能对已排序列表重排（sortedEntries 对
+        // 默认升序是恒等返回，排不回原序），走全目录过滤重建，
+        // 恒等排序不花时间。
+        NSArray<NSDictionary *> *sorted = (onlySortChanged && mode != 0)
+            ? [self sortedEntries:_sortedCatalogCache
+                         sortMode:mode ascending:ascending]
+            : [self visibleSortedCatalog:_catalog
+                                sortMode:mode
+                               ascending:ascending
+                            showFiltered:showFiltered];
+        _sortedCatalogCache = sorted;
+        _sortedCatalogKey = key;
+        _sortedCatalogComputingKey = nil;
+        return sorted;
     }
     if (![_sortedCatalogComputingKey isEqualToString:key]) {
         _sortedCatalogComputingKey = key;
@@ -9115,6 +9296,13 @@ static BOOL LCNPSBHostSupportsAutoReplaceInstall(void) {
                     self->_sortedCatalogComputingKey = nil;
                 }
                 if (self->_catalog != catalog) return;
+                // 期间用户又切了排序/过滤：这份已过期，不许覆盖
+                // 同步重排好的新顺序。
+                NSString *currentKey = [NSString stringWithFormat:
+                    @"%p|%ld|%d|%d", self->_catalog,
+                    (long)[self sortMode], [self sortAscending],
+                    [self showFilteredEntries]];
+                if (![currentKey isEqualToString:key]) return;
                 self->_sortedCatalogCache = sorted;
                 self->_sortedCatalogKey = key;
                 LCNPSBPostChanged();
@@ -9124,6 +9312,7 @@ static BOOL LCNPSBHostSupportsAutoReplaceInstall(void) {
     // 首帧先给上一份（或空）：页面立刻能滑，新顺序随后刷新。
     return _sortedCatalogCache ?: @[];
 }
+
 - (NSArray<NSDictionary *> *)allCatalogEntries {
     return _catalog ?: @[];
 }
@@ -10537,31 +10726,34 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
                     }
                 }
             }
+            // 排序键预计算：比较器只读键，不逐次查字典链。
             [scored addObject:@{@"card": card, @"member": member,
-                                @"tier": @(tier)}];
+                                @"tier": @(tier),
+                                @"flatIndex": member[@"flatIndex"] ?: @0,
+                                @"latestDate": @([member[@"latestDate"]
+                                    doubleValue]),
+                                @"name": name,
+                                @"nameKey": member[@"nameKey"] ?: @"",
+                                @"sourceRank": member[@"sourceRank"] ?: @0}];
         }
         [scored sortUsingComparator:
             ^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
             NSComparisonResult byTier =
                 [a[@"tier"] compare:b[@"tier"]];
             if (byTier != NSOrderedSame) return byTier;
-            NSDictionary *memberA = a[@"member"];
-            NSDictionary *memberB = b[@"member"];
             NSComparisonResult primary = NSOrderedSame;
             if (sortMode == 0) {
-                primary = [memberA[@"flatIndex"]
-                    compare:memberB[@"flatIndex"]];
+                primary = [a[@"flatIndex"] compare:b[@"flatIndex"]];
             } else if (sortMode == 1) {
-                NSTimeInterval da = [memberA[@"latestDate"] doubleValue];
-                NSTimeInterval db = [memberB[@"latestDate"] doubleValue];
+                NSTimeInterval da = [a[@"latestDate"] doubleValue];
+                NSTimeInterval db = [b[@"latestDate"] doubleValue];
                 if (da != db) {
                     primary = da < db ? NSOrderedAscending
                                       : NSOrderedDescending;
                 }
             } else if (sortMode == 2) {
-                primary = [(memberA[@"app"][@"name"] ?: @"")
-                    localizedStandardCompare:
-                        (memberB[@"app"][@"name"] ?: @"")];
+                primary = [a[@"name"]
+                    localizedStandardCompare:b[@"name"]];
             }
             if (primary != NSOrderedSame) {
                 return ascending ? primary
@@ -10570,13 +10762,12 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
                            : NSOrderedAscending);
             }
             NSComparisonResult byName =
-                [memberA[@"nameKey"] compare:memberB[@"nameKey"]];
+                [a[@"nameKey"] compare:b[@"nameKey"]];
             if (byName != NSOrderedSame) return byName;
             NSComparisonResult byRank =
-                [memberA[@"sourceRank"] compare:memberB[@"sourceRank"]];
+                [a[@"sourceRank"] compare:b[@"sourceRank"]];
             if (byRank != NSOrderedSame) return byRank;
-            return [memberA[@"flatIndex"]
-                compare:memberB[@"flatIndex"]];
+            return [a[@"flatIndex"] compare:b[@"flatIndex"]];
         }];
         [visible removeAllObjects];
         for (NSDictionary *item in scored) {
