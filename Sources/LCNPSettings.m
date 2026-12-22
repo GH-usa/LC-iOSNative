@@ -2215,6 +2215,28 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
 
 - (NSURL *)installedPluginURL {
     NSFileManager *fileManager = [NSFileManager defaultManager];
+    // 先认当前进程实际加载的那份（照三合一 dladdr 口径）：扫目录
+    // 取第一份会猜错目录——私有/应用组各有一份时换掉没在用的那份，
+    // 重启后加载的还是旧的，甚至镜像同步把新版清掉、模块里消失。
+    Dl_info loadedInfo;
+    IMP selfIMP = [self methodForSelector:@selector(installedPluginURL)];
+    if (selfIMP != NULL &&
+        dladdr((const void *)selfIMP, &loadedInfo) &&
+        loadedInfo.dli_fname != NULL) {
+        NSString *loadedPath =
+            [NSString stringWithUTF8String:loadedInfo.dli_fname];
+        NSString *loadedName = loadedPath.lastPathComponent;
+        NSString *loadedBase = [loadedName hasSuffix:@".disabled"]
+            ? [loadedName substringToIndex:
+                loadedName.length - @".disabled".length]
+            : loadedName;
+        if ([loadedBase hasPrefix:@"LC-iOSNative"] &&
+            [loadedBase.lowercaseString hasSuffix:@".dylib"] &&
+            [loadedPath.lowercaseString containsString:@"/tweaks/"] &&
+            [fileManager fileExistsAtPath:loadedPath]) {
+            return [NSURL fileURLWithPath:loadedPath];
+        }
+    }
     for (NSURL *directory in [self updateTweakDirectoryURLs]) {
         NSArray<NSURL *> *entries = [fileManager
             contentsOfDirectoryAtURL:directory
@@ -2449,7 +2471,9 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
         return;
     }
     NSURL *stagingDirectory = [[destination URLByDeletingLastPathComponent]
-        URLByAppendingPathComponent:@".lc-iosnative-update" isDirectory:YES];
+        URLByAppendingPathComponent:
+            [NSString stringWithFormat:@".lc-iosnative-update-%@",
+                [NSUUID UUID].UUIDString] isDirectory:YES];
     [fileManager createDirectoryAtURL:stagingDirectory
         withIntermediateDirectories:YES attributes:nil error:NULL];
     NSURL *temporary = [stagingDirectory
@@ -2471,7 +2495,8 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
             __strong typeof(weakSelf) strongSelf = weakSelf;
             if (strongSelf == nil || finished) return;
             finished = YES;
-            // 旧版备份到 Documents。
+            // 旧版备份到 Documents；备份失败中止，绝不冒险替换
+            // （照三合一：备份失败旧插件原样保留）。
             NSString *documents = [NSSearchPathForDirectoriesInDomains(
                 NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
             NSString *backupPath = documents.length > 0
@@ -2480,67 +2505,139 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
                         @"LC-iOSNative-backup-v%@-%lld.dylib", LCNPVersion,
                         (long long)[NSDate date].timeIntervalSince1970]]
                 : nil;
-            if (backupPath.length > 0 &&
+            if (backupPath.length == 0 ||
                 ![fileManager copyItemAtPath:destination.path
                                       toPath:backupPath error:NULL]) {
-                backupPath = nil;
+                [fileManager removeItemAtURL:stagingDirectory error:NULL];
+                strongSelf.installingUpdate = NO;
+                LCNPShowAlert(strongSelf, @"更新失败",
+                    @"旧版本备份失败，已取消替换，旧插件未被修改。");
+                return;
             }
-            BOOL replaced = NO;
-            BOOL temporaryReady = YES;
+            // 新版落盘文件名带新版本号，旧版文件核实新版就位后
+            // 才清：中途失败模块页至少还看得到旧版，不会两边都没了。
+            NSString *targetVersion = info[@"version"] ?: LCNPVersion;
+            BOOL wasDisabled =
+                [destination.lastPathComponent hasSuffix:@".disabled"];
+            NSString *targetName = [NSString stringWithFormat:
+                @"LC-iOSNative_v%@.dylib%@", targetVersion,
+                wasDisabled ? @".disabled" : @""];
+            NSURL *sourceFile = temporary;
+            BOOL sourceReady = [fileManager
+                fileExistsAtPath:temporary.path];
             if (!signedOK) {
-                // 自动签名不可用/失败：原样替换，提示手动签名，
-                // 不拒绝更新（照三合一）。先把未签名原包重写回
-                // staging 临时文件，写失败绝不拿签名残留文件顶替。
-                temporaryReady = [data writeToURL:temporary
+                // 自动签名失败：用全新暂存文件写未签名原包，
+                // 迟到的签名即使还在写旧暂存也碰不到目标。
+                sourceFile = [stagingDirectory URLByAppendingPathComponent:
+                    [NSString stringWithFormat:@"pristine-%@.dylib",
+                        [NSUUID UUID].UUIDString]];
+                sourceReady = [data writeToURL:sourceFile
                     options:NSDataWritingAtomic error:NULL];
-                if (temporaryReady) {
-                    chmod(temporary.path.fileSystemRepresentation,
+                if (sourceReady) {
+                    chmod(sourceFile.path.fileSystemRepresentation,
                           MAX(statInfo.st_mode & 0777, 0755));
-                    [strongSelf patchUpdateRPathAtURL:temporary];
+                    [strongSelf patchUpdateRPathAtURL:sourceFile];
+                    sourceReady = [strongSelf dataIsArm64Dylib:
+                        [NSData dataWithContentsOfURL:sourceFile]];
                 }
             }
-            if (temporaryReady) {
-                // staging 在 destination 同目录下，rename 原子覆盖：
-                // 成功才换掉旧版，失败旧版原样还在，绝不先删旧版。
-                replaced = rename(
-                    temporary.path.fileSystemRepresentation,
-                    destination.path.fileSystemRepresentation) == 0;
-                if (!replaced) {
-                    // 兜底原子写（内部同目录临时文件+改名），
-                    // 同样不先删 destination。
-                    replaced = [data writeToURL:destination
-                        options:NSDataWritingAtomic error:NULL];
-                    if (replaced) {
-                        chmod(destination.path.fileSystemRepresentation,
+            // 双目录都落新版（私有 Documents/Tweaks 是原生模块页
+            // 与宿主自加载认的那份，应用组是共享客体那份）：逐目录
+            // 复制到唯一临时名再 rename 原子覆盖，绝不先删后拷；
+            // 另一目录原本没有也补齐，免得重启后模块页看不到。
+            NSMutableArray<NSURL *> *directories = [NSMutableArray array];
+            for (NSURL *directory in
+                 [strongSelf updateTweakDirectoryURLs]) {
+                if (![directories containsObject:directory]) {
+                    [directories addObject:directory];
+                }
+            }
+            NSURL *destinationDirectory =
+                [destination URLByDeletingLastPathComponent];
+            if (![directories containsObject:destinationDirectory]) {
+                [directories insertObject:destinationDirectory atIndex:0];
+            }
+            BOOL nativePlaced = NO;
+            BOOL anyPlaced = NO;
+            if (sourceReady) {
+                for (NSUInteger index = 0;
+                     index < directories.count; index++) {
+                    NSURL *directory = directories[index];
+                    [fileManager createDirectoryAtURL:directory
+                        withIntermediateDirectories:YES
+                                         attributes:nil error:NULL];
+                    NSURL *target = [directory
+                        URLByAppendingPathComponent:targetName];
+                    NSURL *tempCopy = [directory
+                        URLByAppendingPathComponent:
+                            [NSString stringWithFormat:@".lc-sync-%@-%@",
+                                [NSUUID UUID].UUIDString, targetName]];
+                    BOOL placed = [fileManager copyItemAtURL:sourceFile
+                                                       toURL:tempCopy
+                                                       error:NULL];
+                    if (placed) {
+                        chmod(tempCopy.path.fileSystemRepresentation,
                               MAX(statInfo.st_mode & 0777, 0755));
-                        [strongSelf patchUpdateRPathAtURL:destination];
+                        placed = rename(
+                            tempCopy.path.fileSystemRepresentation,
+                            target.path.fileSystemRepresentation) == 0;
                     }
+                    if (!placed) {
+                        [fileManager removeItemAtURL:tempCopy error:NULL];
+                        continue;
+                    }
+                    // 落盘后核实：文件还在、是 arm64；签名成功
+                    // 还要签名校验过，才算这一份就位。
+                    BOOL verified = [fileManager
+                        fileExistsAtPath:target.path] &&
+                        [strongSelf dataIsArm64Dylib:
+                            [NSData dataWithContentsOfURL:target]];
+                    if (verified && signedOK) {
+                        BOOL (*checkSignature)(const char *) =
+                            (BOOL (*)(const char *))dlsym(
+                                RTLD_DEFAULT, "checkCodeSignature");
+                        if (checkSignature != NULL) {
+                            verified = checkSignature(
+                                target.path.fileSystemRepresentation);
+                        }
+                    }
+                    if (!verified) {
+                        [fileManager removeItemAtURL:target error:NULL];
+                        continue;
+                    }
+                    anyPlaced = YES;
+                    if (index == 0) nativePlaced = YES;
                 }
             }
             [fileManager removeItemAtURL:stagingDirectory error:NULL];
-            if (!replaced) {
+            if (!anyPlaced) {
+                // 新版一份都没落稳：旧版文件没动过，原样还在。
                 strongSelf.installingUpdate = NO;
-                BOOL oldStillThere =
-                    [fileManager fileExistsAtPath:destination.path];
                 LCNPShowAlert(strongSelf, @"更新失败",
-                    oldStillThere
-                        ? @"替换插件文件失败，旧版本未被修改。"
-                        : @"替换插件文件失败，旧插件文件已不存在，"
-                          @"请在模块页重新导入插件。");
+                    @"替换插件文件失败，旧版本未被修改。");
                 return;
             }
-            // 双目录镜像：另一份 Tweaks 同名副本一起换新。
-            for (NSURL *directory in
-                 [strongSelf updateTweakDirectoryURLs]) {
-                NSURL *mirror = [directory URLByAppendingPathComponent:
-                    destination.lastPathComponent];
-                if ([mirror.path isEqualToString:destination.path]) {
-                    continue;
-                }
-                if ([fileManager fileExistsAtPath:mirror.path]) {
-                    [fileManager removeItemAtURL:mirror error:NULL];
-                    [fileManager copyItemAtURL:destination
-                                         toURL:mirror error:NULL];
+            if (nativePlaced) {
+                // 原生目录新版已核实就位，才清两边旧版文件；
+                // 原生没落稳时旧版保留，重启至少还能加载旧版。
+                for (NSURL *directory in directories) {
+                    NSArray<NSURL *> *entries = [fileManager
+                        contentsOfDirectoryAtURL:directory
+                      includingPropertiesForKeys:nil
+                                         options:0 error:NULL];
+                    for (NSURL *entry in entries) {
+                        NSString *name = entry.lastPathComponent;
+                        NSString *base = [name hasSuffix:@".disabled"]
+                            ? [name substringToIndex:
+                                name.length - @".disabled".length]
+                            : name;
+                        if ([base hasPrefix:@"LC-iOSNative"] &&
+                            [base.lowercaseString hasSuffix:@".dylib"] &&
+                            ![name isEqualToString:targetName]) {
+                            [fileManager removeItemAtURL:entry
+                                                   error:NULL];
+                        }
+                    }
                 }
             }
             if (restoring) {
@@ -2569,13 +2666,19 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
                         @"2. 选中 %@ 完成签名\n"
                         @"3. 完全退出并重新打开 LC\n\n"
                         @"签名完成前，新版本不会被加载。",
-                        backupText, destination.lastPathComponent]);
+                        backupText, targetName]);
             }
         });
     };
     Class utilsClass = NSClassFromString(@"LCUtils");
     SEL signSelector =
         NSSelectorFromString(@"signFilesWithURLs:completionHandler:");
+    if (utilsClass == Nil ||
+        ![utilsClass respondsToSelector:signSelector]) {
+        // 旧宿主签名入口兜底（照三合一）。
+        signSelector = NSSelectorFromString(
+            @"signFilesWithZSignWithURLs:completionHandler:");
+    }
     if (utilsClass == Nil ||
         ![utilsClass respondsToSelector:signSelector]) {
         finishInstall(NO);
@@ -6857,12 +6960,38 @@ static dispatch_queue_t LCNPModuleSyncQueue(void) {
                                        andURL:[sharedDirectory
                     URLByAppendingPathComponent:sharedName]];
             if (!equal) {
-                // 原生为准：应用组缺失就补，启停/内容不一致就原子
-                // 换成原生那份；失败保留旧镜像并记入失败名单。
-                if (![self replaceModuleMirrorFromURL:source
-                                          toDirectory:sharedDirectory
-                                                 name:nativeName
-                                              oldName:sharedName]) {
+                // 双向对齐：应用组缺失/启停不一致以原生为准补齐；
+                // 两边同名但内容不一致时较新那份为准（共享客体
+                // 签名只改应用组，单向覆盖会把新版盖回旧版）。
+                BOOL sharedNewer = NO;
+                NSURL *sharedURL = sharedName != nil
+                    ? [sharedDirectory
+                        URLByAppendingPathComponent:sharedName] : nil;
+                if (sharedURL != nil &&
+                    [nativeName isEqualToString:sharedName]) {
+                    NSDate *nativeDate = [fileManager
+                        attributesOfItemAtPath:source.path
+                                         error:NULL]
+                        [NSFileModificationDate];
+                    NSDate *sharedDate = [fileManager
+                        attributesOfItemAtPath:sharedURL.path
+                                         error:NULL]
+                        [NSFileModificationDate];
+                    sharedNewer = sharedDate != nil &&
+                        nativeDate != nil &&
+                        [sharedDate compare:nativeDate] ==
+                            NSOrderedDescending;
+                }
+                BOOL synced = sharedNewer
+                    ? [self replaceModuleMirrorFromURL:sharedURL
+                                           toDirectory:nativeDirectory
+                                                  name:nativeName
+                                               oldName:nil]
+                    : [self replaceModuleMirrorFromURL:source
+                                           toDirectory:sharedDirectory
+                                                  name:nativeName
+                                               oldName:sharedName];
+                if (!synced) {
                     [failed addObject:base];
                     continue;
                 }
@@ -6884,6 +7013,32 @@ static dispatch_queue_t LCNPModuleSyncQueue(void) {
                 }
             }
         }
+        // 应用组独有、原生没有：补回原生目录双向对齐。
+        // 自更新/重签后原生那份丢失时靠这步认回，模块页与
+        // LC 原生页才看得到同一份；启停状态随文件名一起带回。
+        for (NSString *base in sharedByBase) {
+            if (nativeByBase[base] != nil) continue;
+            NSArray<NSString *> *sharedNames = sharedByBase[base];
+            NSString *sharedName = nil;
+            for (NSString *name in sharedNames) {
+                if (![name hasSuffix:@".disabled"]) {
+                    sharedName = name;
+                    break;
+                }
+            }
+            if (sharedName == nil) sharedName = sharedNames.firstObject;
+            if (sharedName == nil) continue;
+            NSURL *source = [sharedDirectory
+                URLByAppendingPathComponent:sharedName];
+            if (![fileManager fileExistsAtPath:source.path]) continue;
+            if (![self replaceModuleMirrorFromURL:source
+                                      toDirectory:nativeDirectory
+                                             name:sharedName
+                                          oldName:nil] &&
+                ![failed containsObject:base]) {
+                [failed addObject:base];
+            }
+        }
     } @catch (NSException *exception) {
     }
     return failed;
@@ -6902,9 +7057,9 @@ static dispatch_queue_t LCNPModuleSyncQueue(void) {
         // 否则点了关又弹回开、像没关掉。
         NSMutableDictionary<NSString *, NSMutableDictionary *> *byName =
             [NSMutableDictionary dictionary];
-        NSURL *nativeDirectory = [self tweakDirectoryURLs].firstObject;
-        NSArray<NSURL *> *directories = nativeDirectory != nil
-            ? @[nativeDirectory] : @[];
+        // 双目录合并显示（私有在前作代表）：只认私有会与原生/
+        // 应用组实际文件对不上，应用组独有的模块像消失了一样。
+        NSArray<NSURL *> *directories = [self tweakDirectoryURLs];
         for (NSURL *directory in directories) {
             NSArray<NSURL *> *entries = [fileManager
                 contentsOfDirectoryAtURL:directory
