@@ -1,5 +1,5 @@
 // LCNPSourceBox.m
-// LC原生插件（LC-iOSNative）v1
+// LC原生插件（LC-iOSNative）v1.1
 // 软件源管理：照 Jonny SourceBox（Jonny-Zhou/Source 仓库 SourceBox 源码）
 // 四页结构与功能口径用 UIKit 复刻：软件源 / 应用 / 更新 / 下载，底部玻璃
 // Dock、渐隐切页、源卡片、应用横幅/双列卡、状态胶囊、搜索与源筛选、

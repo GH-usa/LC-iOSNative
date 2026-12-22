@@ -1924,7 +1924,7 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
                         [strongSelf.tableView reloadData];
                         LCNPShowAlert(strongSelf, @"已是最新",
                             [NSString stringWithFormat:
-                                @"暂无正式发布，当前 v%@ 为最新测试版。",
+                                @"暂无更新，当前 v%@ 已是最新正式版。",
                                 LCNPVersion]);
                     });
                 } else {

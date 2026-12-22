@@ -1794,7 +1794,8 @@ oppositeMultitask:(BOOL)currentlyMultitask;
             @"• 搜索全目录，源解锁自动认回\n"
             @"• 每页布局与卡片智能取色\n"
             @"• 切换器滑动，打开更顺\n"
-            @"• 检查更新双目录修复\n\n";
+            @"• 检查更新双目录修复\n"
+            @"• 兼容收紧、跳过忽略修复、建文件夹判定、模块签名入口、添加源键盘、默认3源\n\n";
         NSString *floatingText =
             @"悬浮按钮使用说明：\n"
             @"• 单击：展开竖列\n"
@@ -1809,7 +1810,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
             alertControllerWithTitle:title
                              message:message
                       preferredStyle:UIAlertControllerStyleAlert];
-        // 标题蓝色、更新内容小标题红色+正文黑色、悬浮按钮说明（标题+正文）红色。
+        // 标题蓝色、更新内容小标题红色+正文自适应深色、悬浮按钮说明（标题+正文）红色。
         // UIAlertController 无公开富文本接口，走 KVC 并兜底，
         // 失败时保留上面的纯文本标题/正文照常弹出。
         @try {
@@ -1863,7 +1864,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
                             [UIColor systemRedColor],
                         NSParagraphStyleAttributeName: bodyStyle,
                     }]];
-            // 两段小标题加粗红色；更新内容正文黑色，悬浮说明正文红色。
+            // 两段小标题加粗红色；更新内容正文自适应深色，悬浮说明正文红色。
             NSDictionary *headingAttributes = @{
                 NSFontAttributeName: headingFont,
                 NSForegroundColorAttributeName: [UIColor systemRedColor],
