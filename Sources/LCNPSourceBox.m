@@ -26,6 +26,19 @@ static NSString *const LCNPSBIgnoredKey = @"sourceBox.ignoredApps.v1";
 static NSString *const LCNPSBSkippedKey = @"sourceBox.skippedVersions.v1";
 static NSString *const LCNPSBShowFilteredKey = @"sourceBox.showFiltered.v1";
 static NSString *const LCNPSBLayoutKey = @"sourceBox.layoutMode.v1";
+// 各页布局独立存值：应用/更新/下载/源详情各一把键，切换一页
+// 不连带其它页（旧版四处共用 LCNPSBLayoutKey 一把键，应用页
+// 切网格下载页跟着变、图标与行高错位，就是它）。
+// 新键没存过时回退旧共用键，现选择不跳变，之后各页独立。
+static NSString *LCNPSBLayoutKeyForPage(NSInteger page) {
+    switch (page) {
+        case 1: return @"sourceBox.layoutMode.apps.v1";
+        case 2: return @"sourceBox.layoutMode.updates.v1";
+        case 3: return @"sourceBox.layoutMode.downloads.v1";
+        case 4: return @"sourceBox.layoutMode.sourceDetail.v1";
+        default: return LCNPSBLayoutKey;
+    }
+}
 static NSString *const LCNPSBSortKey = @"sourceBox.sortMode.v2";
 static NSString *const LCNPSBLegacySortKey = @"sourceBox.sortMode.v1";
 static NSString *const LCNPSBSortAscendingKey = @"sourceBox.sortAscending.v1";
@@ -3161,8 +3174,8 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
 - (void)unlockRecord:(NSDictionary *)record udid:(NSString *)udid code:(NSString *)code
           completion:(void (^)(BOOL bound, NSString *message))completion;
 - (BOOL)showFilteredEntries;
-- (NSInteger)layoutMode;
-- (void)setLayoutMode:(NSInteger)mode;
+- (NSInteger)layoutModeForPage:(NSInteger)page;
+- (void)setLayoutMode:(NSInteger)mode forPage:(NSInteger)page;
 - (NSInteger)sortMode;
 - (void)setSortMode:(NSInteger)mode;
 - (BOOL)sortAscending;
@@ -3243,6 +3256,8 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     /// 同图标跨条目佐证时才进，更新候选可认、派发覆盖认准
     /// 这份已装；后台派生计算建好整体替换，主线程只查表。
     NSDictionary *_confirmedInstalledByGroupKey;
+    /// 精确别名配对成员限制：groupKey → memberID。
+    NSDictionary *_confirmedMemberByGroupKey;
     /// 后台派生算好的候选/显示已装索引（groupKey → 值），
     /// 与 _derivedCatalog 对应时主线程每格只查表不重算。
     NSDictionary *_candidateByGroupKey;
@@ -3328,6 +3343,7 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         _updateCandidatesByKey = @{};
         _displayPropagatedInstalled = @{};
         _confirmedInstalledByGroupKey = @{};
+        _confirmedMemberByGroupKey = @{};
         _bulkRefreshWaiters = [NSMutableArray array];
         _fetchForce = [NSMutableDictionary dictionary];
         _dispatchQueue = [NSMutableArray array];
@@ -4356,10 +4372,20 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
                      LCNPSBLooseNameAliasKeys(member[@"app"][@"name"])) {
                 for (LCNPAppModel *copy in
                          context[@"byLooseName"][key] ?: @[]) {
-                    NSString *identity = [NSString stringWithFormat:
-                        @"%@|%@", copy.bundleId ?: @"",
-                        copy.folderName ?: @""];
-                    aliasCopies[identity] = copy;
+                    // 同包名多份拷贝（不同文件夹）只算一个已装
+                    // 身份：旧口径按包名+文件夹数唯一，装过两份
+                    // 果多就 aliasCopies=2、确证整条断掉。留版本
+                    // 最高那份作判定基准，覆盖目标仍认准它。
+                    NSString *identity = copy.bundleId.length > 0
+                        ? copy.bundleId
+                        : [NSString stringWithFormat:@"folder:%@",
+                               copy.folderName ?: @""];
+                    LCNPAppModel *existing = aliasCopies[identity];
+                    if (existing == nil ||
+                        LCNPVersionIsNewer(copy.versionString,
+                                           existing.versionString)) {
+                        aliasCopies[identity] = copy;
+                    }
                 }
             }
         }
@@ -4437,12 +4463,108 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
             }
         }
     }
-    NSMutableDictionary *confirmedByGroupKey =
+    // 按成员精确别名配对（果多 run #73 仍漏的深查结论）：
+    // 旧确证先要求整组全部成员别名并集命中的已装恰好一份，
+    // 组里混进别名成员（同组 alternates 名称不同）或同包
+    // 多拷贝都会把唯一性污染掉，单源精确别名根本走不到。
+    // 现逐成员判：该成员别名交集里有一把是成员/已装某一边
+    // 的原宽松键（果多↔果多、果多↔GuoDuo、Swift C001APK
+    // 同名），且精确命中的已装按包名去重后恰好一个身份，
+    // 即配对成功；有个果/红果短剧这类只是含「果」字、
+    // 别名键不同，不进果多桶，不污染。纯拼音同音（交集
+    // 只有拼音键、两边原名都不是它）不算精确。
+    NSMutableDictionary *exactPairByGroupKey =
         [NSMutableDictionary dictionary];
     for (NSDictionary *entry in catalog) {
         NSString *groupKey = entry[@"groupKey"];
+        if (groupKey == nil) continue;
+        NSDictionary *bestPair = nil;
+        NSDictionary *bestPairVersion = nil;
+        BOOL bestPairLocked = YES;
+        for (NSDictionary *member in [self membersForEntry:entry]) {
+            NSString *memberName = member[@"app"][@"name"];
+            NSString *memberBase = LCNPSBLooseNameKey(memberName);
+            NSMutableDictionary *exactCopies =
+                [NSMutableDictionary dictionary];
+            for (NSString *key in
+                     LCNPSBLooseNameAliasKeys(memberName)) {
+                for (LCNPAppModel *copy in
+                         context[@"byLooseName"][key] ?: @[]) {
+                    NSString *installedBase =
+                        LCNPSBLooseNameKey(copy.displayName);
+                    if (![key isEqualToString:memberBase] &&
+                        ![key isEqualToString:installedBase]) {
+                        continue;
+                    }
+                    NSString *identity = copy.bundleId.length > 0
+                        ? copy.bundleId
+                        : [NSString stringWithFormat:@"folder:%@",
+                               copy.folderName ?: @""];
+                    LCNPAppModel *existing = exactCopies[identity];
+                    if (existing == nil ||
+                        LCNPVersionIsNewer(copy.versionString,
+                                           existing.versionString)) {
+                        exactCopies[identity] = copy;
+                    }
+                }
+            }
+            if (exactCopies.count != 1) continue;
+            LCNPAppModel *installed =
+                exactCopies.allValues.firstObject;
+            NSDictionary *downloadable =
+                [self downloadableVersionForApp:member[@"app"]];
+            NSDictionary *latestAll =
+                [self latestVersionForApp:member[@"app"]];
+            // 可下载版不比已装新、但锁定最新版更新：按锁定
+            // 新版配对（需解锁更新），不被旧可下载版挡掉。
+            NSDictionary *latest = downloadable;
+            if (latest == nil ||
+                ![self version:latest isNewerThanInstalled:installed]) {
+                latest = latestAll;
+            }
+            if (latest == nil ||
+                ![self version:latest isNewerThanInstalled:installed]) {
+                continue;
+            }
+            NSInteger memberMajor =
+                [self majorVersionOf:latest[@"version"]];
+            NSInteger installedMajor =
+                [self majorVersionOf:installed.versionString];
+            if (memberMajor < 0 || installedMajor < 0 ||
+                memberMajor - installedMajor < 0 ||
+                memberMajor - installedMajor > 2) {
+                continue;
+            }
+            BOOL locked = latest != downloadable;
+            BOOL better = bestPair == nil ||
+                (bestPairLocked && !locked) ||
+                (bestPairLocked == locked &&
+                 [self compareVersionEntry:latest
+                                   toEntry:bestPairVersion] ==
+                     NSOrderedDescending);
+            if (better) {
+                bestPair = @{@"installed": installed,
+                             @"memberID": member[@"id"] ?: @"",
+                             @"locked": @(locked)};
+                bestPairVersion = latest;
+                bestPairLocked = locked;
+            }
+        }
+        if (bestPair != nil) exactPairByGroupKey[groupKey] = bestPair;
+    }
+    NSMutableDictionary *confirmedByGroupKey =
+        [NSMutableDictionary dictionary];
+    NSMutableDictionary *confirmedMemberByGroupKey =
+        [NSMutableDictionary dictionary];
+    for (NSDictionary *entry in catalog) {
+        NSString *groupKey = entry[@"groupKey"];
+        NSDictionary *exactPair =
+            groupKey != nil ? exactPairByGroupKey[groupKey] : nil;
         LCNPAppModel *aliasInstalled =
             groupKey != nil ? aliasUniqueByGroupKey[groupKey] : nil;
+        if (aliasInstalled == nil) {
+            aliasInstalled = exactPair[@"installed"];
+        }
         if (aliasInstalled == nil) continue;
         NSString *identity = [NSString stringWithFormat:@"%@|%@",
             aliasInstalled.bundleId ?: @"",
@@ -4499,6 +4621,14 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
             // 别名多份已装已挡、主版本跳变>2 不报、必须有
             // 可下载版确实高于已装。
             BOOL exactAlias = NO;
+            LCNPAppModel *exactPairInstalled = exactPair[@"installed"];
+            if (exactPairInstalled != nil &&
+                [exactPairInstalled.bundleId
+                    isEqualToString:aliasInstalled.bundleId] &&
+                [exactPairInstalled.folderName
+                    isEqualToString:aliasInstalled.folderName]) {
+                exactAlias = YES;
+            }
             LCNPAppModel *recognized = recognizedByGroupKey[groupKey];
             if (recognized != nil &&
                 [recognized.bundleId isEqualToString:aliasInstalled.bundleId] &&
@@ -4531,28 +4661,55 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
                          [self membersForEntry:entry]) {
                     NSDictionary *downloadable =
                         [self downloadableVersionForApp:member[@"app"]];
-                    if (downloadable == nil) continue;
+                    // 精确别名且最新版锁定：也确证，更新页显示
+                    // 需解锁更新，不再整条消失装已是最新。
+                    // 非精确（双源印证）仍只认可下载版。
+                    NSDictionary *version = downloadable;
+                    if (exactAlias &&
+                        (version == nil ||
+                         ![self version:version
+                             isNewerThanInstalled:aliasInstalled])) {
+                        version =
+                            [self latestVersionForApp:member[@"app"]];
+                    }
+                    if (version == nil) continue;
                     NSInteger memberMajor =
-                        [self majorVersionOf:downloadable[@"version"]];
+                        [self majorVersionOf:version[@"version"]];
                     if (memberMajor < 0 || installedMajor < 0) continue;
                     if (memberMajor - installedMajor < 0 ||
                         memberMajor - installedMajor > 2) continue;
-                    if (![evidence[@"majors"]
+                    // evidence 只在整组别名唯一时才建：精确配对
+                    // 路径下 evidence 可能为空/不含本主版本，
+                    // 再拿它当门槛会把刚配上的果多又挡掉。
+                    if (!exactAlias &&
+                        ![evidence[@"majors"]
                             containsObject:@(memberMajor)]) continue;
-                    if (![self version:downloadable
+                    if (![self version:version
                             isNewerThanInstalled:aliasInstalled]) continue;
                     corroborated = YES;
                     break;
                 }
             }
         }
-        if (corroborated) confirmedByGroupKey[groupKey] = aliasInstalled;
+        if (corroborated) {
+            confirmedByGroupKey[groupKey] = aliasInstalled;
+            // 精确配对只认配对成员：同组其它成员不借确证
+            // 身份生成候选，防 alternates 串应用覆盖。
+            if (exactPair != nil &&
+                aliasUniqueByGroupKey[groupKey] == nil &&
+                [exactPair[@"memberID"] length] > 0) {
+                confirmedMemberByGroupKey[groupKey] =
+                    exactPair[@"memberID"];
+            }
+        }
     }
     NSMutableDictionary *candidateByGroupKey =
         [NSMutableDictionary dictionary];
     NSMutableDictionary *effectiveContext = [context mutableCopy];
     effectiveContext[@"confirmedByGroupKey"] =
         [confirmedByGroupKey copy];
+    effectiveContext[@"confirmedMemberByGroupKey"] =
+        [confirmedMemberByGroupKey copy];
     context = effectiveContext;
     for (NSDictionary *entry in catalog) {
         if (![self entryMayMatchInstalled:entry context:context]) continue;
@@ -4690,6 +4847,7 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
             @"sourceName": member[@"sourceName"] ?: @"",
             @"sourceTint": app[@"tintColor"] ?: member[@"sourceTint"] ?: @"",
             @"isUpdateCandidate": @YES,
+            @"locked": @([candidate[@"locked"] boolValue]),
             @"buildVersion": latest[@"buildVersion"] ?: @"",
             @"installedVersion": installed.versionString ?: @"",
             @"installedBuildVersion": installed.buildVersion ?: @"",
@@ -4754,6 +4912,7 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
              @"catalog": catalog ?: @[],
              @"propagated": [propagated copy],
              @"confirmed": [confirmedByGroupKey copy],
+             @"confirmedMembers": [confirmedMemberByGroupKey copy],
              @"infos": [infos copy]};
 }
 
@@ -4831,6 +4990,8 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
                     result[@"propagated"] ?: @{};
                 self->_confirmedInstalledByGroupKey =
                     result[@"confirmed"] ?: @{};
+                self->_confirmedMemberByGroupKey =
+                    result[@"confirmedMembers"] ?: @{};
                 self->_candidateByGroupKey =
                     result[@"candidateByGroupKey"] ?: @{};
                 self->_displayInstalledByGroupKey =
@@ -5115,6 +5276,8 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
              @"byBundlePrefix": _installedByBundlePrefix ?: @{},
              @"confirmedByGroupKey":
                  _confirmedInstalledByGroupKey ?: @{},
+             @"confirmedMemberByGroupKey":
+                 _confirmedMemberByGroupKey ?: @{},
              @"aliases": [self aliasesSnapshot]};
 }
 
@@ -5355,33 +5518,57 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
 - (NSDictionary *)updateCandidateForEntry:(NSDictionary *)entry
                                   context:(NSDictionary *)context {
     NSDictionary *best = nil;
+    NSDictionary *bestLocked = nil;
     for (NSDictionary *member in [self membersForEntry:entry]) {
         NSDictionary *app = member[@"app"];
         // 全部版本里找可下载最高版：版本列表不保证排序，最新版
-        // 锁定但旧版可下载且比已装新时，旧版也是更新目标；
-        // 全锁定才不报。同版本新 build 也算更新。
-        NSDictionary *latest = [self downloadableVersionForApp:app];
+        // 锁定但旧版可下载且比已装新时，旧版也是更新目标。
+        // 全锁定但最新版比已装新时生成需解锁候选（locked 标），
+        // 更新页至少显示需解锁更新，不装已是最新。同版本新
+        // build 也算更新。
+        NSDictionary *downloadable = [self downloadableVersionForApp:app];
+        NSDictionary *latestAll = [self latestVersionForApp:app];
+        NSDictionary *latest = downloadable ?: latestAll;
         if (latest == nil) continue;
+        BOOL locked = downloadable == nil;
         BOOL exact = NO;
         LCNPAppModel *installed = [self installedAppForMember:member
                                                 exactIdentity:&exact
                                                       context:context];
         BOOL confirmedAlias = NO;
         if (installed == nil && entry[@"groupKey"] != nil) {
-            // 确证别名通道：别名唯一+同图标跨条目佐证已在后台
+            // 确证别名通道：精确配对/别名唯一+佐证已在后台
             // 派生计算里核过（见 computeDerived），这里只查表。
-            // 视为确证身份：取最高版、派发覆盖认准这份已装
-            // （folderName 随 candidate.installed 走）。
-            installed =
-                context[@"confirmedByGroupKey"][entry[@"groupKey"]];
+            // 精确配对带成员限制时只认配对成员。视为确证身份：
+            // 取最高版、派发覆盖认准这份已装（folderName 随
+            // candidate.installed 走）。
+            NSString *confirmedMemberID =
+                context[@"confirmedMemberByGroupKey"][entry[@"groupKey"]];
+            if (confirmedMemberID.length == 0 ||
+                [confirmedMemberID isEqualToString:member[@"id"]]) {
+                installed =
+                    context[@"confirmedByGroupKey"][entry[@"groupKey"]];
+            }
             if (installed != nil) {
                 exact = YES;
                 confirmedAlias = YES;
             }
         }
-        if (installed == nil ||
-            ![self version:latest isNewerThanInstalled:installed]) {
-            continue;
+        // 锁定候选只认确证身份（真实包名/商店同名/确证别名）：
+        // installedAppForMember 非商店占位外一律 nil，这里
+        // installed 非 nil 即已过身份门槛，不会把未装锁定
+        // 条目误报成更新。
+        if (installed == nil) continue;
+        if (![self version:latest isNewerThanInstalled:installed]) {
+            // 可下载旧版不新、锁定最新版更新：转需解锁候选。
+            if (latestAll != nil && latestAll != latest &&
+                [self version:latestAll
+                    isNewerThanInstalled:installed]) {
+                latest = latestAll;
+                locked = YES;
+            } else {
+                continue;
+            }
         }
         // 可疑大跳变单源不报（见 suspiciousVersionJump）：
         // 只跳过这个成员，同组其它正常版本成员仍可成候选。
@@ -5398,7 +5585,17 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
             @"member": member, @"installed": installed,
             @"latest": latest, @"exactIdentity": @(exact),
             @"confirmedAlias": @(confirmedAlias),
+            @"locked": @(locked),
         };
+        if (locked) {
+            if (bestLocked == nil ||
+                [self compareVersionEntry:latest
+                                  toEntry:bestLocked[@"latest"]] ==
+                    NSOrderedDescending) {
+                bestLocked = candidate;
+            }
+            continue;
+        }
         if (best == nil) { best = candidate; continue; }
         BOOL bestExact = [best[@"exactIdentity"] boolValue];
         if (exact != bestExact) {
@@ -5422,7 +5619,8 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
             best = candidate;
         }
     }
-    return best;
+    // 有可下载更新优先；只有锁定新版时回需解锁候选。
+    return best ?: bestLocked;
 }
 
 - (LCNPAppModel *)installedAppForEntry:(NSDictionary *)entry {
@@ -5797,6 +5995,12 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     }
     if (candidate != nil) {
         LCNPAppModel *installed = candidate[@"installed"];
+        // 锁定新版候选：按钮显示需解锁，不显示更新误导点按
+        // 入队（无可下载链接）；更新页行仍在。
+        if ([candidate[@"locked"] boolValue]) {
+            return @{@"kind": @"locked",
+                     @"installedVersion": installed.versionString ?: @""};
+        }
         return @{@"kind": @"updateAvailable",
                  @"installedVersion": installed.versionString ?: @""};
     }
@@ -6467,12 +6671,22 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         if ([name isEqualToString:@"code"]) continue;
         [items addObject:item];
     }
-    // 只有已绑定解锁码的商店源才带 UDID（源靠它认已解锁状态）；
-    // 只填了 UDID 还没解锁的刷新不带。http 明文同样不带。
-    BOOL entitled = ![url.scheme.lowercaseString isEqualToString:@"http"] &&
-        LCNPSBString(record[@"unlockCode"]).length > 0;
+    // 有历史解锁/绑定记录就带 UDID 认回已解锁：存有解锁码、
+    // 存有 UDID、链接自带 UDID、或有已激活登记，任一即可。
+    // 旧口径只认已绑解锁码，官网/旧版解锁没存码的源（如
+    // 91Sign 已解锁）刷新被剥 UDID，整源回锁定列表，误伤。
+    // 只有从没解锁过的新源（无码无 UDID 无登记）不带，
+    // 不拿设备标识试探。http 明文同样不带。
     NSString *udid = [self effectiveUDIDForRecord:record];
     if (udid.length == 0) udid = urlUDID;
+    NSString *activationKey = [self activationKeyForURLString:record[@"urlString"]];
+    NSDictionary *activation = activationKey.length > 0
+        ? [self savedActivations][activationKey] : nil;
+    BOOL hasActivation = activation != nil;
+    if (udid.length == 0) udid = LCNPSBString(activation[@"udid"]);
+    BOOL entitled = ![url.scheme.lowercaseString isEqualToString:@"http"] &&
+        (LCNPSBString(record[@"unlockCode"]).length > 0 ||
+         udid.length > 0 || hasActivation);
     if (entitled && udid.length > 0) {
         [items addObject:[NSURLQueryItem queryItemWithName:@"udid"
                                                       value:udid]];
@@ -7394,35 +7608,62 @@ didCompleteWithError:(NSError *)error {
     NSURL *base = [NSURL URLWithString:record[@"urlString"] ?: @""];
     // http 明文源不在这里拦截：调用方（绑定页）先弹窗提醒明文风险，
     // 用户确认后才调到这里放行（大哥 2026-12-22 定口径）。
-    NSURLComponents *components = [NSURLComponents componentsWithURL:base
-                                             resolvingAgainstBaseURL:NO];
-    NSMutableArray<NSURLQueryItem *> *items =
-        [(components.queryItems ?: @[]) mutableCopy];
-    [items filterUsingPredicate:
-        [NSPredicate predicateWithFormat:@"name != 'udid' AND name != 'code'"]];
-    components.queryItems = items.count > 0 ? items : nil;
-    NSURL *url = components.URL;
-    if (url == nil) {
+    // 解锁地址优先用源 payload 给的 unlockURL 模板（如 91Sign
+    // 解锁页），没有才退回源地址本身。旧实现无视 unlockURL，
+    // 直接 POST 源地址且不带 csrf token/会话 cookie，91Sign
+    // 这类 Laravel 表单站直接回 csrf token mismatch。
+    NSString *unlockURLString =
+        LCNPSBString(_payloads[record[@"id"]][@"unlockURL"]);
+    NSURL *unlockBase = unlockURLString.length > 0
+        ? [NSURL URLWithString:unlockURLString relativeToURL:base].absoluteURL
+        : nil;
+    if (unlockBase.host.length == 0) {
+        NSURLComponents *components = [NSURLComponents componentsWithURL:base
+                                                 resolvingAgainstBaseURL:NO];
+        NSMutableArray<NSURLQueryItem *> *items =
+            [(components.queryItems ?: @[]) mutableCopy];
+        [items filterUsingPredicate:
+            [NSPredicate predicateWithFormat:@"name != 'udid' AND name != 'code'"]];
+        components.queryItems = items.count > 0 ? items : nil;
+        unlockBase = components.URL;
+    }
+    if (unlockBase == nil) {
         [_unlockingRecordIDs removeObject:unlockRecordID];
         if (completion != nil) completion(NO, @"解锁地址生成失败");
         return;
     }
-    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
-    request.timeoutInterval = 30.0;
-    request.HTTPMethod = @"POST";
     NSCharacterSet *formAllowed = [NSCharacterSet
         characterSetWithCharactersInString:
             @"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"];
-    NSString *body = [NSString stringWithFormat:@"udid=%@&code=%@",
-        [cleanUDID stringByAddingPercentEncodingWithAllowedCharacters:formAllowed],
-        [cleanCode stringByAddingPercentEncodingWithAllowedCharacters:formAllowed]];
-    request.HTTPBody = [body dataUsingEncoding:NSUTF8StringEncoding];
-    [request setValue:@"application/x-www-form-urlencoded"
-        forHTTPHeaderField:@"Content-Type"];
-    [request setValue:@"application/json, text/plain, */*" forHTTPHeaderField:@"Accept"];
+    NSString *(^formEncode)(NSString *) = ^NSString *(NSString *value) {
+        return [value stringByAddingPercentEncodingWithAllowedCharacters:formAllowed] ?: @"";
+    };
+    // 模板占位符 {udid}/{code}（含 %7B..%7D、大小写不敏感）替换。
+    NSURL *(^substitute)(NSURL *, NSString *, NSString *) =
+        ^NSURL *(NSURL *url, NSString *udidValue, NSString *codeValue) {
+        NSString *out = url.absoluteString ?: @"";
+        NSRegularExpression *udidRE = [NSRegularExpression
+            regularExpressionWithPattern:@"(?i)(?:\\{udid\\}|%7budid%7d)"
+                                 options:0 error:NULL];
+        out = [udidRE stringByReplacingMatchesInString:out options:0
+            range:NSMakeRange(0, out.length) withTemplate:formEncode(udidValue)];
+        NSRegularExpression *codeRE = [NSRegularExpression
+            regularExpressionWithPattern:@"(?i)(?:\\{code\\}|%7bcode%7d)"
+                                 options:0 error:NULL];
+        out = [codeRE stringByReplacingMatchesInString:out options:0
+            range:NSMakeRange(0, out.length) withTemplate:formEncode(codeValue)];
+        return [NSURL URLWithString:out] ?: url;
+    };
+    // 独立会话带 cookie：GET 解锁页拿的会话 cookie 必须跟 POST
+    // 同一个会话，csrf token 才对得上。
+    NSURLSessionConfiguration *sessionConfig =
+        [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    sessionConfig.HTTPCookieAcceptPolicy = NSHTTPCookieAcceptPolicyAlways;
+    sessionConfig.timeoutIntervalForRequest = 30.0;
+    NSURLSession *unlockSession = [NSURLSession sessionWithConfiguration:sessionConfig];
     __weak typeof(self) weakSelf = self;
-    [[[NSURLSession sharedSession] dataTaskWithRequest:request
-        completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+    void (^handleResponse)(NSData *, NSURLResponse *, NSError *) =
+        ^(NSData *data, NSURLResponse *response, NSError *error) {
         // 解锁响应可能是整源 JSON：后台解析，能复用就不二次拉源。
         NSDictionary *payload = data.length > 0
             ? [weakSelf parseSourceData:data
@@ -7521,7 +7762,192 @@ didCompleteWithError:(NSError *)error {
                 completion(NO, message.length > 0 ? message : @"解锁失败");
             }
         });
-    }] resume];
+    };
+    // 提交一次；表单 POST 撞 csrf mismatch 时重取 token 重试一次，
+    // 不无限重试（少拉取）。UDID/解锁码不进任何日志。
+    __block void (^fetchAndSubmit)(NSInteger);
+    void (^submitRequest)(NSURLRequest *, BOOL, NSInteger) =
+        ^(NSURLRequest *request, BOOL isFormPost, NSInteger retryLeft) {
+        [[unlockSession dataTaskWithRequest:request
+            completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+            NSInteger status = [response isKindOfClass:[NSHTTPURLResponse class]]
+                ? ((NSHTTPURLResponse *)response).statusCode : 0;
+            NSString *text = data.length > 0
+                ? [[NSString alloc] initWithData:data
+                    encoding:NSUTF8StringEncoding] : nil;
+            BOOL csrfMismatch = status == 419 ||
+                [text.lowercaseString containsString:@"csrf"];
+            if (isFormPost && csrfMismatch && retryLeft > 0) {
+                fetchAndSubmit(retryLeft - 1);
+                return;
+            }
+            handleResponse(data, response, error);
+        }] resume];
+    };
+    fetchAndSubmit = ^(NSInteger retryLeft) {
+        // 先 GET 解锁页：只带 UDID 占位，不把解锁码放进 GET。
+        NSURL *pageURL = substitute(unlockBase, cleanUDID, @"");
+        NSMutableURLRequest *pageRequest =
+            [NSMutableURLRequest requestWithURL:pageURL];
+        pageRequest.timeoutInterval = 30.0;
+        [pageRequest setValue:@"text/html,application/xhtml+xml,*/*"
+            forHTTPHeaderField:@"Accept"];
+        [[unlockSession dataTaskWithRequest:pageRequest
+            completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+            NSString *html = data.length > 0
+                ? [[NSString alloc] initWithData:data
+                    encoding:NSUTF8StringEncoding] : nil;
+            // 解析 csrf token：隐藏字段多种命名 + meta 标签兜底。
+            NSString *tokenName = nil;
+            NSString *tokenValue = nil;
+            NSArray<NSString *> *tokenNames = @[@"_token", @"csrf_token",
+                @"authenticity_token", @"csrfmiddlewaretoken",
+                @"_csrf", @"csrf", @"__RequestVerificationToken"];
+            for (NSString *name in tokenNames) {
+                for (NSString *pattern in @[
+                    [NSString stringWithFormat:
+                        @"(?is)<input[^>]*name\\s*=\\s*[\"']%@[\"'][^>]*value\\s*=\\s*[\"']([^\"']*)[\"']", name],
+                    [NSString stringWithFormat:
+                        @"(?is)<input[^>]*value\\s*=\\s*[\"']([^\"']*)[\"'][^>]*name\\s*=\\s*[\"']%@[\"']", name]]) {
+                    NSRegularExpression *re = [NSRegularExpression
+                        regularExpressionWithPattern:pattern options:0 error:NULL];
+                    NSTextCheckingResult *match = html.length > 0
+                        ? [re firstMatchInString:html options:0
+                            range:NSMakeRange(0, html.length)] : nil;
+                    if (match.numberOfRanges > 1) {
+                        tokenName = name;
+                        tokenValue = [html substringWithRange:[match rangeAtIndex:1]];
+                        break;
+                    }
+                }
+                if (tokenValue.length > 0) break;
+            }
+            if (tokenValue.length == 0 && html.length > 0) {
+                NSRegularExpression *metaRE = [NSRegularExpression
+                    regularExpressionWithPattern:
+                        @"(?is)<meta[^>]*name\\s*=\\s*[\"']csrf-token[\"'][^>]*content\\s*=\\s*[\"']([^\"']*)[\"']"
+                    options:0 error:NULL];
+                NSTextCheckingResult *match = [metaRE firstMatchInString:html
+                    options:0 range:NSMakeRange(0, html.length)];
+                if (match.numberOfRanges > 1) {
+                    tokenName = @"_token";
+                    tokenValue = [html substringWithRange:[match rangeAtIndex:1]];
+                }
+            }
+            if (tokenValue.length == 0) {
+                // 页面没有 csrf 表单（或 GET 失败）：回退原 GET 模板
+                // 兑换方式，{udid}/{code} 占位替换，无占位拼 query。
+                NSURL *redeemURL = substitute(unlockBase, cleanUDID, cleanCode);
+                if ([redeemURL.absoluteString isEqualToString:unlockBase.absoluteString]) {
+                    NSURLComponents *components = [NSURLComponents
+                        componentsWithURL:unlockBase resolvingAgainstBaseURL:NO];
+                    NSMutableArray<NSURLQueryItem *> *items =
+                        [(components.queryItems ?: @[]) mutableCopy];
+                    [items filterUsingPredicate:[NSPredicate
+                        predicateWithFormat:@"name != 'udid' AND name != 'code'"]];
+                    [items addObject:[NSURLQueryItem queryItemWithName:@"udid"
+                                                                value:cleanUDID]];
+                    [items addObject:[NSURLQueryItem queryItemWithName:@"code"
+                                                                value:cleanCode]];
+                    components.queryItems = items;
+                    redeemURL = components.URL ?: redeemURL;
+                }
+                NSMutableURLRequest *redeemRequest =
+                    [NSMutableURLRequest requestWithURL:redeemURL];
+                redeemRequest.timeoutInterval = 30.0;
+                [redeemRequest setValue:@"application/json, text/plain, */*"
+                    forHTTPHeaderField:@"Accept"];
+                submitRequest(redeemRequest, NO, 0);
+                return;
+            }
+            // 表单流程：解析 form action 与全部字段，UDID/解锁码
+            // 按字段名映射填入，其余隐藏字段原样带上。
+            NSString *action = nil;
+            NSRegularExpression *formRE = [NSRegularExpression
+                regularExpressionWithPattern:
+                    @"(?is)<form[^>]*action\\s*=\\s*[\"']([^\"']*)[\"']"
+                options:0 error:NULL];
+            NSTextCheckingResult *formMatch = [formRE firstMatchInString:html
+                options:0 range:NSMakeRange(0, html.length)];
+            if (formMatch.numberOfRanges > 1) {
+                action = [html substringWithRange:[formMatch rangeAtIndex:1]];
+            }
+            NSURL *postURL = action.length > 0
+                ? [NSURL URLWithString:action relativeToURL:pageURL].absoluteURL
+                : pageURL;
+            postURL = substitute(postURL, cleanUDID, cleanCode);
+            NSMutableDictionary<NSString *, NSString *> *fields =
+                [NSMutableDictionary dictionary];
+            NSRegularExpression *inputRE = [NSRegularExpression
+                regularExpressionWithPattern:@"(?is)<input[^>]*>"
+                options:0 error:NULL];
+            NSString *(^attr)(NSString *, NSString *) =
+                ^NSString *(NSString *tag, NSString *attrName) {
+                NSRegularExpression *re = [NSRegularExpression
+                    regularExpressionWithPattern:[NSString stringWithFormat:
+                        @"(?is)%@\\s*=\\s*[\"']([^\"']*)[\"']", attrName]
+                    options:0 error:NULL];
+                NSTextCheckingResult *m = [re firstMatchInString:tag options:0
+                    range:NSMakeRange(0, tag.length)];
+                return m.numberOfRanges > 1
+                    ? [tag substringWithRange:[m rangeAtIndex:1]] : nil;
+            };
+            for (NSTextCheckingResult *m in [inputRE matchesInString:html
+                    options:0 range:NSMakeRange(0, html.length)]) {
+                NSString *tag = [html substringWithRange:m.range];
+                NSString *name = attr(tag, @"name");
+                if (name.length == 0) continue;
+                NSString *lower = name.lowercaseString;
+                if ([tokenNames containsObject:name]) {
+                    fields[name] = tokenValue;
+                } else if ([lower containsString:@"udid"] ||
+                           [lower containsString:@"device"]) {
+                    fields[name] = cleanUDID;
+                } else if ([lower containsString:@"code"] ||
+                           [lower containsString:@"redeem"] ||
+                           [lower containsString:@"card"] ||
+                           [lower containsString:@"cdk"] ||
+                           [lower containsString:@"key"]) {
+                    fields[name] = cleanCode;
+                } else if ([attr(tag, @"type").lowercaseString
+                               isEqualToString:@"hidden"]) {
+                    fields[name] = attr(tag, @"value") ?: @"";
+                }
+            }
+            if (fields[tokenName] == nil) fields[tokenName] = tokenValue;
+            BOOL hasUDIDField = NO, hasCodeField = NO;
+            for (NSString *name in fields) {
+                if ([fields[name] isEqualToString:cleanUDID]) hasUDIDField = YES;
+                if ([fields[name] isEqualToString:cleanCode]) hasCodeField = YES;
+            }
+            if (!hasUDIDField) fields[@"udid"] = cleanUDID;
+            if (!hasCodeField) fields[@"code"] = cleanCode;
+            NSMutableArray<NSString *> *pairs = [NSMutableArray array];
+            for (NSString *name in fields) {
+                [pairs addObject:[NSString stringWithFormat:@"%@=%@",
+                    formEncode(name), formEncode(fields[name])]];
+            }
+            NSMutableURLRequest *postRequest =
+                [NSMutableURLRequest requestWithURL:postURL];
+            postRequest.timeoutInterval = 30.0;
+            postRequest.HTTPMethod = @"POST";
+            postRequest.HTTPBody = [[pairs componentsJoinedByString:@"&"]
+                dataUsingEncoding:NSUTF8StringEncoding];
+            [postRequest setValue:@"application/x-www-form-urlencoded"
+                forHTTPHeaderField:@"Content-Type"];
+            [postRequest setValue:@"application/json, text/plain, */*"
+                forHTTPHeaderField:@"Accept"];
+            [postRequest setValue:pageURL.absoluteString
+                forHTTPHeaderField:@"Referer"];
+            if (pageURL.scheme.length > 0 && pageURL.host.length > 0) {
+                [postRequest setValue:[NSString stringWithFormat:@"%@://%@",
+                    pageURL.scheme, pageURL.host] forHTTPHeaderField:@"Origin"];
+            }
+            [postRequest setValue:tokenValue forHTTPHeaderField:@"X-CSRF-TOKEN"];
+            submitRequest(postRequest, YES, retryLeft);
+        }] resume];
+    };
+    fetchAndSubmit(1);
 }
 
 #pragma mark 下载入队与派发安装
@@ -8390,11 +8816,19 @@ static BOOL LCNPSBHostSupportsAutoReplaceInstall(void) {
     }
 }
 
-- (NSInteger)layoutMode {
-    return [LCNPSBNumber([self storedObjectForKey:LCNPSBLayoutKey]) integerValue];
+- (NSInteger)layoutModeForPage:(NSInteger)page {
+    NSNumber *stored = LCNPSBNumber(
+        [self storedObjectForKey:LCNPSBLayoutKeyForPage(page)]);
+    if (stored == nil) {
+        // 迁移：新键没存过先沿用旧共用键，各页起点与升级前一致。
+        stored = LCNPSBNumber([self storedObjectForKey:LCNPSBLayoutKey]);
+    }
+    NSInteger mode = stored.integerValue;
+    return mode == 1 ? 1 : 0; // 索引钳制：只有 0 横幅 / 1 网格
 }
-- (void)setLayoutMode:(NSInteger)mode {
-    [self storeObject:@(mode) forKey:LCNPSBLayoutKey];
+- (void)setLayoutMode:(NSInteger)mode forPage:(NSInteger)page {
+    [self storeObject:@(mode == 1 ? 1 : 0)
+               forKey:LCNPSBLayoutKeyForPage(page)];
     LCNPSBPostChanged();
 }
 - (NSArray<NSString *> *)sortModeNames {
@@ -9024,7 +9458,7 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
 - (void)finishSourceDragInTable:(UITableView *)table cancelled:(BOOL)cancelled;
 - (void)updateSourceDragInTable:(UITableView *)table point:(CGPoint)point;
 - (void)buildRow:(NSDictionary *)row inView:(UIView *)view
-           width:(CGFloat)width height:(CGFloat)height;
+           width:(CGFloat)width height:(CGFloat)height page:(NSInteger)page;
 - (BOOL)beginSourceDragInTable:(UITableView *)table point:(CGPoint)point;
 - (void)sourceDragScrollTick;
 @end
@@ -9285,7 +9719,8 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
             tableY = extraY + 46.0;
         }
         UIButton *layout = [self glassCircleButton:@"square.grid.2x2"
-                                            action:@selector(toggleLayout)];
+                                            action:@selector(toggleLayout:)];
+        layout.tag = page; // 按钮认自己那页，切换只动该页存值
         layout.frame = CGRectMake(0, top, 38.0, 38.0);
         layout.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
         [pageView addSubview:layout];
@@ -9561,13 +9996,19 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
     // 目录指针不变，签名不变就会走只刷可见格，更新页行
     // 数据停在旧的空列表——应用页按钮（查候选表）已显示
     // 更新、更新页却空白，真机断点就在这。
-    return [NSString stringWithFormat:@"%p|%p|%p|%lu|%lu|%ld|%@|%@|%ld|%d",
+    // 排序方式/方向也进签名：搜索结果按相关性+用户排序现排，
+    // 签名不带排序时切排序只刷可见格、顺序纹丝不动，
+    // 看起来就是排序失效（搜「果」真机断点之一）。
+    return [NSString stringWithFormat:
+        @"%p|%p|%p|%lu|%lu|%ld|%@|%@|%ld|%d|%ld|%ld|%d",
         _store.catalog, [_store catalogRevisionToken],
         [_store derivedRevisionToken],
         (unsigned long)_store.records.count,
         (unsigned long)_store.refreshing.count, (long)_page,
         _searchText ?: @"", _sourceFilterID ?: @"",
-        (long)_revealLimit, _selecting];
+        (long)_revealLimit, _selecting,
+        (long)[_store layoutModeForPage:_page],
+        (long)[_store sortMode], [_store sortAscending]];
 }
 - (void)refreshVisibleCells {
     if (_page < 0 || _page >= (NSInteger)_tables.count) return;
@@ -9583,7 +10024,7 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
         CGFloat height =
             [self tableView:table heightForRowAtIndexPath:indexPath];
         [self buildRow:row inView:cell.contentView
-                 width:table.bounds.size.width height:height];
+                 width:table.bounds.size.width height:height page:_page];
     }
     [self refreshDock];
 }
@@ -9599,11 +10040,12 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
 }
 
 - (NSArray<NSDictionary *> *)groupedRows:(NSArray<NSDictionary *> *)entries
-                                     kind:(NSString *)kind {
+                                     kind:(NSString *)kind
+                                     page:(NSInteger)page {
     NSMutableArray *rows = [NSMutableArray array];
-    // 下载页跟应用/更新页共用同一布局开关：网格时双列，
-    // 下载卡走 compact 紧凑排版，避免半宽时元素重叠。
-    if ([_store layoutMode] == 1) {
+    // 各页布局独立：只看本页开关，网格时双列，下载卡走
+    // compact 紧凑排版，避免半宽时元素重叠。
+    if ([_store layoutModeForPage:page] == 1) {
         for (NSUInteger i = 0; i < entries.count; i += 2) {
             NSUInteger length = MIN((NSUInteger)2, entries.count - i);
             [rows addObject:@{@"kind": kind,
@@ -9668,7 +10110,7 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
     } else {
         NSArray<NSDictionary *> *limited = visible.count > (NSUInteger)_revealLimit
             ? [visible subarrayWithRange:NSMakeRange(0, _revealLimit)] : visible;
-        [appRows addObjectsFromArray:[self groupedRows:limited kind:@"app"]];
+        [appRows addObjectsFromArray:[self groupedRows:limited kind:@"app" page:1]];
         if (visible.count > (NSUInteger)_revealLimit) {
             [appRows addObject:@{@"kind": @"more",
                 @"text": [NSString stringWithFormat:@"显示更多（还剩 %lu 个）",
@@ -9696,7 +10138,7 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
     } else {
         [updateRows addObject:@{@"kind": @"allUpdate",
                                 @"count": @(updates.count)}];
-        [updateRows addObjectsFromArray:[self groupedRows:updates kind:@"update"]];
+        [updateRows addObjectsFromArray:[self groupedRows:updates kind:@"update" page:2]];
     }
     if (upToDate.count > 0) {
         [updateRows addObject:@{@"kind": @"disclosure",
@@ -9704,7 +10146,7 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
                 (unsigned long)upToDate.count],
             @"expanded": @(_showUpToDate), @"which": @"uptodate"}];
         if (_showUpToDate) {
-            [updateRows addObjectsFromArray:[self groupedRows:upToDate kind:@"app"]];
+            [updateRows addObjectsFromArray:[self groupedRows:upToDate kind:@"app" page:2]];
         }
     }
     if (ignored.count > 0) {
@@ -9713,7 +10155,7 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
                 (unsigned long)ignored.count],
             @"expanded": @(_showIgnored), @"which": @"ignored"}];
         if (_showIgnored) {
-            [updateRows addObjectsFromArray:[self groupedRows:ignored kind:@"ignored"]];
+            [updateRows addObjectsFromArray:[self groupedRows:ignored kind:@"ignored" page:2]];
         }
     }
     _rowsByPage[2] = updateRows;
@@ -9743,15 +10185,15 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
     } else {
         if (active.count > 0) {
             [downloadRows addObject:@{@"kind": @"section", @"text": @"进行中"}];
-            [downloadRows addObjectsFromArray:[self groupedRows:active kind:@"download"]];
+            [downloadRows addObjectsFromArray:[self groupedRows:active kind:@"download" page:3]];
         }
         if (failed.count > 0) {
             [downloadRows addObject:@{@"kind": @"section", @"text": @"失败"}];
-            [downloadRows addObjectsFromArray:[self groupedRows:failed kind:@"download"]];
+            [downloadRows addObjectsFromArray:[self groupedRows:failed kind:@"download" page:3]];
         }
         if (completed.count > 0) {
             [downloadRows addObject:@{@"kind": @"section", @"text": @"已完成"}];
-            [downloadRows addObjectsFromArray:[self groupedRows:completed kind:@"download"]];
+            [downloadRows addObjectsFromArray:[self groupedRows:completed kind:@"download" page:3]];
         }
     }
     _rowsByPage[3] = downloadRows;
@@ -9767,9 +10209,11 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
 }
 
 - (void)refreshHeaderState {
-    NSString *signature = [NSString stringWithFormat:@"%d|%ld|%d|%ld|%d|%lu",
+    NSString *signature = [NSString stringWithFormat:@"%d|%ld|%d|%ld|%ld|%ld|%d|%lu",
         _editingSources, (long)[_store sortMode], [_store sortAscending],
-        (long)[_store layoutMode], _selecting,
+        (long)[_store layoutModeForPage:1],
+        (long)[_store layoutModeForPage:2],
+        (long)[_store layoutModeForPage:3], _selecting,
         (unsigned long)_selectedKeys.count];
     if ([_headerSignature isEqualToString:signature]) return;
     _headerSignature = signature;
@@ -9780,9 +10224,9 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
         [sort setTitle:sortTitle forState:UIControlStateNormal];
         sort.menu = [_store sortMenu];
     }
-    NSString *layoutSymbol = [_store layoutMode] == 1
-        ? @"rectangle.grid.1x2" : @"square.grid.2x2";
     for (UIButton *layout in _layoutButtons) {
+        NSString *layoutSymbol = [_store layoutModeForPage:layout.tag] == 1
+            ? @"rectangle.grid.1x2" : @"square.grid.2x2";
         [layout setImage:LCNPSBSymbol(layoutSymbol, 16.0, [UIColor labelColor])
                 forState:UIControlStateNormal];
     }
@@ -9804,8 +10248,11 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
     if (_searchText.length == 0 && _sourceFilterID.length == 0) {
         return catalog;
     }
-    NSString *cacheKey = [NSString stringWithFormat:@"%p|%@|%@",
-        catalog, _searchText ?: @"", _sourceFilterID ?: @""];
+    // 缓存键带排序方式/方向：旧键只有目录+搜索词+源筛选，
+    // 搜索中切排序命中旧缓存直接返回，排序按钮像失效。
+    NSString *cacheKey = [NSString stringWithFormat:@"%p|%@|%@|%ld|%d",
+        catalog, _searchText ?: @"", _sourceFilterID ?: @"",
+        (long)[_store sortMode], [_store sortAscending]];
     if ([_visibleCacheKey isEqualToString:cacheKey] &&
         _visibleCache != nil) {
         return _visibleCache;
@@ -9876,6 +10323,143 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
             NSMutableDictionary *copy = [entry mutableCopy];
             copy[@"preferredMemberID"] = member[@"id"];
             [visible addObject:copy];
+        }
+    }
+    if (query.length > 0 && visible.count > 1) {
+        // 搜索排序：旧实现直接按全目录原始顺序出卡（搜索走
+        // allCatalogEntries 未排序目录，按源分卡后更明显），
+        // 搜「果」果多排不到前面、切排序也不生效。现按
+        // 相关性分层在前、同层再按用户排序模式：
+        // 0 名称精确（宽松键/别名与搜索词相等）
+        // 1 名称前缀（果多、GuoDuo 对「果」/guo）
+        // 2 名称包含（有个果、红果短剧）
+        // 3 包名/开发者命中
+        // 4 副标题/简介命中（ApexDrama 靠简介命中靠后）
+        NSString *queryLoose = LCNPSBLooseNameKey(_searchText);
+        NSInteger sortMode = [_store sortMode];
+        BOOL ascending = [_store sortAscending];
+        NSMutableArray<NSDictionary *> *scored =
+            [NSMutableArray arrayWithCapacity:visible.count];
+        for (NSDictionary *card in visible) {
+            NSDictionary *member = card;
+            for (NSDictionary *candidate in
+                     [_store membersForEntry:card]) {
+                if ([candidate[@"id"]
+                        isEqualToString:card[@"preferredMemberID"]]) {
+                    member = candidate;
+                    break;
+                }
+            }
+            NSDictionary *app = member[@"app"];
+            NSString *name = app[@"name"] ?: @"";
+            NSString *loose = LCNPSBLooseNameKey(name);
+            NSArray<NSString *> *aliasKeys =
+                LCNPSBLooseNameAliasKeys(name);
+            NSInteger tier = 4;
+            for (NSString *variant in variants) {
+                // 别名精确相等（如搜 guoduo 命中果多/GuoDuo）
+                // 也算名称精确；短变体（果→guo）只算前缀，
+                // 防拼音短键把一堆应用抬到最前。
+                if ([loose isEqualToString:variant] ||
+                    (variant.length >= 4 &&
+                     [aliasKeys containsObject:variant])) {
+                    tier = 0;
+                    break;
+                }
+            }
+            if (tier > 0 && queryLoose.length > 0 &&
+                [loose isEqualToString:queryLoose]) {
+                tier = 0;
+            }
+            if (tier > 1) {
+                for (NSString *variant in variants) {
+                    if ([loose hasPrefix:variant] ||
+                        [member[@"nameKey"] hasPrefix:variant]) {
+                        tier = 1;
+                        break;
+                    }
+                    for (NSString *alias in aliasKeys) {
+                        if ([alias hasPrefix:variant]) {
+                            tier = 1;
+                            break;
+                        }
+                    }
+                    if (tier == 1) break;
+                }
+            }
+            if (tier > 2) {
+                for (NSString *variant in variants) {
+                    if ([loose containsString:variant] ||
+                        [member[@"nameKey"] containsString:variant]) {
+                        tier = 2;
+                        break;
+                    }
+                    for (NSString *alias in aliasKeys) {
+                        if ([alias containsString:variant]) {
+                            tier = 2;
+                            break;
+                        }
+                    }
+                    if (tier == 2) break;
+                }
+            }
+            if (tier > 3) {
+                NSString *bundle = [app[@"bundleIdentifier"]
+                    lowercaseString] ?: @"";
+                NSString *developer = LCNPSBNormalizedName(
+                    app[@"developerName"] ?: @"");
+                for (NSString *variant in variants) {
+                    if ([bundle containsString:variant] ||
+                        [developer containsString:variant]) {
+                        tier = 3;
+                        break;
+                    }
+                }
+            }
+            [scored addObject:@{@"card": card, @"member": member,
+                                @"tier": @(tier)}];
+        }
+        [scored sortUsingComparator:
+            ^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+            NSComparisonResult byTier =
+                [a[@"tier"] compare:b[@"tier"]];
+            if (byTier != NSOrderedSame) return byTier;
+            NSDictionary *memberA = a[@"member"];
+            NSDictionary *memberB = b[@"member"];
+            NSComparisonResult primary = NSOrderedSame;
+            if (sortMode == 0) {
+                primary = [memberA[@"flatIndex"]
+                    compare:memberB[@"flatIndex"]];
+            } else if (sortMode == 1) {
+                NSTimeInterval da = [memberA[@"latestDate"] doubleValue];
+                NSTimeInterval db = [memberB[@"latestDate"] doubleValue];
+                if (da != db) {
+                    primary = da < db ? NSOrderedAscending
+                                      : NSOrderedDescending;
+                }
+            } else if (sortMode == 2) {
+                primary = [(memberA[@"app"][@"name"] ?: @"")
+                    localizedStandardCompare:
+                        (memberB[@"app"][@"name"] ?: @"")];
+            }
+            if (primary != NSOrderedSame) {
+                return ascending ? primary
+                    : (primary == NSOrderedAscending
+                           ? NSOrderedDescending
+                           : NSOrderedAscending);
+            }
+            NSComparisonResult byName =
+                [memberA[@"nameKey"] compare:memberB[@"nameKey"]];
+            if (byName != NSOrderedSame) return byName;
+            NSComparisonResult byRank =
+                [memberA[@"sourceRank"] compare:memberB[@"sourceRank"]];
+            if (byRank != NSOrderedSame) return byRank;
+            return [memberA[@"flatIndex"]
+                compare:memberB[@"flatIndex"]];
+        }];
+        [visible removeAllObjects];
+        for (NSDictionary *item in scored) {
+            [visible addObject:item[@"card"]];
         }
     }
     _visibleCache = [visible copy];
@@ -10003,7 +10587,7 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
 heightForRowAtIndexPath:(NSIndexPath *)indexPath {
     NSDictionary *row = _rowsByPage[tableView.tag][indexPath.row];
     NSString *kind = row[@"kind"];
-    BOOL grid = [_store layoutMode] == 1;
+    BOOL grid = [_store layoutModeForPage:tableView.tag] == 1;
     if ([kind isEqualToString:@"source"]) return 106.0;
     if ([kind isEqualToString:@"app"]) return grid ? 112.0 : 88.0;
     if ([kind isEqualToString:@"update"]) return grid ? 126.0 : 104.0;
@@ -10037,7 +10621,8 @@ heightForRowAtIndexPath:(NSIndexPath *)indexPath {
     NSDictionary *row = _rowsByPage[tableView.tag][indexPath.row];
     CGFloat width = tableView.bounds.size.width;
     CGFloat height = [self tableView:tableView heightForRowAtIndexPath:indexPath];
-    [self buildRow:row inView:cell.contentView width:width height:height];
+    [self buildRow:row inView:cell.contentView width:width height:height
+              page:tableView.tag];
     return cell;
 }
 
@@ -10347,7 +10932,8 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
 - (void)buildRow:(NSDictionary *)row
           inView:(UIView *)container
            width:(CGFloat)width
-          height:(CGFloat)height {
+          height:(CGFloat)height
+            page:(NSInteger)page {
     NSString *kind = row[@"kind"];
     if ([kind isEqualToString:@"empty"]) {
         UIImageView *icon = [[UIImageView alloc]
@@ -10494,7 +11080,7 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
         return;
     }
     NSArray *entries = row[@"entries"];
-    BOOL grid = entries.count > 1 || [_store layoutMode] == 1;
+    BOOL grid = entries.count > 1 || [_store layoutModeForPage:page] == 1;
     CGFloat cardWidth = grid ? (width - 32.0 - 10.0) / 2.0 : width - 32.0;
     for (NSUInteger i = 0; i < entries.count; i++) {
         CGFloat x = 16.0 + i * (cardWidth + 10.0);
@@ -11263,8 +11849,10 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
     [self reloadAll];
 }
 
-- (void)toggleLayout {
-    [_store setLayoutMode:[_store layoutMode] == 1 ? 0 : 1];
+- (void)toggleLayout:(UIButton *)sender {
+    NSInteger page = sender.tag;
+    [_store setLayoutMode:[_store layoutModeForPage:page] == 1 ? 0 : 1
+                  forPage:page];
 }
 
 - (void)toggleSelecting {
@@ -12542,7 +13130,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     UIButton *layout = [UIButton buttonWithType:UIButtonTypeCustom];
     layout.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
     layout.layer.cornerRadius = 19.0;
-    [layout setImage:LCNPSBSymbol([_store layoutMode] == 1
+    [layout setImage:LCNPSBSymbol([_store layoutModeForPage:4] == 1
         ? @"rectangle.grid.1x2" : @"square.grid.2x2", 16.0, [UIColor labelColor])
             forState:UIControlStateNormal];
     layout.frame = CGRectMake(width - 54.0, 54.0, 38.0, 38.0);
@@ -12591,8 +13179,8 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
 }
 
 - (void)layoutTapped:(UIButton *)sender {
-    NSInteger next = [_store layoutMode] == 1 ? 0 : 1;
-    [_store setLayoutMode:next];
+    NSInteger next = [_store layoutModeForPage:4] == 1 ? 0 : 1;
+    [_store setLayoutMode:next forPage:4];
     [sender setImage:LCNPSBSymbol(next == 1
         ? @"rectangle.grid.1x2" : @"square.grid.2x2", 16.0, [UIColor labelColor])
             forState:UIControlStateNormal];
@@ -12649,7 +13237,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     } else {
         NSArray *limited = entries.count > (NSUInteger)_revealLimit
             ? [entries subarrayWithRange:NSMakeRange(0, _revealLimit)] : entries;
-        if ([_store layoutMode] == 1) {
+        if ([_store layoutModeForPage:4] == 1) {
             for (NSUInteger i = 0; i < limited.count; i += 2) {
                 NSUInteger length = MIN((NSUInteger)2, limited.count - i);
                 [rows addObject:@{@"kind": @"app",
@@ -12679,7 +13267,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
 heightForRowAtIndexPath:(NSIndexPath *)indexPath {
     NSString *kind = _rows[indexPath.row][@"kind"];
     if ([kind isEqualToString:@"app"]) {
-        return [_store layoutMode] == 1 ? 112.0 : 88.0;
+        return [_store layoutModeForPage:4] == 1 ? 112.0 : 88.0;
     }
     if ([kind isEqualToString:@"description"]) return 54.0;
     if ([kind isEqualToString:@"empty"]) return 200.0;
@@ -12705,7 +13293,7 @@ heightForRowAtIndexPath:(NSIndexPath *)indexPath {
     NSString *kind = row[@"kind"];
     if ([kind isEqualToString:@"app"]) {
         NSArray *entries = row[@"entries"];
-        BOOL grid = entries.count > 1 || [_store layoutMode] == 1;
+        BOOL grid = entries.count > 1 || [_store layoutModeForPage:4] == 1;
         CGFloat cardWidth = grid ? (width - 32.0 - 10.0) / 2.0 : width - 32.0;
         for (NSUInteger i = 0; i < entries.count; i++) {
             LCNPSBCardView *card = [_presenter appCard:entries[i]
