@@ -6444,7 +6444,46 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     }
     return @{@"updates": @[], @"upToDate": @[], @"ignored": @[]};
 }
-- (NSArray<NSDictionary *> *)visibleUpdates { return [self updateSummary][@"updates"]; }
+- (NSArray<NSDictionary *> *)visibleUpdates {
+    NSArray<NSDictionary *> *updates = [self updateSummary][@"updates"] ?: @[];
+    if (_candidateByGroupKey.count == 0) return updates;
+    // 按钮⇔更新页硬保证：按钮查候选表、更新页读汇总，两份
+    // 同轮产出本该一致，但真机仍现按钮「更新」更新页无行
+    // （果多 2.0 run #77）。以候选表为准补齐：赢家候选的
+    // 已装包名在汇总里没行，就从目录找该组条目补一行，
+    // preferredMemberID 指向赢家成员，商店/全部更新同走
+    // visibleUpdates 一并同步。已忽略/跳过的候选不在表里，
+    // 不会被补回来。
+    NSMutableSet<NSString *> *represented = [NSMutableSet set];
+    for (NSDictionary *entry in updates) {
+        NSDictionary *candidate = _candidateByGroupKey[entry[@"groupKey"]];
+        NSString *bundleID = ((LCNPAppModel *)candidate[@"installed"]).bundleId;
+        if (bundleID.length > 0) [represented addObject:bundleID];
+    }
+    NSMutableArray<NSDictionary *> *merged = nil;
+    for (NSString *groupKey in _candidateByGroupKey) {
+        NSDictionary *candidate = _candidateByGroupKey[groupKey];
+        LCNPAppModel *installed = candidate[@"installed"];
+        if (installed.bundleId.length == 0 ||
+            [represented containsObject:installed.bundleId]) continue;
+        NSDictionary *found = nil;
+        for (NSDictionary *entry in _catalog ?: @[]) {
+            if ([entry[@"groupKey"] isEqualToString:groupKey]) {
+                found = entry;
+                break;
+            }
+        }
+        if (found == nil) continue;
+        // 只补本条真有新版的组，同版本回填组不单独成行。
+        if (![self entryIsUpdate:found]) continue;
+        NSMutableDictionary *row = [found mutableCopy];
+        row[@"preferredMemberID"] = candidate[@"member"][@"id"] ?: @"";
+        if (merged == nil) merged = [updates mutableCopy];
+        [merged addObject:row];
+        [represented addObject:installed.bundleId];
+    }
+    return merged ?: updates;
+}
 - (NSArray<NSDictionary *> *)upToDateEntries { return [self updateSummary][@"upToDate"]; }
 - (NSArray<NSDictionary *> *)ignoredEntries { return [self updateSummary][@"ignored"]; }
 - (NSInteger)badgeUpdateCount { return (NSInteger)[self visibleUpdates].count; }
@@ -7082,6 +7121,26 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
             withUDID.queryItems = merged;
             fetchURL = withUDID.URL ?: fetchURL;
         }
+        // 91Sign 类后端认回可能还要解锁码：已存码（记录或
+        // 激活登记）随 UDID 一起带，只发已知商店源 https，
+        // 普通源/明文永不带码。链接自带的 code 上面已剥，
+        // 这里只带本机存过的。
+        NSString *storedCode = LCNPSBString(record[@"unlockCode"]);
+        if (storedCode.length == 0) {
+            storedCode = LCNPSBString(activation[@"code"]);
+        }
+        if (knownStore && storedCode.length > 0 &&
+            [fetchURL.scheme.lowercaseString isEqualToString:@"https"] &&
+            ![fetchURL.query ?: @"" containsString:@"code="]) {
+            NSURLComponents *withCode = [NSURLComponents
+                componentsWithURL:fetchURL resolvingAgainstBaseURL:NO];
+            NSMutableArray<NSURLQueryItem *> *merged =
+                [(withCode.queryItems ?: @[]) mutableCopy];
+            [merged addObject:[NSURLQueryItem queryItemWithName:@"code"
+                                                          value:storedCode]];
+            withCode.queryItems = merged;
+            fetchURL = withCode.URL ?: fetchURL;
+        }
     }
     return fetchURL;
 }
@@ -7459,7 +7518,15 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         request.cachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
     }
     [request setValue:@"application/json, text/plain, */*" forHTTPHeaderField:@"Accept"];
-    [request setValue:@"LC-iOSNative/1 SourceBox" forHTTPHeaderField:@"User-Agent"];
+    // 91Sign/esign 类商店后端按 UA 分发：三合一加密源拉取/
+    // 兑换用 esign/LCSign/CFNetwork，本插件自有 UA 拉回的
+    // 一直是锁定列表（UDID/code 都带了仍不认回，run #77）。
+    // 商店/带 UDID 的请求换 esign UA，普通源保持自有 UA。
+    BOOL storeFetch = [self isStoreLikeRecord:record] ||
+        [urlString containsString:@"udid="];
+    [request setValue:storeFetch ? @"esign/LCSign/CFNetwork"
+                                 : @"LC-iOSNative/1 SourceBox"
+        forHTTPHeaderField:@"User-Agent"];
     BOOL isDirect = [urlString isEqualToString:[self fetchURLForRecord:record].absoluteString];
     // 上次成功的镜像地址也带条件请求，没变同样 304 秒回。
     BOOL canConditional = isDirect ||
@@ -8273,6 +8340,8 @@ didCompleteWithError:(NSError *)error {
         pageRequest.timeoutInterval = 30.0;
         [pageRequest setValue:@"text/html,application/xhtml+xml,*/*"
             forHTTPHeaderField:@"Accept"];
+        [pageRequest setValue:@"esign/LCSign/CFNetwork"
+            forHTTPHeaderField:@"User-Agent"];
         [[unlockSession dataTaskWithRequest:pageRequest
             completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
             NSString *html = data.length > 0
@@ -8338,6 +8407,8 @@ didCompleteWithError:(NSError *)error {
                 redeemRequest.timeoutInterval = 30.0;
                 [redeemRequest setValue:@"application/json, text/plain, */*"
                     forHTTPHeaderField:@"Accept"];
+                [redeemRequest setValue:@"esign/LCSign/CFNetwork"
+                    forHTTPHeaderField:@"User-Agent"];
                 submitRequest(redeemRequest, NO, 0);
                 return;
             }
@@ -8418,6 +8489,8 @@ didCompleteWithError:(NSError *)error {
                 forHTTPHeaderField:@"Content-Type"];
             [postRequest setValue:@"application/json, text/plain, */*"
                 forHTTPHeaderField:@"Accept"];
+            [postRequest setValue:@"esign/LCSign/CFNetwork"
+                forHTTPHeaderField:@"User-Agent"];
             [postRequest setValue:pageURL.absoluteString
                 forHTTPHeaderField:@"Referer"];
             if (pageURL.scheme.length > 0 && pageURL.host.length > 0) {
