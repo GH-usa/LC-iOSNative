@@ -55,6 +55,12 @@ static NSString *const LCNPSBUDIDKey = @"sourceBox.deviceUDID.v1";
 static NSString *const LCNPSBActivationsKey = @"sourceBox.activations.v1";
 static NSString *const LCNPSBBIDAliasKey = @"sourceBox.bundleIDAliases.v1";
 static NSString *const LCNPSBHostSyncedKey = @"sourceBox.hostSyncedURLs.v1";
+// 默认源只首次补齐一次；用户删掉某个默认源后记入已删名单，
+// 之后启动、宿主同步都不自动加回，手动重新添加才恢复。
+static NSString *const LCNPSBDefaultSourcesSeededKey =
+    @"sourceBox.defaultSourcesSeeded.v1";
+static NSString *const LCNPSBRemovedDefaultSourcesKey =
+    @"sourceBox.removedDefaultSources.v1";
 // 拉黑冷却登记：与源列表分开存，删源重加也不能绕过冷却继续拉。
 static NSString *const LCNPSBBlacklistCooldownsKey =
     @"sourceBox.blacklistCooldowns.v1";
@@ -71,6 +77,51 @@ static NSString *LCNPSBString(id value) {
         return [(NSNumber *)value stringValue];
     }
     return nil;
+}
+
+// 默认源（顺序即首次添加顺序）：GuoDuo 官方源（GitHub）、
+// 热门软件合集、热门应用源①、热门应用源②、
+// DouDuo 官方源（备用）、AltGallery。
+static NSArray<NSString *> *LCNPSBDefaultSourceURLs(void) {
+    return @[
+        @"https://raw.githubusercontent.com/81199000/GuoDuo/main/docs/source/guoduo-github.json",
+        @"https://raw.githubusercontent.com/vaeann/AltSource/main/apps-all.json",
+        @"https://raw.githubusercontent.com/vaeann/AltSource/main/apps.json",
+        @"https://raw.githubusercontent.com/vaeann/AltSource/main/apps-2.json",
+        @"https://dl.oneduo.app/douduo/douduo.json",
+        @"https://gh-proxy.com/https://raw.githubusercontent.com/bebound/AltGallery/refs/heads/master/all-apps-proxy.json",
+    ];
+}
+
+// 默认源身份比对：协议/主机大小写、路径尾斜杠差异都认同一源，
+// 免已手动加过又被默认补齐成第二份；路径与查询保持原样区分。
+static NSString *LCNPSBNormalizedSourceURLKey(NSString *urlString) {
+    NSString *text = LCNPSBString(urlString);
+    if (text.length == 0) return @"";
+    NSURLComponents *components =
+        [NSURLComponents componentsWithString:text];
+    if (components.host.length == 0) {
+        NSString *fallback = text.lowercaseString;
+        while ([fallback hasSuffix:@"/"] && fallback.length > 1) {
+            fallback = [fallback substringToIndex:fallback.length - 1];
+        }
+        return fallback;
+    }
+    NSString *path = components.percentEncodedPath ?: @"";
+    while ([path hasSuffix:@"/"] && path.length > 1) {
+        path = [path substringToIndex:path.length - 1];
+    }
+    NSMutableString *key = [NSMutableString stringWithFormat:@"%@://%@",
+        components.scheme.lowercaseString ?: @"",
+        components.host.lowercaseString];
+    if (components.port != nil) {
+        [key appendFormat:@":%@", components.port];
+    }
+    [key appendString:path];
+    if (components.percentEncodedQuery.length > 0) {
+        [key appendFormat:@"?%@", components.percentEncodedQuery];
+    }
+    return key;
 }
 
 static NSNumber *LCNPSBNumber(id value) {
@@ -4210,6 +4261,96 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     return nil;
 }
 
+- (NSMutableDictionary *)recordWithNormalizedURL:(NSString *)urlString {
+    NSString *key = LCNPSBNormalizedSourceURLKey(urlString);
+    if (key.length == 0) return nil;
+    for (NSMutableDictionary *record in _records) {
+        if ([LCNPSBNormalizedSourceURLKey(record[@"urlString"])
+                isEqualToString:key]) {
+            return record;
+        }
+    }
+    return nil;
+}
+
+- (BOOL)isDefaultSourceURL:(NSString *)urlString {
+    NSString *key = LCNPSBNormalizedSourceURLKey(urlString);
+    if (key.length == 0) return NO;
+    for (NSString *url in LCNPSBDefaultSourceURLs()) {
+        if ([LCNPSBNormalizedSourceURLKey(url) isEqualToString:key]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+- (NSMutableSet<NSString *> *)removedDefaultSourceKeys {
+    NSMutableSet<NSString *> *keys = [NSMutableSet set];
+    id stored = [self storedObjectForKey:LCNPSBRemovedDefaultSourcesKey];
+    if ([stored isKindOfClass:[NSArray class]]) {
+        for (id item in stored) {
+            NSString *key = LCNPSBNormalizedSourceURLKey(LCNPSBString(item));
+            if (key.length > 0) [keys addObject:key];
+        }
+    }
+    return keys;
+}
+
+- (BOOL)isRemovedDefaultSourceURL:(NSString *)urlString {
+    if (![self isDefaultSourceURL:urlString]) return NO;
+    return [[self removedDefaultSourceKeys]
+        containsObject:LCNPSBNormalizedSourceURLKey(urlString)];
+}
+
+- (void)rememberRemovedDefaultSourceURL:(NSString *)urlString {
+    if (![self isDefaultSourceURL:urlString]) return;
+    NSMutableSet<NSString *> *keys = [self removedDefaultSourceKeys];
+    [keys addObject:LCNPSBNormalizedSourceURLKey(urlString)];
+    [self storeObject:[keys allObjects]
+               forKey:LCNPSBRemovedDefaultSourcesKey];
+}
+
+- (void)clearRemovedDefaultSourceURL:(NSString *)urlString {
+    if (![self isDefaultSourceURL:urlString]) return;
+    NSMutableSet<NSString *> *keys = [self removedDefaultSourceKeys];
+    if (![keys containsObject:LCNPSBNormalizedSourceURLKey(urlString)]) {
+        return;
+    }
+    [keys removeObject:LCNPSBNormalizedSourceURLKey(urlString)];
+    [self storeObject:[keys allObjects]
+               forKey:LCNPSBRemovedDefaultSourcesKey];
+}
+
+// 默认源只补齐一次：已有同链接不重复加，用户删过的默认源
+// 不加回；补齐后置标记，之后增删全听用户的。
+- (BOOL)seedDefaultSourcesIfNeeded {
+    if (LCNPSBBool([self storedObjectForKey:LCNPSBDefaultSourcesSeededKey],
+                   NO)) {
+        return NO;
+    }
+    NSMutableSet<NSString *> *removed = [self removedDefaultSourceKeys];
+    BOOL changed = NO;
+    for (NSString *url in LCNPSBDefaultSourceURLs()) {
+        if ([removed containsObject:LCNPSBNormalizedSourceURLKey(url)]) {
+            continue;
+        }
+        if ([self recordWithNormalizedURL:url] != nil) continue;
+        NSMutableDictionary *record = [@{
+            @"id": [NSUUID UUID].UUIDString,
+            @"urlString": url,
+            @"isLocalFile": @NO,
+            @"enabled": @YES,
+            @"addedAt": @([NSDate date].timeIntervalSince1970),
+        } mutableCopy];
+        [self applySavedActivationToRecord:record];
+        [self applyBlacklistCooldownToRecord:record];
+        @synchronized (self) { [_records addObject:record]; }
+        changed = YES;
+    }
+    [self storeObject:@YES forKey:LCNPSBDefaultSourcesSeededKey];
+    return changed;
+}
+
 - (void)loadIfNeeded {
     [self loadIfNeededWithCompletion:nil];
 }
@@ -4257,8 +4398,10 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
             }
         }
         // 插件在 LC 宿主内：LC 已添加的源直接进列表，不让大哥再导入一遍。
+        // 用户删过的默认源例外：宿主列表残留也不自动加回。
         for (NSString *url in [self hostSourceURLs]) {
-            if ([self recordWithURL:url] == nil) {
+            if ([self isRemovedDefaultSourceURL:url]) continue;
+            if ([self recordWithNormalizedURL:url] == nil) {
                 NSMutableDictionary *record = [@{
                     @"id": [NSUUID UUID].UUIDString,
                     @"urlString": url,
@@ -4272,6 +4415,8 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
                 changed = YES;
             }
         }
+        // 默认源首次补齐（已有不重复、删过不加回），之后不再自动增删。
+        if ([self seedDefaultSourcesIfNeeded]) changed = YES;
         if (changed) [self saveRecords];
     } @catch (NSException *exception) {
     }
@@ -7993,7 +8138,9 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     NSArray<NSString *> *links = [self extractSourceLinks:text];
     NSMutableArray *results = [NSMutableArray array];
     for (NSString *link in links) {
-        if ([self recordWithURL:link] != nil) {
+        // 手动重新添加默认源是明确意愿，清掉已删记录。
+        [self clearRemovedDefaultSourceURL:link];
+        if ([self recordWithNormalizedURL:link] != nil) {
             [results addObject:@{@"link": link, @"outcome": @"existing",
                                  @"label": @"已存在，跳过"}];
             continue;
@@ -8025,7 +8172,9 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     NSInteger added = 0;
     NSInteger skipped = 0;
     for (NSString *url in hostURLs) {
-        if ([self recordWithURL:url] != nil) { skipped++; continue; }
+        if ([self recordWithNormalizedURL:url] != nil) { skipped++; continue; }
+        // 用户主动点导入：删过的默认源也按意愿加回并清已删记录。
+        [self clearRemovedDefaultSourceURL:url];
         NSMutableDictionary *record = [@{
             @"id": [NSUUID UUID].UUIDString,
             @"urlString": url,
@@ -8146,8 +8295,10 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
 
 - (void)deleteRecord:(NSDictionary *)record {
     // 只删源本身；已激活登记保留，重新添加自动恢复，不用再激活。
+    // 默认源删掉后记入已删名单，启动/宿主同步不自动加回。
     NSMutableDictionary *target = [self recordWithID:record[@"id"]];
     if (target == nil) return;
+    [self rememberRemovedDefaultSourceURL:target[@"urlString"]];
     [self cancelFetchForRecordID:target[@"id"]];
     @synchronized (self) {
         [_records removeObject:target];
@@ -16356,12 +16507,19 @@ didOutputMetadataObjects:(NSArray<__kindof AVMetadataObject *> *)metadataObjects
 @interface LCNPSBAddSourceViewController : UIViewController
     <UITextViewDelegate, UIDocumentPickerDelegate>
 @property (nonatomic, strong) LCNPSBStore *store;
+@property (nonatomic, strong) UILabel *hintLabel;
 @property (nonatomic, strong) UITextView *textView;
 @property (nonatomic, strong) UILabel *countLabel;
+@property (nonatomic, strong) NSArray<UIButton *> *optionButtons;
+@property (nonatomic, strong) UIButton *addButton;
 @property (nonatomic, strong) UILabel *resultLabel;
 @end
 
 @implementation LCNPSBAddSourceViewController
+
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
 
 - (void)viewDidLoad {
     [super viewDidLoad];
@@ -16370,13 +16528,13 @@ didOutputMetadataObjects:(NSArray<__kindof AVMetadataObject *> *)metadataObjects
     self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
     LCNPSBAddCloseButton(self);
     CGFloat width = self.view.bounds.size.width;
-    UILabel *hint = LCNPSBLabel(@"粘贴一个或多个源链接（一行一个，或混在文字里）",
-                                14.0, UIFontWeightRegular,
-                                [UIColor secondaryLabelColor]);
-    hint.numberOfLines = 2;
-    hint.frame = CGRectMake(20.0, 96.0, width - 40.0, 40.0);
-    hint.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-    [self.view addSubview:hint];
+    _hintLabel = LCNPSBLabel(@"粘贴一个或多个源链接（一行一个，或混在文字里）",
+                             14.0, UIFontWeightRegular,
+                             [UIColor secondaryLabelColor]);
+    _hintLabel.numberOfLines = 2;
+    _hintLabel.frame = CGRectMake(20.0, 96.0, width - 40.0, 40.0);
+    _hintLabel.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+    [self.view addSubview:_hintLabel];
     _textView = [[UITextView alloc] initWithFrame:CGRectMake(16.0, 140.0,
                                                              width - 32.0, 140.0)];
     _textView.autoresizingMask = UIViewAutoresizingFlexibleWidth;
@@ -16384,6 +16542,7 @@ didOutputMetadataObjects:(NSArray<__kindof AVMetadataObject *> *)metadataObjects
     _textView.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
     _textView.layer.cornerRadius = 16.0;
     _textView.layer.cornerCurve = kCACornerCurveContinuous;
+    _textView.keyboardDismissMode = UIScrollViewKeyboardDismissModeInteractive;
     _textView.delegate = self;
     [self.view addSubview:_textView];
     _countLabel = LCNPSBLabel(@"未检测到链接", 13.0, UIFontWeightRegular,
@@ -16394,6 +16553,7 @@ didOutputMetadataObjects:(NSArray<__kindof AVMetadataObject *> *)metadataObjects
     NSArray<NSString *> *titles = @[@"粘贴剪贴板", @"扫码添加", @"从文件导入 JSON"];
     NSArray<NSString *> *symbols = @[@"doc.on.clipboard", @"qrcode.viewfinder",
                                      @"folder"];
+    NSMutableArray<UIButton *> *options = [NSMutableArray array];
     for (NSInteger i = 0; i < 3; i++) {
         UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom];
         [button setTitle:titles[i] forState:UIControlStateNormal];
@@ -16410,25 +16570,69 @@ didOutputMetadataObjects:(NSArray<__kindof AVMetadataObject *> *)metadataObjects
         [button addTarget:self action:@selector(optionTapped:)
          forControlEvents:UIControlEventTouchUpInside];
         [self.view addSubview:button];
+        [options addObject:button];
     }
-    UIButton *add = LCNPSBBlueCapsule(@"添加", nil);
-    add.frame = CGRectMake(16.0, 496.0, width - 32.0, 50.0);
-    add.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-    add.titleLabel.font = [UIFont systemFontOfSize:17.0 weight:UIFontWeightBold];
-    [add addTarget:self action:@selector(addTapped)
-  forControlEvents:UIControlEventTouchUpInside];
-    [self.view addSubview:add];
+    _optionButtons = options;
+    _addButton = LCNPSBBlueCapsule(@"添加", nil);
+    _addButton.frame = CGRectMake(16.0, 496.0, width - 32.0, 50.0);
+    _addButton.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+    _addButton.titleLabel.font = [UIFont systemFontOfSize:17.0
+                                                    weight:UIFontWeightBold];
+    [_addButton addTarget:self action:@selector(addTapped)
+         forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:_addButton];
     _resultLabel = LCNPSBLabel(@"", 13.0, UIFontWeightRegular,
                                [UIColor secondaryLabelColor]);
     _resultLabel.numberOfLines = 0;
     _resultLabel.frame = CGRectMake(20.0, 558.0, width - 40.0, 120.0);
     _resultLabel.autoresizingMask = UIViewAutoresizingFlexibleWidth;
     [self.view addSubview:_resultLabel];
+    // 不自动聚焦：打开就弹键盘会盖住下方「添加」按钮，粘贴/扫码/导入
+    // 也用不上键盘。用户点输入框时再弹，布局随键盘上移（见下）。
+    [[NSNotificationCenter defaultCenter]
+        addObserver:self selector:@selector(keyboardWillChangeFrame:)
+               name:UIKeyboardWillChangeFrameNotification object:nil];
 }
 
-- (void)viewDidAppear:(BOOL)animated {
-    [super viewDidAppear:animated];
-    [_textView becomeFirstResponder];
+/// 键盘弹起时压缩输入框并把计数/选项/添加按钮整体上移，
+/// 让「添加」始终完整露在键盘上方；键盘收起恢复原布局。
+- (void)keyboardWillChangeFrame:(NSNotification *)note {
+    if (!self.view.window) return;
+    CGRect endFrame = [note.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
+    CGRect keyboardFrame = [self.view convertRect:endFrame fromView:nil];
+    CGFloat keyboardTop = CGRectGetMinY(keyboardFrame);
+    // 添加按钮原底边 546，留 12 间距；键盘没盖到就不用移。
+    CGFloat needed = MAX(0.0, 546.0 + 12.0 - keyboardTop);
+    if (keyboardTop >= CGRectGetHeight(self.view.bounds)) needed = 0.0;
+    // 先压输入框高度（140→最低 52），不够再把提示/输入框一起上推；
+    // 上推多了提示会撞标题，键盘期间直接藏提示（输入时用不上）。
+    CGFloat shrink = MIN(needed, 88.0);
+    CGFloat lift = MIN(MAX(needed - shrink, 0.0), 72.0);
+    CGFloat shift = shrink + lift;
+    NSTimeInterval duration =
+        [note.userInfo[UIKeyboardAnimationDurationUserInfoKey] doubleValue];
+    UIViewAnimationCurve curve =
+        [note.userInfo[UIKeyboardAnimationCurveUserInfoKey] integerValue];
+    [UIView animateWithDuration:duration delay:0.0
+                        options:(UIViewAnimationOptions)(curve << 16)
+                     animations:^{
+        CGFloat width = self.view.bounds.size.width;
+        self.hintLabel.hidden = lift > 12.0;
+        self.hintLabel.frame = CGRectMake(20.0, 96.0 - lift, width - 40.0, 40.0);
+        self.textView.frame = CGRectMake(16.0, 140.0 - lift,
+                                         width - 32.0, 140.0 - shrink);
+        self.countLabel.frame = CGRectMake(20.0, 288.0 - shift,
+                                           width - 40.0, 20.0);
+        [self.optionButtons enumerateObjectsUsingBlock:
+            ^(UIButton *button, NSUInteger i, BOOL *stop) {
+            button.frame = CGRectMake(16.0, 320.0 + i * 56.0 - shift,
+                                      width - 32.0, 48.0);
+        }];
+        self.addButton.frame = CGRectMake(16.0, 496.0 - shift,
+                                          width - 32.0, 50.0);
+        self.resultLabel.frame = CGRectMake(20.0, 558.0 - shift,
+                                            width - 40.0, 120.0);
+    } completion:nil];
 }
 
 - (void)textViewDidChange:(UITextView *)textView {
@@ -16483,6 +16687,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
 - (void)addTapped {
     NSArray<NSDictionary *> *results = [_store addSourcesFromText:_textView.text];
     if (results.count == 0) {
+        [_textView resignFirstResponder];
         _resultLabel.text = @"没有检测到可添加的源链接";
         return;
     }
@@ -16497,6 +16702,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
         [self dismissViewControllerAnimated:YES completion:nil];
         return;
     }
+    [_textView resignFirstResponder];
     _resultLabel.text = [NSString stringWithFormat:
         @"成功添加 %ld · 跳过已存在 %ld\n%@", (long)added, (long)existing, detail];
     _textView.text = @"";
