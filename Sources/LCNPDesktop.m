@@ -12,6 +12,30 @@
 /// 进应用窗口克隆标记：属性被覆盖/动画被打断时也能按标记扫净残留。
 static const NSInteger LCNPLaunchCloneTag = 9102;
 
+/// 启动克隆圆角连续过渡：UIView 弹簧块不保证插值 layer.cornerRadius，
+/// 单独挂同周期/同阻尼的 CASpringAnimation 与 frame 展开同步；
+/// 从 presentationLayer 当前值起步，中途反向缩回也不跳变。
+static void LCNPAnimateLaunchCornerRadius(UIView *view, CGFloat toRadius,
+                                          NSTimeInterval duration,
+                                          CGFloat dampingRatio) {
+    if (view == nil || duration <= 0.0) return;
+    CALayer *presentation = view.layer.presentationLayer;
+    CGFloat fromRadius = presentation != nil ? presentation.cornerRadius
+                                             : view.layer.cornerRadius;
+    CASpringAnimation *animation =
+        [CASpringAnimation animationWithKeyPath:@"cornerRadius"];
+    animation.fromValue = @(fromRadius);
+    animation.toValue = @(toRadius);
+    animation.mass = 1.0;
+    CGFloat omega = 2.0 * M_PI / duration;
+    animation.stiffness = omega * omega;
+    animation.damping = 2.0 * dampingRatio * omega;
+    animation.initialVelocity = 0.0;
+    animation.duration = animation.settlingDuration;
+    view.layer.cornerRadius = toRadius;
+    [view.layer addAnimation:animation forKey:@"lcnpLaunchCornerRadius"];
+}
+
 /// 极简图标（iOS 原生桌面）几何：一排四个占满屏宽，图标与 Dock
 /// 同大小约 72（390pt 宽机型图标 72、左右边距约 18、图标间距
 /// 约 22；375pt 机型图标 69、边距约 17、间距约 21.5）。更宽机型
@@ -6612,7 +6636,8 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     });
 
     // iOS 原生打开动画：图标位置的圆角矩形窗口展开成全屏，
-    // 桌面同步缩小退后，图标早淡出，客体出来直接接窗口内容。
+    // 图标随展开同步放大、晚段才淡出，桌面同步缩小+变淡退后
+    // （alpha/transform 模拟原生退后模糊感），客体出来直接接内容。
     // 窗口内部透明（透出退后的桌面），不建整屏玻璃克隆、不截
     // 桌面快照、不加任何全屏模糊/白层——旧版叠加就是整屏白。
     [self.launchCloneView removeFromSuperview];
@@ -6621,10 +6646,8 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     clone.clipsToBounds = YES;
     clone.layer.cornerRadius = CGRectGetWidth(iconFrame) * 0.225;
     clone.layer.cornerCurve = kCACornerCurveContinuous;
-    clone.layer.shadowColor = [UIColor blackColor].CGColor;
-    clone.layer.shadowOpacity = 0.25;
-    clone.layer.shadowRadius = 24.0;
-    clone.layer.shadowOffset = CGSizeMake(0, 10);
+    // 不挂 shadow：clipsToBounds 下阴影本就被裁掉，留着只增加
+    // 展开逐帧的离屏渲染负担。
     clone.userInteractionEnabled = NO;
     clone.tag = LCNPLaunchCloneTag;
     UIImageView *cloneIcon = [[UIImageView alloc] initWithFrame:clone.bounds];
@@ -6676,58 +6699,78 @@ oppositeMultitask:(BOOL)currentlyMultitask {
             }
         });
     }
-    // 图标早淡出，圆角窗口弹簧展开全屏，桌面缩小退后。
-    [UIView animateWithDuration:0.16
-                          delay:0.0
-                        options:UIViewAnimationOptionCurveEaseOut
+    // 图标随展开放大、晚段淡出（不再 0.16 秒早消失留空框）：
+    // 放大与窗口展开共用同一弹簧参数完全同步；淡出延后 0.05 秒、
+    // EaseIn 前慢后快，约 0.37 秒淡完，贴近弹簧落定时刻。
+    CGFloat iconZoom = LCNPClamp(CGRectGetWidth(window.bounds) /
+                                     MAX(CGRectGetWidth(iconFrame), 1.0) * 0.45,
+                                 2.2, 3.0);
+    [UIView animateWithDuration:0.32
+                          delay:0.05
+                        options:UIViewAnimationOptionCurveEaseIn |
+                                UIViewAnimationOptionBeginFromCurrentState
                      animations:^{
         cloneIcon.alpha = 0.0;
     } completion:nil];
-    [UIView animateWithDuration:0.34
+    // 圆角窗口弹簧展开全屏（原生手感：0.45 秒、阻尼 0.82 带轻微
+    // 过冲落定、初速 0.3 起步不拖沓），圆角同弹簧连续过渡到
+    // 屏角半径；桌面只缩到 0.94 并淡到 0.45、壁纸缩 0.97 淡到
+    // 0.80，模拟原生退后变糊/压暗，不加全屏白层。
+    LCNPAnimateLaunchCornerRadius(clone, 48.0, 0.45, 0.82);
+    [UIView animateWithDuration:0.45
                           delay:0.0
-         usingSpringWithDamping:0.88
-          initialSpringVelocity:0.1
+         usingSpringWithDamping:0.82
+          initialSpringVelocity:0.3
                         options:UIViewAnimationOptionBeginFromCurrentState
                      animations:^{
         clone.frame = window.bounds;
-        clone.layer.cornerRadius = 48.0;
+        cloneIcon.transform = CGAffineTransformMakeScale(iconZoom, iconZoom);
         weakSelf.contentView.transform =
-            CGAffineTransformMakeScale(0.92, 0.92);
+            CGAffineTransformMakeScale(0.94, 0.94);
+        weakSelf.contentView.alpha = 0.45;
         weakSelf.wallpaperView.transform =
-            CGAffineTransformMakeScale(0.96, 0.96);
+            CGAffineTransformMakeScale(0.97, 0.97);
+        weakSelf.wallpaperView.alpha = 0.80;
     } completion:nil];
 }
 
 - (void)reverseLaunchAnimationToRect:(CGRect)iconFrame {
     UIView *clone = self.launchCloneView;
     UIView *cloneIcon = [clone viewWithTag:2001];
-    [UIView animateWithDuration:0.18
-                          delay:0.20
-                        options:UIViewAnimationOptionCurveEaseOut
+    // 图标中后段淡回（延后 0.10 秒、0.28 秒 EaseOut），与缩回
+    // 弹簧末段对齐，不早不晚；放大倍率在下方同一弹簧里同步收回。
+    [UIView animateWithDuration:0.28
+                          delay:0.10
+                        options:UIViewAnimationOptionCurveEaseOut |
+                                UIViewAnimationOptionBeginFromCurrentState
                      animations:^{
         cloneIcon.alpha = 1.0;
-        cloneIcon.transform = CGAffineTransformIdentity;
     } completion:nil];
     __weak typeof(self) weakSelf = self;
-    // 反向同款：圆角矩形弹簧缩回图标位置，图标图在末段淡回。
-    [UIView animateWithDuration:0.32
+    // 反向镜像展开：0.42 秒、阻尼 0.84、初速 0.2 弹簧缩回图标
+    // 位置，圆角同弹簧连续收回图标半径，桌面缩放/alpha 同步恢复。
+    LCNPAnimateLaunchCornerRadius(clone,
+                                  CGRectGetWidth(iconFrame) * 0.225,
+                                  0.42, 0.84);
+    [UIView animateWithDuration:0.42
                           delay:0.0
-         usingSpringWithDamping:0.86
-          initialSpringVelocity:0.0
+         usingSpringWithDamping:0.84
+          initialSpringVelocity:0.2
                         options:UIViewAnimationOptionBeginFromCurrentState
                      animations:^{
         clone.frame = iconFrame;
-        clone.layer.cornerRadius = CGRectGetWidth(iconFrame) * 0.225;
+        cloneIcon.transform = CGAffineTransformIdentity;
         weakSelf.contentView.transform = CGAffineTransformIdentity;
         weakSelf.contentView.alpha = 1.0;
         weakSelf.wallpaperView.transform = CGAffineTransformIdentity;
+        weakSelf.wallpaperView.alpha = 1.0;
     } completion:^(BOOL finished) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         [clone removeFromSuperview];
         if (strongSelf != nil && strongSelf.launchCloneView == clone) {
             strongSelf.launchCloneView = nil;
+            strongSelf.launching = NO;
         }
-        strongSelf.launching = NO;
     }];
 }
 
@@ -6773,14 +6816,19 @@ oppositeMultitask:(BOOL)currentlyMultitask {
         return;
     }
     __weak typeof(self) weakSelf = self;
-    [UIView animateWithDuration:0.30
+    // 兜底复位与展开/缩回同手感：轻弹簧恢复桌面缩放与 alpha
+    // （含壁纸 alpha，展开时压到 0.80 这里必须一并回 1.0）。
+    [UIView animateWithDuration:0.38
                           delay:0.0
+         usingSpringWithDamping:0.86
+          initialSpringVelocity:0.0
                         options:UIViewAnimationOptionBeginFromCurrentState
                      animations:^{
         clone.alpha = 0.0;
         weakSelf.contentView.transform = CGAffineTransformIdentity;
         weakSelf.contentView.alpha = 1.0;
         weakSelf.wallpaperView.transform = CGAffineTransformIdentity;
+        weakSelf.wallpaperView.alpha = 1.0;
     } completion:^(BOOL finished) {
         [clone removeFromSuperview];
     }];

@@ -3584,8 +3584,8 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
     [self setNeedsLayout];
 }
 
-/// 原生商店式转圈：下载/暂停显进度圈+百分比（单行），
-/// 准备/排队/安装中原生转圈，排队/限流只留小字提示，
+/// 原生商店式转圈：下载/准备/暂停/安装中显进度圈+百分比
+/// （单行，安装中为估算进度），排队/限流圈+小字提示，
 /// 不再两行文字按钮。失败原地变「重试」，不弹框。
 /// 点圈仍走 onAction（下载中暂停、暂停续传、排队优先，
 /// 与源内更新胶囊同一动作）；批量入队逻辑不在此层。
@@ -3613,12 +3613,20 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
     NSString *accessibility = nil;
     if ([kind isEqualToString:@"downloading"] ||
         [kind isEqualToString:@"paused"] ||
-        ([kind isEqualToString:@"preparing"] && progress > 0.0)) {
+        [kind isEqualToString:@"preparing"] ||
+        [kind isEqualToString:@"installing"]) {
+        // 下载/准备/安装中圈旁必带百分比：准备中从 0% 起，
+        // 安装中用源内估算进度（25% 起爬、封顶 92%），
+        // 不再只转圈看不出进度。
+        double shown = [kind isEqualToString:@"installing"]
+            ? MAX(progress, 0.25) : progress;
         statusTitle = [NSString stringWithFormat:@"%ld%%",
-            (long)lround(progress * 100.0)];
+            (long)lround(shown * 100.0)];
         accessibility = [kind isEqualToString:@"paused"]
             ? [NSString stringWithFormat:@"已暂停 %@", statusTitle]
-            : [NSString stringWithFormat:@"下载中 %@", statusTitle];
+            : ([kind isEqualToString:@"installing"]
+                ? [NSString stringWithFormat:@"安装中 %@", statusTitle]
+                : [NSString stringWithFormat:@"下载中 %@", statusTitle]);
     } else if ([kind isEqualToString:@"queued"]) {
         if ([message hasPrefix:@"服务器限流"]) {
             NSString *seconds = @"";
@@ -3637,11 +3645,6 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
             statusTitle = @"排队";
             accessibility = @"排队中";
         }
-    } else if ([kind isEqualToString:@"installing"]) {
-        accessibility = @"安装中";
-    } else if ([kind isEqualToString:@"preparing"]) {
-        accessibility = @"准备中";
-    }
     self.progressView.hidden = !active;
     self.actionButton.backgroundColor = active
         ? [UIColor clearColor] : [UIColor tertiarySystemFillColor];
@@ -3662,14 +3665,15 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
         [self setNeedsLayout];
         return;
     }
-    BOOL indeterminate = ([kind isEqualToString:@"preparing"] && progress <= 0.0) ||
-        [kind isEqualToString:@"queued"] ||
-        [kind isEqualToString:@"installing"] ||
-        ([kind isEqualToString:@"downloading"] && progress <= 0.0);
+    BOOL indeterminate = [kind isEqualToString:@"queued"] ||
+        (([kind isEqualToString:@"preparing"] ||
+          [kind isEqualToString:@"downloading"]) && progress <= 0.0);
+    double shownProgress = [kind isEqualToString:@"installing"]
+        ? MAX(progress, 0.25) : progress;
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     self.progressLayer.strokeEnd = indeterminate
-        ? 0.25 : (CGFloat)progress;
+        ? 0.25 : (CGFloat)shownProgress;
     [CATransaction commit];
     if (indeterminate) {
         CABasicAnimation *spin =
@@ -3850,6 +3854,10 @@ static dispatch_queue_t LCNPAppUpdatesRefreshQueue(void) {
 /// 全部更新批量入队进行中：按钮禁用防连点，15 秒兜底放行。
 @property (nonatomic, assign) BOOL allUpdatesInFlight;
 @property (nonatomic, assign) NSInteger allUpdatesSequence;
+/// 安装中估算百分比/排队限流秒数本地走字：源内进度通知
+/// 只在下载时发，安装/排队阶段没通知，页面可见时 1 秒
+/// 刷新一次可见行（只查任务快照，不整表重载）。
+@property (nonatomic, strong) NSTimer *progressTickTimer;
 /// 后台组行进行中标记与合并重跑的完成回调（只在主线程读写）。
 @property (nonatomic, assign) BOOL refreshInFlight;
 /// 商店行远程图标缓存：键带 updateKey/文件夹+iconURL，
@@ -3947,7 +3955,45 @@ static dispatch_queue_t LCNPAppUpdatesRefreshQueue(void) {
     [self lcnp_refreshPage];
 }
 
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self.progressTickTimer invalidate];
+    __weak typeof(self) weakSelf = self;
+    self.progressTickTimer = [NSTimer
+        scheduledTimerWithTimeInterval:1.0 repeats:YES
+                                 block:^(NSTimer *timer) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf == nil || !strongSelf.isViewLoaded ||
+            strongSelf.view.window == nil) return;
+        // 没有进行中的行就不查状态，空转不耗电。
+        BOOL anyActive = NO;
+        for (UITableViewCell *cell in
+                 strongSelf.tableView.visibleCells) {
+            if (![cell isKindOfClass:[LCNPAppUpdateCell class]]) {
+                continue;
+            }
+            NSString *kind = ((LCNPAppUpdateCell *)cell)
+                .downloadState[@"kind"];
+            if ([kind isEqualToString:@"installing"] ||
+                [kind isEqualToString:@"preparing"] ||
+                [kind isEqualToString:@"queued"] ||
+                [kind isEqualToString:@"downloading"]) {
+                anyActive = YES;
+                break;
+            }
+        }
+        if (anyActive) [strongSelf refreshVisibleProgressCells];
+    }];
+}
+
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    [self.progressTickTimer invalidate];
+    self.progressTickTimer = nil;
+}
+
 - (void)dealloc {
+    [_progressTickTimer invalidate];
     [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
 
@@ -4768,20 +4814,22 @@ heightForRowAtIndexPath:(NSIndexPath *)indexPath {
         }
         [self.optimisticStates removeObjectForKey:rowKey];
     }
-    if ([self.pendingUpdateBundleIDs containsObject:rowKey]) {
-        return @{@"kind": @"preparing", @"progress": @0};
-    }
-    if ([self.failedUpdateBundleIDs containsObject:rowKey]) {
-        return @{@"kind": @"downloadFailed"};
-    }
     // 带 updateKey/文件夹精确查这一份的状态，同包名多行
-    // 不串状态；桥不可用时退回旧转交查询。
+    // 不串状态；桥不可用时退回旧转交查询。真实任务状态
+    // 优先于 pending：入队回调没回时任务可能已在下载，
+    // pending 盖住会只剩转圈、百分比不显示。
     NSDictionary *state = [[self sourceUpdateBridge]
         updateDownloadStateForBundleID:bundleID
                                version:LCNPStringFromObject(row[@"version"])
                              updateKey:LCNPStringFromObject(row[@"updateKey"])
                             folderName:LCNPStringFromObject(row[@"folderName"])];
     if (state != nil) return state;
+    if ([self.pendingUpdateBundleIDs containsObject:rowKey]) {
+        return @{@"kind": @"preparing", @"progress": @0};
+    }
+    if ([self.failedUpdateBundleIDs containsObject:rowKey]) {
+        return @{@"kind": @"downloadFailed"};
+    }
     if (LCNPStringFromObject(row[@"updateKey"]).length > 0 ||
         LCNPStringFromObject(row[@"folderName"]).length > 0) {
         return nil;
