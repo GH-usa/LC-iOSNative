@@ -13053,6 +13053,7 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
 @property (nonatomic, copy) NSString *searchText;
 @property (nonatomic, copy) NSString *sourceFilterID;
 @property (nonatomic, assign) NSInteger revealLimit;
+@property (nonatomic, assign) BOOL showRecentUpdates;
 @property (nonatomic, assign) BOOL showUpToDate;
 @property (nonatomic, assign) BOOL showIgnored;
 @property (nonatomic, assign) BOOL clipboardDismissed;
@@ -13101,6 +13102,9 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
     _selectedKeys = [NSMutableSet set];
     _searchText = @"";
     _revealLimit = 120;
+    // 最近更新默认展开（保持原样），点 disclosure 卡可收起，
+    // 与下方已是最新/已忽略同款；后两者默认收起不变。
+    _showRecentUpdates = YES;
     _pageViews = [NSMutableArray array];
     _tables = [NSMutableArray array];
     _rowsByPage = [@[@[], @[], @[], @[]] mutableCopy];
@@ -13934,10 +13938,16 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
     // 装完从可用更新移出后这里立刻出现，不等商店页才看得到。
     NSArray<NSDictionary *> *recentRows = [_store recentUpdateRows];
     if (recentRows.count > 0) {
-        [updateRows addObject:@{@"kind": @"section",
-                                @"text": @"最近更新"}];
-        [updateRows addObjectsFromArray:
-            [self groupedRows:recentRows kind:@"recent" page:2]];
+        // 与下方已是最新/已忽略同款 disclosure 卡：带个数与
+        // chevron，点按收起/展开，收起时不建最近更新行。
+        [updateRows addObject:@{@"kind": @"disclosure",
+            @"text": [NSString stringWithFormat:@"最近更新（%lu）",
+                (unsigned long)recentRows.count],
+            @"expanded": @(_showRecentUpdates), @"which": @"recent"}];
+        if (_showRecentUpdates) {
+            [updateRows addObjectsFromArray:
+                [self groupedRows:recentRows kind:@"recent" page:2]];
+        }
     }
     if (upToDate.count > 0) {
         [updateRows addObject:@{@"kind": @"disclosure",
@@ -14446,8 +14456,9 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     NSDictionary *row = _rowsByPage[tableView.tag][indexPath.row];
     NSString *kind = row[@"kind"];
     if ([kind isEqualToString:@"disclosure"]) {
-        if ([row[@"which"] isEqualToString:@"uptodate"]) _showUpToDate = !_showUpToDate;
-        else _showIgnored = !_showIgnored;
+        if ([row[@"which"] isEqualToString:@"recent"]) _showRecentUpdates = !_showRecentUpdates;
+        else if ([row[@"which"] isEqualToString:@"uptodate"]) _showUpToDate = !_showUpToDate;
+        else if ([row[@"which"] isEqualToString:@"ignored"]) _showIgnored = !_showIgnored;
         [self reloadAll];
     } else if ([kind isEqualToString:@"more"]) {
         _revealLimit += 240;

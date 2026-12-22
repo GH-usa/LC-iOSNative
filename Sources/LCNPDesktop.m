@@ -1418,6 +1418,8 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 /// 候选判定半径（x/y 分开，按格步距算，须盖过让位翻格的半步距）。
 @property (nonatomic, assign) CGPoint folderCandidateRadii;
 @property (nonatomic, assign) BOOL folderArmed;
+@property (nonatomic, assign) CGPoint folderCandidateStartPoint;
+@property (nonatomic, assign) NSInteger folderCandidateToken;
 @property (nonatomic, assign) CGPoint lastDragPoint;
 @property (nonatomic, assign) BOOL sourcesPrefetchStarted;
 /// 桌面安装中状态缓存：folderName -> 状态（已装那份），
@@ -6469,8 +6471,8 @@ oppositeMultitask:(BOOL)currentlyMultitask {
 - (LCNPAppIconView *)folderCandidateAtPoint:(CGPoint)point
                                      center:(CGPoint *)outCenter {
     if (self.folderCandidateView != nil) {
-        CGFloat rx = MAX(1.0, self.folderCandidateRadii.x + 8.0);
-        CGFloat ry = MAX(1.0, self.folderCandidateRadii.y + 8.0);
+        CGFloat rx = MAX(1.0, self.folderCandidateRadii.x + 2.0);
+        CGFloat ry = MAX(1.0, self.folderCandidateRadii.y + 2.0);
         CGFloat nd = hypot((point.x - self.folderCandidateCenter.x) / rx,
                            (point.y - self.folderCandidateCenter.y) / ry);
         if (nd <= 1.0) {
@@ -6485,12 +6487,14 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     NSArray<LCNPAppModel *> *apps = overDock
         ? (self.dragOriginalDockApps ?: @[])
         : (self.dragOriginalGridApps ?: @[]);
+    // 候选区只取目标图标中心一小圈：旧半径 0.52 步距盖满相邻格，
+    // 拖动换位路过/稍停就被判文件夹。0.34 步距须基本叠准中心才算。
     CGFloat radiusX = overDock
-        ? MAX(36.0, CGRectGetWidth(dockFrame) / 4.0 * 0.52)
-        : MAX(36.0, self.gridCellWidth * 0.52);
+        ? MAX(26.0, CGRectGetWidth(dockFrame) / 4.0 * 0.34)
+        : MAX(26.0, self.gridCellWidth * 0.34);
     CGFloat radiusY = overDock
-        ? MAX(36.0, CGRectGetHeight(dockFrame) * 0.52)
-        : MAX(36.0, self.gridCellHeight * 0.52);
+        ? MAX(26.0, CGRectGetHeight(dockFrame) * 0.34)
+        : MAX(26.0, self.gridCellHeight * 0.34);
     LCNPAppIconView *candidate = nil;
     CGPoint candidateCenter = CGPointZero;
     CGFloat bestDistance = 1.0;
@@ -6528,6 +6532,54 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     self.folderCandidateCenter = CGPointZero;
     self.folderCandidateRadii = CGPointZero;
     self.folderArmed = NO;
+    self.folderCandidateToken++;
+}
+
+- (void)scheduleFolderArmForCandidate:(LCNPAppIconView *)candidate {
+    NSInteger token = ++self.folderCandidateToken;
+    __weak typeof(self) weakSelf = self;
+    __weak LCNPAppIconView *weakCandidate = candidate;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(0.6 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        LCNPAppIconView *c = weakCandidate;
+        if (strongSelf == nil || c == nil ||
+            strongSelf.folderCandidateToken != token ||
+            strongSelf.folderCandidateView != c ||
+            strongSelf.dragCloneView == nil ||
+            strongSelf.draggingApp == nil ||
+            strongSelf.folderArmed) {
+            return;
+        }
+        CGPoint ctr = strongSelf.folderCandidateCenter;
+        CGPoint last = strongSelf.lastDragPoint;
+        CGFloat rx = MAX(1.0, strongSelf.folderCandidateRadii.x + 2.0);
+        CGFloat ry = MAX(1.0, strongSelf.folderCandidateRadii.y + 2.0);
+        if (hypot((last.x - ctr.x) / rx,
+                  (last.y - ctr.y) / ry) > 1.0) return;
+        if (hypot(last.x - strongSelf.folderCandidateStartPoint.x,
+                  last.y - strongSelf.folderCandidateStartPoint.y) > 14.0) {
+            strongSelf.folderCandidateStartPoint = last;
+            [strongSelf scheduleFolderArmForCandidate:c];
+            return;
+        }
+        strongSelf.folderArmed = YES;
+        if ([strongSelf dragPreviewChangedToGrid:
+                strongSelf.dragOriginalGridApps
+                dock:strongSelf.dragOriginalDockApps]) {
+            strongSelf.dragPreviewGridApps =
+                strongSelf.dragOriginalGridApps;
+            strongSelf.dragPreviewDockApps =
+                strongSelf.dragOriginalDockApps;
+            [strongSelf layoutDragPreviewAnimated];
+        }
+        c.alpha = 0.78;
+        c.transform = CGAffineTransformMakeScale(1.18, 1.18);
+        [[[UIImpactFeedbackGenerator alloc]
+            initWithStyle:UIImpactFeedbackStyleMedium]
+            impactOccurred];
+    });
 }
 
 - (void)updateDragAtPoint:(CGPoint)point {
@@ -6568,10 +6620,8 @@ oppositeMultitask:(BOOL)currentlyMultitask {
         }
     }
 
-    // 原生拖叠：靠近目标原始中心记候选，候选期间冻结让位布局，
-    // 目标不被挤走，用户停在它上面 0.35 秒武装成文件夹；
-    // 换位预览照常计算存着，划出候选区或松手未武装仍按换位走。
-    BOOL folderCandidatePending = NO;
+    // 原生拖叠：叠准目标中心并近乎停住 0.6 秒才武装成文件夹；
+    // 未武装时让位布局照常，拖动换位优先，划出或松手按换位走。
     CGPoint dragPoint = [self dragIconCenter];
     self.lastDragPoint = dragPoint;
     CGPoint candidateCenter = CGPointZero;
@@ -6582,45 +6632,16 @@ oppositeMultitask:(BOOL)currentlyMultitask {
             [self clearFolderCandidate];
             self.folderCandidateView = candidate;
             self.folderCandidateCenter = candidateCenter;
+            self.folderCandidateStartPoint = dragPoint;
             self.folderArmed = NO;
-            __weak typeof(self) weakSelf = self;
-            __weak LCNPAppIconView *weakCandidate = candidate;
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                         (int64_t)(0.35 * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{
-                __strong typeof(weakSelf) strongSelf = weakSelf;
-                LCNPAppIconView *c = weakCandidate;
-                if (strongSelf == nil || c == nil ||
-                    strongSelf.folderCandidateView != c ||
-                    strongSelf.dragCloneView == nil ||
-                    strongSelf.draggingApp == nil ||
-                    strongSelf.folderArmed) {
-                    return;
-                }
-                CGPoint ctr = strongSelf.folderCandidateCenter;
-                CGPoint last = strongSelf.lastDragPoint;
-                CGFloat rx = MAX(1.0, strongSelf.folderCandidateRadii.x + 4.0);
-                CGFloat ry = MAX(1.0, strongSelf.folderCandidateRadii.y + 4.0);
-                if (hypot((last.x - ctr.x) / rx,
-                          (last.y - ctr.y) / ry) > 1.0) return;
-                strongSelf.folderArmed = YES;
-                // 武装后预览回到原始布局，目标回原槽位稳定成文件夹。
-                if ([strongSelf dragPreviewChangedToGrid:
-                        strongSelf.dragOriginalGridApps
-                        dock:strongSelf.dragOriginalDockApps]) {
-                    strongSelf.dragPreviewGridApps =
-                        strongSelf.dragOriginalGridApps;
-                    strongSelf.dragPreviewDockApps =
-                        strongSelf.dragOriginalDockApps;
-                    [strongSelf layoutDragPreviewAnimated];
-                }
-                c.alpha = 0.78;
-                c.transform = CGAffineTransformMakeScale(1.18, 1.18);
-                [[[UIImpactFeedbackGenerator alloc]
-                    initWithStyle:UIImpactFeedbackStyleMedium]
-                    impactOccurred];
-
-            });
+            [self scheduleFolderArmForCandidate:candidate];
+        } else if (!self.folderArmed &&
+                   hypot(dragPoint.x - self.folderCandidateStartPoint.x,
+                         dragPoint.y - self.folderCandidateStartPoint.y) > 14.0) {
+            // 还在移动（换位途中）不算停留：重置停留计时，
+            // 须在目标中心附近近乎停住 0.6 秒才武装文件夹。
+            self.folderCandidateStartPoint = dragPoint;
+            [self scheduleFolderArmForCandidate:candidate];
         }
         if (self.folderArmed) {
             // 已武装：冻结在原始布局，目标稳定不动等松手成文件夹。
@@ -6632,9 +6653,7 @@ oppositeMultitask:(BOOL)currentlyMultitask {
             }
             return;
         }
-        // 未武装：继续往下算让位预览存着，但不布局（目标不逃），
-        // 停住等计时武装成文件夹，划出或松手按预览换位。
-        folderCandidatePending = YES;
+        // 未武装不冻结让位：图标照常移位换位，停准中心才转文件夹。
     } else if (self.folderCandidateView != nil) {
         [self clearFolderCandidate];
     }
@@ -6709,10 +6728,8 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     if ([self dragPreviewChangedToGrid:previewGrid dock:previewDock]) {
         self.dragPreviewGridApps = previewGrid;
         self.dragPreviewDockApps = previewDock;
-        if (!folderCandidatePending) {
-            [self layoutDragPreviewAnimated];
-            [[[UISelectionFeedbackGenerator alloc] init] selectionChanged];
-        }
+        [self layoutDragPreviewAnimated];
+        [[[UISelectionFeedbackGenerator alloc] init] selectionChanged];
     }
 }
 
@@ -6793,8 +6810,8 @@ oppositeMultitask:(BOOL)currentlyMultitask {
         self.folderCandidateView != nil) {
         CGPoint iconCenter = [self dragIconCenter];
         CGPoint ctr = self.folderCandidateCenter;
-        CGFloat rx = MAX(1.0, self.folderCandidateRadii.x + 8.0);
-        CGFloat ry = MAX(1.0, self.folderCandidateRadii.y + 8.0);
+        CGFloat rx = MAX(1.0, self.folderCandidateRadii.x + 2.0);
+        CGFloat ry = MAX(1.0, self.folderCandidateRadii.y + 2.0);
         armedInRange = hypot((iconCenter.x - ctr.x) / rx,
                              (iconCenter.y - ctr.y) / ry) <= 1.0;
     }
