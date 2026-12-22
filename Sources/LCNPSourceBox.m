@@ -1807,12 +1807,15 @@ static const void *LCNPSBEngineQueueKey = &LCNPSBEngineQueueKey;
         return;
     }
     [self reviveZombieJobs];
-    // 多线程下载：最多 2 个任务并行，每任务默认 4 路分段连接，
-    // 被服务器限流（429）后逐级降到 1 路。用户刚点的安装优先。
-    // 退避中/同主机冷却中的任务先跳过，到点自动再泵，不占并发位。
+    // 多线程下载：最多 3 个任务并行（不同主机时提速），
+    // 每任务默认 4 路分段连接；同主机最多 2 个任务并行，
+    // 与旧版同主机连接数（2×4）一致，不额外冲限流。
+    // 被服务器限流（429）后同主机冷却+分段逐级降到 1 路，
+    // 退避保留。用户刚点的安装优先；退避中/同主机冷却中
+    // 的任务先跳过，到点自动再泵，不占并发位。
     NSTimeInterval now = [NSDate date].timeIntervalSince1970;
     NSTimeInterval earliestWake = 0;
-    while ([self activeDownloadCount] < 2) {
+    while ([self activeDownloadCount] < 3) {
         NSMutableDictionary *next = nil;
         double bestPriority = 0;
         for (NSMutableDictionary *job in [_jobs reverseObjectEnumerator]) {
@@ -1825,6 +1828,18 @@ static const void *LCNPSBEngineQueueKey = &LCNPSBEngineQueueKey;
             if (wake > now) {
                 if (earliestWake == 0 || wake < earliestWake) earliestWake = wake;
                 continue;
+            }
+            // 同主机并行上限 2：第三个同主机任务排队等，
+            // 不同主机的任务可占用第 3 个并发位提速。
+            if (host.length > 0) {
+                NSInteger hostActive = 0;
+                for (NSDictionary *other in _jobs) {
+                    if ([self jobIsLiveActive:other] &&
+                        [[self hostForJob:other] isEqualToString:host]) {
+                        hostActive++;
+                    }
+                }
+                if (hostActive >= 2) continue;
             }
             double priority = [job[@"priorityAt"] doubleValue];
             if (next == nil || priority > bestPriority) {
@@ -3154,9 +3169,74 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
                                    completion:(nullable void (^)(
                                        NSDictionary *_Nullable state,
                                        NSString *_Nullable errorMessage))completion;
+/// 商店单行转交带 updateKey（包名|文件夹）/文件夹精确找条目，
+/// 同包名多份不回落第一条，找不到不动作防更新错应用。
+- (void)performVisibleUpdateActionForBundleID:(NSString *)bundleID
+                                      version:(nullable NSString *)version
+                                    updateKey:(nullable NSString *)updateKey
+                                   folderName:(nullable NSString *)folderName
+                                   completion:(nullable void (^)(
+                                       NSDictionary *_Nullable state,
+                                       NSString *_Nullable errorMessage))completion;
 - (nullable NSDictionary *)visibleUpdateDownloadStateForBundleID:(NSString *)bundleID
                                                          version:(nullable NSString *)version;
+- (nullable NSDictionary *)visibleUpdateDownloadStateForBundleID:(NSString *)bundleID
+                                                         version:(nullable NSString *)version
+                                                       updateKey:(nullable NSString *)updateKey
+                                                      folderName:(nullable NSString *)folderName;
 - (NSInteger)enqueueBatchEntries:(NSArray<NSDictionary *> *)entries;
+/// 商店全部更新：visibleUpdates 一次批量入队（跳锁定、已有
+/// 任务去重），在源管理串行队列跑不卡主线程，completion 回主线程。
+- (void)enqueueAllVisibleUpdatesWithCompletion:
+    (nullable void (^)(NSInteger queued,
+                       NSString *_Nullable errorMessage))completion;
+/// 商店全部更新批量入队：visibleUpdates 一次进
+/// enqueueBatchEntries（跳锁定、已有任务去重），不再逐行
+/// 连点单行切换动作（逐行会把排队/下载中的行点成优先/
+/// 暂停，且每行等一次入队回调转圈）。批量在源管理串行
+/// 队列跑，候选复用派生缓存，主线程不扫目录不现算；
+/// 目录没建好先等加载/已装扫描/重建完再批量。
+- (void)enqueueAllVisibleUpdatesWithCompletion:
+    (void (^)(NSInteger, NSString *))completion {
+    void (^finish)(NSInteger, NSString *) =
+        ^(NSInteger queued, NSString *errorMessage) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (completion != nil) completion(queued, errorMessage);
+        });
+    };
+    __weak typeof(self) weakSelf = self;
+    void (^runBatch)(void) = ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf == nil) {
+            finish(0, @"源管理未就绪");
+            return;
+        }
+        NSArray<NSDictionary *> *updates = [strongSelf visibleUpdates];
+        dispatch_async(strongSelf->_workQueue, ^{
+            NSInteger queued =
+                [strongSelf enqueueBatchEntries:updates];
+            LCNPSBPostChanged();
+            finish(queued, nil);
+        });
+    };
+    if ([self visibleUpdates].count > 0) {
+        runBatch();
+        return;
+    }
+    [self loadIfNeededWithCompletion:^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf == nil) {
+            finish(0, @"源管理未就绪");
+            return;
+        }
+        [strongSelf refreshInstalledWithCompletion:^{
+            [strongSelf rebuildCatalogWithCompletion:^{
+                runBatch();
+            }];
+        }];
+    }];
+}
+
 - (void)enqueueLinkURL:(NSURL *)url name:(NSString *)name
                version:(nullable NSString *)version isAPK:(BOOL)isAPK;
 - (NSInteger)enqueueLocalFiles:(NSArray<NSURL *> *)fileURLs;
@@ -6212,14 +6292,21 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
             }
             if ([state isEqualToString:@"preparing"]) {
                 return @{@"kind": @"preparing",
-                         @"progress": @([engine progressForJob:job]), @"job": job};
+                         @"progress": @([engine progressForJob:job]),
+                         @"speed": @([engine speedForJob:job]), @"job": job};
             }
             if ([state isEqualToString:@"queued"]) {
-                return @{@"kind": @"queued", @"job": job};
+                NSMutableDictionary *queued =
+                    [@{@"kind": @"queued", @"job": job} mutableCopy];
+                if (job[@"errorMessage"] != nil) {
+                    queued[@"message"] = job[@"errorMessage"];
+                }
+                return queued;
             }
             if ([state isEqualToString:@"paused"]) {
                 return @{@"kind": @"paused",
-                         @"progress": @([engine progressForJob:job]), @"job": job};
+                         @"progress": @([engine progressForJob:job]),
+                         @"speed": @([engine speedForJob:job]), @"job": job};
             }
             return @{@"kind": @"downloading",
                      @"progress": @([engine progressForJob:job]),
@@ -6283,10 +6370,16 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
                 [state isEqualToString:@"preparing"] ||
                 [state isEqualToString:@"queued"] ||
                 [state isEqualToString:@"paused"]) {
-                return @{@"kind": [state isEqualToString:@"preparing"]
-                             ? @"preparing" : state,
-                         @"progress": @([engine progressForJob:job]),
-                         @"speed": @([engine speedForJob:job]), @"job": job};
+                NSMutableDictionary *activeState = [@{
+                    @"kind": [state isEqualToString:@"preparing"]
+                        ? @"preparing" : state,
+                    @"progress": @([engine progressForJob:job]),
+                    @"speed": @([engine speedForJob:job]),
+                    @"job": job} mutableCopy];
+                if (job[@"errorMessage"] != nil) {
+                    activeState[@"message"] = job[@"errorMessage"];
+                }
+                return activeState;
             }
             if ([state isEqualToString:@"failed"]) {
                 return @{@"kind": @"downloadFailed",
@@ -8739,8 +8832,22 @@ didCompleteWithError:(NSError *)error {
 
 - (NSDictionary *)visibleUpdateEntryForBundleID:(NSString *)bundleID
                                         version:(NSString *)version {
-    if (bundleID.length == 0) return nil;
-    NSDictionary *fallback = nil;
+    return [self visibleUpdateEntryForBundleID:bundleID
+                                       version:version
+                                     updateKey:nil
+                                    folderName:nil];
+}
+
+/// 精确找可见更新条目：带 updateKey/文件夹时必须与候选已装
+/// 那份（包名|文件夹）完全对上才认，同包名多份（抖多/果多）
+/// 不回落第一条，找不到返回 nil 不动作，防更新错应用。
+/// 没带身份的旧行只认包名+版本都对上的，不再版本对不上
+/// 也拿同包名第一条凑数。
+- (NSDictionary *)visibleUpdateEntryForBundleID:(NSString *)bundleID
+                                        version:(NSString *)version
+                                      updateKey:(NSString *)updateKey
+                                     folderName:(NSString *)folderName {
+    if (bundleID.length == 0 && updateKey.length == 0) return nil;
     for (NSDictionary *entry in [self visibleUpdates]) {
         // 汇总刚算完时候选直接复用发布的那份；输入已变、
         // 后台重算中则现算，不拿旧候选派发动作。
@@ -8753,17 +8860,29 @@ didCompleteWithError:(NSError *)error {
             candidate = [self updateCandidateForEntry:entry];
         }
         LCNPAppModel *installed = candidate[@"installed"];
-        if (![installed.bundleId isEqualToString:bundleID]) continue;
+        if (installed == nil) continue;
+        if (bundleID.length > 0 &&
+            ![installed.bundleId isEqualToString:bundleID]) continue;
+        if (updateKey.length > 0) {
+            NSString *key = [NSString stringWithFormat:@"%@|%@",
+                installed.bundleId ?: @"", installed.folderName ?: @""];
+            if (![key isEqualToString:updateKey]) continue;
+        }
+        if (folderName.length > 0 &&
+            ![installed.folderName isEqualToString:folderName]) continue;
+        if (updateKey.length > 0 || folderName.length > 0) {
+            // 身份已精确对上：源刚刷新出更新版本时商店行
+            // 版本落后一版，仍是同一份已装的更新条目，
+            // 按当前候选走，不拿旧链接另开一条路。
+            return entry;
+        }
         if (version.length == 0 ||
             LCNPCompareVersions(candidate[@"latest"][@"version"], version) ==
                 NSOrderedSame) {
             return entry;
         }
-        if (fallback == nil) fallback = entry;
     }
-    // 源刚刷新出更新版本时商店行版本可能落后一版：仍是同一应用同一
-    // 更新条目，按当前候选走，不拿旧链接另开一条路。
-    return fallback;
+    return nil;
 }
 
 - (NSDictionary *)sanitizedUpdateStateForEntry:(NSDictionary *)entry {
@@ -8784,8 +8903,20 @@ didCompleteWithError:(NSError *)error {
 
 - (NSDictionary *)visibleUpdateDownloadStateForBundleID:(NSString *)bundleID
                                                 version:(NSString *)version {
+    return [self visibleUpdateDownloadStateForBundleID:bundleID
+                                                version:version
+                                              updateKey:nil
+                                             folderName:nil];
+}
+
+- (NSDictionary *)visibleUpdateDownloadStateForBundleID:(NSString *)bundleID
+                                                version:(NSString *)version
+                                              updateKey:(NSString *)updateKey
+                                             folderName:(NSString *)folderName {
     NSDictionary *entry = [self visibleUpdateEntryForBundleID:bundleID
-                                                       version:version];
+                                                       version:version
+                                                     updateKey:updateKey
+                                                    folderName:folderName];
     if (entry == nil) return nil;
     return [self sanitizedUpdateStateForEntry:entry];
 }
@@ -8838,15 +8969,31 @@ didCompleteWithError:(NSError *)error {
                                       version:(NSString *)version
                                    completion:(void (^)(NSDictionary *,
                                                         NSString *))completion {
+    [self performVisibleUpdateActionForBundleID:bundleID
+                                        version:version
+                                      updateKey:nil
+                                     folderName:nil
+                                     completion:completion];
+}
+
+- (void)performVisibleUpdateActionForBundleID:(NSString *)bundleID
+                                      version:(NSString *)version
+                                    updateKey:(NSString *)updateKey
+                                   folderName:(NSString *)folderName
+                                   completion:(void (^)(NSDictionary *,
+                                                        NSString *))completion {
     // 目录已就绪时直接同源内胶囊动作，暂停/续传不拖延迟。
     NSDictionary *entry = [self visibleUpdateEntryForBundleID:bundleID
-                                                       version:version];
+                                                       version:version
+                                                     updateKey:updateKey
+                                                    folderName:folderName];
     if (entry != nil &&
         [self performActionForVisibleUpdateEntry:entry completion:completion]) {
         return;
     }
     // 商店先于软件源打开时目录还没建：等缓存加载、已安装扫描、
-    // 目录重建都完再找同一条目入队，不拿商店行里的链接另拼安装。
+    // 目录重建都完再按同一身份找条目入队，不拿商店行里的链接
+    // 另拼安装，也不回落同包名第一条。
     __weak typeof(self) weakSelf = self;
     [self loadIfNeededWithCompletion:^{
         __strong typeof(weakSelf) strongSelf = weakSelf;
@@ -8858,7 +9005,9 @@ didCompleteWithError:(NSError *)error {
             [strongSelf rebuildCatalogWithCompletion:^{
                 NSDictionary *ready =
                     [strongSelf visibleUpdateEntryForBundleID:bundleID
-                                                     version:version];
+                                                     version:version
+                                                   updateKey:updateKey
+                                                  folderName:folderName];
                 if (ready == nil ||
                     ![strongSelf performActionForVisibleUpdateEntry:ready
                                                          completion:completion]) {
@@ -8876,7 +9025,16 @@ didCompleteWithError:(NSError *)error {
     NSString *batchID = [NSUUID UUID].UUIDString;
     NSInteger queued = 0;
     for (NSDictionary *entry in entries) {
-        NSDictionary *candidate = [self updateCandidateForEntry:entry];
+        // 派生刚算完直接复用赢家候选，不逐条现算；输入已变
+        // 后台重算中才现算，不拿旧候选入队。
+        NSDictionary *candidate = nil;
+        if (!_derivedDirty && !_derivedRunning && !_derivedScheduled) {
+            candidate = _updateCandidatesByKey[
+                [self updateCandidateKeyForEntry:entry]];
+        }
+        if (candidate == nil) {
+            candidate = [self updateCandidateForEntry:entry];
+        }
         // 锁定候选不进批量入队（需解锁行只展示）。
         if ([candidate[@"locked"] boolValue]) continue;
         NSDictionary *best = candidate[@"member"] ?:
@@ -8889,6 +9047,32 @@ didCompleteWithError:(NSError *)error {
         if ([[LCNPSBDownloadEngine sharedEngine]
                 activeJobForBundleID:app[@"bundleIdentifier"]
                              version:latest[@"version"]] != nil) continue;
+        // 已有任务去重再按覆盖目标认一遍：同包名不同文件夹
+        // 的任务已在跑/排队/暂停时不重复入队顶掉原任务。
+        LCNPAppModel *installedTarget = candidate[@"installed"];
+        BOOL alreadyQueued = NO;
+        if (installedTarget.bundleId.length > 0) {
+            for (NSDictionary *job in
+                 [LCNPSBDownloadEngine sharedEngine].jobsSnapshot) {
+                NSString *state = job[@"state"];
+                BOOL active = [state isEqualToString:@"downloading"] ||
+                    [state isEqualToString:@"preparing"] ||
+                    [state isEqualToString:@"queued"] ||
+                    [state isEqualToString:@"paused"] ||
+                    [state isEqualToString:@"completed"];
+                if (!active) continue;
+                if (![job[@"targetBundleIdentifier"]
+                        isEqualToString:installedTarget.bundleId]) continue;
+                if (installedTarget.folderName.length > 0 &&
+                    ![job[@"targetFolderName"]
+                        isEqualToString:installedTarget.folderName]) continue;
+                if (![job[@"version"]
+                        isEqualToString:latest[@"version"]]) continue;
+                alreadyQueued = YES;
+                break;
+            }
+        }
+        if (alreadyQueued) continue;
         NSURL *url = [NSURL URLWithString:latest[@"downloadURL"]];
         BOOL isAPK = [url.pathExtension.lowercaseString isEqualToString:@"apk"];
         NSMutableDictionary *jobInfo = [@{
@@ -10298,17 +10482,52 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
                                version:(NSString *)version
                             completion:(void (^)(NSDictionary *,
                                                  NSString *))completion {
+    [self performUpdateActionForBundleID:bundleID
+                                 version:version
+                               updateKey:nil
+                              folderName:nil
+                              completion:completion];
+}
+
+/// 商店单行转交（带 updateKey/文件夹精确找条目）与状态查询、
+/// 全部更新批量入队：商店页经此桥直达共享源管理，不逐行连点。
+- (void)performUpdateActionForBundleID:(NSString *)bundleID
+                               version:(NSString *)version
+                             updateKey:(NSString *)updateKey
+                            folderName:(NSString *)folderName
+                            completion:(void (^)(NSDictionary *,
+                                                 NSString *))completion {
     if (_store == nil) _store = [LCNPSBStore sharedStore];
     [_store performVisibleUpdateActionForBundleID:bundleID
                                           version:version
+                                        updateKey:updateKey
+                                       folderName:folderName
                                        completion:completion];
 }
 
 - (NSDictionary *)updateDownloadStateForBundleID:(NSString *)bundleID
                                          version:(NSString *)version {
+    return [self updateDownloadStateForBundleID:bundleID
+                                        version:version
+                                      updateKey:nil
+                                     folderName:nil];
+}
+
+- (NSDictionary *)updateDownloadStateForBundleID:(NSString *)bundleID
+                                         version:(NSString *)version
+                                       updateKey:(NSString *)updateKey
+                                      folderName:(NSString *)folderName {
     if (_store == nil) _store = [LCNPSBStore sharedStore];
     return [_store visibleUpdateDownloadStateForBundleID:bundleID
-                                                 version:version];
+                                                 version:version
+                                               updateKey:updateKey
+                                              folderName:folderName];
+}
+
+- (void)enqueueAllVisibleUpdatesWithCompletion:
+    (void (^)(NSInteger, NSString *))completion {
+    if (_store == nil) _store = [LCNPSBStore sharedStore];
+    [_store enqueueAllVisibleUpdatesWithCompletion:completion];
 }
 
 #pragma mark 页面骨架

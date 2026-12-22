@@ -3472,6 +3472,10 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
     _actionButton = [UIButton buttonWithType:UIButtonTypeSystem];
     _actionButton.titleLabel.font =
         [UIFont systemFontOfSize:15.0 weight:UIFontWeightBold];
+    _actionButton.titleLabel.adjustsFontSizeToFitWidth = YES;
+    _actionButton.titleLabel.minimumScaleFactor = 0.75;
+    _actionButton.titleLabel.numberOfLines = 2;
+    _actionButton.titleLabel.textAlignment = NSTextAlignmentCenter;
     [_actionButton setTitleColor:[UIColor systemBlueColor]
                         forState:UIControlStateNormal];
     _actionButton.backgroundColor = [UIColor tertiarySystemFillColor];
@@ -3580,10 +3584,12 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
     [self setNeedsLayout];
 }
 
-/// 原生商店式：下载中按钮原地变进度圈（准备/排队/安装中转圈，
-/// 下载中按进度走圈、中间暂停图标，暂停显示播放图标），
-/// 失败原地变「重试」，全程不弹框。点圈仍走 onAction
-/// （下载中暂停、暂停续传，与源内更新胶囊同一动作）。
+/// 原生商店式明确状态：排队中/限流等待（带秒数）/
+/// 准备中/下载中 x% + 速度/已暂停 x%/安装中，文字与
+/// 进度圈同显，不再只转圈不知道什么情况。转圈动画只留
+/// preparing 与下载 0 进度；失败原地变「重试」，不弹框。
+/// 点按仍走 onAction（下载中暂停、暂停续传、排队优先，
+/// 与源内更新胶囊同一动作）。
 - (void)setDownloadState:(NSDictionary *)downloadState {
     // 必须写 ivar：self.downloadState 会再次调用本 setter 无限递归，
     // 商店一有行配置 cell 就栈溢出闪退。
@@ -3591,36 +3597,86 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
     id kindValue = downloadState[@"kind"];
     NSString *kind = [kindValue isKindOfClass:[NSString class]]
         ? kindValue : @"";
-    BOOL active = [kind isEqualToString:@"preparing"] ||
-        [kind isEqualToString:@"queued"] ||
+    BOOL ring = [kind isEqualToString:@"preparing"] ||
         [kind isEqualToString:@"downloading"] ||
-        [kind isEqualToString:@"paused"] ||
-        [kind isEqualToString:@"installing"];
+        [kind isEqualToString:@"paused"];
+    BOOL queued = [kind isEqualToString:@"queued"];
+    BOOL installing = [kind isEqualToString:@"installing"];
     BOOL failed = [kind isEqualToString:@"downloadFailed"] ||
         [kind isEqualToString:@"installFailed"];
-    self.progressView.hidden = !active;
-    self.actionButton.backgroundColor = active
-        ? [UIColor clearColor] : [UIColor tertiarySystemFillColor];
-    [self.actionButton setTitle:active ? nil
-                                    : (failed ? @"重试" : self.actionTitle)
-                       forState:UIControlStateNormal];
-    self.actionButton.accessibilityLabel = active
-        ? ([kind isEqualToString:@"paused"] ? @"继续下载"
-           : ([kind isEqualToString:@"installing"] ? @"安装中" : @"暂停下载"))
-        : (failed ? @"重试" : self.actionTitle);
-    [self.progressLayer removeAnimationForKey:@"lcnpSpin"];
-    if (!active) return;
     id progressValue = downloadState[@"progress"];
     double progress = [progressValue isKindOfClass:[NSNumber class]]
-        ? [progressValue doubleValue] : 0.0;
+        ? MIN(1.0, MAX(0.0, [progressValue doubleValue])) : 0.0;
+    id speedValue = downloadState[@"speed"];
+    double speed = [speedValue isKindOfClass:[NSNumber class]]
+        ? MAX(0.0, [speedValue doubleValue]) : 0.0;
+    NSString *speedText = @"";
+    if (speed >= 1024.0 * 1024.0) {
+        speedText = [NSString stringWithFormat:@"%.1f MB/s",
+            speed / (1024.0 * 1024.0)];
+    } else if (speed >= 1024.0) {
+        speedText = [NSString stringWithFormat:@"%.0f KB/s", speed / 1024.0];
+    } else if (speed > 0.0) {
+        speedText = [NSString stringWithFormat:@"%.0f B/s", speed];
+    }
+    NSString *message = [downloadState[@"message"]
+        isKindOfClass:[NSString class]] ? downloadState[@"message"] : @"";
+    NSString *statusTitle = nil;
+    if (queued) {
+        if ([message hasPrefix:@"服务器限流"]) {
+            // message 形如「服务器限流，12 秒后自动重试…」，
+            // 抽秒数显「限流等待 12秒」，抽不到只显限流等待。
+            NSString *seconds = @"";
+            NSCharacterSet *digits =
+                [NSCharacterSet decimalDigitCharacterSet];
+            NSScanner *scanner = [NSScanner scannerWithString:message];
+            [scanner scanUpToCharactersFromSet:digits intoString:NULL];
+            [scanner scanCharactersFromSet:digits intoString:&seconds];
+            statusTitle = seconds.length > 0
+                ? [NSString stringWithFormat:@"限流等待 %@秒", seconds]
+                : @"限流等待";
+        } else {
+            statusTitle = @"排队中";
+        }
+    } else if (installing) {
+        statusTitle = @"安装中";
+    } else if ([kind isEqualToString:@"preparing"]) {
+        statusTitle = progress > 0.0
+            ? [NSString stringWithFormat:@"准备中 %ld%%",
+                  (long)lround(progress * 100.0)]
+            : @"准备中…";
+    } else if ([kind isEqualToString:@"downloading"]) {
+        statusTitle = speedText.length > 0
+            ? [NSString stringWithFormat:@"下载中 %ld%%\n%@",
+                  (long)lround(progress * 100.0), speedText]
+            : [NSString stringWithFormat:@"下载中 %ld%%",
+                  (long)lround(progress * 100.0)];
+    } else if ([kind isEqualToString:@"paused"]) {
+        statusTitle = [NSString stringWithFormat:@"已暂停 %ld%%",
+            (long)lround(progress * 100.0)];
+    }
+    self.progressView.hidden = !ring;
+    self.actionButton.backgroundColor =
+        [UIColor tertiarySystemFillColor];
+    self.actionButton.titleEdgeInsets = ring
+        ? UIEdgeInsetsMake(0.0, 30.0, 0.0, 2.0) : UIEdgeInsetsZero;
+    [self.actionButton setTitle:statusTitle != nil ? statusTitle
+        : (failed ? @"重试" : self.actionTitle)
+                       forState:UIControlStateNormal];
+    self.actionButton.accessibilityLabel = statusTitle != nil
+        ? statusTitle
+        : (failed ? @"重试" : self.actionTitle);
+    [self.progressLayer removeAnimationForKey:@"lcnpSpin"];
+    if (!ring) {
+        [self setNeedsLayout];
+        return;
+    }
     BOOL indeterminate = [kind isEqualToString:@"preparing"] ||
-        [kind isEqualToString:@"queued"] ||
-        [kind isEqualToString:@"installing"] ||
         ([kind isEqualToString:@"downloading"] && progress <= 0.0);
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     self.progressLayer.strokeEnd = indeterminate
-        ? 0.25 : (CGFloat)MIN(1.0, MAX(0.0, progress));
+        ? 0.25 : (CGFloat)progress;
     [CATransaction commit];
     if (indeterminate) {
         CABasicAnimation *spin =
@@ -3652,7 +3708,7 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
                 expanded:(BOOL)expanded
                    width:(CGFloat)width {
     CGFloat cardWidth = MAX(200.0, width - 32.0);
-    CGFloat textWidth = cardWidth - 16.0 - 60.0 - 12.0 - 72.0 - 8.0;
+    CGFloat textWidth = cardWidth - 16.0 - 60.0 - 12.0 - 108.0 - 8.0;
     CGRect nameRect = [name ?: @""
         boundingRectWithSize:CGSizeMake(MAX(80.0, textWidth), 48.0)
                      options:NSStringDrawingUsesLineFragmentOrigin
@@ -3692,10 +3748,12 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
     self.cardView.clipsToBounds = YES;
     CGFloat cardWidth = CGRectGetWidth(self.cardView.bounds);
     self.iconView.frame = CGRectMake(16.0, 16.0, 60.0, 60.0);
+    // 状态文案（下载中 x%+速度）要宽一点：按钮 108 宽，
+    // 进度圈在按钮内左侧，文字在右侧两行。
     self.actionButton.frame =
-        CGRectMake(cardWidth - 16.0 - 72.0, 29.0, 72.0, 34.0);
+        CGRectMake(cardWidth - 16.0 - 108.0, 26.0, 108.0, 40.0);
     self.progressView.frame = CGRectMake(
-        CGRectGetMidX(self.actionButton.frame) - 15.0,
+        CGRectGetMinX(self.actionButton.frame) + 4.0,
         CGRectGetMidY(self.actionButton.frame) - 15.0, 30.0, 30.0);
     self.progressTrackLayer.frame = self.progressView.bounds;
     self.progressLayer.frame = self.progressView.bounds;
@@ -3706,7 +3764,7 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
     self.progressLayer.path = ring.CGPath;
     self.progressSymbolView.frame = CGRectMake(10.0, 10.0, 10.0, 10.0);
     CGFloat nameX = 88.0;
-    CGFloat nameWidth = MAX(80.0, cardWidth - nameX - 72.0 - 24.0);
+    CGFloat nameWidth = MAX(80.0, cardWidth - nameX - 108.0 - 24.0);
     CGSize nameSize = [self.nameLabel sizeThatFits:
         CGSizeMake(nameWidth, 48.0)];
     CGFloat nameHeight = MIN(48.0, MAX(23.0, ceil(nameSize.height)));
@@ -3745,6 +3803,27 @@ static dispatch_queue_t LCNPAppUpdatesRefreshQueue(void) {
     return queue;
 }
 
+/// 商店转交桥：直达共享源管理（同一 store），单行带
+/// updateKey/文件夹精确找条目、全部更新一次批量入队。
+/// 方法实现在 LCNPSourceBox.m 的 LCNPSourcesViewController，
+/// 这里只声明，桥实例不加载界面、只转发给共享 store。
+@interface LCNPSourcesViewController (LCNPStoreUpdateBridge)
+- (void)performUpdateActionForBundleID:(NSString *)bundleID
+                               version:(nullable NSString *)version
+                             updateKey:(nullable NSString *)updateKey
+                            folderName:(nullable NSString *)folderName
+                            completion:(nullable void (^)(
+                                NSDictionary *_Nullable state,
+                                NSString *_Nullable errorMessage))completion;
+- (nullable NSDictionary *)updateDownloadStateForBundleID:(NSString *)bundleID
+                                                  version:(nullable NSString *)version
+                                                updateKey:(nullable NSString *)updateKey
+                                               folderName:(nullable NSString *)folderName;
+- (void)enqueueAllVisibleUpdatesWithCompletion:
+    (nullable void (^)(NSInteger queued,
+                       NSString *_Nullable errorMessage))completion;
+@end
+
 @interface LCNPAppUpdatesViewController ()
     <UITableViewDataSource, UITableViewDelegate>
 @property (nonatomic, strong) UITableView *tableView;
@@ -3759,14 +3838,29 @@ static dispatch_queue_t LCNPAppUpdatesRefreshQueue(void) {
 @property (nonatomic, strong) NSMutableSet<NSString *> *pendingUpdateBundleIDs;
 /// 入队失败原地变「重试」，不弹框。
 @property (nonatomic, strong) NSMutableSet<NSString *> *failedUpdateBundleIDs;
+/// pending 代次：15 秒超时兜底与迟到回调对账，旧回调
+/// 不清新一轮 pending、不把已入队的行误标失败。
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *>
+    *pendingUpdateTokens;
+@property (nonatomic, assign) NSInteger pendingUpdateSequence;
+/// 全部更新批量入队进行中：按钮禁用防连点，15 秒兜底放行。
+@property (nonatomic, assign) BOOL allUpdatesInFlight;
+@property (nonatomic, assign) NSInteger allUpdatesSequence;
 /// 后台组行进行中标记与合并重跑的完成回调（只在主线程读写）。
 @property (nonatomic, assign) BOOL refreshInFlight;
+/// 商店行远程图标缓存：键带 updateKey/文件夹+iconURL，
+/// 同包名多份（抖多/果多/红果）不按包名串图标。
+@property (nonatomic, strong) NSMutableDictionary<NSString *, UIImage *>
+    *rowIconCache;
+@property (nonatomic, strong) NSMutableSet<NSString *> *rowIconLoading;
 @property (nonatomic, strong) NSMutableArray *refreshRerunCompletions;
 - (void)lcnp_refreshPageWithCompletion:(void (^)(void))completion;
 - (void)startUpdateRowsRefreshWithCompletions:(NSArray *)completions;
 - (NSDictionary *)computeUpdateRowsForInstalledApps:
     (NSArray<LCNPAppModel *> *)installedApps;
 - (void)startUpdateRow:(NSDictionary *)row;
+- (UIImage *)iconForRow:(NSDictionary *)row app:(LCNPAppModel *)app;
+- (LCNPSourcesViewController *)sourceUpdateBridge;
 @end
 
 @implementation LCNPAppUpdatesViewController
@@ -3779,8 +3873,11 @@ static dispatch_queue_t LCNPAppUpdatesRefreshQueue(void) {
     self.expandedKeys = [NSMutableSet set];
     self.pendingUpdateBundleIDs = [NSMutableSet set];
     self.failedUpdateBundleIDs = [NSMutableSet set];
+    self.pendingUpdateTokens = [NSMutableDictionary dictionary];
     self.availableRows = @[];
     self.recentRows = @[];
+    self.rowIconCache = [NSMutableDictionary dictionary];
+    self.rowIconLoading = [NSMutableSet set];
 
     self.topBarView = [[UIView alloc] initWithFrame:CGRectZero];
     self.topBarView.backgroundColor = [UIColor clearColor];
@@ -3946,37 +4043,35 @@ static dispatch_queue_t LCNPAppUpdatesRefreshQueue(void) {
 
 - (LCNPAppModel *)installedAppForRecord:(NSDictionary *)record
                          installedApps:(NSArray<LCNPAppModel *> *)installedApps {
-    NSString *key = LCNPStringFromObject(record[@"key"]);
     NSString *bundleId = LCNPStringFromObject(record[@"bundleId"]);
     NSString *folderName = LCNPStringFromObject(record[@"folderName"]);
     NSString *toVersion = LCNPStringFromObject(record[@"toVersion"]);
-    // 严格按唯一性匹配：先文件夹名（唯一），再 bundleId+版本，
-    // 最后才 key。旧版三条件 OR 会跨字段误配到别的应用，
-    // 图标和打开目标都串成同一个。
+    // 图标/打开目标只认准这一份：先文件夹名（唯一）；文件夹
+    // 对不上时只在同包名仅一份、或同包名+目标版本仅一份时
+    // 才认。绝不回落同包名第一份——抖多/果多/红果共用包名
+    // 不同文件夹，回落就把图标串成抖多的（真机截图）。
+    // record[@"key"] 旧口径只是 bundleId，同样不能作身份。
     if (folderName.length > 0) {
         for (LCNPAppModel *app in installedApps) {
             if (!app.isPluginPseudoApp &&
                 [app.folderName isEqualToString:folderName]) return app;
         }
     }
-    if (bundleId.length > 0) {
-        LCNPAppModel *fallback = nil;
-        for (LCNPAppModel *app in installedApps) {
-            if (app.isPluginPseudoApp ||
-                ![app.bundleId isEqualToString:bundleId]) continue;
-            if (toVersion.length == 0 ||
-                LCNPCompareVersions(app.versionString, toVersion) ==
-                    NSOrderedSame) return app;
-            if (fallback == nil) fallback = app;
-        }
-        if (fallback != nil) return fallback;
-    }
-    if (key.length > 0) {
-        for (LCNPAppModel *app in installedApps) {
-            if (!app.isPluginPseudoApp &&
-                [LCNPUpdateKeyForApp(app) isEqualToString:key]) return app;
+    if (bundleId.length == 0) return nil;
+    NSMutableArray<LCNPAppModel *> *copies = [NSMutableArray array];
+    NSMutableArray<LCNPAppModel *> *versionMatches = [NSMutableArray array];
+    for (LCNPAppModel *app in installedApps) {
+        if (app.isPluginPseudoApp ||
+            ![app.bundleId isEqualToString:bundleId]) continue;
+        [copies addObject:app];
+        if (toVersion.length > 0 &&
+            LCNPCompareVersions(app.versionString, toVersion) ==
+                NSOrderedSame) {
+            [versionMatches addObject:app];
         }
     }
+    if (copies.count == 1) return copies.firstObject;
+    if (versionMatches.count == 1) return versionMatches.firstObject;
     return nil;
 }
 
@@ -4153,28 +4248,37 @@ static dispatch_queue_t LCNPAppUpdatesRefreshQueue(void) {
                     break;
                 }
             }
+            NSArray<LCNPAppModel *> *copies =
+                copiesByBundle[bundleId] ?: @[];
+            if (copies.count == 0) continue;
+            if (app == nil && copies.count == 1) {
+                app = copies.firstObject;
+            }
             if (app == nil && installedVersion.length > 0) {
-                // 文件夹对不上时认发布时候选指定的已装版本那份，
-                // 不按最高版本拷贝二次判定。
-                for (LCNPAppModel *copy in copiesByBundle[bundleId]) {
+                // 文件夹对不上时只认已装版本唯一命中的那份；
+                // 多份同版本不猜，图标走条目自身 iconURL。
+                LCNPAppModel *match = nil;
+                NSInteger matches = 0;
+                for (LCNPAppModel *copy in copies) {
                     if (LCNPCompareVersions(copy.versionString,
                                             installedVersion) ==
                         NSOrderedSame) {
-                        app = copy;
-                        break;
+                        match = copy;
+                        matches++;
                     }
                 }
+                if (matches == 1) app = match;
             }
-            if (app == nil) {
-                app = copiesByBundle[bundleId].firstObject;
-            }
-            if (app == nil) continue;
+            // 绝不回落同包名第一份：暂停/继续后刷新组行，
+            // 文件夹一时对不上就把红果/果多图标串成抖多。
+            // app 为空时行照常显示，图标认条目 iconURL。
             // 不再二次比版本过滤：候选发布时已判定更新，商店
             // 重比会把 beta 后缀（有个果 0.2.3→0.2.3-beta，
             // 后缀判旧）等候选滤掉，与更新页分叉。版本/来源
             // 直接用候选发布值，与更新页同一份。
             NSComparisonResult byVersion = LCNPCompareVersions(
-                sourceVersion, app.versionString);
+                sourceVersion,
+                app != nil ? app.versionString : installedVersion);
             NSString *sourceName =
                 LCNPStringFromObject(info[@"sourceName"]);
             NSDate *date = LCNPParseSourceDate(
@@ -4201,9 +4305,11 @@ static dispatch_queue_t LCNPAppUpdatesRefreshQueue(void) {
             NSString *rowName =
                 LCNPStringFromObject(info[@"name"]) ?: @"";
             [available addObject:@{
-                @"app": app,
+                @"app": app ?: [NSNull null],
                 @"name": rowName.length > 0 ? rowName
                     : (app.displayName ?: @"应用"),
+                @"iconURL":
+                    LCNPStringFromObject(info[@"iconURL"]) ?: @"",
                 @"date": date != nil ? LCNPUpdateDateText(date)
                     : (sourceName.length > 0 ? sourceName : headline),
                 @"description": description,
@@ -4211,11 +4317,24 @@ static dispatch_queue_t LCNPAppUpdatesRefreshQueue(void) {
                     ? @"需解锁" : @"更新",
                 @"bundleID": bundleId ?: @"",
                 @"version": sourceVersion ?: @"",
+                @"updateKey":
+                    LCNPStringFromObject(info[@"updateKey"]) ?: @"",
+                @"folderName": candidateFolder.length > 0
+                    ? candidateFolder : (app.folderName ?: @""),
+                @"iconKey": [NSString stringWithFormat:@"%@|%@|%@",
+                    LCNPStringFromObject(info[@"updateKey"]) ?: @"",
+                    candidateFolder.length > 0 ? candidateFolder
+                        : (app.folderName ?: @""),
+                    LCNPStringFromObject(info[@"iconURL"]) ?: @""],
                 @"info": info ?: @{},
                 @"key": [NSString stringWithFormat:@"available-%@",
                     LCNPStringFromObject(info[@"updateKey"]).length > 0
                         ? LCNPStringFromObject(info[@"updateKey"])
-                        : LCNPUpdateKeyForApp(app)],
+                        : [NSString stringWithFormat:@"%@|%@",
+                              bundleId ?: @"",
+                              candidateFolder.length > 0
+                                  ? candidateFolder
+                                  : (app.folderName ?: @"")]],
             }];
         }
         result[@"available"] = available;
@@ -4223,9 +4342,38 @@ static dispatch_queue_t LCNPAppUpdatesRefreshQueue(void) {
         NSMutableArray *recent = [NSMutableArray array];
         for (NSDictionary *record in LCNPUpdateRecords()) {
             LCNPAppModel *app = [self installedAppForRecord:record installedApps:installedApps];
-            if (app == nil) continue;
-            NSDictionary *info = app.bundleId.length > 0
-                ? infos[app.bundleId] : nil;
+            NSString *recordBundleId =
+                LCNPStringFromObject(record[@"bundleId"]) ?: @"";
+            NSString *recordFolder =
+                LCNPStringFromObject(record[@"folderName"]) ?: @"";
+            if (app == nil) {
+                // 同包名一份都不剩才是真删了；还有同包名多份
+                // 只是认不准哪份时行保留，图标走条目 iconURL，
+                // 不串第一份的图标。
+                BOOL anyCopy = NO;
+                for (LCNPAppModel *copy in installedApps) {
+                    if (!copy.isPluginPseudoApp &&
+                        [copy.bundleId isEqualToString:recordBundleId]) {
+                        anyCopy = YES;
+                        break;
+                    }
+                }
+                if (!anyCopy) continue;
+            }
+            // 源信息按包名+文件夹认，包名键只在它记的正是
+            // 这一份（或没记文件夹）时才用，防简介/图标串行。
+            NSString *recordUpdateKey = [NSString stringWithFormat:
+                @"%@|%@", recordBundleId, recordFolder];
+            NSDictionary *info = infos[recordUpdateKey];
+            if (info == nil && recordBundleId.length > 0) {
+                NSDictionary *byBundle = infos[recordBundleId];
+                NSString *infoFolder =
+                    LCNPStringFromObject(byBundle[@"folderName"]) ?: @"";
+                if (infoFolder.length == 0 ||
+                    [infoFolder isEqualToString:recordFolder]) {
+                    info = byBundle;
+                }
+            }
             NSString *description =
                 LCNPStringFromObject(record[@"description"]);
             if (description.length == 0 && info != nil &&
@@ -4253,16 +4401,24 @@ static dispatch_queue_t LCNPAppUpdatesRefreshQueue(void) {
             NSDate *date = [record[@"date"] isKindOfClass:[NSDate class]]
                 ? record[@"date"] : nil;
             [recent addObject:@{
-                @"app": app,
+                @"app": app ?: [NSNull null],
                 @"name": LCNPStringFromObject(record[@"name"]).length > 0
                     ? LCNPStringFromObject(record[@"name"])
                     : (app.displayName ?: @"应用"),
+                @"bundleID": recordBundleId,
+                @"folderName": recordFolder,
+                @"updateKey": recordUpdateKey,
+                @"iconURL":
+                    LCNPStringFromObject(info[@"iconURL"]) ?: @"",
+                @"iconKey": [NSString stringWithFormat:@"%@|%@|%@",
+                    recordUpdateKey, recordFolder,
+                    LCNPStringFromObject(info[@"iconURL"]) ?: @""],
                 @"date": LCNPUpdateDateText(date),
                 @"description": description,
                 @"action": @"打开",
                 @"info": info ?: @{},
                 @"key": [NSString stringWithFormat:@"recent-%@-%@",
-                    LCNPStringFromObject(record[@"key"]) ?: @"",
+                    recordUpdateKey,
                     LCNPStringFromObject(record[@"toVersion"]) ?: @""],
             }];
         }
@@ -4337,7 +4493,7 @@ viewForHeaderInSection:(NSInteger)section {
                 [UIFont systemFontOfSize:17.0];
             allButton.contentHorizontalAlignment =
                 UIControlContentHorizontalAlignmentRight;
-            allButton.enabled = !allPending;
+            allButton.enabled = !allPending && !self.allUpdatesInFlight;
             [allButton addTarget:self
                           action:@selector(startAllUpdates)
                 forControlEvents:UIControlEventTouchUpInside];
@@ -4347,15 +4503,81 @@ viewForHeaderInSection:(NSInteger)section {
     return header;
 }
 
-/// 商店全部更新：逐行走单行同一入队流程，只入队可下载
-/// （action=更新），锁定需解锁跳过；已在入队中的行由
-/// startUpdateRow: 自行防重复。
+/// 商店全部更新：visibleUpdates 一次批量入队
+/// enqueueBatchEntries（跳锁定、已有任务去重），不再逐行
+/// 连点单行切换动作——逐行点会把已排队/下载中的行点成
+/// 优先/暂停，每行还等一次入队回调转圈，看着像没在更。
+/// 批量在源管理串行队列跑不卡主线程；行状态随后由任务
+/// 快照通知刷新成排队中/限流等待/进度圈。15 秒没回调
+/// 兜底放行按钮（批量仍在后台跑完，重复点靠任务去重）。
 - (void)startAllUpdates {
-    for (NSDictionary *row in [self.availableRows copy]) {
-        if (![row[@"action"] isEqualToString:@"更新"]) continue;
-        [self startUpdateRow:row];
+    if (self.allUpdatesInFlight) return;
+    BOOL hasDownloadable = NO;
+    for (NSDictionary *row in self.availableRows) {
+        if ([row[@"action"] isEqualToString:@"更新"]) {
+            hasDownloadable = YES;
+            break;
+        }
     }
+    if (!hasDownloadable) return;
+    self.allUpdatesInFlight = YES;
+    NSInteger sequence = ++self.allUpdatesSequence;
     [self.tableView reloadData];
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(15.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf == nil || !strongSelf.allUpdatesInFlight ||
+            strongSelf.allUpdatesSequence != sequence) return;
+        strongSelf.allUpdatesInFlight = NO;
+        [strongSelf.tableView reloadData];
+        [strongSelf refreshVisibleProgressCells];
+    });
+    [[self sourceUpdateBridge]
+        enqueueAllVisibleUpdatesWithCompletion:
+            ^(NSInteger queued, NSString *errorMessage) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf == nil) return;
+        if (strongSelf.allUpdatesSequence == sequence) {
+            strongSelf.allUpdatesInFlight = NO;
+        }
+        if (errorMessage.length > 0) {
+            // 批量没跑起来：可下载行标失败可逐行重试，
+            // 不留一排转圈。
+            for (NSDictionary *row in strongSelf.availableRows) {
+                if (![row[@"action"] isEqualToString:@"更新"]) continue;
+                NSString *rowKey = LCNPStringFromObject(row[@"key"]) ?:
+                    LCNPStringFromObject(row[@"bundleID"]);
+                if (rowKey.length > 0 &&
+                    ![strongSelf.pendingUpdateBundleIDs
+                        containsObject:rowKey]) {
+                    [strongSelf.failedUpdateBundleIDs addObject:rowKey];
+                }
+            }
+        } else {
+            // 已批量入队/已有任务去重：清掉旧失败标记，
+            // 行状态按任务快照显排队中/进度。
+            for (NSDictionary *row in strongSelf.availableRows) {
+                NSString *rowKey = LCNPStringFromObject(row[@"key"]) ?:
+                    LCNPStringFromObject(row[@"bundleID"]);
+                if (rowKey.length > 0) {
+                    [strongSelf.failedUpdateBundleIDs removeObject:rowKey];
+                }
+            }
+        }
+        [strongSelf.tableView reloadData];
+        [strongSelf refreshVisibleProgressCells];
+    }];
+}
+
+- (LCNPSourcesViewController *)sourceUpdateBridge {
+    static LCNPSourcesViewController *bridge = nil;
+    if (bridge == nil) {
+        // 不加载界面：桥方法只转发共享 store，不建四页 UI。
+        bridge = [[LCNPSourcesViewController alloc] init];
+    }
+    return bridge;
 }
 
 - (CGFloat)tableView:(UITableView *)tableView
@@ -4406,12 +4628,13 @@ heightForRowAtIndexPath:(NSIndexPath *)indexPath {
         return cell;
     }
     NSDictionary *row = rows[indexPath.row];
-    LCNPAppModel *app = row[@"app"];
+    LCNPAppModel *app = [row[@"app"] isKindOfClass:[LCNPAppModel class]]
+        ? row[@"app"] : nil;
     LCNPAppUpdateCell *cell = [tableView
         dequeueReusableCellWithIdentifier:@"LCNPAppUpdateCell"
                              forIndexPath:indexPath];
     BOOL expanded = [self.expandedKeys containsObject:row[@"key"]];
-    [cell configureWithIcon:[app cachedIconImage] ?: [app iconImage]
+    [cell configureWithIcon:[self iconForRow:row app:app]
                        name:row[@"name"]
                        date:row[@"date"]
                 description:row[@"description"]
@@ -4441,11 +4664,87 @@ heightForRowAtIndexPath:(NSIndexPath *)indexPath {
         if (strongSelf == nil) return;
         if (indexPath.section == 0) {
             [strongSelf startUpdateRow:row];
-        } else if (strongSelf.onOpenApp != nil) {
+        } else if (app != nil && strongSelf.onOpenApp != nil) {
             strongSelf.onOpenApp(app);
         }
     };
     return cell;
+}
+
+/// 商店行图标：认准的已装那份（文件夹精确命中）用它自己
+/// 的图标（模型缓存键带完整路径）；认不准哪份时用条目
+/// 自身 iconURL 异步加载，缓存键带 updateKey/文件夹，
+/// 同包名多份不串。加载中先占位，回来只刷对应行。
+- (UIImage *)iconForRow:(NSDictionary *)row app:(LCNPAppModel *)app {
+    if (app != nil) {
+        UIImage *icon = [app cachedIconImage] ?: [app iconImage];
+        if (icon != nil) return icon;
+    }
+    NSString *iconURL = LCNPStringFromObject(row[@"iconURL"]) ?: @"";
+    NSString *iconKey = LCNPStringFromObject(row[@"iconKey"]) ?: @"";
+    if (iconKey.length == 0) {
+        iconKey = [NSString stringWithFormat:@"%@|%@|%@",
+            LCNPStringFromObject(row[@"updateKey"]) ?: @"",
+            LCNPStringFromObject(row[@"folderName"]) ?: @"", iconURL];
+    }
+    UIImage *cached = self.rowIconCache[iconKey];
+    if (cached != nil) return cached;
+    NSURL *url = iconURL.length > 0 ? [NSURL URLWithString:iconURL] : nil;
+    NSString *scheme = url.scheme.lowercaseString ?: @"";
+    if (url != nil && ([scheme isEqualToString:@"https"] ||
+                       [scheme isEqualToString:@"http"]) &&
+        ![self.rowIconLoading containsObject:iconKey]) {
+        [self.rowIconLoading addObject:iconKey];
+        NSString *rowKey = LCNPStringFromObject(row[@"key"]) ?: @"";
+        __weak typeof(self) weakSelf = self;
+        NSURLSessionDataTask *task = [[NSURLSession sharedSession]
+            dataTaskWithURL:url
+          completionHandler:^(NSData *data, NSURLResponse *response,
+                              NSError *error) {
+            NSInteger status = [response isKindOfClass:
+                [NSHTTPURLResponse class]]
+                ? ((NSHTTPURLResponse *)response).statusCode : 0;
+            UIImage *image = nil;
+            if (error == nil && status >= 200 && status < 300 &&
+                data.length > 0 && data.length <= 12 * 1024 * 1024) {
+                image = [UIImage imageWithData:data];
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                if (strongSelf == nil) return;
+                [strongSelf.rowIconLoading removeObject:iconKey];
+                if (image == nil) return;
+                if (strongSelf.rowIconCache.count > 200) {
+                    [strongSelf.rowIconCache removeAllObjects];
+                }
+                strongSelf.rowIconCache[iconKey] = image;
+                if (!strongSelf.isViewLoaded) return;
+                for (NSInteger section = 0; section < 2; section++) {
+                    NSArray<NSDictionary *> *rows =
+                        [strongSelf rowsForSection:section];
+                    for (NSInteger i = 0; i < (NSInteger)rows.count; i++) {
+                        if ([LCNPStringFromObject(rows[i][@"key"])
+                                isEqualToString:rowKey]) {
+                            [strongSelf.tableView
+                                reloadRowsAtIndexPaths:@[
+                                    [NSIndexPath indexPathForRow:i
+                                                       inSection:section]]
+                                      withRowAnimation:
+                                          UITableViewRowAnimationNone];
+                            return;
+                        }
+                    }
+                }
+            });
+        }];
+        [task resume];
+    }
+    if (app != nil) return [app placeholderIconImage];
+    UIImageSymbolConfiguration *configuration =
+        [UIImageSymbolConfiguration configurationWithPointSize:28.0
+                                                        weight:UIImageSymbolWeightRegular];
+    return [UIImage systemImageNamed:@"app.fill"
+                   withConfiguration:configuration];
 }
 
 /// 该行当前下载状态：入队中先转圈，失败变重试，其余查源内同一任务。
@@ -4461,6 +4760,18 @@ heightForRowAtIndexPath:(NSIndexPath *)indexPath {
     }
     if ([self.failedUpdateBundleIDs containsObject:rowKey]) {
         return @{@"kind": @"downloadFailed"};
+    }
+    // 带 updateKey/文件夹精确查这一份的状态，同包名多行
+    // 不串状态；桥不可用时退回旧转交查询。
+    NSDictionary *state = [[self sourceUpdateBridge]
+        updateDownloadStateForBundleID:bundleID
+                               version:LCNPStringFromObject(row[@"version"])
+                             updateKey:LCNPStringFromObject(row[@"updateKey"])
+                            folderName:LCNPStringFromObject(row[@"folderName"])];
+    if (state != nil) return state;
+    if (LCNPStringFromObject(row[@"updateKey"]).length > 0 ||
+        LCNPStringFromObject(row[@"folderName"]).length > 0) {
+        return nil;
     }
     if (self.onQuerySourceUpdateState == nil) return nil;
     return self.onQuerySourceUpdateState(
@@ -4494,32 +4805,71 @@ heightForRowAtIndexPath:(NSIndexPath *)indexPath {
     if (bundleID.length == 0) return;
     NSString *rowKey = LCNPStringFromObject(row[@"key"]) ?: bundleID;
     if ([self.pendingUpdateBundleIDs containsObject:rowKey]) return;
-    if (self.onPerformSourceUpdate == nil) {
-        [self.failedUpdateBundleIDs addObject:rowKey];
-        [self refreshVisibleProgressCells];
-        return;
-    }
     [self.failedUpdateBundleIDs removeObject:rowKey];
     [self.pendingUpdateBundleIDs addObject:rowKey];
+    NSInteger token = ++self.pendingUpdateSequence;
+    self.pendingUpdateTokens[rowKey] = @(token);
     [self refreshVisibleProgressCells];
     __weak typeof(self) weakSelf = self;
-    self.onPerformSourceUpdate(bundleID,
-        LCNPStringFromObject(row[@"version"]),
+    // pending 15 秒超时兜底：入队回调迟迟不回（目录加载/
+    // 重建卡住等）清掉转圈标失败可重试，不永久转圈。
+    // 迟到回调成功仍会清失败标记，行状态按任务快照走。
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(15.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf == nil) return;
+        if (![strongSelf.pendingUpdateBundleIDs containsObject:rowKey] ||
+            [strongSelf.pendingUpdateTokens[rowKey] integerValue] != token) {
+            return;
+        }
+        [strongSelf.pendingUpdateBundleIDs removeObject:rowKey];
+        [strongSelf.pendingUpdateTokens removeObjectForKey:rowKey];
+        // 已有任务状态（排队/下载）就不标失败，照常显示；
+        // 查不到任务才标失败变「重试」。
+        if ([strongSelf downloadStateForRow:row section:0] == nil) {
+            [strongSelf.failedUpdateBundleIDs addObject:rowKey];
+        }
+        [strongSelf refreshVisibleProgressCells];
+    });
+    void (^completion)(NSDictionary *, NSString *) =
         ^(NSDictionary *state, NSString *errorMessage) {
         dispatch_async(dispatch_get_main_queue(), ^{
             __strong typeof(weakSelf) strongSelf = weakSelf;
             if (strongSelf == nil) return;
+            BOOL isCurrent =
+                [strongSelf.pendingUpdateTokens[rowKey] integerValue] ==
+                    token;
+            if (!isCurrent &&
+                [strongSelf.pendingUpdateBundleIDs containsObject:rowKey]) {
+                // 已超时重试的新一轮在 pending：旧回调不插手。
+                return;
+            }
             [strongSelf.pendingUpdateBundleIDs removeObject:rowKey];
+            if (isCurrent) {
+                [strongSelf.pendingUpdateTokens removeObjectForKey:rowKey];
+            }
             if (errorMessage.length > 0) {
                 if ([errorMessage isEqualToString:@"已是最新"]) {
+                    [strongSelf.failedUpdateBundleIDs removeObject:rowKey];
                     [strongSelf lcnp_refreshPage];
                     return;
                 }
                 [strongSelf.failedUpdateBundleIDs addObject:rowKey];
+            } else {
+                [strongSelf.failedUpdateBundleIDs removeObject:rowKey];
             }
             [strongSelf refreshVisibleProgressCells];
         });
-    });
+    };
+    // 带 updateKey/文件夹精确转交这一份，单行暂停/续传/
+    // 排队优先动作不变，只是不再回落同包名第一条。
+    [[self sourceUpdateBridge]
+        performUpdateActionForBundleID:bundleID
+                               version:LCNPStringFromObject(row[@"version"])
+                             updateKey:LCNPStringFromObject(row[@"updateKey"])
+                            folderName:LCNPStringFromObject(row[@"folderName"])
+                            completion:completion];
 }
 
 @end

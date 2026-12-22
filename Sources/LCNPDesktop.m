@@ -828,49 +828,64 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
                                         22.0, 22.0);
     if (!self.blueDotView.hidden) {
         CGFloat dotSide = 7.0;
+        CGFloat dotGap = 4.0;
         if (self.cardStyle &&
-            self.layoutMode == LCNPDesktopLayoutModeAnimeCard) {
-            CGFloat maxTextWidth = MAX(20.0,
-                CGRectGetWidth(self.bounds) - dotSide - 24.0);
-            CGSize fitted = [self.nameLabel sizeThatFits:
-                CGSizeMake(maxTextWidth, CGFLOAT_MAX)];
-            CGFloat textWidth = MIN(ceil(fitted.width), maxTextWidth);
-            CGFloat groupX = (CGRectGetWidth(self.bounds) -
-                              (dotSide + 4.0 + textWidth)) / 2.0;
+            !(self.layoutMode == LCNPDesktopLayoutModeAnimeCard)) {
+            // 左对齐卡片：蓝点占标题原左端，标题右移点宽+间距，
+            // 点心与标题首行文字垂直居中对齐（按文字实际矩形算，
+            // 不按标题框中线，免得字号/框高变化时点偏上偏下）。
             CGRect nameFrame = self.nameLabel.frame;
-            nameFrame.origin.x = groupX + dotSide + 4.0;
-            nameFrame.size.width = textWidth;
-            self.nameLabel.frame = nameFrame;
+            CGRect textRect = [self.nameLabel
+                textRectForBounds:self.nameLabel.bounds
+                limitedToNumberOfLines:self.nameLabel.numberOfLines];
+            CGFloat firstLineHeight = textRect.size.height > 0.0
+                ? MIN(textRect.size.height, self.nameLabel.font.lineHeight)
+                : self.nameLabel.font.lineHeight;
+            CGFloat dotCenterY = CGRectGetMinY(nameFrame) +
+                textRect.origin.y + firstLineHeight / 2.0;
             self.blueDotView.frame = CGRectMake(
-                groupX, CGRectGetMidY(nameFrame) - dotSide / 2.0,
+                CGRectGetMinX(nameFrame) - textRect.origin.x,
+                dotCenterY - dotSide / 2.0,
                 dotSide, dotSide);
-        } else if (self.cardStyle) {
-            self.blueDotView.frame = CGRectMake(
-                CGRectGetMinX(self.nameLabel.frame),
-                CGRectGetMidY(self.nameLabel.frame) - dotSide / 2.0,
-                dotSide, dotSide);
-            CGRect nameFrame = self.nameLabel.frame;
-            nameFrame.origin.x += 12.0;
-            nameFrame.size.width = MAX(30.0, nameFrame.size.width - 12.0);
+            nameFrame.origin.x += dotSide + dotGap;
+            nameFrame.size.width = MAX(30.0,
+                nameFrame.size.width - dotSide - dotGap);
             self.nameLabel.frame = nameFrame;
         } else {
-            // 蓝点紧贴标题左侧，点+标题居中成组：标题框收窄到文字实宽，
-            // 整组（点 7 + 间距 4 + 文字）居中，短标题点也不会跑到格子左边。
+            // 居中标题（极简/网格桌面、二次元卡片）：蓝点紧贴标题左侧，
+            // 点+标题居中成组。标题框先收窄到文字实宽，再按文字实际
+            // 矩形（textRect）定组宽与点心：sizeThatFits 含内边距时
+            // 点也不会离字太远，标题框比文字高时（极简两行框、单行字
+            // 在框内垂直居中）点心跟首行文字走，不再写死框顶偏移偏上。
+            // 长名称截断时文字实宽封顶 maxTextWidth，整组仍居中不跑偏。
+            CGFloat sideInset = self.cardStyle ? 20.0 : 8.0;
             CGFloat maxTextWidth = MAX(20.0,
-                CGRectGetWidth(self.bounds) - dotSide - 12.0);
+                CGRectGetWidth(self.bounds) - dotSide - dotGap - sideInset);
             CGSize fitted = [self.nameLabel sizeThatFits:
                 CGSizeMake(maxTextWidth, CGFLOAT_MAX)];
             CGFloat textWidth = MIN(ceil(fitted.width), maxTextWidth);
-            CGFloat groupWidth = dotSide + 4.0 + textWidth;
-            CGFloat groupX = (CGRectGetWidth(self.bounds) - groupWidth) / 2.0;
             CGRect nameFrame = self.nameLabel.frame;
-            nameFrame.origin.x = groupX + dotSide + 4.0;
             nameFrame.size.width = textWidth;
             self.nameLabel.frame = nameFrame;
+            CGRect textRect = [self.nameLabel
+                textRectForBounds:self.nameLabel.bounds
+                limitedToNumberOfLines:self.nameLabel.numberOfLines];
+            CGFloat glyphWidth = textRect.size.width > 0.0
+                ? MIN(ceil(textRect.size.width), maxTextWidth)
+                : textWidth;
+            CGFloat groupWidth = dotSide + dotGap + glyphWidth;
+            CGFloat groupX = (CGRectGetWidth(self.bounds) - groupWidth) / 2.0;
+            // 标题框左端回退文字内边距，使字形左端正好落在点+间距之后。
+            nameFrame.origin.x = groupX + dotSide + dotGap -
+                textRect.origin.x;
+            self.nameLabel.frame = nameFrame;
+            CGFloat firstLineHeight = textRect.size.height > 0.0
+                ? MIN(textRect.size.height, self.nameLabel.font.lineHeight)
+                : self.nameLabel.font.lineHeight;
+            CGFloat dotCenterY = CGRectGetMinY(nameFrame) +
+                textRect.origin.y + firstLineHeight / 2.0;
             self.blueDotView.frame = CGRectMake(
-                groupX,
-                CGRectGetMinY(nameFrame) + 4.0,
-                dotSide, dotSide);
+                groupX, dotCenterY - dotSide / 2.0, dotSide, dotSide);
         }
         [self bringSubviewToFront:self.blueDotView];
     }
