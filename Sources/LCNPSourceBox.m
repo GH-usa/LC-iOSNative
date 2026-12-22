@@ -3206,6 +3206,9 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
                                                          version:(nullable NSString *)version
                                                        updateKey:(nullable NSString *)updateKey
                                                       folderName:(nullable NSString *)folderName;
+/// 桌面安装中效果快照（见 LCNPSettings.h 声明）：只读任务
+/// 已发布快照 + 进度指标，主线程调用不等待、不扫目录。
+- (NSArray<NSDictionary *> *)desktopInstallStatesSnapshot;
 - (NSInteger)enqueueBatchEntries:(NSArray<NSDictionary *> *)entries;
 /// 更新批量（全部更新）：candidate/installed 认不准就跳过报错，
 /// 绝不生成无 target 任务派发装成第二份。
@@ -3385,6 +3388,8 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     // 整批刷新期间增量重建节流：先到的源先上列表。
     BOOL _incrementalRebuildScheduled;
     NSTimeInterval _lastIncrementalRebuildAt;
+    // 桌面占位图标已请求加载的 iconURL：失败也不反复重试拉图。
+    NSMutableSet<NSString *> *_desktopIconLoadRequested;
 }
 
 /// 商店全部更新批量入队：visibleUpdates 一次进
@@ -3481,6 +3486,7 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         _dispatchPayloads = [NSMutableDictionary dictionary];
         _refreshQueue = [NSMutableArray array];
         _progressPostedAt = [NSMutableDictionary dictionary];
+        _desktopIconLoadRequested = [NSMutableSet set];
         _workQueue = dispatch_queue_create("LCNPSourceBox.store", DISPATCH_QUEUE_SERIAL);
         NSURLSessionConfiguration *configuration =
             [NSURLSessionConfiguration defaultSessionConfiguration];
@@ -6424,7 +6430,11 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
             if ([state isEqualToString:@"completed"]) {
                 NSTimeInterval since = [job[@"dispatchStartedAt"] doubleValue];
                 if (since <= 0) since = [NSDate date].timeIntervalSince1970;
-                return @{@"kind": @"installing", @"since": @(since), @"job": job};
+                NSTimeInterval elapsed =
+                    MAX(0, [NSDate date].timeIntervalSince1970 - since);
+                return @{@"kind": @"installing", @"since": @(since),
+                         @"progress": @(MIN(0.92, 0.25 + elapsed / 180.0)),
+                         @"job": job};
             }
             if ([state isEqualToString:@"preparing"]) {
                 return @{@"kind": @"preparing",
@@ -6504,7 +6514,11 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
                  [dispatch isEqualToString:@"deferred"])) {
                 NSTimeInterval since = [job[@"dispatchStartedAt"] doubleValue];
                 if (since <= 0) since = [NSDate date].timeIntervalSince1970;
-                return @{@"kind": @"installing", @"since": @(since), @"job": job};
+                NSTimeInterval elapsed =
+                    MAX(0, [NSDate date].timeIntervalSince1970 - since);
+                return @{@"kind": @"installing", @"since": @(since),
+                         @"progress": @(MIN(0.92, 0.25 + elapsed / 180.0)),
+                         @"job": job};
             }
             if ([dispatch isEqualToString:@"failed"]) {
                 return @{@"kind": @"installFailed",
@@ -9066,6 +9080,74 @@ didCompleteWithError:(NSError *)error {
     return [self sanitizedUpdateStateForEntry:entry];
 }
 
+
+/// 桌面安装中效果快照：任务身份优先带覆盖目标
+/// （targetFolderName/targetBundleIdentifier，更新认准已装那份），
+/// 新装带源包名/真实包名/名称/图标供桌面占位。只读引擎已发布
+/// 快照与进度指标（progressForJob 队列外读 metrics），主线程
+/// 调用不等引擎队列、不碰文件系统。失败/已成功任务不返回，
+/// 桌面据此恢复正常图标。
+- (NSArray<NSDictionary *> *)desktopInstallStatesSnapshot {
+    LCNPSBDownloadEngine *engine = [LCNPSBDownloadEngine sharedEngine];
+    NSMutableArray<NSDictionary *> *result = [NSMutableArray array];
+    for (NSDictionary *job in [engine jobsSnapshot]) {
+        NSString *state = LCNPSBString(job[@"state"]) ?: @"";
+        NSString *dispatch = LCNPSBString(job[@"dispatchState"]) ?: @"";
+        NSString *kind = nil;
+        if ([state isEqualToString:@"queued"] ||
+            [state isEqualToString:@"preparing"] ||
+            [state isEqualToString:@"downloading"] ||
+            [state isEqualToString:@"paused"]) {
+            kind = state;
+        } else if ([state isEqualToString:@"completed"] &&
+                   ([dispatch isEqualToString:@"dispatching"] ||
+                    [dispatch isEqualToString:@"waitingResult"] ||
+                    [dispatch isEqualToString:@"deferred"])) {
+            kind = @"installing";
+        }
+        if (kind == nil) continue;
+        double progress = [kind isEqualToString:@"installing"]
+            ? 1.0 : [engine progressForJob:job];
+        progress = MIN(1.0, MAX(0.0, progress));
+        NSMutableDictionary *item = [@{
+            @"jobID": LCNPSBString(job[@"id"]) ?: @"",
+            @"kind": kind,
+            @"progress": @(progress),
+            @"folderName":
+                LCNPSBString(job[@"targetFolderName"]) ?: @"",
+            @"bundleId":
+                LCNPSBString(job[@"targetBundleIdentifier"]) ?: @"",
+            @"sourceBundleId":
+                LCNPSBString(job[@"bundleIdentifier"]) ?: @"",
+            @"realBundleId":
+                LCNPSBString(job[@"realBundleIdentifier"]) ?: @"",
+            @"appName": LCNPSBString(job[@"appName"]) ?: @"",
+            @"iconURL": LCNPSBString(job[@"iconURL"]) ?: @"",
+            @"version": LCNPSBString(job[@"version"]) ?: @"",
+        } mutableCopy];
+        NSString *iconURL = item[@"iconURL"];
+        if (iconURL.length > 0) {
+            UIImage *icon = [[LCNPSBIconCache sharedCache]
+                cachedImageForURLString:iconURL];
+            if (icon != nil) {
+                item[@"iconImage"] = icon;
+            } else if (![_desktopIconLoadRequested containsObject:iconURL]) {
+                // 占位图标只请求一次：回来发变更通知，桌面把
+                // 占位图换成真图标；失败不反复拉，免得每次
+                // 进度通知都重试一张坏图。
+                [_desktopIconLoadRequested addObject:iconURL];
+                [[LCNPSBIconCache sharedCache]
+                    loadImageForURLString:iconURL
+                               completion:^(UIImage *image) {
+                    if (image != nil) LCNPSBPostChanged();
+                }];
+            }
+        }
+        [result addObject:[item copy]];
+    }
+    return [result copy];
+}
+
 /// 对可见更新条目执行与源内更新胶囊相同的点按动作。
 /// 返回 NO 表示条目还没就绪（目录未加载），调用方等加载完再试。
 - (BOOL)performActionForVisibleUpdateEntry:(NSDictionary *)entry
@@ -10280,11 +10362,9 @@ static void LCNPSBStyleCard(UIView *card) {
         NSTimeInterval started = [job[@"dispatchStartedAt"] doubleValue];
         NSTimeInterval elapsed = started > 0
             ? [[NSDate date] timeIntervalSince1970] - started : 0;
-        title = elapsed > 1
-            ? [NSString stringWithFormat:@"安装中 %@",
-                LCNPSBElapsed(elapsed)]
-            : @"安装中…";
         fraction = MIN(0.92, 0.25 + elapsed / 180.0);
+        title = [NSString stringWithFormat:@"安装中 %ld%%",
+            (long)llround(fraction * 100)];
     } else if ([kind isEqualToString:@"downloadFailed"]) {
         title = @"失败 · 重试"; color = [UIColor systemRedColor];
     } else if ([kind isEqualToString:@"installFailed"]) {
@@ -10920,6 +11000,10 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
     (void (^)(NSInteger, NSString *))completion {
     if (_store == nil) _store = [LCNPSBStore sharedStore];
     [_store enqueueAllVisibleUpdatesWithCompletion:completion];
+}
+
++ (NSArray<NSDictionary *> *)desktopInstallStatesSnapshot {
+    return [[LCNPSBStore sharedStore] desktopInstallStatesSnapshot];
 }
 
 #pragma mark 页面骨架

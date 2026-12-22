@@ -102,7 +102,9 @@ static void LCNPSaveCustomOrder(NSArray<LCNPAppModel *> *apps) {
     @try {
         NSMutableArray<NSString *> *names = [NSMutableArray array];
         for (LCNPAppModel *app in apps) {
+            // 安装中占位格不是真应用，绝不冻进自定义顺序存档。
             if (app.folderName.length > 0 &&
+                ![app.folderName hasPrefix:@"__LCNPInstalling__"] &&
                 ![names containsObject:app.folderName]) {
                 [names addObject:app.folderName];
             }
@@ -285,6 +287,9 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 @property (nonatomic, copy) LCNPAppIconGestureHandler onDragGesture;
 /// 编辑模式点左上角减号徽标。
 @property (nonatomic, copy) LCNPAppIconViewHandler onMinusTap;
+/// 下载/安装中状态（kind/progress，nil=正常）：原生式压暗图标
+/// + 中央进度环/百分比，安装中转圈；装完置 nil 恢复。
+@property (nonatomic, copy) NSDictionary *installState;
 - (void)configureWithApp:(LCNPAppModel *)app showsLabel:(BOOL)showsLabel;
 /// 缓存里已有真图标就换上（占位图阶段用）。返回是否已是真图标。
 - (BOOL)refreshIconFromCache;
@@ -309,6 +314,11 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 @property (nonatomic, strong) UILabel *versionLabel;
 @property (nonatomic, strong) UIButton *minusButton;
 @property (nonatomic, strong) UIView *blueDotView;
+@property (nonatomic, strong) UIView *installOverlayView;
+@property (nonatomic, strong) CAShapeLayer *installRingTrackLayer;
+@property (nonatomic, strong) CAShapeLayer *installRingLayer;
+@property (nonatomic, strong) UILabel *installProgressLabel;
+@property (nonatomic, strong) UIActivityIndicatorView *installSpinner;
 @property (nonatomic, strong) UIPanGestureRecognizer *dragPan;
 @property (nonatomic, strong) UILongPressGestureRecognizer *editLongPress;
 @property (nonatomic, assign) BOOL longPressFired;
@@ -387,6 +397,44 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     self.glassGradient.endPoint = CGPointMake(1.0, 1.0);
     [self.glassHighlightView.layer addSublayer:self.glassGradient];
     [self addSubview:self.glassHighlightView];
+
+    // 下载/安装中原生效果层：压暗图标 + 中央进度环/百分比
+    // （安装中转圈）。只盖图标区，不挡名称/蓝点/减号，不吃手势。
+    self.installOverlayView = [[UIView alloc] initWithFrame:CGRectZero];
+    self.installOverlayView.backgroundColor =
+        [UIColor colorWithWhite:0.0 alpha:0.45];
+    self.installOverlayView.clipsToBounds = YES;
+    self.installOverlayView.userInteractionEnabled = NO;
+    self.installOverlayView.hidden = YES;
+    [self addSubview:self.installOverlayView];
+    self.installRingTrackLayer = [CAShapeLayer layer];
+    self.installRingTrackLayer.fillColor = [UIColor clearColor].CGColor;
+    self.installRingTrackLayer.strokeColor =
+        [UIColor colorWithWhite:1.0 alpha:0.35].CGColor;
+    self.installRingTrackLayer.lineWidth = 3.5;
+    self.installRingTrackLayer.lineCap = kCALineCapRound;
+    [self.installOverlayView.layer addSublayer:self.installRingTrackLayer];
+    self.installRingLayer = [CAShapeLayer layer];
+    self.installRingLayer.fillColor = [UIColor clearColor].CGColor;
+    self.installRingLayer.strokeColor = [UIColor whiteColor].CGColor;
+    self.installRingLayer.lineWidth = 3.5;
+    self.installRingLayer.lineCap = kCALineCapRound;
+    self.installRingLayer.strokeStart = 0.0;
+    self.installRingLayer.strokeEnd = 0.0;
+    [self.installOverlayView.layer addSublayer:self.installRingLayer];
+    self.installProgressLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    self.installProgressLabel.font =
+        [UIFont systemFontOfSize:12.0 weight:UIFontWeightSemibold];
+    self.installProgressLabel.textColor = [UIColor whiteColor];
+    self.installProgressLabel.textAlignment = NSTextAlignmentCenter;
+    self.installProgressLabel.userInteractionEnabled = NO;
+    [self.installOverlayView addSubview:self.installProgressLabel];
+    self.installSpinner = [[UIActivityIndicatorView alloc]
+        initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
+    self.installSpinner.color = [UIColor whiteColor];
+    self.installSpinner.hidesWhenStopped = YES;
+    self.installSpinner.userInteractionEnabled = NO;
+    [self.installOverlayView addSubview:self.installSpinner];
 
     self.nameLabel = [[UILabel alloc] initWithFrame:CGRectZero];
     self.nameLabel.font = [UIFont systemFontOfSize:12.0];
@@ -515,8 +563,9 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     [self setupIfNeeded];
     _editing = editing;
     // Dock 与桌面一致：抖动、减号删除、拖动换位/进出 Dock。
-    self.minusButton.hidden = !editing || self.app.isPluginPseudoApp;
-    self.dragPan.enabled = editing;
+    self.minusButton.hidden = !editing || self.app.isPluginPseudoApp ||
+        self.installState != nil;
+    self.dragPan.enabled = editing && self.installState == nil;
     self.editLongPress.enabled = YES;
     self.editLongPress.allowableMovement = editing ? 1000.0 : 12.0;
     if (editing) {
@@ -637,6 +686,65 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     });
 }
 
+
+/// 下载/安装中状态上格：压暗 + 进度环/百分比，安装中转圈，
+/// 排队显示「等待」，暂停显示百分比。置 nil 立刻恢复正常图标
+/// （停转圈、去压暗），装完/失败/取消都走这里清掉。
+- (void)setInstallState:(NSDictionary *)installState {
+    _installState = [installState copy];
+    [self setupIfNeeded];
+    [self updateInstallOverlay];
+    if (self.installState != nil) {
+        self.minusButton.hidden = YES;
+        self.dragPan.enabled = NO;
+    } else if (self.editing) {
+        self.minusButton.hidden = self.app.isPluginPseudoApp;
+        self.dragPan.enabled = YES;
+    }
+    [self setNeedsLayout];
+}
+
+- (void)updateInstallOverlay {
+    NSDictionary *state = self.installState;
+    if (state == nil) {
+        self.installOverlayView.hidden = YES;
+        [self.installSpinner stopAnimating];
+        [self.installRingLayer removeAnimationForKey:@"LCNPInstallSpin"];
+        return;
+    }
+    NSString *kind = state[@"kind"] ?: @"";
+    double progress = MIN(1.0, MAX(0.0, [state[@"progress"] doubleValue]));
+    BOOL installing = [kind isEqualToString:@"installing"];
+    self.installOverlayView.hidden = NO;
+    self.installOverlayView.backgroundColor = [UIColor
+        colorWithWhite:0.0
+                 alpha:[kind isEqualToString:@"paused"] ? 0.55 : 0.45];
+    if (installing) {
+        // 安装阶段没有真实进度：原生转圈，不假装百分比。
+        self.installRingTrackLayer.hidden = YES;
+        self.installRingLayer.hidden = YES;
+        self.installProgressLabel.hidden = YES;
+        [self.installSpinner startAnimating];
+    } else {
+        [self.installSpinner stopAnimating];
+        self.installRingTrackLayer.hidden = NO;
+        self.installRingLayer.hidden = NO;
+        self.installProgressLabel.hidden = NO;
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        self.installRingLayer.strokeEnd = progress;
+        [CATransaction commit];
+        self.installProgressLabel.text =
+            [kind isEqualToString:@"queued"]
+                ? @"等待"
+                : [NSString stringWithFormat:@"%ld%%",
+                      (long)llround(progress * 100.0)];
+        self.installProgressLabel.font = [UIFont
+            systemFontOfSize:[kind isEqualToString:@"queued"] ? 11.0 : 12.0
+                      weight:UIFontWeightSemibold];
+    }
+}
+
 - (void)configureWithApp:(LCNPAppModel *)app showsLabel:(BOOL)showsLabel {
     [self setupIfNeeded];
     self.app = app;
@@ -646,8 +754,8 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     BOOL isFolder = self.folderDisplayName != nil;
     // 伪应用一律用自绘图标，桌面/Dock/文件夹迷你格同一份，
     // 不走缓存/占位，免得 Dock 还显示旧图标不同步。
-    self.iconImageView.image = app.isPluginPseudoApp
-        ? (app.customIconImage ?: [app cachedIconImage])
+    self.iconImageView.image = app.customIconImage != nil
+        ? app.customIconImage
         : ([app cachedIconImage] ?: [app placeholderIconImage]);
     self.iconImageView.hidden = isFolder;
     self.folderPreviewView.hidden = !isFolder;
@@ -664,7 +772,8 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
                        : [member cachedIconImage]);
         }
     }
-    self.minusButton.hidden = !self.editing || app.isPluginPseudoApp;
+    self.minusButton.hidden = !self.editing || app.isPluginPseudoApp ||
+        self.installState != nil;
     self.nameLabel.text = isFolder ? self.folderDisplayName : app.displayName;
     self.nameLabel.hidden = !showsLabel;
     self.versionLabel.text = isFolder
@@ -682,6 +791,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     }
     self.blueDotView.hidden = !showDot;
     [self updateCardTint];
+    [self updateInstallOverlay];
     [self setNeedsLayout];
 }
 
@@ -708,9 +818,8 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         [self updateCardTint];
         return allCached;
     }
-    UIImage *cached = self.app.isPluginPseudoApp
-        ? (self.app.customIconImage ?: [self.app cachedIconImage])
-        : [self.app cachedIconImage];
+    UIImage *cached = self.app.customIconImage
+        ?: [self.app cachedIconImage];
     if (cached == nil) {
         return NO;
     }
@@ -769,6 +878,32 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     self.folderPreviewView.layer.cornerRadius = iconCornerRadius;
     self.glassHighlightView.layer.cornerRadius = iconCornerRadius;
     self.glassGradient.frame = self.glassHighlightView.bounds;
+    // 安装中遮罩严格盖图标区（文件夹盖预览区），圆角与图标一致；
+    // 进度环居中，环径随图标大小夹取，Dock 小图标也不溢出。
+    self.installOverlayView.frame = self.iconImageView.frame;
+    self.installOverlayView.layer.cornerRadius = iconCornerRadius;
+    {
+        CGRect overlayBounds = self.installOverlayView.bounds;
+        CGFloat side = MIN(CGRectGetWidth(overlayBounds),
+                           CGRectGetHeight(overlayBounds));
+        CGFloat radius = LCNPClamp(side * 0.24, 12.0, 18.0);
+        CGPoint center = CGPointMake(CGRectGetMidX(overlayBounds),
+                                     CGRectGetMidY(overlayBounds));
+        UIBezierPath *ringPath = [UIBezierPath
+            bezierPathWithArcCenter:center radius:radius
+                         startAngle:-M_PI_2
+                           endAngle:M_PI_2 * 3.0
+                          clockwise:YES];
+        self.installRingTrackLayer.frame = overlayBounds;
+        self.installRingTrackLayer.path = ringPath.CGPath;
+        self.installRingLayer.frame = overlayBounds;
+        self.installRingLayer.path = ringPath.CGPath;
+        CGFloat labelWidth = MAX(28.0, side - 8.0);
+        self.installProgressLabel.frame = CGRectMake(
+            center.x - labelWidth / 2.0, center.y - 9.0,
+            labelWidth, 18.0);
+        self.installSpinner.center = center;
+    }
     {
         CGRect previewBounds = self.folderPreviewView.bounds;
         CGFloat padding = 7.0;
@@ -1083,6 +1218,13 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 @property (nonatomic, assign) BOOL folderArmed;
 @property (nonatomic, assign) CGPoint lastDragPoint;
 @property (nonatomic, assign) BOOL sourcesPrefetchStarted;
+/// 桌面安装中状态缓存：folderName -> 状态（已装那份），
+/// 未对上已装的任务合成占位应用追加桌面尾部。
+@property (nonatomic, strong) NSDictionary<NSString *, NSDictionary *>
+    *installStatesByFolderName;
+@property (nonatomic, strong) NSArray<LCNPAppModel *>
+    *installingPlaceholderApps;
+@property (nonatomic, copy) NSString *installStateSignature;
 - (CGPoint)dragIconCenter;
 - (void)clearFolderCandidate;
 @property (nonatomic, strong) UITapGestureRecognizer *editBlankTapGesture;
@@ -1193,6 +1335,11 @@ oppositeMultitask:(BOOL)currentlyMultitask;
 - (void)showMessage:(NSString *)message attempt:(NSInteger)attempt;
 - (void)showMessage:(NSString *)message;
 - (void)reverseLaunchAnimationToRect:(CGRect)iconFrame;
+- (void)refreshDesktopInstallStates;
+- (void)updateDesktopInstallStates;
+- (NSDictionary *)installStateForApp:(LCNPAppModel *)app;
+- (NSDictionary *)installStateForIconView:(LCNPAppIconView *)iconView;
+- (void)applyInstallStateToIconView:(LCNPAppIconView *)iconView;
 @end
 
 @implementation LCNPDesktopViewController
@@ -1265,6 +1412,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
             view.folderDisplayName != nil) {
             view.folderDisplayName = name;
             [view configureWithApp:view.app showsLabel:YES];
+            [self applyInstallStateToIconView:view];
         }
     }
     for (LCNPAppIconView *view in self.dockIconViews) {
@@ -1272,6 +1420,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
             view.folderDisplayName != nil) {
             view.folderDisplayName = name;
             [view configureWithApp:view.app showsLabel:NO];
+            [self applyInstallStateToIconView:view];
         }
     }
     if (self.folderTitleField != nil &&
@@ -1341,6 +1490,11 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     [[NSNotificationCenter defaultCenter] addObserver:self
         selector:@selector(handleAppRehideRequested:)
             name:@"LCNPAppRehideRequested" object:nil];
+    // 下载/安装进度通知（引擎侧已节流）：只刷新对应格子的
+    // 压暗/进度环，占位增减才重建，不整桌面重排。
+    [[NSNotificationCenter defaultCenter] addObserver:self
+        selector:@selector(refreshDesktopInstallStates)
+            name:@"LCNPSourceBoxChanged" object:nil];
 
     UILongPressGestureRecognizer *blankLongPress =
         [[UILongPressGestureRecognizer alloc] initWithTarget:self
@@ -2666,6 +2820,197 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     [[LCNPDesktopManager sharedManager] refreshApps];
 }
 
+
+#pragma mark 下载/安装中桌面效果
+
+/// 任务状态优先级：同一应用多任务时安装中优先，其次下载中，
+/// 排队/暂停靠后，桌面只显示最靠前那条的进度。
+- (NSInteger)installStatePriority:(NSDictionary *)state {
+    NSString *kind = state[@"kind"] ?: @"";
+    if ([kind isEqualToString:@"installing"]) return 5;
+    if ([kind isEqualToString:@"downloading"]) return 4;
+    if ([kind isEqualToString:@"preparing"]) return 3;
+    if ([kind isEqualToString:@"queued"]) return 2;
+    if ([kind isEqualToString:@"paused"]) return 1;
+    return 0;
+}
+
+/// 把任务快照对到已装应用：带 targetFolderName 只认那份拷贝
+/// （同包名多份不串格，文件夹对不上不拿别份顶替）；没带文件夹
+/// 按包名认，唯一才认，多份再按名称在候选里唯一消歧。
+/// 对不上的任务（新装未上桌面）合成占位应用。只遍历已装名单
+/// 与个位数任务做查表，不扫目录、不等引擎队列。
+- (void)updateDesktopInstallStates {
+    NSArray<NSDictionary *> *states =
+        [LCNPSourcesViewController desktopInstallStatesSnapshot] ?: @[];
+    NSMutableArray<LCNPAppModel *> *realApps = [NSMutableArray array];
+    for (LCNPAppModel *app in self.allApps ?: @[]) {
+        if (!app.isPluginPseudoApp) [realApps addObject:app];
+    }
+    for (LCNPAppModel *app in self.hiddenApps ?: @[]) {
+        if (![realApps containsObject:app]) [realApps addObject:app];
+    }
+    NSMutableDictionary<NSString *, LCNPAppModel *> *byFolder =
+        [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *,
+        NSMutableArray<LCNPAppModel *> *> *byBundle =
+        [NSMutableDictionary dictionary];
+    for (LCNPAppModel *app in realApps) {
+        if (app.folderName.length > 0) byFolder[app.folderName] = app;
+        if (app.bundleId.length > 0) {
+            NSMutableArray<LCNPAppModel *> *copies =
+                byBundle[app.bundleId];
+            if (copies == nil) {
+                copies = [NSMutableArray array];
+                byBundle[app.bundleId] = copies;
+            }
+            [copies addObject:app];
+        }
+    }
+    NSMutableDictionary<NSString *, NSDictionary *> *matched =
+        [NSMutableDictionary dictionary];
+    NSMutableArray<LCNPAppModel *> *placeholders = [NSMutableArray array];
+    NSMutableArray<NSString *> *signatureParts = [NSMutableArray array];
+    for (NSDictionary *state in states) {
+        LCNPAppModel *target = nil;
+        NSString *folderName = state[@"folderName"] ?: @"";
+        if (folderName.length > 0) {
+            target = byFolder[folderName];
+        } else {
+            NSMutableArray<LCNPAppModel *> *candidates =
+                [NSMutableArray array];
+            for (NSString *bundleID in @[state[@"bundleId"] ?: @"",
+                                         state[@"realBundleId"] ?: @"",
+                                         state[@"sourceBundleId"] ?: @""]) {
+                for (LCNPAppModel *copy in byBundle[bundleID] ?: @[]) {
+                    if (![candidates containsObject:copy]) {
+                        [candidates addObject:copy];
+                    }
+                }
+            }
+            if (candidates.count == 1) {
+                target = candidates.firstObject;
+            } else if (candidates.count > 1) {
+                NSString *name = [state[@"appName"] ?: @""
+                    stringByTrimmingCharactersInSet:
+                        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                NSMutableArray<LCNPAppModel *> *named =
+                    [NSMutableArray array];
+                for (LCNPAppModel *copy in candidates) {
+                    if (name.length > 0 &&
+                        [copy.displayName caseInsensitiveCompare:name] ==
+                            NSOrderedSame) {
+                        [named addObject:copy];
+                    }
+                }
+                if (named.count == 1) target = named.firstObject;
+            }
+        }
+        if (target != nil && target.folderName.length > 0) {
+            NSDictionary *existing = matched[target.folderName];
+            if (existing == nil ||
+                [self installStatePriority:state] >
+                    [self installStatePriority:existing]) {
+                matched[target.folderName] = state;
+            }
+            [signatureParts addObject:
+                [@"m:" stringByAppendingString:target.folderName]];
+            continue;
+        }
+        // 新装未上桌面：占位格（源图标压暗+进度环），装完任务
+        // 消失、已装扫描把真应用带上桌面，占位随之撤掉。
+        LCNPAppModel *placeholder = [[LCNPAppModel alloc] init];
+        NSString *jobID = state[@"jobID"] ?: @"";
+        placeholder.folderName = [NSString stringWithFormat:
+            @"__LCNPInstalling__%@.app",
+            jobID.length > 0 ? jobID : (state[@"appName"] ?: @"app")];
+        placeholder.displayName = [state[@"appName"] length] > 0
+            ? state[@"appName"] : @"应用";
+        placeholder.bundleId = [state[@"bundleId"] length] > 0
+            ? state[@"bundleId"]
+            : ([state[@"realBundleId"] length] > 0
+                   ? state[@"realBundleId"]
+                   : (state[@"sourceBundleId"] ?: @""));
+        placeholder.versionString = state[@"version"] ?: @"";
+        placeholder.folderMemberNames = @[];
+        if ([state[@"iconImage"] isKindOfClass:[UIImage class]]) {
+            placeholder.customIconImage = state[@"iconImage"];
+        }
+        [placeholders addObject:placeholder];
+        matched[placeholder.folderName] = state;
+        [signatureParts addObject:[NSString stringWithFormat:@"p:%@|%@",
+            placeholder.folderName,
+            placeholder.customIconImage != nil ? @"icon" : @"noicon"]];
+    }
+    [signatureParts sortUsingSelector:@selector(compare:)];
+    self.installStatesByFolderName = [matched copy];
+    self.installingPlaceholderApps = [placeholders copy];
+    self.installStateSignature =
+        [signatureParts componentsJoinedByString:@","];
+}
+
+- (NSDictionary *)installStateForApp:(LCNPAppModel *)app {
+    if (app == nil || app.folderName.length == 0) return nil;
+    return self.installStatesByFolderName[app.folderName];
+}
+
+/// 格子状态：普通应用认自己；文件夹认成员里优先级最高那条
+/// （成员在下载，文件夹图标同样压暗带环，打开面板成员格各自显示）。
+- (NSDictionary *)installStateForIconView:(LCNPAppIconView *)iconView {
+    NSDictionary *own = [self installStateForApp:iconView.app];
+    if (iconView.folderDisplayName == nil) return own;
+    NSDictionary *best = own;
+    for (LCNPAppModel *member in iconView.folderMembers ?: @[]) {
+        NSDictionary *state = [self installStateForApp:member];
+        if (state != nil && (best == nil ||
+            [self installStatePriority:state] >
+                [self installStatePriority:best])) {
+            best = state;
+        }
+    }
+    return best;
+}
+
+- (void)applyInstallStateToIconView:(LCNPAppIconView *)iconView {
+    iconView.installState = [self installStateForIconView:iconView];
+}
+
+/// 进度通知刷新：占位/匹配集合没变只原地更新各格进度环，
+/// 变了（新任务、装完、占位图标到了）才走 applyApps 重建。
+- (void)refreshDesktopInstallStates {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self refreshDesktopInstallStates];
+        });
+        return;
+    }
+    if (!self.isViewLoaded) return;
+    NSString *oldSignature = self.installStateSignature;
+    [self updateDesktopInstallStates];
+    if (![oldSignature isEqualToString:self.installStateSignature]) {
+        [self applyApps:self.allApps ?: @[]];
+        return;
+    }
+    NSMutableArray<LCNPAppIconView *> *views =
+        [NSMutableArray arrayWithArray:self.pageIconViews ?: @[]];
+    [views addObjectsFromArray:self.dockIconViews ?: @[]];
+    if (self.folderOverlayView != nil) {
+        NSMutableArray<UIView *> *stack = [NSMutableArray
+            arrayWithArray:self.folderOverlayView.subviews];
+        while (stack.count > 0) {
+            UIView *subview = stack.lastObject;
+            [stack removeLastObject];
+            if ([subview isKindOfClass:[LCNPAppIconView class]]) {
+                [views addObject:(LCNPAppIconView *)subview];
+            }
+            [stack addObjectsFromArray:subview.subviews];
+        }
+    }
+    for (LCNPAppIconView *view in views) {
+        [self applyInstallStateToIconView:view];
+    }
+}
+
 - (void)applyApps:(NSArray<LCNPAppModel *> *)apps {
     // 隐藏应用照 LC 原生：未解锁时桌面/Dock/搜索/文件夹/更新页都不露，
     // 严格隐藏（LCStrictHiding）时连占位/入口都不露（本桌面无占位入口，
@@ -2800,7 +3145,15 @@ oppositeMultitask:(BOOL)currentlyMultitask;
         self.appUpdatesViewController.installedApps = ordered;
     }
     [self ensureDockOrder];
-    self.apps = [self displayAppsFromAllApps:ordered];
+    // 下载/安装中状态对到已装应用；新装未上桌面的占位格
+    // 追加桌面尾部（不进 allApps/Dock/搜索/数量统计）。
+    [self updateDesktopInstallStates];
+    NSMutableArray<LCNPAppModel *> *displayApps =
+        [NSMutableArray arrayWithArray:
+            [self displayAppsFromAllApps:ordered]];
+    [displayApps addObjectsFromArray:
+        self.installingPlaceholderApps ?: @[]];
+    self.apps = [displayApps copy];
     // 已有自定义顺序时，把尾部新应用的落位一并冻进存档：之后新装
     // 应用只追加末尾，不按最近打开/名称插队顶乱已有桌面顺序。
     // 没存过自定义顺序时不种子化，扫描的稳定名称序本身固定。
@@ -2810,6 +3163,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
             [NSMutableArray arrayWithArray:savedOrder];
         for (LCNPAppModel *app in self.apps) {
             if (app.folderName.length > 0 &&
+                ![app.folderName hasPrefix:@"__LCNPInstalling__"] &&
                 ![merged containsObject:app.folderName]) {
                 [merged addObject:app.folderName];
             }
@@ -3030,12 +3384,14 @@ oppositeMultitask:(BOOL)currentlyMultitask;
             v.folderMembers = [self folderMembersForApp:v.app];
         }
         [v configureWithApp:v.app showsLabel:YES];
+        [self applyInstallStateToIconView:v];
     }
     for (LCNPAppIconView *v in self.dockIconViews) {
         if (v.folderDisplayName != nil) {
             v.folderMembers = [self folderMembersForApp:v.app];
         }
         [v configureWithApp:v.app showsLabel:NO];
+        [self applyInstallStateToIconView:v];
     }
     if (self.appUpdatesViewController != nil && self.selectedTab == 4) {
         self.appUpdatesViewController.installedApps = self.allApps ?: @[];
@@ -3122,7 +3478,8 @@ oppositeMultitask:(BOOL)currentlyMultitask;
                          recognizer:(UIGestureRecognizer *)recognizer
                              folder:(LCNPAppModel *)folder {
     if (recognizer.state != UIGestureRecognizerStateBegan ||
-        iconView.app == nil || self.presentedViewController != nil) {
+        iconView.app == nil || self.presentedViewController != nil ||
+        iconView.installState != nil) {
         return;
     }
     LCNPAppModel *member = iconView.app;
@@ -3320,7 +3677,16 @@ oppositeMultitask:(BOOL)currentlyMultitask;
         memberView.folderMembers = @[];
         memberView.folderDisplayName = nil;
         [memberView configureWithApp:member showsLabel:YES];
+        [self applyInstallStateToIconView:memberView];
         memberView.onTap = ^(LCNPAppIconView *tapped) {
+            if (tapped.installState != nil) {
+                [weakSelf showMessage:
+                    [tapped.installState[@"kind"]
+                        isEqualToString:@"installing"]
+                        ? @"正在安装，装完就能打开"
+                        : @"正在下载，装完就能打开"];
+                return;
+            }
             [weakSelf closeFolderOverlayAnimated:NO];
             [weakSelf launchApp:tapped.app fromRect:CGRectZero];
         };
@@ -3490,6 +3856,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
             iconView.folderDisplayName = [self folderDisplayNameForApp:app];
         }
         [iconView configureWithApp:app showsLabel:YES];
+        [self applyInstallStateToIconView:iconView];
         iconView.onTap = ^(LCNPAppIconView *tapped) {
             [weakSelf handleIconTap:tapped];
         };
@@ -3569,7 +3936,10 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     NSMutableArray<LCNPAppModel *> *queue = [NSMutableArray array];
     NSMutableSet<NSString *> *queued = [NSMutableSet set];
     void (^enqueue)(LCNPAppModel *) = ^(LCNPAppModel *app) {
-        if (app == nil || [app cachedIconImage] != nil) {
+        // 安装中占位格图标走源 iconURL 缓存，不走已装包图标生成。
+        if (app == nil || app.customIconImage != nil ||
+            [app.folderName hasPrefix:@"__LCNPInstalling__"] ||
+            [app cachedIconImage] != nil) {
             return;
         }
         if (app.folderName.length > 0) {
@@ -3827,6 +4197,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
                     [self folderDisplayNameForApp:app];
             }
             [iconView configureWithApp:app showsLabel:NO];
+            [self applyInstallStateToIconView:iconView];
             [iconView refreshIconFromCache];
             iconView.userInteractionEnabled = YES;
             iconView.onTap = ^(LCNPAppIconView *tapped) {
@@ -4320,6 +4691,8 @@ oppositeMultitask:(BOOL)currentlyMultitask;
             self.folderOverlayView != nil) {
             return;
         }
+        // 下载/安装中不弹菜单、不进拖动：防装一半删应用/挪位。
+        if (iconView.installState != nil) return;
         CGPoint point = [recognizer locationInView:self.view];
         if (recognizer.state == UIGestureRecognizerStateBegan) {
             if (self.editingDesktop) {
@@ -5440,7 +5813,8 @@ oppositeMultitask:(BOOL)currentlyMultitask {
 }
 
 - (void)beginDragForIconView:(LCNPAppIconView *)iconView atPoint:(CGPoint)point {
-    if (self.dragCloneView != nil || iconView.app == nil) {
+    if (self.dragCloneView != nil || iconView.app == nil ||
+        iconView.installState != nil) {
         return;
     }
     self.scrollView.scrollEnabled = NO;
@@ -6094,6 +6468,22 @@ oppositeMultitask:(BOOL)currentlyMultitask {
             [self openFolderForIconView:iconView];
             return;
         }
+        if (iconView.installState != nil) {
+            NSString *kind = iconView.installState[@"kind"] ?: @"";
+            if ([kind isEqualToString:@"installing"]) {
+                [self showMessage:@"正在安装，装完就能打开"];
+            } else if ([kind isEqualToString:@"paused"]) {
+                [self showMessage:@"下载已暂停，去软件源继续"];
+            } else if ([kind isEqualToString:@"queued"]) {
+                [self showMessage:@"排队等待下载，装完就能打开"];
+            } else {
+                [self showMessage:[NSString stringWithFormat:
+                    @"正在下载 %ld%%，装完就能打开",
+                    (long)llround([iconView.installState[@"progress"]
+                        doubleValue] * 100.0)]];
+            }
+            return;
+        }
         if (iconView.app.isPluginSettings) {
             [self selectTab:3];
             return;
@@ -6648,6 +7038,10 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
         return;
     }
     LCNPAppModel *app = self.searchResults[indexPath.row];
+    if ([self installStateForApp:app] != nil) {
+        [self showMessage:@"正在下载/安装，装完就能打开"];
+        return;
+    }
     CGRect iconFrame = [self iconFrameForApp:app];
     if (CGRectIsEmpty(iconFrame)) {
         UITableViewCell *cell = [tableView cellForRowAtIndexPath:indexPath];

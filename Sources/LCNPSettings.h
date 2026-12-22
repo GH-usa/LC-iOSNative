@@ -129,6 +129,12 @@ typedef NS_ENUM(NSInteger, LCNPDesktopLayoutMode) {
 /// 该更新当前下载状态（无任务返回 nil，商店按钮显示「更新」）。
 - (nullable NSDictionary *)updateDownloadStateForBundleID:(NSString *)bundleID
                                                   version:(nullable NSString *)version;
+/// 桌面安装中效果用的任务快照：只读已发布快照与进度指标，
+/// 不等引擎队列、不扫目录。每项含 jobID/kind/progress/
+/// folderName/bundleId/sourceBundleId/realBundleId/appName/
+/// iconURL/version，图标已缓存时另带 iconImage。
+/// kind 为 queued/preparing/downloading/paused/installing。
++ (NSArray<NSDictionary *> *)desktopInstallStatesSnapshot;
 @end
 
 /// App 更新页（原生 App Store 风）：可用更新就是软件源「更新」页同一批
