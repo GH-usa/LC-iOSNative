@@ -5220,7 +5220,7 @@ heightForRowAtIndexPath:(NSIndexPath *)indexPath {
                     [delayedSelf updateAllUpdatesButtonTitle];
                 });
             }
-        }]];
+        }];
         cancel.attributes = UIMenuElementAttributesDestructive |
             (jobID.length > 0 ? 0 : UIMenuElementAttributesDisabled);
         if (jobID.length == 0) {
