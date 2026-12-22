@@ -1,6 +1,6 @@
 # LC-iOSNative
 
-照 iOS 原生效果做的 LiveContainer 插件：桌面、进应用、关闭应用。当前版本 v1.1。
+照 iOS 原生效果做的 LiveContainer 插件：桌面、进应用、关闭应用。当前版本 v1。
 
 仓库：https://github.com/boshao1996/LC-iOSNative
 
@@ -16,7 +16,7 @@
 
 ## 安装
 
-1. 打开 LiveContainer，进 **Tweaks**，导入 `LC-iOSNative_v1.1.dylib`。
+1. 打开 LiveContainer，进 **Tweaks**，导入 `LC-iOSNative_v1.dylib`。
 2. 点签名按钮重签。
 3. 进 **Settings**，在底部连点版本号 **5 次**，解锁开发者设置。
 4. 进 **Developer Settings**，打开 **Load Tweaks to LiveContainer Itself**。
