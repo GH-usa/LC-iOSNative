@@ -34,6 +34,11 @@ static NSString *const LCNPSBUDIDKey = @"sourceBox.deviceUDID.v1";
 static NSString *const LCNPSBActivationsKey = @"sourceBox.activations.v1";
 static NSString *const LCNPSBBIDAliasKey = @"sourceBox.bundleIDAliases.v1";
 static NSString *const LCNPSBHostSyncedKey = @"sourceBox.hostSyncedURLs.v1";
+// 拉黑冷却登记：与源列表分开存，删源重加也不能绕过冷却继续拉。
+static NSString *const LCNPSBBlacklistCooldownsKey =
+    @"sourceBox.blacklistCooldowns.v1";
+static const NSTimeInterval LCNPSBBlacklistCooldownDuration = 6 * 60 * 60;
+static const NSTimeInterval LCNPSBStoreForceRefreshInterval = 60.0;
 
 static NSString *LCNPSBString(id value) {
     if ([value isKindOfClass:[NSString class]]) {
@@ -73,6 +78,109 @@ static BOOL LCNPSBBool(id value, BOOL fallback) {
 static NSString *LCNPSBTrim(NSString *value) {
     return [value stringByTrimmingCharactersInSet:
         [NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
+}
+
+/// 真 UDID 形状：旧 40 位十六进制，或新 8hex-16hex。
+/// identifierForVendor 等 UUID 不算，绝不拿去冒充设备 UDID。
+static BOOL LCNPSBIsRealUDID(NSString *value) {
+    NSString *v = LCNPSBTrim(value ?: @"");
+    NSCharacterSet *hex = [NSCharacterSet
+        characterSetWithCharactersInString:@"0123456789abcdefABCDEF"];
+    if (v.length == 40) {
+        return [v rangeOfCharacterFromSet:hex.invertedSet].location == NSNotFound;
+    }
+    if (v.length == 25 && [v characterAtIndex:8] == '-') {
+        NSString *joined = [[v substringToIndex:8]
+            stringByAppendingString:[v substringFromIndex:9]];
+        return [joined rangeOfCharacterFromSet:hex.invertedSet].location == NSNotFound;
+    }
+    return NO;
+}
+
+/// 自动获取本机 UDID（照三合一口径）：iOS 不给应用读 UDID，
+/// 但 LiveContainer 用开发者证书（SideStore/AltStore/免费或付费
+/// 开发者证书）签名时，宿主 embedded.mobileprovision 的
+/// ProvisionedDevices 带本机 UDID。只认单设备名单：付费团队
+/// 名单有多台，第一台多半是别人的，填错会把解锁码烧到别人
+/// 设备上，多台直接放弃自动填。巨魔/企业签/App Store 无此
+/// 名单，读不到走手填记住。只读不打印；自动填到的值只进
+/// 解锁页预填，不新增任何带 UDID 的拉取。
+static NSString *LCNPSBAutoDetectedUDID(void) {
+    static NSString *cached = nil;
+    static BOOL didRead = NO;
+    if (didRead) return cached;
+    didRead = YES;
+    @try {
+        NSString *profilePath = [NSBundle.mainBundle
+            pathForResource:@"embedded" ofType:@"mobileprovision"];
+        NSData *raw = profilePath.length > 0
+            ? [NSData dataWithContentsOfFile:profilePath] : nil;
+        if (raw.length >= 32) {
+            NSData *startTag = [@"<plist" dataUsingEncoding:NSASCIIStringEncoding];
+            NSData *endTag = [@"</plist>" dataUsingEncoding:NSASCIIStringEncoding];
+            NSRange start = [raw rangeOfData:startTag options:0
+                                       range:NSMakeRange(0, raw.length)];
+            if (start.location != NSNotFound) {
+                NSRange end = [raw rangeOfData:endTag options:0
+                    range:NSMakeRange(start.location,
+                                      raw.length - start.location)];
+                if (end.location != NSNotFound) {
+                    NSData *plistData = [raw subdataWithRange:
+                        NSMakeRange(start.location,
+                                    NSMaxRange(end) - start.location)];
+                    id dict = [NSPropertyListSerialization
+                        propertyListWithData:plistData options:0
+                                      format:NULL error:nil];
+                    if ([dict isKindOfClass:[NSDictionary class]]) {
+                        NSMutableDictionary<NSString *, NSString *> *devices =
+                            [NSMutableDictionary dictionary];
+                        id list = dict[@"ProvisionedDevices"];
+                        for (id device in [list isKindOfClass:[NSArray class]]
+                                 ? list : @[]) {
+                            NSString *udid = LCNPSBString(device);
+                            if (LCNPSBIsRealUDID(udid)) {
+                                devices[udid.uppercaseString] = udid;
+                            }
+                        }
+                        if (devices.count == 1) {
+                            cached = devices.allValues.firstObject;
+                            return cached;
+                        }
+                    }
+                }
+            }
+        }
+        // 次选：宿主 defaults / SideStore 共享域里 *udid* 键下
+        // 的 UDID 形状值（别的工具可能存过）。同样只认唯一候选，
+        // 多个分不清就不猜。
+        NSMutableArray<NSUserDefaults *> *suites = [NSMutableArray arrayWithObject:
+            [NSUserDefaults standardUserDefaults]];
+        NSUserDefaults *sideStore = [[NSUserDefaults alloc]
+            initWithSuiteName:@"group.com.SideStore.SideStore"];
+        if (sideStore != nil) [suites addObject:sideStore];
+        NSMutableDictionary<NSString *, NSString *> *candidates =
+            [NSMutableDictionary dictionary];
+        for (NSUserDefaults *suite in suites) {
+            NSDictionary *all = suite.dictionaryRepresentation;
+            for (NSString *key in all) {
+                if ([key rangeOfString:@"udid"
+                               options:NSCaseInsensitiveSearch].location
+                        == NSNotFound) {
+                    continue;
+                }
+                NSString *value = LCNPSBString(all[key]);
+                if (LCNPSBIsRealUDID(value)) {
+                    candidates[value.uppercaseString] = value;
+                }
+            }
+        }
+        if (candidates.count == 1) {
+            cached = candidates.allValues.firstObject;
+            return cached;
+        }
+    } @catch (NSException *exception) {
+    }
+    return nil;
 }
 
 static NSString *LCNPSBBytes(long long value) {
@@ -3039,7 +3147,16 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
 - (void)rememberActivationForRecord:(NSDictionary *)record
                                udid:(NSString *)udid code:(NSString *)code;
 - (NSString *)unlockStateForRecord:(NSDictionary *)record;
+/// 拉黑冷却剩余秒数（>0 冷却中：不拉源、不提交解锁码，只用缓存）。
+- (NSTimeInterval)blacklistCooldownRemainingForRecord:(NSDictionary *)record;
+- (NSString *)blacklistCooldownTextForRecord:(NSDictionary *)record;
+- (void)clearBlacklistCooldownForRecord:(NSDictionary *)record;
 - (nullable NSString *)effectiveUDIDForRecord:(NSDictionary *)record;
+/// 解锁页 UDID 预填：该源已绑定的 > 手填记住的 > 自动获取的
+/// （开发者证书签名名单，单设备才认）。autoDetected 回报是否
+/// 来自自动获取，界面据此换提示文案；预填可编辑，不落盘。
+- (nullable NSString *)prefillUDIDForRecord:(NSDictionary *)record
+                               autoDetected:(nullable BOOL *)autoDetected;
 - (void)setUDID:(NSString *)udid forRecord:(NSDictionary *)record;
 - (void)unlockRecord:(NSDictionary *)record udid:(NSString *)udid code:(NSString *)code
           completion:(void (^)(BOOL bound, NSString *message))completion;
@@ -3070,6 +3187,20 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
 - (void)scheduleDerivedRecomputePublishInfos:(BOOL)publishInfos
                                   completion:(nullable void (^)(void))completion;
 - (NSDictionary *)candidateContext;
+- (void)applyBlacklistCooldownToRecord:(NSMutableDictionary *)record;
+- (void)markBlacklistCooldownForRecord:(NSMutableDictionary *)record
+                               message:(NSString *)message;
+- (nullable NSString *)blacklistMessageInPayload:(NSDictionary *)payload;
+/// 上次好目录备份（拉黑/空响应不许覆盖，搜索与更新判定
+/// 继续用它；run72 无此备份，聚合缓存已被提示页覆盖）。
+- (NSURL *)goodPayloadCacheURLForRecord:(NSDictionary *)record;
+- (nullable NSDictionary *)goodCachedPayloadForRecord:(NSDictionary *)record;
+- (nullable NSString *)blacklistMessageInText:(NSString *)text;
+- (void)refreshRecord:(NSDictionary *)record force:(BOOL)force
+    bypassStoreThrottle:(BOOL)bypassStoreThrottle
+             completion:(nullable void (^)(void))completion;
+- (void)setUDID:(NSString *)udid forRecord:(NSDictionary *)record
+    bypassStoreThrottle:(BOOL)bypassStoreThrottle;
 - (NSSet<NSString *> *)ignoredKeys;
 - (NSDictionary *)skippedVersions;
 - (nullable NSDictionary *)updateCandidateForEntry:(NSDictionary *)entry
@@ -3138,6 +3269,7 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     NSString *_udidCache;
     BOOL _udidCacheLoaded;
     NSMutableDictionary<NSString *, NSNumber *> *_fetchUsedUDID;
+    NSMutableSet<NSString *> *_unlockingRecordIDs;
     NSMutableDictionary<NSString *, NSURLSessionDataTask *> *_fetchTasks;
     NSMutableDictionary<NSString *, NSNumber *> *_fetchGenerations;
     NSMutableSet<NSString *> *_fetchOversized;
@@ -3185,6 +3317,7 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         _fetchCandidates = [NSMutableDictionary dictionary];
         _fetchCompletions = [NSMutableDictionary dictionary];
         _fetchUsedUDID = [NSMutableDictionary dictionary];
+        _unlockingRecordIDs = [NSMutableSet set];
         _fetchTasks = [NSMutableDictionary dictionary];
         _fetchGenerations = [NSMutableDictionary dictionary];
         _fetchOversized = [NSMutableSet set];
@@ -3383,6 +3516,7 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
                 }
                 [self rememberActivationForRecord:record udid:udid code:code];
             }
+            [self applyBlacklistCooldownToRecord:record];
             if ([self applySavedActivationToRecord:record]) {
                 [record removeObjectForKey:@"etag"];
                 [record removeObjectForKey:@"lastModified"];
@@ -3401,6 +3535,7 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
                     @"addedAt": @([NSDate date].timeIntervalSince1970),
                 } mutableCopy];
                 [self applySavedActivationToRecord:record];
+                [self applyBlacklistCooldownToRecord:record];
                 @synchronized (self) { [_records addObject:record]; }
                 changed = YES;
             }
@@ -3417,7 +3552,36 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
                                                  fallbackName:[self sourceNameForRecord:record]
                                                         error:NULL];
                 if (payload != nil) {
+                    // 缓存已是拉黑提示页但有好目录备份：目录用
+                    // 备份参与搜索/更新判定，只标记冷却。备份也
+                    // 没有（run72 已覆盖且无备份）就只能等解除
+                    // 拉黑后刷新，聚合条目暂时回不来。
+                    NSString *blacklist =
+                        [self blacklistMessageInPayload:payload];
+                    if (blacklist.length > 0) {
+                        NSDictionary *good =
+                            [self goodCachedPayloadForRecord:record];
+                        if (good != nil) payload = good;
+                    } else if ([payload[@"apps"] count] > 0 &&
+                               [self goodCachedPayloadForRecord:record] == nil) {
+                        // 旧好缓存补一份备份，之后拉黑覆盖不了。
+                        [data writeToURL:
+                            [self goodPayloadCacheURLForRecord:record]
+                              atomically:YES];
+                    }
                     [self setPayload:payload forRecordID:record[@"id"]];
+                    // 旧版本缓存里已是拉黑提示页：启动即进冷却，
+                    // 不等再拉一次才发现（那一次正是要避免的）。
+                    if (blacklist.length > 0) {
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            NSMutableDictionary *target =
+                                [self recordWithID:record[@"id"]];
+                            if (target != nil) {
+                                [self markBlacklistCooldownForRecord:target
+                                                             message:blacklist];
+                            }
+                        });
+                    }
                 }
             }
         }
@@ -3440,6 +3604,27 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
 
 - (NSData *)cachedPayloadDataForRecord:(NSDictionary *)record {
     return [NSData dataWithContentsOfURL:[self payloadCacheURLForRecord:record]];
+}
+
+- (NSURL *)goodPayloadCacheURLForRecord:(NSDictionary *)record {
+    NSURL *directory = LCNPSBSubdirectory(@"SourceCache");
+    return [directory URLByAppendingPathComponent:
+        [NSString stringWithFormat:@"%@.good.json",
+            record[@"id"] ?: @"unknown"]];
+}
+
+- (NSDictionary *)goodCachedPayloadForRecord:(NSDictionary *)record {
+    NSData *data = [NSData dataWithContentsOfURL:
+        [self goodPayloadCacheURLForRecord:record]];
+    if (data.length == 0) return nil;
+    NSDictionary *payload = [self parseSourceData:data
+        fallbackName:[self sourceNameForRecord:record] error:NULL];
+    if (payload == nil ||
+        [self blacklistMessageInPayload:payload].length > 0 ||
+        [payload[@"apps"] count] == 0) {
+        return nil;
+    }
+    return payload;
 }
 
 #pragma mark 源解析
@@ -4305,7 +4490,43 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
             NSDictionary *evidence = aliasEvidenceByIdentity[identity];
             NSInteger installedMajor =
                 [self majorVersionOf:aliasInstalled.versionString];
-            if ([evidence[@"sources"] count] >= 2) {
+            // 单源精确别名也可确证：聚合被拉黑后只剩单源，
+            // 双源印证凑不齐，抖多/果多/Swift C001APK 全漏。
+            // 精确=别名交集里有一把是某一边的原宽松键（果多
+            // ↔GuoDuo、Swift C001APK 同名），纯拼音同音撞车
+            // （交集只有拼音键、两边原名都不是它）不算；
+            // 或本条目已被宽松/前缀认领到同一已装。底线不变：
+            // 别名多份已装已挡、主版本跳变>2 不报、必须有
+            // 可下载版确实高于已装。
+            BOOL exactAlias = NO;
+            LCNPAppModel *recognized = recognizedByGroupKey[groupKey];
+            if (recognized != nil &&
+                [recognized.bundleId isEqualToString:aliasInstalled.bundleId] &&
+                [recognized.folderName isEqualToString:aliasInstalled.folderName]) {
+                exactAlias = YES;
+            }
+            if (!exactAlias) {
+                NSString *installedBase =
+                    LCNPSBLooseNameKey(aliasInstalled.displayName);
+                NSSet *installedKeys = [NSSet setWithArray:
+                    LCNPSBLooseNameAliasKeys(aliasInstalled.displayName)];
+                for (NSDictionary *member in
+                         [self membersForEntry:entry]) {
+                    NSString *memberName = member[@"app"][@"name"];
+                    NSString *memberBase = LCNPSBLooseNameKey(memberName);
+                    for (NSString *key in
+                             LCNPSBLooseNameAliasKeys(memberName)) {
+                        if ([installedKeys containsObject:key] &&
+                            ([key isEqualToString:memberBase] ||
+                             [key isEqualToString:installedBase])) {
+                            exactAlias = YES;
+                            break;
+                        }
+                    }
+                    if (exactAlias) break;
+                }
+            }
+            if ([evidence[@"sources"] count] >= 2 || exactAlias) {
                 for (NSDictionary *member in
                          [self membersForEntry:entry]) {
                     NSDictionary *downloadable =
@@ -5760,6 +5981,7 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         } mutableCopy];
         // 激活过又删掉重加：恢复登记，首刷带 UDID 直接读已激活内容。
         BOOL restored = [self applySavedActivationToRecord:record];
+        [self applyBlacklistCooldownToRecord:record];
         @synchronized (self) { [_records addObject:record]; }
         [results addObject:@{@"link": link, @"outcome": @"added",
                              @"label": restored ? @"已添加 · 已恢复激活" : @"已添加"}];
@@ -5786,6 +6008,7 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
             @"addedAt": @([NSDate date].timeIntervalSince1970),
         } mutableCopy];
         [self applySavedActivationToRecord:record];
+        [self applyBlacklistCooldownToRecord:record];
         @synchronized (self) { [_records addObject:record]; }
         added++;
         [self refreshRecord:record force:YES completion:nil];
@@ -5852,7 +6075,8 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         }
         // 一个 wrapper 回调全部排队回调，一个不丢。
         [self refreshRecord:target force:[next[@"force"] boolValue]
-                 completion:^{
+            bypassStoreThrottle:[next[@"bypassStoreThrottle"] boolValue]
+                     completion:^{
             for (void (^done)(void) in pending) done();
         }];
     }
@@ -5970,12 +6194,16 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         for (NSString *key in @[@"etag", @"lastModified", @"lastError",
                                 @"lastErrorDetail", @"lastDataFingerprint",
                                 @"preferredFetchHost", @"lastBytes",
-                                @"isStore", @"unlockCode", @"udid"]) {
+                                @"isStore", @"unlockCode", @"udid",
+                                @"blacklistCooldownUntil",
+                                @"blacklistMessage",
+                                @"lastFetchAttemptAt"]) {
             [target removeObjectForKey:key];
         }
         target[@"lastFetchedAt"] = @0;
         target[@"urlString"] = cleanURL;
         [self applySavedActivationToRecord:target];
+        [self applyBlacklistCooldownToRecord:target];
     }
     [self saveRecords];
     [self rebuildCatalog];
@@ -6067,23 +6295,189 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     return urls;
 }
 
+
+#pragma mark 拉黑冷却与少拉取
+
+- (NSMutableDictionary *)savedBlacklistCooldowns {
+    id stored = [self storedObjectForKey:LCNPSBBlacklistCooldownsKey];
+    return [stored isKindOfClass:[NSDictionary class]]
+        ? [stored mutableCopy] : [NSMutableDictionary dictionary];
+}
+
+/// 把持久化冷却登记套到记录上（删源重加/改回旧地址都绕不过）。
+- (void)applyBlacklistCooldownToRecord:(NSMutableDictionary *)record {
+    NSString *key = [self activationKeyForURLString:record[@"urlString"]];
+    NSDictionary *saved = key.length > 0
+        ? [self savedBlacklistCooldowns][key] : nil;
+    NSTimeInterval until = [saved[@"until"] doubleValue];
+    if (until > [NSDate date].timeIntervalSince1970) {
+        record[@"blacklistCooldownUntil"] = @(until);
+        NSString *message = LCNPSBString(saved[@"message"]);
+        if (message.length > 0) record[@"blacklistMessage"] = message;
+    } else {
+        [record removeObjectForKey:@"blacklistCooldownUntil"];
+        [record removeObjectForKey:@"blacklistMessage"];
+    }
+}
+
+- (NSTimeInterval)blacklistCooldownRemainingForRecord:(NSDictionary *)record {
+    NSTimeInterval until = [record[@"blacklistCooldownUntil"] doubleValue];
+    NSTimeInterval remaining = until - [NSDate date].timeIntervalSince1970;
+    return remaining > 0 ? remaining : 0;
+}
+
+- (NSString *)blacklistCooldownTextForRecord:(NSDictionary *)record {
+    NSTimeInterval remaining =
+        [self blacklistCooldownRemainingForRecord:record];
+    if (remaining <= 0) return nil;
+    NSDate *until = [NSDate dateWithTimeIntervalSince1970:
+        [record[@"blacklistCooldownUntil"] doubleValue]];
+    NSDateFormatter *formatter = [[NSDateFormatter alloc] init];
+    formatter.locale = [NSLocale localeWithLocaleIdentifier:@"zh_CN"];
+    formatter.dateFormat = @"MM-dd HH:mm";
+    return [NSString stringWithFormat:
+        @"已被源主拉黑 · 冷却中至 %@，期间不拉取、只用缓存",
+        [formatter stringFromDate:until]];
+}
+
+- (void)markBlacklistCooldownForRecord:(NSMutableDictionary *)record
+                               message:(NSString *)message {
+    NSTimeInterval now = [NSDate date].timeIntervalSince1970;
+    NSTimeInterval until = now + LCNPSBBlacklistCooldownDuration;
+    // 已在冷却中不顺延：启动读缓存反复看到同一提示，
+    // 不能把 6 小时越推越远。
+    NSTimeInterval existing = [record[@"blacklistCooldownUntil"] doubleValue];
+    if (existing > now) until = existing;
+    record[@"blacklistCooldownUntil"] = @(until);
+    NSString *clean = LCNPSBTrim(message ?: @"");
+    if (clean.length > 240) clean = [clean substringToIndex:240];
+    if (clean.length > 0) record[@"blacklistMessage"] = clean;
+    record[@"lastError"] = [self blacklistCooldownTextForRecord:record];
+    record[@"lastErrorDetail"] = clean.length > 0 ? clean
+        : @"源返回拉黑提示，已自动停拉冷却。";
+    NSString *key = [self activationKeyForURLString:record[@"urlString"]];
+    if (key.length > 0) {
+        NSMutableDictionary *cooldowns = [self savedBlacklistCooldowns];
+        cooldowns[key] = @{@"until": @(until),
+                           @"message": clean ?: @""};
+        [self storeObject:cooldowns forKey:LCNPSBBlacklistCooldownsKey];
+    }
+    [self saveRecords];
+    LCNPSBPostChanged();
+}
+
+/// 用户在源详情手动解除：只解除、不自动拉源，下一次下拉才真拉，
+/// 免得点解除的瞬间又撞上拉黑判定。
+- (void)clearBlacklistCooldownForRecord:(NSDictionary *)record {
+    NSMutableDictionary *target = [self recordWithID:record[@"id"]];
+    if (target == nil) return;
+    [target removeObjectForKey:@"blacklistCooldownUntil"];
+    [target removeObjectForKey:@"blacklistMessage"];
+    [target removeObjectForKey:@"lastError"];
+    [target removeObjectForKey:@"lastErrorDetail"];
+    target[@"lastFetchAttemptAt"] = @0;
+    NSString *key = [self activationKeyForURLString:target[@"urlString"]];
+    if (key.length > 0) {
+        NSMutableDictionary *cooldowns = [self savedBlacklistCooldowns];
+        [cooldowns removeObjectForKey:key];
+        [self storeObject:cooldowns forKey:LCNPSBBlacklistCooldownsKey];
+    }
+    [self saveRecords];
+    LCNPSBPostChanged();
+}
+
+/// 强拉黑文案判定：源级字段命中拉黑/黑名单/blacklist 即算；
+/// 应用级要带设备/源主语境且无可下载版本，防「黑名单管理」
+/// 这类正常应用名误触发整源冷却。
+- (NSString *)blacklistMessageInText:(NSString *)text {
+    NSString *clean = LCNPSBTrim(text ?: @"");
+    if (clean.length == 0) return nil;
+    NSString *lower = clean.lowercaseString;
+    BOOL token = [clean containsString:@"拉黑"] ||
+        [clean containsString:@"黑名单"] ||
+        [lower containsString:@"blacklist"] ||
+        [lower containsString:@"blacklisted"];
+    return token ? clean : nil;
+}
+
+- (NSString *)blacklistMessageInPayload:(NSDictionary *)payload {
+    if (![payload isKindOfClass:[NSDictionary class]]) return nil;
+    for (NSString *field in @[@"name", @"message"]) {
+        NSString *hit = [self blacklistMessageInText:
+            LCNPSBString(payload[field])];
+        if (hit.length > 0) return hit;
+    }
+    // 源简介里提「黑名单功能」不算拉黑，要带设备/源主语境。
+    for (NSString *field in @[@"subtitle", @"description"]) {
+        NSString *text = LCNPSBString(payload[field]) ?: @"";
+        NSString *hit = [self blacklistMessageInText:text];
+        if (hit.length == 0) continue;
+        NSString *lower = text.lowercaseString;
+        if ([text containsString:@"本设备"] ||
+            [text containsString:@"源主"] ||
+            [text containsString:@"已被"] ||
+            [text containsString:@"无法继续"] ||
+            [lower containsString:@"blacklisted"] ||
+            [lower containsString:@"your device"]) return hit;
+    }
+    for (NSDictionary *app in payload[@"apps"] ?: @[]) {
+        if ([self downloadableVersionForApp:app] != nil) continue;
+        NSString *name = LCNPSBString(app[@"name"]) ?: @"";
+        NSString *detail = [NSString stringWithFormat:@"%@ %@ %@",
+            name, LCNPSBString(app[@"subtitle"]) ?: @"",
+            LCNPSBString(app[@"localizedDescription"]) ?: @""];
+        NSString *hit = [self blacklistMessageInText:detail];
+        if (hit.length == 0) continue;
+        NSString *lower = detail.lowercaseString;
+        BOOL context = [detail containsString:@"本设备"] ||
+            [detail containsString:@"源主"] ||
+            [detail containsString:@"站主"] ||
+            [detail containsString:@"已被"] ||
+            [detail containsString:@"无法继续"] ||
+            [lower containsString:@"blacklisted"] ||
+            [lower containsString:@"your device"];
+        if (context) return LCNPSBTrim(detail);
+    }
+    return nil;
+}
+
+/// 商店/解锁源判定（节流口径）：已知商店源、带解锁码或已填 UDID。
+- (BOOL)isStoreLikeRecord:(NSDictionary *)record {
+    return [self isStoreRecord:record] ||
+        LCNPSBString(record[@"unlockCode"]).length > 0 ||
+        [self effectiveUDIDForRecord:record].length > 0;
+}
+
 - (NSURL *)fetchURLForRecord:(NSDictionary *)record {
     NSURL *url = [NSURL URLWithString:record[@"urlString"] ?: @""];
     if (url == nil) return nil;
-    NSString *udid = [self effectiveUDIDForRecord:record];
-    // http 明文不带 UDID，避免明文泄露（源会按未绑定状态返回）。
-    if ([url.scheme.lowercaseString isEqualToString:@"http"]) return url;
-    if ((![self isStoreRecord:record] &&
-         LCNPSBString(record[@"unlockCode"]).length == 0) ||
-        udid.length == 0) return url;
     NSURLComponents *components = [NSURLComponents componentsWithURL:url
                                              resolvingAgainstBaseURL:NO];
-    NSMutableArray<NSURLQueryItem *> *items =
-        [(components.queryItems ?: @[]) mutableCopy];
-    [items filterUsingPredicate:
-        [NSPredicate predicateWithFormat:@"name != 'udid'"]];
-    [items addObject:[NSURLQueryItem queryItemWithName:@"udid" value:udid]];
-    components.queryItems = items;
+    if (components == nil) return url;
+    NSString *urlUDID = nil;
+    NSMutableArray<NSURLQueryItem *> *items = [NSMutableArray array];
+    for (NSURLQueryItem *item in components.queryItems ?: @[]) {
+        NSString *name = item.name.lowercaseString;
+        if ([name isEqualToString:@"udid"]) {
+            if (urlUDID.length == 0) urlUDID = LCNPSBTrim(item.value ?: @"");
+            continue;
+        }
+        // 解锁码永不进刷新 URL；未解锁/未绑定源连链接里自带的
+        // UDID 也剥掉，不拿设备标识去试探每个源（防拉黑叠加）。
+        if ([name isEqualToString:@"code"]) continue;
+        [items addObject:item];
+    }
+    // 只有已绑定解锁码的商店源才带 UDID（源靠它认已解锁状态）；
+    // 只填了 UDID 还没解锁的刷新不带。http 明文同样不带。
+    BOOL entitled = ![url.scheme.lowercaseString isEqualToString:@"http"] &&
+        LCNPSBString(record[@"unlockCode"]).length > 0;
+    NSString *udid = [self effectiveUDIDForRecord:record];
+    if (udid.length == 0) udid = urlUDID;
+    if (entitled && udid.length > 0) {
+        [items addObject:[NSURLQueryItem queryItemWithName:@"udid"
+                                                      value:udid]];
+    }
+    components.queryItems = items.count > 0 ? items : nil;
     return components.URL ?: url;
 }
 
@@ -6203,6 +6597,9 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
             NSString *firstError = nil;
             for (NSDictionary *record in records) {
                 if (LCNPSBBool(record[@"isLocalFile"], NO)) continue;
+                if ([strongSelf blacklistCooldownRemainingForRecord:record] > 0) {
+                    continue;
+                }
                 total++;
                 NSString *error = LCNPSBString(record[@"lastError"]);
                 if (error.length > 0) {
@@ -6302,6 +6699,14 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
 - (void)refreshRecord:(NSDictionary *)record
                 force:(BOOL)force
            completion:(void (^)(void))completion {
+    [self refreshRecord:record force:force bypassStoreThrottle:NO
+             completion:completion];
+}
+
+- (void)refreshRecord:(NSDictionary *)record
+                force:(BOOL)force
+    bypassStoreThrottle:(BOOL)bypassStoreThrottle
+           completion:(void (^)(void))completion {
     NSMutableDictionary *target = [self recordWithID:record[@"id"]];
     if (target == nil) {
         if (completion != nil) completion();
@@ -6309,6 +6714,13 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     }
     NSString *recordID = target[@"id"];
     if (LCNPSBBool(target[@"isLocalFile"], NO)) {
+        if (completion != nil) completion();
+        return;
+    }
+    // 拉黑冷却：自动/下拉/重试/添加首刷一律跳过，只用缓存。
+    if ([self blacklistCooldownRemainingForRecord:target] > 0) {
+        target[@"lastError"] =
+            [self blacklistCooldownTextForRecord:target];
         if (completion != nil) completion();
         return;
     }
@@ -6332,6 +6744,21 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         }
         return;
     }
+    // 商店/解锁源最小拉取间隔：60 秒内重复下拉用缓存不真拉，
+    // 防两插件交替刷新把带 UDID 请求叠到被源判异常。解锁成功
+    // 后读已解锁内容、304 无缓存补拉走 bypass，不受此限。
+    if (force && !bypassStoreThrottle &&
+        [self isStoreLikeRecord:target]) {
+        NSTimeInterval lastAttempt = MAX(
+            [target[@"lastFetchAttemptAt"] doubleValue],
+            [target[@"lastFetchedAt"] doubleValue]);
+        if (lastAttempt > 0 &&
+            [NSDate date].timeIntervalSince1970 - lastAttempt <
+                LCNPSBStoreForceRefreshInterval) {
+            if (completion != nil) completion();
+            return;
+        }
+    }
     NSTimeInterval lastFetched = [target[@"lastFetchedAt"] doubleValue];
     if (!force && lastFetched > 0 &&
         [[NSDate date] timeIntervalSince1970] - lastFetched < 5 * 60 &&
@@ -6349,7 +6776,8 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         return;
     }
     if (_activeRefreshes >= 10) {
-        [_refreshQueue addObject:@{@"id": recordID, @"force": @(force)}];
+        [_refreshQueue addObject:@{@"id": recordID, @"force": @(force),
+            @"bypassStoreThrottle": @(bypassStoreThrottle)}];
         if (completion != nil) {
             NSMutableArray *c = _fetchCompletions[recordID] ?: [NSMutableArray array];
             [c addObject:[completion copy]]; _fetchCompletions[recordID] = c;
@@ -6357,6 +6785,11 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         return;
     }
     _activeRefreshes++;
+    if ([self isStoreLikeRecord:target]) {
+        target[@"lastFetchAttemptAt"] =
+            @([NSDate date].timeIntervalSince1970);
+        [self saveRecords];
+    }
     [self bumpFetchGenerationForRecordID:recordID];
     _fetchUsedUDID[recordID] = @([fetchURL.query ?: @""
         containsString:@"udid="]);
@@ -6469,7 +6902,8 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         [record removeObjectForKey:@"etag"];
         [record removeObjectForKey:@"lastModified"];
         [_fetchUsedUDID removeObjectForKey:recordID];
-        [self refreshRecord:record force:YES completion:^{
+        [self refreshRecord:record force:YES bypassStoreThrottle:YES
+                 completion:^{
             for (void (^done)(void) in completions) done();
         }];
         return;
@@ -6477,11 +6911,18 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     if (status == 304) {
         [_fetchUsedUDID removeObjectForKey:recordID];
         record[@"lastFetchedAt"] = @([NSDate date].timeIntervalSince1970);
-        [record removeObjectForKey:@"lastError"];
-        [record removeObjectForKey:@"lastErrorDetail"];
+        NSString *blacklist304 =
+            [self blacklistMessageInPayload:_payloads[recordID]];
+        if (blacklist304.length > 0) {
+            [self markBlacklistCooldownForRecord:record
+                                         message:blacklist304];
+        } else {
+            [record removeObjectForKey:@"lastError"];
+            [record removeObjectForKey:@"lastErrorDetail"];
+            [self saveRecords];
+            LCNPSBPostChanged();
+        }
         _refreshFinishedAt[recordID] = [NSDate date];
-        [self saveRecords];
-        LCNPSBPostChanged();
     } else if (data.length > 0) {
         // 内容指纹没变就别再解析几 MB JSON、写缓存、重建目录：
         // 商店源不给 ETag 时下拉刷新大半时间耗在这。
@@ -6499,10 +6940,17 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
             if (etag.length > 0) record[@"etag"] = etag;
             if (lastModified.length > 0) record[@"lastModified"] = lastModified;
             record[@"lastFetchedAt"] = @([NSDate date].timeIntervalSince1970);
-            [record removeObjectForKey:@"lastError"];
-            [record removeObjectForKey:@"lastErrorDetail"];
+            NSString *blacklistSame =
+                [self blacklistMessageInPayload:_payloads[recordID]];
+            if (blacklistSame.length > 0) {
+                [self markBlacklistCooldownForRecord:record
+                                             message:blacklistSame];
+            } else {
+                [record removeObjectForKey:@"lastError"];
+                [record removeObjectForKey:@"lastErrorDetail"];
+                [self saveRecords];
+            }
             _refreshFinishedAt[recordID] = [NSDate date];
-            [self saveRecords];
             for (void (^done)(void) in completions) done();
             return;
         }
@@ -6511,12 +6959,43 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
             NSDictionary *payload = [self parseSourceData:data
                                              fallbackName:[self sourceNameForRecord:record]
                                                     error:&parseError];
+            NSString *blacklistMessage =
+                [self blacklistMessageInPayload:payload];
+            if (blacklistMessage.length == 0 && payload == nil) {
+                // 拉黑也可能以纯文本/错误 JSON 返回，解析不成源
+                // 数据时扫原文（限前 64KB，防大响应误扫）。
+                NSString *rawText = [[NSString alloc]
+                    initWithData:[data subdataWithRange:
+                        NSMakeRange(0, MIN(data.length, 64 * 1024))]
+                        encoding:NSUTF8StringEncoding] ?: @"";
+                blacklistMessage = [self blacklistMessageInText:rawText] ?:
+                    [self blacklistMessageInText:parseError];
+            }
             BOOL stillCurrent =
                 [self recordWithID:recordID] != nil &&
                 generation == [self fetchGenerationForRecordID:recordID] &&
                 [record[@"urlString"] isEqualToString:urlSnapshot];
-            if (payload != nil && stillCurrent) {
+            // 已有目录是不是好目录：旧缓存本身是拉黑提示页时
+            // hadPayload 为真也不能算好缓存。
+            NSDictionary *existingPayload = self->_payloads[recordID];
+            BOOL hadGoodPayload = existingPayload != nil &&
+                [self blacklistMessageInPayload:existingPayload].length == 0 &&
+                [existingPayload[@"apps"] count] > 0;
+            BOOL emptyOverwrite = payload != nil &&
+                blacklistMessage.length == 0 &&
+                [payload[@"apps"] count] == 0 && hadGoodPayload;
+            // 拉黑提示页/空响应不覆盖已有好缓存：冷却期继续
+            // 用旧目录参与搜索与更新判定。好响应同时写备份，
+            // 之后任何一轮拉黑都覆盖不掉。
+            if (payload != nil && stillCurrent && !emptyOverwrite &&
+                !(blacklistMessage.length > 0 && hadGoodPayload)) {
                 [data writeToURL:[self payloadCacheURLForRecord:record] atomically:YES];
+                if (blacklistMessage.length == 0 &&
+                    [payload[@"apps"] count] > 0) {
+                    [data writeToURL:
+                        [self goodPayloadCacheURLForRecord:record]
+                          atomically:YES];
+                }
                 [self saveMetadataForRecord:record payload:payload];
             }
             dispatch_async(dispatch_get_main_queue(), ^{
@@ -6528,7 +7007,39 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
                     for (void (^done)(void) in completions) done();
                     return;
                 }
-                if (payload != nil) {
+                if (payload != nil && blacklistMessage.length > 0) {
+                    [self->_fetchUsedUDID removeObjectForKey:recordID];
+                    record[@"lastFetchedAt"] =
+                        @([NSDate date].timeIntervalSince1970);
+                    record[@"isStore"] = payload[@"isStore"] ?: @YES;
+                    NSDictionary *existing = self->_payloads[recordID];
+                    BOOL existingGood = existing != nil &&
+                        [self blacklistMessageInPayload:existing].length == 0 &&
+                        [existing[@"apps"] count] > 0;
+                    if (!existingGood) {
+                        // 当前目录不是好目录：有备份恢复备份，
+                        // 没有才把提示页放进目录让用户看见。
+                        NSDictionary *good =
+                            [self goodCachedPayloadForRecord:record];
+                        [self setPayload:good ?: payload
+                             forRecordID:recordID];
+                        [self rebuildCatalog];
+                    }
+                    self->_refreshFinishedAt[recordID] = [NSDate date];
+                    [self markBlacklistCooldownForRecord:record
+                                                 message:blacklistMessage];
+                } else if (payload != nil &&
+                           [payload[@"apps"] count] == 0 &&
+                           [self->_payloads[recordID][@"apps"] count] > 0 &&
+                           [self blacklistMessageInPayload:
+                               self->_payloads[recordID]].length == 0) {
+                    // 空响应不覆盖好目录（源抽风/被限流时常见），
+                    // 保留旧目录，只记错误。
+                    [self->_fetchUsedUDID removeObjectForKey:recordID];
+                    record[@"lastError"] = @"源返回空列表，已保留上次目录";
+                    [self saveRecords];
+                    LCNPSBPostChanged();
+                } else if (payload != nil) {
                     [self setPayload:payload forRecordID:recordID];
                     // ETag 解析成功后才落盘，解析失败不更新校验头，
                     // 下次不会 304 拿旧数据当刷新成功。
@@ -6551,26 +7062,14 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
                     } else {
                         [self scheduleIncrementalCatalogRebuild];
                     }
-                    // 新加的商店源首刷没带 UDID（还不知道是商店源）：已填
-                    // UDID 且服务器已激活过时，立刻带 UDID 重读一次，
-                    // 直接读到已解锁内容，不用再走激活。只补读一次，
-                    // 第二次已带 UDID 不会循环。
-                    BOOL usedUDID = [self->_fetchUsedUDID[recordID] boolValue];
+                    // 不再首刷后立刻带 UDID 补拉一次：一轮刷新同源
+                    // 只拉一次。已绑定解锁码的首刷本就带 UDID；
+                    // 未解锁的等绑定后再读已解锁内容。
                     [self->_fetchUsedUDID removeObjectForKey:recordID];
-                    BOOL hasLocked = NO;
-                    for (NSDictionary *app in payload[@"apps"] ?: @[]) {
-                        if ([self downloadableVersionForApp:app] == nil) {
-                            hasLocked = YES;
-                            break;
-                        }
-                    }
-                    if (!usedUDID && LCNPSBBool(payload[@"isStore"], NO) &&
-                        [self effectiveUDIDForRecord:record].length > 0 &&
-                        hasLocked) {
-                        [record removeObjectForKey:@"etag"];
-                        [record removeObjectForKey:@"lastModified"];
-                        [self refreshRecord:record force:YES completion:nil];
-                    }
+                } else if (blacklistMessage.length > 0) {
+                    [self->_fetchUsedUDID removeObjectForKey:recordID];
+                    [self markBlacklistCooldownForRecord:record
+                                                 message:blacklistMessage];
                 } else {
                     [self->_fetchUsedUDID removeObjectForKey:recordID];
                     record[@"lastError"] = parseError ?: @"源数据解析失败";
@@ -6586,11 +7085,19 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         return;
     } else {
         [_fetchUsedUDID removeObjectForKey:recordID];
-        record[@"lastError"] = errorMessage ?: @"刷新失败";
-        record[@"lastErrorDetail"] = [NSString stringWithFormat:
-            @"%@\n地址：%@", errorMessage ?: @"刷新失败", record[@"urlString"] ?: @""];
-        [self saveRecords];
-        LCNPSBPostChanged();
+        NSString *blacklistError =
+            [self blacklistMessageInText:errorMessage];
+        if (blacklistError.length > 0) {
+            [self markBlacklistCooldownForRecord:record
+                                         message:blacklistError];
+        } else {
+            record[@"lastError"] = errorMessage ?: @"刷新失败";
+            record[@"lastErrorDetail"] = [NSString stringWithFormat:
+                @"%@\n地址：%@", errorMessage ?: @"刷新失败",
+                record[@"urlString"] ?: @""];
+            [self saveRecords];
+            LCNPSBPostChanged();
+        }
     }
     for (void (^done)(void) in completions) done();
 }
@@ -6781,20 +7288,57 @@ didCompleteWithError:(NSError *)error {
     return udid.length > 0 ? udid : nil;
 }
 
+/// 手填 UDID 记住：形状对才记全局，下次解锁别的源自动预填，
+/// 不用再手填。形状不对只存该源记录，不污染全局预填。
+- (void)rememberDeviceUDID:(NSString *)udid {
+    NSString *clean = LCNPSBTrim(udid ?: @"");
+    if (!LCNPSBIsRealUDID(clean)) return;
+    _udidCache = clean;
+    _udidCacheLoaded = YES;
+    [self storeObject:clean forKey:LCNPSBUDIDKey];
+}
+
+- (nullable NSString *)prefillUDIDForRecord:(NSDictionary *)record
+                               autoDetected:(nullable BOOL *)autoDetected {
+    if (autoDetected != NULL) *autoDetected = NO;
+    NSString *bound = [self effectiveUDIDForRecord:record];
+    if (bound.length > 0) return bound;
+    if (!_udidCacheLoaded) {
+        _udidCache = LCNPSBString([self storedObjectForKey:LCNPSBUDIDKey]);
+        _udidCacheLoaded = YES;
+    }
+    if (_udidCache.length > 0) return _udidCache;
+    NSString *detected = LCNPSBAutoDetectedUDID();
+    if (detected.length > 0 && autoDetected != NULL) *autoDetected = YES;
+    return detected;
+}
+
 - (void)setUDID:(NSString *)udid forRecord:(NSDictionary *)record {
+    [self setUDID:udid forRecord:record bypassStoreThrottle:NO];
+}
+
+- (void)setUDID:(NSString *)udid forRecord:(NSDictionary *)record
+    bypassStoreThrottle:(BOOL)bypassStoreThrottle {
     NSString *clean = LCNPSBTrim(udid ?: @"");
     NSMutableDictionary *target = [self recordWithID:record[@"id"]];
     if (target != nil) {
-        if (clean.length > 0) target[@"udid"] = clean;
+        if (clean.length > 0) {
+            target[@"udid"] = clean;
+            [self rememberDeviceUDID:clean];
+        }
         else [target removeObjectForKey:@"udid"];
         [target removeObjectForKey:@"etag"];
         [target removeObjectForKey:@"lastModified"];
         [self saveRecords];
-        [self refreshRecord:target force:YES completion:nil];
+        // 冷却中 refreshRecord 会直接跳过，只保存不拉取。
+        [self refreshRecord:target force:YES
+            bypassStoreThrottle:bypassStoreThrottle completion:nil];
     }
 }
 
 - (NSString *)unlockStateForRecord:(NSDictionary *)record {
+    NSString *cooldown = [self blacklistCooldownTextForRecord:record];
+    if (cooldown.length > 0) return cooldown;
     if ([self effectiveUDIDForRecord:record].length == 0) return @"未绑定 UDID";
     NSDictionary *payload = _payloads[record[@"id"]];
     if (payload == nil || ![self isStoreRecord:record]) return @"已填写 UDID";
@@ -6822,6 +7366,31 @@ didCompleteWithError:(NSError *)error {
         if (completion != nil) completion(NO, @"UDID 和解锁码都要填");
         return;
     }
+    NSMutableDictionary *gateTarget = [self recordWithID:record[@"id"]];
+    NSString *cooldown = gateTarget != nil
+        ? [self blacklistCooldownTextForRecord:gateTarget] : nil;
+    if (cooldown.length > 0) {
+        if (completion != nil) {
+            completion(NO, [cooldown stringByAppendingString:
+                @"，禁止重复提交解锁码"]);
+        }
+        return;
+    }
+    NSString *unlockRecordID = record[@"id"] ?: @"";
+    if ([_unlockingRecordIDs containsObject:unlockRecordID]) {
+        if (completion != nil) completion(NO, @"正在绑定，请勿重复提交");
+        return;
+    }
+    // 同一 UDID+解锁码已绑定且已有可下载内容：不重复 POST。
+    if (gateTarget != nil &&
+        [[self effectiveUDIDForRecord:gateTarget] isEqualToString:cleanUDID] &&
+        [LCNPSBString(gateTarget[@"unlockCode"]).uppercaseString
+            isEqualToString:cleanCode] &&
+        [self downloadableCountForRecord:gateTarget] > 0) {
+        if (completion != nil) completion(YES, @"已绑定，无需重复提交");
+        return;
+    }
+    [_unlockingRecordIDs addObject:unlockRecordID];
     NSURL *base = [NSURL URLWithString:record[@"urlString"] ?: @""];
     // http 明文源不在这里拦截：调用方（绑定页）先弹窗提醒明文风险，
     // 用户确认后才调到这里放行（大哥 2026-12-22 定口径）。
@@ -6834,6 +7403,7 @@ didCompleteWithError:(NSError *)error {
     components.queryItems = items.count > 0 ? items : nil;
     NSURL *url = components.URL;
     if (url == nil) {
+        [_unlockingRecordIDs removeObject:unlockRecordID];
         if (completion != nil) completion(NO, @"解锁地址生成失败");
         return;
     }
@@ -6860,6 +7430,7 @@ didCompleteWithError:(NSError *)error {
                                   error:NULL] : nil;
         dispatch_async(dispatch_get_main_queue(), ^{
             __strong typeof(weakSelf) strongSelf = weakSelf;
+            [strongSelf->_unlockingRecordIDs removeObject:unlockRecordID];
             NSInteger status = [response isKindOfClass:[NSHTTPURLResponse class]]
                 ? ((NSHTTPURLResponse *)response).statusCode : 0;
             NSString *message = nil;
@@ -6868,6 +7439,23 @@ didCompleteWithError:(NSError *)error {
                 : nil;
             if ([json isKindOfClass:[NSDictionary class]]) {
                 message = LCNPSBString(json[@"message"]) ?: LCNPSBString(json[@"msg"]);
+            }
+            NSString *blacklistMessage =
+                [strongSelf blacklistMessageInPayload:payload] ?:
+                [strongSelf blacklistMessageInText:message];
+            if (blacklistMessage.length > 0) {
+                NSMutableDictionary *target =
+                    [strongSelf recordWithID:record[@"id"]];
+                if (target != nil) {
+                    [strongSelf markBlacklistCooldownForRecord:target
+                                                       message:blacklistMessage];
+                }
+                if (completion != nil) {
+                    completion(NO, [strongSelf
+                        blacklistCooldownTextForRecord:target] ?:
+                        @"已被源主拉黑，已自动停拉冷却");
+                }
+                return;
             }
             if (error != nil || status < 200 || status >= 300) {
                 if (completion != nil) {
@@ -6906,6 +7494,7 @@ didCompleteWithError:(NSError *)error {
                 [strongSelf rememberActivationForRecord:record
                                                    udid:cleanUDID
                                                    code:cleanCode];
+                [strongSelf rememberDeviceUDID:cleanUDID];
                 if ([payload[@"apps"] count] > 0 && target != nil) {
                     target[@"udid"] = cleanUDID;
                     [target removeObjectForKey:@"etag"];
@@ -6922,7 +7511,8 @@ didCompleteWithError:(NSError *)error {
                     [strongSelf saveRecords];
                     [strongSelf rebuildCatalog];
                 } else {
-                    [strongSelf setUDID:cleanUDID forRecord:record];
+                    [strongSelf setUDID:cleanUDID forRecord:record
+                        bypassStoreThrottle:YES];
                 }
                 if (completion != nil) {
                     completion(YES, message.length > 0 ? message : @"解锁成功");
@@ -9240,47 +9830,53 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
     if (pinyinKey.length >= 2 && ![variants containsObject:pinyinKey]) {
         [variants addObject:pinyinKey];
     }
+    NSMutableSet *seenSearchCards = [NSMutableSet set];
     for (NSDictionary *entry in catalog) {
-        NSDictionary *visibleEntry = entry;
-        if (_sourceFilterID.length > 0) {
-            NSDictionary *filteredMember = nil;
-            for (NSDictionary *member in [_store membersForEntry:entry]) {
-                if ([member[@"sourceID"] isEqualToString:_sourceFilterID]) {
-                    filteredMember = member;
-                    break;
+        if (query.length == 0) {
+            NSDictionary *visibleEntry = entry;
+            if (_sourceFilterID.length > 0) {
+                NSDictionary *filteredMember = nil;
+                for (NSDictionary *member in [_store membersForEntry:entry]) {
+                    if ([member[@"sourceID"] isEqualToString:_sourceFilterID]) {
+                        filteredMember = member;
+                        break;
+                    }
                 }
+                if (filteredMember == nil) continue;
+                // 源筛选时卡片按该源成员显示（preferredMemberID
+                // 口径），不拿别源的名称/版本/链接冒充筛选源的。
+                NSMutableDictionary *copy = [entry mutableCopy];
+                copy[@"preferredMemberID"] = filteredMember[@"id"];
+                visibleEntry = copy;
             }
-            if (filteredMember == nil) continue;
-            // 源筛选时卡片按该源成员显示（preferredMemberID 口径），
-            // 不拿别源的名称/版本/链接冒充筛选源的。
-            NSMutableDictionary *copy = [entry mutableCopy];
-            copy[@"preferredMemberID"] = filteredMember[@"id"];
-            visibleEntry = copy;
+            [visible addObject:visibleEntry];
+            continue;
         }
-        if (query.length > 0) {
-            // 合并条目按全部成员搜索（目录 searchText 已合并，
-            // 这里再逐成员兜底，旧目录/单源条目同样能找到）。
+        // 搜索按源条目分别出卡（同旧截图）：分组把多源同名
+        // 合并成一张，搜「果」看起来越来越少。默认列表仍
+        // 合并，搜索时每个命中成员一张卡、各按该成员显示。
+        for (NSDictionary *member in [_store membersForEntry:entry]) {
+            if (_sourceFilterID.length > 0 &&
+                ![member[@"sourceID"] isEqualToString:_sourceFilterID]) {
+                continue;
+            }
             BOOL matches = NO;
             for (NSString *variant in variants) {
-                if ([entry[@"searchText"] containsString:variant]) {
+                if ([member[@"searchText"] containsString:variant]) {
                     matches = YES;
                     break;
                 }
             }
-            if (!matches) {
-                for (NSDictionary *member in [_store membersForEntry:entry]) {
-                    for (NSString *variant in variants) {
-                        if ([member[@"searchText"] containsString:variant]) {
-                            matches = YES;
-                            break;
-                        }
-                    }
-                    if (matches) break;
-                }
-            }
             if (!matches) continue;
+            NSString *cardKey = [NSString stringWithFormat:@"%@|%@|%@",
+                member[@"id"] ?: @"", member[@"app"][@"name"] ?: @"",
+                member[@"sourceID"] ?: @""];
+            if ([seenSearchCards containsObject:cardKey]) continue;
+            [seenSearchCards addObject:cardKey];
+            NSMutableDictionary *copy = [entry mutableCopy];
+            copy[@"preferredMemberID"] = member[@"id"];
+            [visible addObject:copy];
         }
-        [visible addObject:visibleEntry];
     }
     _visibleCache = [visible copy];
     _visibleCacheKey = cacheKey;
@@ -9935,6 +10531,8 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
         }
         return @"正在刷新…";
     }
+    NSString *cooldown = [_store blacklistCooldownTextForRecord:record];
+    if (cooldown.length > 0) return cooldown;
     if (LCNPSBString(record[@"lastError"]).length > 0) {
         return [NSString stringWithFormat:@"刷新失败 · %@", record[@"lastError"]];
     }
@@ -11219,16 +11817,21 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     _statusLabel.frame = CGRectMake(20.0, 126.0, width - 40.0, 40.0);
     _statusLabel.autoresizingMask = UIViewAutoresizingFlexibleWidth;
     [self.view addSubview:_statusLabel];
-    UILabel *hint = LCNPSBLabel(
-        @"LiveContainer 里拿不到设备 UDID，需要手动填写。填好 UDID 和解锁码后点绑定，"
-        @"服务器回复会原样显示。只填 UDID 保存也可以先试刷新。",
+    BOOL autoDetected = NO;
+    NSString *prefillUDID = [_store prefillUDIDForRecord:_record
+                                             autoDetected:&autoDetected];
+    UILabel *hint = LCNPSBLabel(autoDetected
+        ? @"已从签名文件自动填入本机 UDID，可修改。填好解锁码后点绑定，"
+          @"服务器回复会原样显示。"
+        : @"LiveContainer 里拿不到设备 UDID，需要手动填写（填一次会记住）。"
+          @"填好 UDID 和解锁码后点绑定，服务器回复会原样显示。",
         13.5, UIFontWeightRegular, [UIColor secondaryLabelColor]);
     hint.numberOfLines = 0;
     hint.frame = CGRectMake(20.0, 170.0, width - 40.0, 58.0);
     hint.autoresizingMask = UIViewAutoresizingFlexibleWidth;
     [self.view addSubview:hint];
     _udidField = [self field:@"设备 UDID" y:236.0];
-    _udidField.text = [_store effectiveUDIDForRecord:_record];
+    _udidField.text = prefillUDID;
     _codeField = [self field:@"解锁码" y:298.0];
     _codeField.text = _record[@"unlockCode"];
     UIButton *paste = [UIButton buttonWithType:UIButtonTypeCustom];
@@ -11246,6 +11849,11 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     bind.titleLabel.font = [UIFont systemFontOfSize:17.0 weight:UIFontWeightBold];
     [bind addTarget:self action:@selector(bindTapped)
    forControlEvents:UIControlEventTouchUpInside];
+    if ([_store blacklistCooldownRemainingForRecord:_record] > 0) {
+        bind.enabled = NO;
+        bind.alpha = 0.45;
+        [bind setTitle:@"冷却中，禁止重复提交" forState:UIControlStateNormal];
+    }
     [self.view addSubview:bind];
     UIButton *saveOnly = [UIButton buttonWithType:UIButtonTypeCustom];
     [saveOnly setTitle:@"只保存 UDID 并刷新" forState:UIControlStateNormal];
@@ -12010,7 +12618,11 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
                     (long)llround(progress.doubleValue * 100)]
                 : @"正在刷新…"}];
     }
-    if (LCNPSBString(_record[@"lastError"]).length > 0) {
+    NSString *cooldownText =
+        [_store blacklistCooldownTextForRecord:_record];
+    if (cooldownText.length > 0) {
+        [rows addObject:@{@"kind": @"cooldown", @"text": cooldownText}];
+    } else if (LCNPSBString(_record[@"lastError"]).length > 0) {
         [rows addObject:@{@"kind": @"error",
                           @"text": _record[@"lastError"]}];
     }
@@ -12126,7 +12738,21 @@ heightForRowAtIndexPath:(NSIndexPath *)indexPath {
     label.frame = CGRectMake(14.0, 4.0, width - 160.0, height - 16.0);
     [banner addSubview:label];
     __weak typeof(self) weakSelf = self;
-    if ([kind isEqualToString:@"error"]) {
+    if ([kind isEqualToString:@"cooldown"]) {
+        label.textColor = [UIColor systemRedColor];
+        UIButton *clear = [UIButton buttonWithType:UIButtonTypeCustom];
+        [clear setTitle:@"解除冷却" forState:UIControlStateNormal];
+        [clear setTitleColor:[UIColor systemBlueColor]
+                    forState:UIControlStateNormal];
+        clear.frame = CGRectMake(width - 32.0 - 92.0, 8.0, 80.0, 32.0);
+        [clear addAction:[UIAction actionWithHandler:
+            ^(__kindof UIAction *action) {
+                [weakSelf.store clearBlacklistCooldownForRecord:
+                    weakSelf.record];
+                [weakSelf rebuild];
+            }] forControlEvents:UIControlEventTouchUpInside];
+        [banner addSubview:clear];
+    } else if ([kind isEqualToString:@"error"]) {
         UIButton *detail = [UIButton buttonWithType:UIButtonTypeCustom];
         [detail setTitle:@"详情" forState:UIControlStateNormal];
         [detail setTitleColor:[UIColor systemBlueColor] forState:UIControlStateNormal];
