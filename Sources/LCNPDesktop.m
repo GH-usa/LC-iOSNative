@@ -326,7 +326,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 /// 编辑模式点左上角减号徽标。
 @property (nonatomic, copy) LCNPAppIconViewHandler onMinusTap;
 /// 下载/安装中状态（kind/progress，nil=正常）：原生式压暗图标
-/// + 中央进度环/百分比，安装中转圈；装完置 nil 恢复。
+/// + 中央进度环/百分比，安装估算进度；装完置 nil 恢复。
 @property (nonatomic, copy) NSDictionary *installState;
 - (void)configureWithApp:(LCNPAppModel *)app showsLabel:(BOOL)showsLabel;
 /// 缓存里已有真图标就换上（占位图阶段用）。返回是否已是真图标。
@@ -356,7 +356,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 @property (nonatomic, strong) CAShapeLayer *installRingTrackLayer;
 @property (nonatomic, strong) CAShapeLayer *installRingLayer;
 @property (nonatomic, strong) UILabel *installProgressLabel;
-@property (nonatomic, strong) UIActivityIndicatorView *installSpinner;
+@property (nonatomic, strong) UIImageView *installSymbolView;
 @property (nonatomic, strong) UIPanGestureRecognizer *dragPan;
 @property (nonatomic, strong) UILongPressGestureRecognizer *editLongPress;
 @property (nonatomic, assign) BOOL longPressFired;
@@ -467,12 +467,11 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     self.installProgressLabel.textAlignment = NSTextAlignmentCenter;
     self.installProgressLabel.userInteractionEnabled = NO;
     [self.installOverlayView addSubview:self.installProgressLabel];
-    self.installSpinner = [[UIActivityIndicatorView alloc]
-        initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
-    self.installSpinner.color = [UIColor whiteColor];
-    self.installSpinner.hidesWhenStopped = YES;
-    self.installSpinner.userInteractionEnabled = NO;
-    [self.installOverlayView addSubview:self.installSpinner];
+    self.installSymbolView = [[UIImageView alloc] initWithFrame:CGRectZero];
+    self.installSymbolView.tintColor = [UIColor whiteColor];
+    self.installSymbolView.contentMode = UIViewContentModeScaleAspectFit;
+    self.installSymbolView.userInteractionEnabled = NO;
+    [self.installOverlayView addSubview:self.installSymbolView];
 
     self.nameLabel = [[UILabel alloc] initWithFrame:CGRectZero];
     self.nameLabel.font = [UIFont systemFontOfSize:12.0];
@@ -725,9 +724,10 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 }
 
 
-/// 下载/安装中状态上格：压暗 + 进度环/百分比，安装中转圈，
-/// 排队显示「等待」，暂停显示百分比。置 nil 立刻恢复正常图标
-/// （停转圈、去压暗），装完/失败/取消都走这里清掉。
+/// 下载/安装中状态上格：压暗 + 进度环/百分比（与商店同
+/// 口径，安装估算、待安装 100%），圈内暂停/播放图标，
+/// 排队显示「等待」。置 nil 立刻恢复正常图标（去压暗），
+/// 装完/失败/取消都走这里清掉。
 - (void)setInstallState:(NSDictionary *)installState {
     _installState = [installState copy];
     [self setupIfNeeded];
@@ -746,41 +746,39 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     NSDictionary *state = self.installState;
     if (state == nil) {
         self.installOverlayView.hidden = YES;
-        [self.installSpinner stopAnimating];
         [self.installRingLayer removeAnimationForKey:@"LCNPInstallSpin"];
         return;
     }
     NSString *kind = state[@"kind"] ?: @"";
     double progress = MIN(1.0, MAX(0.0, [state[@"progress"] doubleValue]));
-    BOOL installing = [kind isEqualToString:@"installing"];
+    BOOL paused = [kind isEqualToString:@"paused"];
     self.installOverlayView.hidden = NO;
     self.installOverlayView.backgroundColor = [UIColor
-        colorWithWhite:0.0
-                 alpha:[kind isEqualToString:@"paused"] ? 0.55 : 0.45];
-    if (installing) {
-        // 安装阶段没有真实进度：原生转圈，不假装百分比。
-        self.installRingTrackLayer.hidden = YES;
-        self.installRingLayer.hidden = YES;
-        self.installProgressLabel.hidden = YES;
-        [self.installSpinner startAnimating];
-    } else {
-        [self.installSpinner stopAnimating];
-        self.installRingTrackLayer.hidden = NO;
-        self.installRingLayer.hidden = NO;
-        self.installProgressLabel.hidden = NO;
-        [CATransaction begin];
-        [CATransaction setDisableActions:YES];
-        self.installRingLayer.strokeEnd = progress;
-        [CATransaction commit];
-        self.installProgressLabel.text =
-            [kind isEqualToString:@"queued"]
-                ? @"等待"
-                : [NSString stringWithFormat:@"%ld%%",
-                      (long)llround(progress * 100.0)];
-        self.installProgressLabel.font = [UIFont
-            systemFontOfSize:[kind isEqualToString:@"queued"] ? 11.0 : 12.0
-                      weight:UIFontWeightSemibold];
-    }
+        colorWithWhite:0.0 alpha:paused ? 0.55 : 0.45];
+    // 与商店同口径：全程进度环+百分比（下载真实进度、安装
+    // 估算进度、待安装 100%），不再安装中只转圈没百分比；
+    // 圈内暂停图标、已暂停播放图标，点按暂停/续传不变。
+    self.installRingTrackLayer.hidden = NO;
+    self.installRingLayer.hidden = NO;
+    self.installProgressLabel.hidden = NO;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    self.installRingLayer.strokeEnd = progress;
+    [CATransaction commit];
+    self.installProgressLabel.text =
+        [kind isEqualToString:@"queued"]
+            ? @"等待"
+            : [NSString stringWithFormat:@"%ld%%",
+                  (long)llround(progress * 100.0)];
+    self.installProgressLabel.font = [UIFont
+        systemFontOfSize:[kind isEqualToString:@"queued"] ? 11.0 : 12.0
+                  weight:UIFontWeightSemibold];
+    UIImageSymbolConfiguration *configuration =
+        [UIImageSymbolConfiguration configurationWithPointSize:13.0
+                                                        weight:UIFontWeightSemibold];
+    self.installSymbolView.image = [UIImage
+        systemImageNamed:paused ? @"play.fill" : @"pause.fill"
+       withConfiguration:configuration];
 }
 
 - (void)configureWithApp:(LCNPAppModel *)app showsLabel:(BOOL)showsLabel {
@@ -925,8 +923,10 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         CGFloat side = MIN(CGRectGetWidth(overlayBounds),
                            CGRectGetHeight(overlayBounds));
         CGFloat radius = LCNPClamp(side * 0.24, 12.0, 18.0);
+        // 圈心上移给圈下百分比留位（与商店圈+圈下百分比同口径），
+        // 小图标（Dock）百分比仍落在图标内不溢出。
         CGPoint center = CGPointMake(CGRectGetMidX(overlayBounds),
-                                     CGRectGetMidY(overlayBounds));
+                                     CGRectGetMidY(overlayBounds) - 8.0);
         UIBezierPath *ringPath = [UIBezierPath
             bezierPathWithArcCenter:center radius:radius
                          startAngle:-M_PI_2
@@ -938,9 +938,10 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         self.installRingLayer.path = ringPath.CGPath;
         CGFloat labelWidth = MAX(28.0, side - 8.0);
         self.installProgressLabel.frame = CGRectMake(
-            center.x - labelWidth / 2.0, center.y - 9.0,
-            labelWidth, 18.0);
-        self.installSpinner.center = center;
+            center.x - labelWidth / 2.0, center.y + radius + 1.0,
+            labelWidth, 16.0);
+        self.installSymbolView.frame = CGRectMake(
+            center.x - 8.0, center.y - 8.0, 16.0, 16.0);
     }
     {
         CGRect previewBounds = self.folderPreviewView.bounds;
@@ -990,7 +991,12 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         self.nameLabel.textAlignment = NSTextAlignmentCenter;
         self.nameLabel.numberOfLines = 2;
         CGFloat labelY = CGRectGetMaxY(self.iconImageView.frame) + 3.0;
-        CGFloat labelHeight = MAX(0.0, CGRectGetHeight(self.bounds) - labelY);
+        // 标题框只给两行高：框太高时单行字在框内垂直居中、
+        // textRect 起点随框高漂移，蓝点按它算就偏下对不齐
+        // 名称首行。框高定死两行，点心与首行文字恒对齐。
+        CGFloat labelHeight = MIN(
+            MAX(0.0, CGRectGetHeight(self.bounds) - labelY),
+            ceil(self.nameLabel.font.lineHeight * 2.0));
         self.nameLabel.frame = CGRectMake(2.0, labelY,
                                           CGRectGetWidth(self.bounds) - 4.0, labelHeight);
     }
@@ -1265,6 +1271,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 @property (nonatomic, strong) NSSet<NSString *>
     *installingSuppressedFolderNames;
 @property (nonatomic, copy) NSString *installStateSignature;
+@property (nonatomic, strong) NSTimer *installProgressTimer;
 - (CGPoint)dragIconCenter;
 - (void)clearFolderCandidate;
 @property (nonatomic, strong) UITapGestureRecognizer *editBlankTapGesture;
@@ -3079,6 +3086,36 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     if (!self.isViewLoaded) return;
     NSString *oldSignature = self.installStateSignature;
     [self updateDesktopInstallStates];
+    // 安装估算百分比要走字：有安装中任务且桌面可见时 1 秒
+    // 本地刷新（只读快照查表），装完/离页停表。
+    BOOL hasInstalling = NO;
+    for (NSDictionary *state in
+         self.installStatesByFolderName.allValues ?: @[]) {
+        if ([state[@"kind"] isEqualToString:@"installing"]) {
+            hasInstalling = YES;
+            break;
+        }
+    }
+    if (hasInstalling && self.view.window != nil) {
+        if (self.installProgressTimer == nil) {
+            __weak typeof(self) weakSelf = self;
+            self.installProgressTimer = [NSTimer
+                scheduledTimerWithTimeInterval:1.0 repeats:YES
+                                         block:^(NSTimer *timer) {
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                if (strongSelf == nil ||
+                    strongSelf.view.window == nil) {
+                    [timer invalidate];
+                    strongSelf.installProgressTimer = nil;
+                    return;
+                }
+                [strongSelf refreshDesktopInstallStates];
+            }];
+        }
+    } else if (self.installProgressTimer != nil) {
+        [self.installProgressTimer invalidate];
+        self.installProgressTimer = nil;
+    }
     if (![oldSignature isEqualToString:self.installStateSignature]) {
         [self applyApps:self.allApps ?: @[]];
         return;

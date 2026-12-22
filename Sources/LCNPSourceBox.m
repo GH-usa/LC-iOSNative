@@ -2670,21 +2670,10 @@ static const void *LCNPSBEngineQueueKey = &LCNPSBEngineQueueKey;
     job[@"finishedAt"] = @([NSDate date].timeIntervalSince1970);
     [job removeObjectForKey:@"errorMessage"];
     [_tasks removeObjectForKey:jobID];
-    if (pauseAfter) {
-        // 合并中点了暂停：合并完停在待安装（deferred 且不带
-        // dispatchQueuedAt，重启恢复/对账都不会自动派发），
-        // 不走 onJobCompleted 自动发送；用户点发送安装或
-        // 全部更新时才重新 queueDispatch。
-        job[@"dispatchState"] = @"deferred";
-        job[@"dispatchManual"] = @NO;
-        [job removeObjectForKey:@"dispatchQueuedAt"];
-        [job removeObjectForKey:@"dispatchStartedAt"];
-        [job removeObjectForKey:@"dispatchMessage"];
-        [self saveJobs];
-        LCNPSBPostChanged();
-        [self pumpQueue];
-        return;
-    }
+    // 合并完成即 100%：合并中点过暂停也不停待安装，
+    // 下载已完成直接自动派发静默覆盖原包（pauseAfter
+    // 只影响 needsMore 还要补段时停 paused，见上）。
+    (void)pauseAfter;
     [self saveJobs];
     LCNPSBPostChanged();
     if (self.onJobCompleted != nil) self.onJobCompleted([job copy]);
@@ -9590,8 +9579,23 @@ didCompleteWithError:(NSError *)error {
             kind = @"installing";
         }
         if (kind == nil) continue;
-        double progress = [kind isEqualToString:@"installing"]
-            ? 1.0 : [engine progressForJob:job];
+        // 与商店同口径：待安装（deferred）100%，已派发安装中
+        // 估算 25% 起爬封顶 92%，下载/暂停真实进度。
+        double progress = 0.0;
+        if ([kind isEqualToString:@"installing"]) {
+            if ([dispatch isEqualToString:@"deferred"]) {
+                progress = 1.0;
+            } else {
+                NSTimeInterval since =
+                    [job[@"dispatchStartedAt"] doubleValue];
+                NSTimeInterval elapsed = since > 0
+                    ? MAX(0, [NSDate date].timeIntervalSince1970 - since)
+                    : 0;
+                progress = MIN(0.92, 0.25 + elapsed / 180.0);
+            }
+        } else {
+            progress = [engine progressForJob:job];
+        }
         progress = MIN(1.0, MAX(0.0, progress));
         NSMutableDictionary *item = [@{
             @"jobID": LCNPSBString(job[@"id"]) ?: @"",
@@ -10568,6 +10572,17 @@ didCompleteWithError:(NSError *)error {
         return;
     }
     LCNPSBDownloadEngine *engine = [LCNPSBDownloadEngine sharedEngine];
+    // 派发占用卡死自愈：_dispatching 指向的任务已不存在或
+    // 不在 waitingResult（已失败/暂停/被删），占用不释放会
+    // 堵住后面所有 deferred，商店 100% 永远不覆盖。清掉泵队列。
+    if (_dispatching) {
+        NSDictionary *occupying = _dispatchingJobID.length > 0
+            ? [engine jobWithID:_dispatchingJobID] : nil;
+        if (occupying == nil ||
+            ![occupying[@"dispatchState"] isEqualToString:@"waitingResult"]) {
+            [self clearDispatching];
+        }
+    }
     BOOL anyWaiting = NO;
     for (NSDictionary *job in [engine jobsSnapshot]) {
         if (![job[@"dispatchState"] isEqualToString:@"waitingResult"]) continue;
@@ -10857,13 +10872,19 @@ didCompleteWithError:(NSError *)error {
         // 派发队列只在内存：重启/队列丢失后本轮真排队
         // （带 dispatchQueuedAt）的 deferred 恢复续派；
         // 无 queuedAt 的旧残留不自动发，下载页提示手动。
-        if (!_dispatching) {
+        {
+            // completed+deferred 一律恢复自动派发（含无 queuedAt
+            // 的合并暂停残留）：dispatchJob 有防降级，旧包不会
+            // 覆盖已装新版。旧口径只认带 queuedAt 且 !_dispatching，
+            // 100% 待安装永远停暂停态不覆盖。
             NSMutableArray<NSDictionary *> *deferred = [NSMutableArray array];
             for (NSDictionary *job in [engine jobsSnapshot]) {
                 if ([job[@"state"] isEqualToString:@"completed"] &&
-                    [job[@"dispatchState"] isEqualToString:@"deferred"] &&
-                    [job[@"dispatchQueuedAt"] doubleValue] > 0 &&
-                    ![_dispatchQueue containsObject:job[@"id"] ?: @""]) {
+                    ([job[@"dispatchState"] isEqualToString:@"deferred"] ||
+                     [job[@"dispatchState"] isEqualToString:@"notDispatched"] ||
+                     job[@"dispatchState"] == nil) &&
+                    ![_dispatchQueue containsObject:job[@"id"] ?: @""] &&
+                    ![_dispatchingJobID isEqualToString:job[@"id"] ?: @""]) {
                     [deferred addObject:job];
                 }
             }

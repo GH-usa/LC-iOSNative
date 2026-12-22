@@ -1962,7 +1962,9 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
                         strongSelf.checkingUpdate = NO;
                         [strongSelf.tableView reloadData];
                         LCNPShowAlert(strongSelf, @"已是最新",
-                            @"暂无正式发布，当前 v1 为最新测试版。");
+                            [NSString stringWithFormat:
+                                @"暂无正式发布，当前 v%@ 为最新测试版。",
+                                LCNPVersion]);
                     });
                 } else {
                     [strongSelf finishUpdateCheckWithInfo:nil
@@ -2111,7 +2113,9 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     if (info == nil) {
         [self refreshPreviousUpdateInfo];
         LCNPShowAlert(self, @"恢复失败",
-            @"没有可恢复的上一版本（当前 v1 之前没有正式版）。");
+            [NSString stringWithFormat:
+                @"没有可恢复的上一版本（当前 v%@ 之前没有正式版）。",
+                LCNPVersion]);
         return;
     }
     UIAlertController *alert = [UIAlertController
@@ -2216,6 +2220,8 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
             contentsOfDirectoryAtURL:directory
           includingPropertiesForKeys:nil options:0 error:NULL];
         NSURL *fallback = nil;
+        NSString *preferredName = [NSString stringWithFormat:
+            @"LC-iOSNative_v%@.dylib", LCNPVersion];
         for (NSURL *entry in entries) {
             NSString *name = entry.lastPathComponent;
             NSString *base = [name hasSuffix:@".disabled"]
@@ -2223,7 +2229,7 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
                 : name;
             if (![base hasPrefix:@"LC-iOSNative"] ||
                 ![base.lowercaseString hasSuffix:@".dylib"]) continue;
-            if ([base isEqualToString:@"LC-iOSNative_v1.dylib"]) {
+            if ([base isEqualToString:preferredName]) {
                 return entry;
             }
             if (fallback == nil) fallback = entry;

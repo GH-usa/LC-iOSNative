@@ -2975,6 +2975,36 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
     }
 }
 
+/// 外部关闭（竖列红叉/长按、上滑关卡）后同步切换卡：
+/// switcherStates 是打开时的快照，不重建的话已关应用的卡
+/// 还留在切换器里（红叉关了、卡没划掉）。按当前运行客体
+/// 重新取序重建，选中卡还在就保持选中它，关的是最后一张
+/// 就收切换器回桌面。竖列/红点一并同步，不等轮询。
+- (void)refreshSwitcherAfterExternalClose {
+    [[LCNPFloatingBallManager sharedManager]
+        syncHostGuestVisible:[self hasVisibleGuestWindow]];
+    if (!self.switcherPresented) return;
+    LCNPGuestState *selectedState = nil;
+    if (self.switcherSelectedIndex >= 0 &&
+        self.switcherSelectedIndex < (NSInteger)self.switcherStates.count) {
+        selectedState = self.switcherStates[self.switcherSelectedIndex];
+    }
+    NSArray<LCNPGuestState *> *states = [self orderedSwitcherStates];
+    if (states.count == 0) {
+        [self dismissAppSwitcher];
+        [[LCNPDesktopManager sharedManager] showDesktopFromFloatingBall];
+        return;
+    }
+    self.switcherStates = states;
+    NSUInteger keptIndex = selectedState != nil
+        ? [states indexOfObject:selectedState] : NSNotFound;
+    self.switcherSelectedIndex = keptIndex != NSNotFound
+        ? (NSInteger)keptIndex
+        : MAX(0, MIN(self.switcherSelectedIndex,
+                     (NSInteger)states.count - 1));
+    [self buildAppSwitcherAnimated:YES];
+}
+
 - (BOOL)closeFloatingDockApp:(LCNPAppModel *)app
                   completion:(void (^ _Nullable)(void))completion {
     if (app == nil) return NO;
@@ -3005,12 +3035,29 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
             }
             if (loose.count == 1) target = loose.firstObject;
         }
-        if (target == nil) return NO;
-        // 竖列 completion 只刷新列表，隐藏兜底也回调如实显示。
-        return [self closeGuestState:target
-                           iconFrame:CGRectZero
-                notifyHiddenFallback:YES
-                          completion:completion];
+        if (target == nil) {
+            // 没认准客体不关，但切换卡可能已是过期快照，
+            // 同步一次把已不在运行的卡划掉。
+            [self refreshSwitcherAfterExternalClose];
+            return NO;
+        }
+        // 关完先同步切换卡划掉对应卡，再回调竖列刷新列表；
+        // 隐藏兜底也回调如实显示仍在运行。
+        __weak typeof(self) weakSelf = self;
+        BOOL closed = [self closeGuestState:target
+                                  iconFrame:CGRectZero
+                       notifyHiddenFallback:YES
+                                 completion:^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            [strongSelf refreshSwitcherAfterExternalClose];
+            if (completion != nil) completion();
+        }];
+        if (!closed) {
+            // closeWindow 不可用没关掉：卡如实保留，只同步
+            // 一次过期快照，不假装已划掉。
+            [self refreshSwitcherAfterExternalClose];
+        }
+        return closed;
     } @catch (NSException *exception) {
         return NO;
     }
@@ -3632,21 +3679,7 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
     void (^refresh)(void) = ^{
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (strongSelf == nil) return;
-        // 竖列/红点同步不等 2 秒轮询。
-        [[LCNPFloatingBallManager sharedManager]
-            syncHostGuestVisible:[strongSelf hasVisibleGuestWindow]];
-        if (!strongSelf.switcherPresented) return;
-        NSArray<LCNPGuestState *> *states =
-            [strongSelf orderedSwitcherStates];
-        if (states.count == 0) {
-            [strongSelf dismissAppSwitcher];
-            [[LCNPDesktopManager sharedManager] showDesktopFromFloatingBall];
-            return;
-        }
-        strongSelf.switcherStates = states;
-        strongSelf.switcherSelectedIndex = MAX(0, MIN(
-            strongSelf.switcherSelectedIndex, (NSInteger)states.count - 1));
-        [strongSelf buildAppSwitcherAnimated:YES];
+        [strongSelf refreshSwitcherAfterExternalClose];
     };
     // 直接关卡片对应的原客体对象，不再换成应用模型重新查找，
     // 同名/同 bundle 多容器不会关到另一个。刷新回调隐藏兜底
@@ -4083,11 +4116,7 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
             if (![strongSelf.states containsObject:state]) {
                 [strongSelf.states addObject:state];
             }
-            if (strongSelf.switcherPresented) {
-                strongSelf.switcherStates =
-                    [strongSelf orderedSwitcherStates];
-                [strongSelf buildAppSwitcherAnimated:YES];
-            }
+            [strongSelf refreshSwitcherAfterExternalClose];
             [strongSelf showGuestCloseFailureFeedback];
             return;
         }
