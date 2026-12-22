@@ -2780,9 +2780,14 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
     UIView *clone = [self transitionCloneForState:state frame:fromFrame];
     clone.layer.cornerRadius = cornerRadius;
     clone.layer.shadowColor = [UIColor blackColor].CGColor;
-    clone.layer.shadowOpacity = 0.28;
-    clone.layer.shadowRadius = 24.0;
-    clone.layer.shadowOffset = CGSizeMake(0.0, 10.0);
+    clone.layer.shadowOpacity = 0.22;
+    clone.layer.shadowRadius = 18.0;
+    clone.layer.shadowOffset = CGSizeMake(0.0, 8.0);
+    // 显式 shadowPath：无 path 时阴影逐帧离屏重算，是展开掉帧主因；
+    // 给定 path 后只插值路径，渲染服务器直接合成。
+    clone.layer.shadowPath = [UIBezierPath
+        bezierPathWithRoundedRect:clone.bounds
+                     cornerRadius:cornerRadius].CGPath;
     [root.view addSubview:clone];
     [self.transitionWindows addObject:window];
     window.hidden = NO;
@@ -2801,24 +2806,21 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                                  (int64_t)(0.6 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), finish);
-    // 打开照原生 iOS：图标原位原尺寸长成全屏，约 0.38 秒临界
-    // 阻尼不弹跳；快照保持全屏尺寸居中被窗口裁切揭示（不拉伸），
-    // 图标居中放大淡出、快照淡入。关闭收回保持原参数不动。
+    // 打开照视频丝滑手感：整页快照随窗口从图标处等比长大
+    // （不中心裁切揭示、不全屏淡入），约 0.30 秒带初速快速收尾，
+    // 图标盖在上面早段淡出。关闭收回保持原参数不动。
     BOOL opening = CGRectGetWidth(toFrame) >= 120.0;
     UIView *snapshotView = [clone viewWithTag:3001];
     UIView *iconView = [clone viewWithTag:3002];
     if (opening) {
         if (snapshotView != nil) {
-            snapshotView.frame = CGRectMake(
-                (CGRectGetWidth(fromFrame) - CGRectGetWidth(toFrame)) / 2.0,
-                (CGRectGetHeight(fromFrame) - CGRectGetHeight(toFrame)) / 2.0,
-                CGRectGetWidth(toFrame), CGRectGetHeight(toFrame));
+            // 快照保持贴满克隆 bounds 随展开等比缩放，alpha 全程 1，
+            // 省掉全屏 alpha 合成，逐帧只剩 bounds 插值。
+            snapshotView.frame = clone.bounds;
             snapshotView.autoresizingMask =
-                UIViewAutoresizingFlexibleLeftMargin |
-                UIViewAutoresizingFlexibleRightMargin |
-                UIViewAutoresizingFlexibleTopMargin |
-                UIViewAutoresizingFlexibleBottomMargin;
-            snapshotView.alpha = 0.0;
+                UIViewAutoresizingFlexibleWidth |
+                UIViewAutoresizingFlexibleHeight;
+            snapshotView.alpha = 1.0;
             iconView.frame = clone.bounds;
             iconView.alpha = 1.0;
         } else {
@@ -2833,30 +2835,43 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
                 CGRectGetWidth(fromFrame) * 0.225;
         }
     }
-    [UIView animateWithDuration:opening ? 0.38 : 0.34 delay:0.0
-         usingSpringWithDamping:opening ? 1.0 : 0.86
-          initialSpringVelocity:opening ? 0.0 : 0.08
+    {
+        CGFloat endRadius = CGRectGetWidth(toFrame) < 120.0 ? 13.2 : 0.0;
+        CABasicAnimation *shadowAnim =
+            [CABasicAnimation animationWithKeyPath:@"shadowPath"];
+        shadowAnim.fromValue = (__bridge id)clone.layer.shadowPath;
+        shadowAnim.toValue = (__bridge id)[UIBezierPath
+            bezierPathWithRoundedRect:CGRectMake(0, 0,
+                CGRectGetWidth(toFrame), CGRectGetHeight(toFrame))
+                         cornerRadius:endRadius].CGPath;
+        shadowAnim.duration = opening ? 0.30 : 0.34;
+        shadowAnim.timingFunction = [CAMediaTimingFunction
+            functionWithName:kCAMediaTimingFunctionEaseOut];
+        clone.layer.shadowPath = (__bridge CGPathRef)shadowAnim.toValue;
+        [clone.layer addAnimation:shadowAnim forKey:@"lcnpShadowPath"];
+    }
+    [UIView animateWithDuration:opening ? 0.30 : 0.34 delay:0.0
+         usingSpringWithDamping:opening ? 0.92 : 0.86
+          initialSpringVelocity:opening ? 0.55 : 0.08
                         options:UIViewAnimationOptionBeginFromCurrentState |
                                 UIViewAnimationOptionAllowUserInteraction
                      animations:^{
         clone.frame = toFrame;
         clone.layer.cornerRadius =
             CGRectGetWidth(toFrame) < 120.0 ? 13.2 : 0.0;
-        if (opening) {
-            snapshotView.alpha = 1.0;
-        } else {
+        if (!opening) {
             clone.alpha = 0.0;
         }
     } completion:^(BOOL finished) {
         finish();
     }];
     if (opening && iconView != nil) {
-        [UIView animateWithDuration:0.26
-                              delay:0.10
+        [UIView animateWithDuration:0.20
+                              delay:0.04
                             options:UIViewAnimationOptionCurveEaseOut |
                                     UIViewAnimationOptionBeginFromCurrentState
                          animations:^{
-            iconView.transform = CGAffineTransformMakeScale(1.45, 1.45);
+            iconView.transform = CGAffineTransformMakeScale(1.30, 1.30);
             iconView.alpha = 0.0;
         } completion:nil];
     }

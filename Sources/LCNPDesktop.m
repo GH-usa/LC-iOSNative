@@ -7384,7 +7384,9 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     self.launchCloneView = clone;
 
     __weak typeof(self) weakSelf = self;
-    // 启动与展开动画并行：点下即启动，动画只盖客体就绪前空档。
+    // 展开动画先上屏，启动推迟到下一轮 runloop：openURL/让 key
+    // 的同步开销不吃掉动画头几帧，点下即动、不断帧。
+    dispatch_async(dispatch_get_main_queue(), ^{
     [[LCNPDesktopManager sharedManager] resignKeyToNativeWindow];
     [LCNPEnv launchAppWithFolderName:app.folderName
                           completion:^(BOOL success) {
@@ -7405,6 +7407,7 @@ oppositeMultitask:(BOOL)currentlyMultitask {
         }
         [[LCNPDesktopManager sharedManager] noteAppLaunched:app];
     }];
+    });
     // 客体出现快速轮询：不等 0.8 秒常规轮询，出来立刻藏桌面。
     for (NSInteger step = 1; step <= 16; step++) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
@@ -7417,29 +7420,29 @@ oppositeMultitask:(BOOL)currentlyMultitask {
             }
         });
     }
-    // 原生手感：约 0.38 秒临界阻尼（不弹跳），桌面轻微放大淡出，
-    // 图标中段淡出，圆角同程收平；客体出来直接接内容。
-    LCNPAnimateLaunchCornerRadius(clone, 0.0, 0.38, 1.0);
-    [UIView animateWithDuration:0.38
+    // 视频丝滑手感：约 0.30 秒带初速快速收尾不弹跳，桌面只轻微
+    // 放大淡出，图标早段淡出，圆角同程收平；客体出来直接接内容。
+    LCNPAnimateLaunchCornerRadius(clone, 0.0, 0.30, 0.92);
+    [UIView animateWithDuration:0.30
                           delay:0.0
-         usingSpringWithDamping:1.0
-          initialSpringVelocity:0.0
+         usingSpringWithDamping:0.92
+          initialSpringVelocity:0.55
                         options:UIViewAnimationOptionBeginFromCurrentState |
                                 UIViewAnimationOptionAllowUserInteraction
                      animations:^{
         clone.frame = window.bounds;
         weakSelf.contentView.transform =
-            CGAffineTransformMakeScale(1.06, 1.06);
+            CGAffineTransformMakeScale(1.04, 1.04);
         weakSelf.contentView.alpha = 0.0;
         weakSelf.wallpaperView.transform =
-            CGAffineTransformMakeScale(1.08, 1.08);
+            CGAffineTransformMakeScale(1.05, 1.05);
     } completion:nil];
-    [UIView animateWithDuration:0.26
-                          delay:0.10
+    [UIView animateWithDuration:0.20
+                          delay:0.04
                         options:UIViewAnimationOptionCurveEaseOut |
                                 UIViewAnimationOptionBeginFromCurrentState
                      animations:^{
-        cloneIcon.transform = CGAffineTransformMakeScale(1.45, 1.45);
+        cloneIcon.transform = CGAffineTransformMakeScale(1.30, 1.30);
         cloneIcon.alpha = 0.0;
     } completion:nil];
 }
