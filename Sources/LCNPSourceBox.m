@@ -3054,6 +3054,12 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
 - (NSArray<NSString *> *)sortModeNames;
 - (UIMenu *)sortMenu;
 - (NSArray<NSDictionary *> *)catalogEntries;
+/// 全目录含已过滤组：搜索时用，被垃圾过滤藏起来的条目
+/// 用户明确搜了就要找得到（搜「果」少一半就是它挡的）。
+- (NSArray<NSDictionary *> *)allCatalogEntries;
+/// 派生结果修订令牌（汇总指针）：界面刷新签名带上它，
+/// 派生算完必须整页重建行数据，不能被增量刷新吞掉。
+- (id)derivedRevisionToken;
 /// 目录修订令牌（排序缓存指针）：异步排序算完换新数组，
 /// 界面据此判断要整页重建还是只刷可见格。
 - (id)catalogRevisionToken;
@@ -3859,9 +3865,10 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         @"sourceName": sourceName,
         @"sourceRank": @(sourceRank),
         @"flatIndex": @(flatIndex),
-        @"searchText": [[NSString stringWithFormat:@"%@ %@ %@ %@ %@",
+        @"searchText": [[NSString stringWithFormat:@"%@ %@ %@ %@ %@ %@",
             app[@"name"] ?: @"", app[@"bundleIdentifier"] ?: @"",
             app[@"developerName"] ?: @"", app[@"subtitle"] ?: @"",
+            app[@"localizedDescription"] ?: @"",
             [LCNPSBLooseNameAliasKeys(app[@"name"])
                 componentsJoinedByString:@" "]]
             lowercaseString],
@@ -4330,9 +4337,10 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         if (![self entryMayMatchInstalled:entry context:context]) continue;
         NSDictionary *candidate = [self updateCandidateForEntry:entry
                                                         context:context];
-        if (candidate != nil && entry[@"groupKey"] != nil) {
-            candidateByGroupKey[entry[@"groupKey"]] = candidate;
-        }
+        // 候选表不在这里逐条存：被忽略/跳过、去重落选的
+        // 条目若也进表，应用页按钮显示「更新」而更新页没有，
+        // 两边口径就分叉（真机已现）。表在汇总定稿后只填
+        // 可见更新赢家，按钮⇔更新页同一份结果。
         LCNPAppModel *installed = candidate[@"installed"] ?:
             [self installedAppForEntry:entry context:context
                              candidate:candidate candidateComputed:YES];
@@ -4397,6 +4405,10 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         [updates addObject:preferred];
         candidatesByUpdateKey[[self updateCandidateKeyForEntry:preferred]] =
             candidateByKey[key];
+        if (preferred[@"groupKey"] != nil) {
+            candidateByGroupKey[preferred[@"groupKey"]] =
+                candidateByKey[key];
+        }
     }
     // 已在更新/已忽略里的应用不再同时出现在已是最新。
     NSMutableSet *busyKeys = [NSMutableSet setWithArray:order];
@@ -5064,12 +5076,13 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
 }
 
 - (NSDictionary *)updateCandidateForEntry:(NSDictionary *)entry {
-    // 派生结果与当前目录对应时只查表：应用页每格旧实现现算
-    // 候选（成员版本遍历+已装匹配），通知重刷时整表重复算。
-    // 指定成员（源筛选）时口径不同，仍现算那一份。
-    if (entry[@"preferredMemberID"] == nil &&
-        entry[@"groupKey"] != nil &&
-        _derivedCatalog == _catalog &&
+    // 单一事实源：只要派生算过一轮，按钮/详情/入队一律查
+    // 那一轮的候选表（只含可见更新赢家），与更新页汇总、
+    // 商店候选标记同轮产出。目录刚换、后台重算中也查旧表，
+    // 绝不现算——现算会算出汇总还没有的候选，应用页满屏
+    // 「更新」而更新页空白（真机已现）。源筛选指定成员同样
+    // 查表：赢家组才显示更新。派生从未算过才现算兜底。
+    if (entry[@"groupKey"] != nil && _derivedCatalog != nil &&
         _candidateByGroupKey != nil) {
         return _candidateByGroupKey[entry[@"groupKey"]];
     }
@@ -7967,6 +7980,12 @@ static BOOL LCNPSBHostSupportsAutoReplaceInstall(void) {
     // 首帧先给上一份（或空）：页面立刻能滑，新顺序随后刷新。
     return _sortedCatalogCache ?: @[];
 }
+- (NSArray<NSDictionary *> *)allCatalogEntries {
+    return _catalog ?: @[];
+}
+- (id)derivedRevisionToken {
+    return _updateSummaryCache;
+}
 - (id)catalogRevisionToken {
     return _sortedCatalogCache ?: _catalog;
 }
@@ -8948,8 +8967,13 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
     // 目录/源/刷新状态没变时，通知多半只是下载进度：只刷
     // 可见格，不整页重建（旧实现每 0.35 秒全目录遍历+整表
     // reloadData，应用页永远在重建中点不动）。
-    return [NSString stringWithFormat:@"%p|%p|%lu|%lu|%ld|%@|%@|%ld|%d",
+    // 签名必须带派生汇总令牌：派生在后台算完只换汇总、
+    // 目录指针不变，签名不变就会走只刷可见格，更新页行
+    // 数据停在旧的空列表——应用页按钮（查候选表）已显示
+    // 更新、更新页却空白，真机断点就在这。
+    return [NSString stringWithFormat:@"%p|%p|%p|%lu|%lu|%ld|%@|%@|%ld|%d",
         _store.catalog, [_store catalogRevisionToken],
+        [_store derivedRevisionToken],
         (unsigned long)_store.records.count,
         (unsigned long)_store.refreshing.count, (long)_page,
         _searchText ?: @"", _sourceFilterID ?: @"",
@@ -9182,7 +9206,11 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
 }
 
 - (NSArray<NSDictionary *> *)visibleAppEntries {
-    NSArray<NSDictionary *> *catalog = [_store catalogEntries];
+    // 搜索时走全目录（含已过滤组）：垃圾过滤只管默认列表
+    // 藏不藏，用户明确输入关键词搜的条目不能被它挡掉——
+    // 搜「果」比旧截图少很多，残包/推广判定误杀的就是这批。
+    NSArray<NSDictionary *> *catalog = _searchText.length > 0
+        ? [_store allCatalogEntries] : [_store catalogEntries];
     if (_searchText.length == 0 && _sourceFilterID.length == 0) {
         return catalog;
     }
