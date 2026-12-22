@@ -3271,6 +3271,7 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
 - (id)catalogRevisionToken;
 - (NSArray<NSDictionary *> *)entriesForRecord:(NSDictionary *)record;
 - (void)queueDispatchForJob:(NSDictionary *)job;
+- (void)queueDispatchForJob:(NSDictionary *)job manual:(BOOL)manual;
 - (void)setShowFilteredEntries:(BOOL)show;
 // 内部：派生重算调度/判定上下文（定义在实现后段，先声明）。
 - (void)scheduleDerivedRecomputePublishInfos:(BOOL)publishInfos
@@ -9163,16 +9164,17 @@ didCompleteWithError:(NSError *)error {
         if ([self enqueueEntry:entry version:nil] == nil) {
             errorMessage = @"这个应用没有可下载的安装包";
         }
-    } else if ([kind isEqualToString:@"queued"]) {
-        [engine prioritizeJob:job];
-    } else if ([kind isEqualToString:@"downloading"] ||
+    } else if ([kind isEqualToString:@"queued"] ||
+               [kind isEqualToString:@"downloading"] ||
                [kind isEqualToString:@"preparing"]) {
+        // 点圈就是暂停（排队中也真暂停，不再只是优先——
+        // 优先看着像点暂停没反应）；再点续传走 paused 分支。
         [engine pauseJob:job];
     } else if ([kind isEqualToString:@"paused"] ||
                [kind isEqualToString:@"downloadFailed"]) {
         [engine resumeJob:job];
     } else if ([kind isEqualToString:@"installFailed"]) {
-        [self queueDispatchForJob:job];
+        [self queueDispatchForJob:job manual:YES];
     } else if ([kind isEqualToString:@"installing"]) {
         // 正在交 LC 安装，不重复触发。
     } else if ([kind isEqualToString:@"locked"]) {
@@ -9504,12 +9506,16 @@ didCompleteWithError:(NSError *)error {
 }
 
 - (void)queueDispatchForJob:(NSDictionary *)job {
+    [self queueDispatchForJob:job manual:NO];
+}
+
+- (void)queueDispatchForJob:(NSDictionary *)job manual:(BOOL)manual {
     // 下载完成回调在下载引擎的后台队列上：藏桌面、切 key window、
     // 定时器全是主线程活，后台直接动 UIKit 会在转完圈交安装时闪退，
     // 定时器挂后台队列也没 runloop 永远不响。统一回主队列再派发。
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{
-            [self queueDispatchForJob:job];
+            [self queueDispatchForJob:job manual:manual];
         });
         return;
     }
@@ -9520,8 +9526,13 @@ didCompleteWithError:(NSError *)error {
     if (current == nil ||
         ![current[@"state"] isEqualToString:@"completed"]) return;
     if (![_dispatchQueue containsObject:jobID]) [_dispatchQueue addObject:jobID];
+    // queuedAt 区分本轮真排队与重启/旧版本残留的 deferred：
+    // 前者队列丢失可恢复续派，后者不自动发送（可能是旧包，
+    // 自动发会把已装新版降级），只在下载页提示手动发送。
     [[LCNPSBDownloadEngine sharedEngine] updateJob:job
-        values:@{@"dispatchState": @"deferred"}];
+        values:@{@"dispatchState": @"deferred",
+                 @"dispatchQueuedAt": @([NSDate date].timeIntervalSince1970),
+                 @"dispatchManual": @(manual)}];
     [self pumpDispatchQueue];
 }
 
@@ -9664,6 +9675,36 @@ static BOOL LCNPSBHostSupportsAutoReplaceInstall(void) {
         }
     }
     BOOL alreadyInstalled = existing != nil;
+    // 自动派发的旧包不许覆盖已装新版：批量更新里旧任务排在
+    // 后面、前面已把新版装好时（如 iPadn 2.3.5 排在 2.5.4 后），
+    // 轮到它直接跳过报错，不降级。手动点「发送安装」是用户
+    // 明确重装，不拦。
+    if (!LCNPSBBool(job[@"dispatchManual"], NO) && existing != nil &&
+        LCNPSBString(job[@"version"]).length > 0 &&
+        existing.versionString.length > 0 &&
+        LCNPCompareVersions(existing.versionString, job[@"version"]) !=
+            NSOrderedAscending &&
+        // 同版本高 build 是真更新，不跳过。
+        !(LCNPCompareVersions(existing.versionString, job[@"version"]) ==
+              NSOrderedSame &&
+          LCNPSBString(job[@"build"]).length > 0 &&
+          LCNPVersionIsNewer(job[@"build"],
+                             existing.buildVersion ?: @""))) {
+        BOOL newer = LCNPVersionIsNewer(existing.versionString,
+                                        job[@"version"]);
+        [engine updateJob:job values:@{
+            @"dispatchState": newer ? @"failed" : @"succeeded",
+            @"dispatchMessage": newer
+                ? [NSString stringWithFormat:
+                      @"已有更新版本 %@，已跳过旧安装包 %@",
+                      existing.versionString, job[@"version"]]
+                : [NSNull null],
+        }];
+        [self clearDispatching];
+        LCNPSBPostChanged();
+        [self pumpDispatchQueue];
+        return;
+    }
     // 覆盖目标：入队带的目标原包名优先（已装名单旧/没认出时也按
     // 它改包派发，不装出第二个）；其次确证/商店同名认出的已装包名；
     // 下载页重发旧 job 上次已判更新的按其包名。
@@ -9804,10 +9845,8 @@ static BOOL LCNPSBHostSupportsAutoReplaceInstall(void) {
 /// Documents/Downloads、解压到临时 Payload、替换目标应用目录。
 /// 有活动就锁存，解压签名再久也不露原生页（旧看门狗 12 秒没
 /// 装完就露，大包必然跳 LC 原版）。无活动才说明通知没被接住。
-- (BOOL)dispatchHostActiveForJob:(NSDictionary *)job
-                         started:(NSTimeInterval)started {
-    if (LCNPSBBool(job[@"dispatchHostActive"], NO)) return YES;
-    if (started <= 0) return NO;
+- (NSTimeInterval)dispatchLastHostActivityForJob:(NSDictionary *)job {
+    NSTimeInterval latest = 0;
     NSFileManager *fm = [NSFileManager defaultManager];
     NSMutableArray<NSString *> *paths = [NSMutableArray array];
     NSString *targetPath = LCNPSBString(job[@"dispatchTargetAppPath"]);
@@ -9831,12 +9870,21 @@ static BOOL LCNPSBHostSupportsAutoReplaceInstall(void) {
     for (NSString *path in paths) {
         NSDictionary *attrs = [fm attributesOfItemAtPath:path error:NULL];
         NSDate *modified = attrs[NSFileModificationDate];
-        if (modified != nil &&
-            modified.timeIntervalSince1970 > started - 2.0) {
-            [[LCNPSBDownloadEngine sharedEngine] updateJob:job
-                values:@{@"dispatchHostActive": @YES}];
-            return YES;
+        if (modified != nil) {
+            latest = MAX(latest, modified.timeIntervalSince1970);
         }
+    }
+    return latest;
+}
+
+- (BOOL)dispatchHostActiveForJob:(NSDictionary *)job
+                         started:(NSTimeInterval)started {
+    if (LCNPSBBool(job[@"dispatchHostActive"], NO)) return YES;
+    if (started <= 0) return NO;
+    if ([self dispatchLastHostActivityForJob:job] > started - 2.0) {
+        [[LCNPSBDownloadEngine sharedEngine] updateJob:job
+            values:@{@"dispatchHostActive": @YES}];
+        return YES;
     }
     return NO;
 }
@@ -10040,14 +10088,28 @@ static BOOL LCNPSBHostSupportsAutoReplaceInstall(void) {
             }
             continue;
         }
-        if (started > 0 && [[NSDate date] timeIntervalSince1970] - started > 15 * 60) {
+        // 超时对账清队列不堵后面：宿主接住后 2 分钟无任何文件
+        // 活动且总等待超 5 分钟（如 5MB 包等 10 分钟）判卡死，
+        // 不再干等 15 分钟；宿主仍在活动（大包解压签名）放宽
+        // 到 15 分钟硬上限。判失败后立刻泵下一个待发送。
+        NSTimeInterval now = [NSDate date].timeIntervalSince1970;
+        NSTimeInterval lastActivity =
+            [self dispatchLastHostActivityForJob:job];
+        NSTimeInterval idleSince = now - MAX(lastActivity, started);
+        if (started > 0 && now - started > 5 * 60 &&
+            (now - started > 15 * 60 || idleSince > 120.0)) {
             [_dispatchPayloads removeObjectForKey:job[@"id"] ?: @""];
+            [_dispatchQueue removeObject:job[@"id"] ?: @""];
             [self removeDispatchFileForJob:job];
             [engine updateJob:job values:@{
                 @"dispatchState": @"failed",
-                @"dispatchMessage": @"等待 LC 安装确认超时，点重试可重新发送安装",
+                @"dispatchMessage": @"等待 LC 安装确认超时，已停止等待不堵后面的安装，点重试可重新发送",
             }];
-            [self clearDispatching];
+            if ([_dispatchingJobID isEqualToString:job[@"id"]]) {
+                [self clearDispatching];
+            }
+            [self refreshInstalled];
+            LCNPSBPostChanged();
             [self pumpDispatchQueue];
         }
     }
@@ -10069,6 +10131,27 @@ static BOOL LCNPSBHostSupportsAutoReplaceInstall(void) {
     if (!anyWaiting) {
         [_dispatchTimer invalidate];
         _dispatchTimer = nil;
+        // 派发队列只在内存：重启/队列丢失后本轮真排队
+        // （带 dispatchQueuedAt）的 deferred 恢复续派；
+        // 无 queuedAt 的旧残留不自动发，下载页提示手动。
+        if (!_dispatching) {
+            NSMutableArray<NSDictionary *> *deferred = [NSMutableArray array];
+            for (NSDictionary *job in [engine jobsSnapshot]) {
+                if ([job[@"state"] isEqualToString:@"completed"] &&
+                    [job[@"dispatchState"] isEqualToString:@"deferred"] &&
+                    [job[@"dispatchQueuedAt"] doubleValue] > 0 &&
+                    ![_dispatchQueue containsObject:job[@"id"] ?: @""]) {
+                    [deferred addObject:job];
+                }
+            }
+            [deferred sortUsingComparator:
+                ^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+                return [a[@"dispatchQueuedAt"] compare:b[@"dispatchQueuedAt"]];
+            }];
+            for (NSDictionary *job in deferred) {
+                [_dispatchQueue addObject:job[@"id"]];
+            }
+        }
         if (_dispatchQueue.count > 0) {
             [self clearDispatching];
             [self pumpDispatchQueue];
@@ -12719,7 +12802,7 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
         [self showToast:@"重新下载"];
         [self reloadAll];
     } else if ([kind isEqualToString:@"installFailed"]) {
-        [_store queueDispatchForJob:job];
+        [_store queueDispatchForJob:job manual:YES];
         [self showToast:@"正在重新发送安装"];
     }
 }
@@ -13063,7 +13146,23 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
 
 - (NSString *)dispatchTextForJob:(NSDictionary *)job {
     NSString *dispatch = job[@"dispatchState"];
-    if ([dispatch isEqualToString:@"deferred"]) return @"待发送";
+    if ([dispatch isEqualToString:@"deferred"]) {
+        // 待发送给原因：前面有任务在等 LC 确认是排队堵住；
+        // 无排队标记是旧残留任务，不会自动发，手动点发送。
+        for (NSDictionary *other in
+             [[LCNPSBDownloadEngine sharedEngine] jobsSnapshot]) {
+            if (![other[@"id"] isEqualToString:job[@"id"]] &&
+                [other[@"dispatchState"] isEqualToString:@"waitingResult"]) {
+                return [NSString stringWithFormat:
+                    @"待发送 · 等「%@」安装完",
+                    other[@"appName"] ?: @"前一个应用"];
+            }
+        }
+        if ([job[@"dispatchQueuedAt"] doubleValue] <= 0) {
+            return @"待发送 · 旧任务，点发送安装";
+        }
+        return @"排队待发送";
+    }
     if ([dispatch isEqualToString:@"waitingResult"]) {
         NSTimeInterval started = [job[@"dispatchStartedAt"] doubleValue];
         NSTimeInterval elapsed = started > 0
@@ -13075,7 +13174,7 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
     if ([dispatch isEqualToString:@"failed"]) {
         return LCNPSBString(job[@"dispatchMessage"]) ?: @"安装失败";
     }
-    return @"待发送";
+    return @"待发送 · 点发送安装";
 }
 
 - (LCNPSBCardView *)downloadCard:(NSDictionary *)job
@@ -13227,7 +13326,7 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
                     [dispatch isEqualToString:@"failed"] ? @"重新发送" : @"发送安装", nil);
                 [send addAction:[UIAction actionWithHandler:
                     ^(__kindof UIAction *action) {
-                        [weakSelf.store queueDispatchForJob:job];
+                        [weakSelf.store queueDispatchForJob:job manual:YES];
                     }] forControlEvents:UIControlEventTouchUpInside];
                 [buttons addObject:send];
             }
@@ -13256,20 +13355,39 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
         for (UIButton *button in buttons) {
             if (button.titleLabel.text.length == 0) iconButtonCount++;
         }
-        // 半宽卡里文字按钮拿剩余宽度，窄屏也不溢出卡外。
-        CGFloat titleButtonWidth = compact
-            ? MIN(72.0, MAX(48.0, width - buttonMargin * 2.0 -
-                iconButtonCount * (iconButtonWidth + buttonGap)))
-            : 84.0;
+        // 文字按钮按标题实宽自适应：胶囊左右内边距各 16，
+        // 旧固定 84 装不下 15pt「发送安装」四字（约 92），
+        // 字被截断。按字体量宽+内边距，封顶卡内剩余宽度。
+        NSString *titleText = @"";
+        for (UIButton *button in buttons) {
+            if (button.titleLabel.text.length > titleText.length) {
+                titleText = button.titleLabel.text;
+            }
+        }
+        UIFont *titleFont = [UIFont systemFontOfSize:compact ? 13.0 : 15.0
+                                              weight:UIFontWeightSemibold];
+        CGFloat titleTextWidth = [titleText
+            sizeWithAttributes:@{NSFontAttributeName: titleFont}].width;
+        CGFloat titleNeeded = ceil(titleTextWidth) +
+            (compact ? 16.0 : 32.0) + 4.0;
+        CGFloat titleAvailable = MAX(48.0, width - buttonMargin * 2.0 -
+            iconButtonCount * (iconButtonWidth + buttonGap));
+        CGFloat titleButtonWidth = MIN(titleAvailable,
+                                       MAX(64.0, titleNeeded));
         CGFloat buttonX = width - buttonMargin;
         for (UIButton *button in buttons) {
             BOOL isTitleButton = button.titleLabel.text.length > 0;
             CGFloat buttonWidth = isTitleButton ? titleButtonWidth
                                                 : iconButtonWidth;
-            if (compact && isTitleButton) {
-                button.titleLabel.font =
-                    [UIFont systemFontOfSize:13.0 weight:UIFontWeightSemibold];
-                button.contentEdgeInsets = UIEdgeInsetsMake(0, 4, 0, 4);
+            if (isTitleButton) {
+                button.titleLabel.adjustsFontSizeToFitWidth = YES;
+                button.titleLabel.minimumScaleFactor = 0.85;
+                if (compact) {
+                    button.titleLabel.font =
+                        [UIFont systemFontOfSize:13.0
+                                          weight:UIFontWeightSemibold];
+                    button.contentEdgeInsets = UIEdgeInsetsMake(0, 4, 0, 4);
+                }
             }
             buttonX -= buttonWidth;
             button.frame = CGRectMake(buttonX, height - 40.0, buttonWidth, 28.0);

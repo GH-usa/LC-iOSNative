@@ -3744,7 +3744,10 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
     // 原生转圈：按钮 88 宽，有百分比/排队小字时圈在左侧、
     // 文字单行在右侧；安装中无文字时圈居中。
     self.actionButton.frame =
-        CGRectMake(cardWidth - 16.0 - 88.0, 29.0, 88.0, 34.0);
+        CGRectMake(cardWidth - 16.0 - 88.0, 24.0, 88.0, 44.0);
+    // 点按区置顶：圈不吃触摸，按钮整块 88x44 都能点暂停。
+    [self.cardView bringSubviewToFront:self.actionButton];
+    [self.cardView bringSubviewToFront:self.progressView];
     BOOL ringHasTitle = !self.progressView.hidden &&
         self.actionButton.currentTitle.length > 0;
     self.progressView.frame = CGRectMake(
@@ -3839,6 +3842,11 @@ static dispatch_queue_t LCNPAppUpdatesRefreshQueue(void) {
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *>
     *pendingUpdateTokens;
 @property (nonatomic, assign) NSInteger pendingUpdateSequence;
+/// 点暂停/续传的乐观状态（rowKey -> kind/progress/until）：
+/// 点按立刻变播放/暂停图标，不等快照通知，4 秒过期或
+/// 动作回调回来即清，行状态回归任务快照。
+@property (nonatomic, strong)
+    NSMutableDictionary<NSString *, NSDictionary *> *optimisticStates;
 /// 全部更新批量入队进行中：按钮禁用防连点，15 秒兜底放行。
 @property (nonatomic, assign) BOOL allUpdatesInFlight;
 @property (nonatomic, assign) NSInteger allUpdatesSequence;
@@ -3870,6 +3878,7 @@ static dispatch_queue_t LCNPAppUpdatesRefreshQueue(void) {
     self.pendingUpdateBundleIDs = [NSMutableSet set];
     self.failedUpdateBundleIDs = [NSMutableSet set];
     self.pendingUpdateTokens = [NSMutableDictionary dictionary];
+    self.optimisticStates = [NSMutableDictionary dictionary];
     self.availableRows = @[];
     self.recentRows = @[];
     self.rowIconCache = [NSMutableDictionary dictionary];
@@ -4751,6 +4760,14 @@ heightForRowAtIndexPath:(NSIndexPath *)indexPath {
     if (bundleID.length == 0) return nil;
     // 同包名多行（抖多/果多）转圈/失败按行记，不串行。
     NSString *rowKey = LCNPStringFromObject(row[@"key"]) ?: bundleID;
+    NSDictionary *optimistic = self.optimisticStates[rowKey];
+    if (optimistic != nil) {
+        if ([optimistic[@"until"] doubleValue] >
+            [NSDate date].timeIntervalSince1970) {
+            return optimistic;
+        }
+        [self.optimisticStates removeObjectForKey:rowKey];
+    }
     if ([self.pendingUpdateBundleIDs containsObject:rowKey]) {
         return @{@"kind": @"preparing", @"progress": @0};
     }
@@ -4800,6 +4817,59 @@ heightForRowAtIndexPath:(NSIndexPath *)indexPath {
     NSString *bundleID = LCNPStringFromObject(row[@"bundleID"]);
     if (bundleID.length == 0) return;
     NSString *rowKey = LCNPStringFromObject(row[@"key"]) ?: bundleID;
+    // 已有任务（下载/准备/排队/暂停）点按是暂停/续传切换，
+    // 不能走入队 pending：pending 会把行盖成准备转圈、且
+    // pending 期间再点直接 return，看着就是点暂停没反应。
+    // 清掉残留 pending，乐观状态立刻刷新，动作直达源内。
+    NSDictionary *current = [self downloadStateForRow:row section:0];
+    NSString *currentKind = LCNPStringFromObject(current[@"kind"]) ?: @"";
+    BOOL toggling = [currentKind isEqualToString:@"downloading"] ||
+        [currentKind isEqualToString:@"preparing"] ||
+        [currentKind isEqualToString:@"queued"] ||
+        [currentKind isEqualToString:@"paused"];
+    if (toggling) {
+        [self.pendingUpdateBundleIDs removeObject:rowKey];
+        [self.pendingUpdateTokens removeObjectForKey:rowKey];
+        [self.failedUpdateBundleIDs removeObject:rowKey];
+        BOOL pausing = ![currentKind isEqualToString:@"paused"];
+        double progress = [current[@"progress"] doubleValue];
+        self.optimisticStates[rowKey] = @{
+            @"kind": pausing ? @"paused" : @"downloading",
+            @"progress": @(progress),
+            @"until": @([NSDate date].timeIntervalSince1970 + 4.0),
+        };
+        [self refreshVisibleProgressCells];
+        __weak typeof(self) weakToggle = self;
+        [[self sourceUpdateBridge]
+            performUpdateActionForBundleID:bundleID
+                                   version:LCNPStringFromObject(row[@"version"])
+                                 updateKey:LCNPStringFromObject(row[@"updateKey"])
+                                folderName:LCNPStringFromObject(row[@"folderName"])
+                                completion:^(NSDictionary *state,
+                                             NSString *errorMessage) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                __strong typeof(weakToggle) strongSelf = weakToggle;
+                if (strongSelf == nil) return;
+                [strongSelf.optimisticStates removeObjectForKey:rowKey];
+                if (errorMessage.length > 0 &&
+                    ![errorMessage isEqualToString:@"已是最新"]) {
+                    [strongSelf.failedUpdateBundleIDs addObject:rowKey];
+                }
+                [strongSelf refreshVisibleProgressCells];
+            });
+        }];
+        // 快照通知可能晚到：0.4/1.2 秒再对账刷新一次，
+        // 乐观状态过期后行状态与任务快照一致。
+        for (NSNumber *delay in @[@0.4, @1.2]) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                (int64_t)([delay doubleValue] * NSEC_PER_SEC)),
+                dispatch_get_main_queue(), ^{
+                __strong typeof(weakToggle) strongSelf = weakToggle;
+                [strongSelf refreshVisibleProgressCells];
+            });
+        }
+        return;
+    }
     if ([self.pendingUpdateBundleIDs containsObject:rowKey]) return;
     [self.failedUpdateBundleIDs removeObject:rowKey];
     [self.pendingUpdateBundleIDs addObject:rowKey];
