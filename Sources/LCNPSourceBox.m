@@ -3171,6 +3171,9 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
 - (void)rememberActivationForRecord:(NSDictionary *)record
                                udid:(NSString *)udid code:(NSString *)code;
 - (NSString *)unlockStateForRecord:(NSDictionary *)record;
+/// 解锁诊断（截图定位用）：上次刷新状态/是否带 UDID/可下载与
+/// 待解锁数/服务器原文。不含 UDID 与解锁码本身。
+- (NSString *)unlockDiagnosticForRecord:(NSDictionary *)record;
 /// 拉黑冷却剩余秒数（>0 冷却中：不拉源、不提交解锁码，只用缓存）。
 - (NSTimeInterval)blacklistCooldownRemainingForRecord:(NSDictionary *)record;
 - (NSString *)blacklistCooldownTextForRecord:(NSDictionary *)record;
@@ -3841,6 +3844,25 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     if (tint.length > 0) result[@"tintColor"] = tint;
     if (category.length > 0) result[@"category"] = category;
     if (LCNPSBBool(raw[@"beta"], NO)) result[@"beta"] = @YES;
+    // 解锁/购买地址字段拼写各后端不一（照三合一变体表）：
+    // 只认 unlockURL/payURL 时，变体源的解锁地址被丢、兑换
+    // 退回源地址、购买按钮也拿不到链接。
+    NSString *appUnlock = nil;
+    for (NSString *key in @[@"unlockURL", @"unlockUrl", @"unlock_url",
+                            @"unlockLink", @"redeemURL", @"redeem_url",
+                            @"activationURL", @"activation_url"]) {
+        appUnlock = LCNPSBString(raw[key]);
+        if (appUnlock.length > 0) break;
+    }
+    if (appUnlock.length > 0) result[@"unlockURL"] = appUnlock;
+    NSString *appPay = nil;
+    for (NSString *key in @[@"payURL", @"payUrl", @"pay_url",
+                            @"buyURL", @"buyUrl", @"buy_url",
+                            @"purchaseURL", @"purchase_url"]) {
+        appPay = LCNPSBString(raw[key]);
+        if (appPay.length > 0) break;
+    }
+    if (appPay.length > 0) result[@"payURL"] = appPay;
     return result;
 }
 
@@ -3873,8 +3895,31 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     }
     NSString *identifier = LCNPSBString(raw[@"identifier"]);
     NSString *name = LCNPSBString(raw[@"name"]) ?: identifier ?: fallbackName ?: @"未命名源";
-    NSString *unlockURL = LCNPSBString(raw[@"unlockURL"]);
-    NSString *payURL = LCNPSBString(raw[@"payURL"]);
+    NSString *unlockURL = nil;
+    for (NSString *key in @[@"unlockURL", @"unlockUrl", @"unlock_url",
+                            @"unlockLink", @"redeemURL", @"redeem_url",
+                            @"activationURL", @"activation_url"]) {
+        unlockURL = LCNPSBString(raw[key]);
+        if (unlockURL.length > 0) break;
+    }
+    NSString *payURL = nil;
+    for (NSString *key in @[@"payURL", @"payUrl", @"pay_url",
+                            @"buyURL", @"buyUrl", @"buy_url",
+                            @"purchaseURL", @"purchase_url"]) {
+        payURL = LCNPSBString(raw[key]);
+        if (payURL.length > 0) break;
+    }
+    // 源级没给、应用级给了：继承第一个应用的解锁/购买地址，
+    // 不然解锁页拿不到模板、购买按钮不出现或打开错地址。
+    if (unlockURL.length == 0 || payURL.length == 0) {
+        for (NSDictionary *app in apps) {
+            if (unlockURL.length == 0) {
+                unlockURL = LCNPSBString(app[@"unlockURL"]);
+            }
+            if (payURL.length == 0) payURL = LCNPSBString(app[@"payURL"]);
+            if (unlockURL.length > 0 && payURL.length > 0) break;
+        }
+    }
     BOOL isStore = unlockURL.length > 0 || payURL.length > 0;
     if (!isStore) {
         for (NSDictionary *app in apps) {
@@ -3903,6 +3948,10 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     if (message.length > 0) result[@"message"] = message;
     if (unlockURL.length > 0) result[@"unlockURL"] = unlockURL;
     if (payURL.length > 0) result[@"payURL"] = payURL;
+    NSString *website = LCNPSBString(raw[@"website"]) ?:
+                        LCNPSBString(raw[@"homepage"]) ?:
+                        LCNPSBString(raw[@"webSite"]);
+    if (website.length > 0) result[@"website"] = website;
     return result;
 }
 
@@ -5585,7 +5634,18 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     // 查表：赢家组才显示更新。派生从未算过才现算兜底。
     if (entry[@"groupKey"] != nil && _derivedCatalog != nil &&
         _candidateByGroupKey != nil) {
-        return _candidateByGroupKey[entry[@"groupKey"]];
+        NSDictionary *hit = _candidateByGroupKey[entry[@"groupKey"]];
+        if (hit != nil) return hit;
+        // 手动绑定是用户确证：候选表没这条（派生轮次分叉/
+        // 表被旧轮覆盖，run #78 果多按钮变「打开」）时现算
+        // 兜底，不许绑定新版回落「打开」。非绑定仍只查表，
+        // 防按钮与更新页口径分叉。visibleUpdates 同口径
+        // 现算绑定候选组行，两边仍同一判定。
+        NSDictionary *context = [self candidateContext];
+        if ([self boundInstalledForEntry:entry context:context] != nil) {
+            return [self updateCandidateForEntry:entry context:context];
+        }
+        return nil;
     }
     return [self updateCandidateForEntry:entry
                                  context:[self candidateContext]];
@@ -6445,48 +6505,74 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     return @{@"updates": @[], @"upToDate": @[], @"ignored": @[]};
 }
 - (NSArray<NSDictionary *> *)visibleUpdates {
-    NSArray<NSDictionary *> *updates = [self updateSummary][@"updates"] ?: @[];
-    if (_candidateByGroupKey.count == 0) return updates;
-    // 按钮⇔更新页硬保证：按钮查候选表、更新页读汇总，两份
-    // 同轮产出本该一致，但真机仍现按钮「更新」更新页无行
-    // （果多 2.0 run #77）。以候选表为准补齐：赢家候选的
-    // 已装包名在汇总里没行，就从目录找该组条目补一行，
-    // preferredMemberID 指向赢家成员，商店/全部更新同走
-    // visibleUpdates 一并同步。已忽略/跳过的候选不在表里，
-    // 不会被补回来。
-    NSMutableSet<NSString *> *represented = [NSMutableSet set];
-    for (NSDictionary *entry in updates) {
-        NSDictionary *candidate = _candidateByGroupKey[entry[@"groupKey"]];
-        NSString *bundleID = ((LCNPAppModel *)candidate[@"installed"]).bundleId;
-        if (bundleID.length > 0) [represented addObject:bundleID];
-    }
-    NSMutableArray<NSDictionary *> *merged = nil;
-    for (NSString *groupKey in _candidateByGroupKey) {
-        NSDictionary *candidate = _candidateByGroupKey[groupKey];
+    // 单一数据源：更新页行直接从候选表组，不读汇总再补行
+    // （run #78 补行与汇总分叉，果多行没补上按钮还变打开）。
+    // 候选表含同已装多组回填，同一候选多把 groupKey 指向，
+    // 按已装包名+文件夹去重只出一行；行条目取含赢家成员
+    // 的目录组，preferredMemberID 指向赢家成员。
+    NSMutableArray<NSDictionary *> *rows = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    NSMutableArray<NSDictionary *> *candidates = [NSMutableArray array];
+    for (NSDictionary *candidate in _candidateByGroupKey.allValues) {
         LCNPAppModel *installed = candidate[@"installed"];
-        if (installed.bundleId.length == 0 ||
-            [represented containsObject:installed.bundleId]) continue;
+        NSString *key = [NSString stringWithFormat:@"%@|%@",
+            installed.bundleId ?: @"", installed.folderName ?: @""];
+        if (installed.bundleId.length == 0 || [seen containsObject:key]) {
+            continue;
+        }
+        [seen addObject:key];
+        [candidates addObject:candidate];
+    }
+    // 绑定候选表里没有时同按钮口径现算（用户确证不许丢），
+    // 与按钮同一函数同一判定，不再各算一套。
+    NSDictionary *context = nil;
+    for (NSDictionary *entry in
+             [self manualBindingsSnapshot].count > 0 ? _catalog ?: @[] : @[]) {
+        if (context == nil) context = [self candidateContext];
+        if ([self boundInstalledForEntry:entry context:context] == nil) {
+            continue;
+        }
+        NSDictionary *candidate =
+            [self updateCandidateForEntry:entry context:context];
+        LCNPAppModel *installed = candidate[@"installed"];
+        if (candidate == nil || installed.bundleId.length == 0) continue;
+        NSString *key = [NSString stringWithFormat:@"%@|%@",
+            installed.bundleId ?: @"", installed.folderName ?: @""];
+        if ([seen containsObject:key]) continue;
+        [seen addObject:key];
+        [candidates addObject:candidate];
+    }
+    for (NSDictionary *candidate in candidates) {
+        NSString *memberID = candidate[@"member"][@"id"];
         NSDictionary *found = nil;
         for (NSDictionary *entry in _catalog ?: @[]) {
-            if ([entry[@"groupKey"] isEqualToString:groupKey]) {
-                found = entry;
-                break;
+            for (NSDictionary *member in [self membersForEntry:entry]) {
+                if ([member[@"id"] isEqualToString:memberID]) {
+                    found = entry;
+                    break;
+                }
             }
+            if (found != nil) break;
         }
         if (found == nil) continue;
-        // 只补本条真有新版的组，同版本回填组不单独成行。
-        if (![self entryIsUpdate:found]) continue;
         NSMutableDictionary *row = [found mutableCopy];
-        row[@"preferredMemberID"] = candidate[@"member"][@"id"] ?: @"";
-        if (merged == nil) merged = [updates mutableCopy];
-        [merged addObject:row];
-        [represented addObject:installed.bundleId];
+        row[@"preferredMemberID"] = memberID ?: @"";
+        [rows addObject:row];
     }
-    return merged ?: updates;
+    return rows;
 }
 - (NSArray<NSDictionary *> *)upToDateEntries { return [self updateSummary][@"upToDate"]; }
 - (NSArray<NSDictionary *> *)ignoredEntries { return [self updateSummary][@"ignored"]; }
-- (NSInteger)badgeUpdateCount { return (NSInteger)[self visibleUpdates].count; }
+- (NSInteger)badgeUpdateCount {
+    // 角标只数可下载更新，与更新页同一候选表口径；锁定
+    // 需解锁行在更新页显示但不计角标（点了也下不了）。
+    NSInteger count = 0;
+    for (NSDictionary *row in [self visibleUpdates]) {
+        NSDictionary *candidate = [self updateCandidateForEntry:row];
+        if (candidate != nil && ![candidate[@"locked"] boolValue]) count++;
+    }
+    return count;
+}
 
 - (BOOL)showFilteredEntries {
     return LCNPSBBool([self storedObjectForKey:LCNPSBShowFilteredKey], NO);
@@ -7564,6 +7650,7 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     if ([self recordWithID:recordID] == nil ||
         generation != [self fetchGenerationForRecordID:recordID]) return;
     NSString *urlSnapshot = [record[@"urlString"] copy];
+    if (status > 0) record[@"lastFetchStatus"] = @(status);
     [_fetchTasks removeObjectForKey:recordID];
     [_refreshing removeObject:recordID];
     [_fetchForce removeObjectForKey:recordID];
@@ -8060,6 +8147,35 @@ didCompleteWithError:(NSError *)error {
     return @"已填写 UDID · 尚未解锁（需要解锁码绑定）";
 }
 
+- (NSString *)unlockDiagnosticForRecord:(NSDictionary *)record {
+    if (record[@"id"] == nil) return @"诊断：源记录已不存在";
+    NSDictionary *payload = _payloads[record[@"id"]];
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    NSInteger status = [record[@"lastFetchStatus"] integerValue];
+    [parts addObject:status > 0
+        ? [NSString stringWithFormat:@"上次刷新 HTTP %ld", (long)status]
+        : @"上次刷新状态未知"];
+    [parts addObject:LCNPSBBool(record[@"lastFetchUsedUDID"], NO)
+        ? @"带 UDID" : @"未带 UDID"];
+    [parts addObject:[NSString stringWithFormat:@"可下载 %ld · 待解锁 %ld",
+        (long)[self downloadableCountForRecord:record],
+        (long)[self lockedCountForRecord:record]]];
+    NSString *sourceMessage = LCNPSBString(payload[@"message"]);
+    if (sourceMessage.length > 0) {
+        [parts addObject:[NSString stringWithFormat:@"源消息：%@",
+            sourceMessage.length > 80
+                ? [sourceMessage substringToIndex:80] : sourceMessage]];
+    }
+    NSString *serverMessage = LCNPSBString(record[@"lastUnlockMessage"]);
+    if (serverMessage.length > 0) {
+        [parts addObject:[NSString stringWithFormat:@"解锁回复：%@",
+            serverMessage.length > 80
+                ? [serverMessage substringToIndex:80] : serverMessage]];
+    }
+    return [@"诊断：" stringByAppendingString:
+        [parts componentsJoinedByString:@" · "]];
+}
+
 - (void)unlockRecord:(NSDictionary *)record
                 udid:(NSString *)udid
                 code:(NSString *)code
@@ -8171,6 +8287,16 @@ didCompleteWithError:(NSError *)error {
             if ([json isKindOfClass:[NSDictionary class]]) {
                 message = LCNPSBString(json[@"message"]) ?: LCNPSBString(json[@"msg"]);
             }
+            if (message.length > 0) {
+                NSMutableDictionary *diagTarget =
+                    [strongSelf recordWithID:record[@"id"]];
+                if (diagTarget != nil) {
+                    diagTarget[@"lastUnlockMessage"] =
+                        message.length > 240
+                            ? [message substringToIndex:240] : message;
+                    [strongSelf saveRecords];
+                }
+            }
             NSString *blacklistMessage =
                 [strongSelf blacklistMessageInPayload:payload] ?:
                 [strongSelf blacklistMessageInText:message];
@@ -8211,6 +8337,20 @@ didCompleteWithError:(NSError *)error {
                     break;
                 }
             }
+            BOOL expired = [probe containsString:@"过期"] ||
+                [probe containsString:@"到期"] ||
+                [probe.lowercaseString containsString:@"expired"];
+            if (alreadyUsed && expired && !payloadDownloadable &&
+                error == nil) {
+                // 体验卡已过期：带 UDID 认回也读不到已解锁内容，
+                // 不再真拉核实，如实提示并保留服务器原文。
+                if (completion != nil) {
+                    completion(NO, [NSString stringWithFormat:
+                        @"%@（体验卡可能已过期，认回不了，需要新解锁码）",
+                        message.length > 0 ? message : @"激活失败"]);
+                }
+                return;
+            }
             if (alreadyUsed && !payloadDownloadable && error == nil) {
                 NSMutableDictionary *target =
                     [strongSelf recordWithID:record[@"id"]];
@@ -8240,7 +8380,10 @@ didCompleteWithError:(NSError *)error {
                         if (completion != nil) {
                             completion(reclaimed, reclaimed
                                 ? @"已激活，已认回解锁内容"
-                                : serverMessage);
+                                : [NSString stringWithFormat:@"%@\n%@",
+                                    serverMessage,
+                                    [strongSelf
+                                        unlockDiagnosticForRecord:after]]);
                         }
                     }];
                     return;
@@ -13032,6 +13175,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
 @property (nonatomic, strong) UITextField *udidField;
 @property (nonatomic, strong) UITextField *codeField;
 @property (nonatomic, strong) UILabel *statusLabel;
+@property (nonatomic, copy) NSString *payURLString;
 @end
 
 @implementation LCNPSBUnlockViewController
@@ -13127,11 +13271,20 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
         pay.titleLabel.font = [UIFont systemFontOfSize:15.0 weight:UIFontWeightMedium];
         pay.frame = CGRectMake(16.0, 514.0, width - 32.0, 42.0);
         pay.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-        objc_setAssociatedObject(pay, @"url", payURL, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        [pay addTarget:self action:@selector(payTapped)
+        _payURLString = payURL;
+        // 选择子必须带冒号：payTapped: 带 sender 参数，写成
+        // payTapped 点按即 unrecognized selector 闪退（run #78）。
+        [pay addTarget:self action:@selector(payTapped:)
       forControlEvents:UIControlEventTouchUpInside];
         [self.view addSubview:pay];
     }
+    UILabel *diagnostic = LCNPSBLabel(
+        [_store unlockDiagnosticForRecord:_record], 12.0,
+        UIFontWeightRegular, [UIColor tertiaryLabelColor]);
+    diagnostic.numberOfLines = 0;
+    diagnostic.frame = CGRectMake(20.0, 562.0, width - 40.0, 90.0);
+    diagnostic.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+    [self.view addSubview:diagnostic];
 }
 
 - (void)pasteTapped {
@@ -13189,10 +13342,65 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
 }
 
 - (void)payTapped:(UIButton *)sender {
-    NSURL *url = [NSURL URLWithString:objc_getAssociatedObject(sender, @"url")];
-    if (url != nil) {
-        [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:nil];
+    NSString *raw = LCNPSBTrim(_payURLString ?: @"");
+    // 模板占位符替换：{udid} 填预填 UDID，{code} 购买页用不上
+    // 直接去掉，避免花括号进 URL 构造失败/打开错页。
+    NSString *udid = LCNPSBTrim(_udidField.text ?: @"");
+    NSRegularExpression *udidRE = [NSRegularExpression
+        regularExpressionWithPattern:@"(?i)(?:\\{udid\\}|%7budid%7d)"
+                             options:0 error:NULL];
+    raw = [udidRE stringByReplacingMatchesInString:raw options:0
+        range:NSMakeRange(0, raw.length) withTemplate:udid];
+    NSRegularExpression *codeRE = [NSRegularExpression
+        regularExpressionWithPattern:@"(?i)(?:\\{code\\}|%7bcode%7d)"
+                             options:0 error:NULL];
+    raw = [codeRE stringByReplacingMatchesInString:raw options:0
+        range:NSMakeRange(0, raw.length) withTemplate:@""];
+    NSURL *url = [NSURL URLWithString:raw];
+    if (url == nil) {
+        // 含中文/空格等未编码字符：整体百分号编码再试。
+        NSString *encoded = [raw
+            stringByAddingPercentEncodingWithAllowedCharacters:
+                [NSCharacterSet characterSetWithCharactersInString:
+                    @"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+                    @"0123456789-._~:/?#[]@!$&'()*+,;=%"]];
+        url = encoded.length > 0 ? [NSURL URLWithString:encoded] : nil;
     }
+    NSString *scheme = url.scheme.lowercaseString;
+    BOOL valid = url.host.length > 0 &&
+        ([scheme isEqualToString:@"https"] ||
+         [scheme isEqualToString:@"http"]);
+    if (!valid) {
+        [UIPasteboard generalPasteboard].string = raw;
+        UIAlertController *alert = [UIAlertController
+            alertControllerWithTitle:@"链接打不开"
+                             message:@"源站链接不完整，已复制到剪贴板，"
+                                     @"可粘贴到浏览器打开。"
+                      preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"好"
+                                                  style:UIAlertActionStyleDefault
+                                                handler:nil]];
+        [self presentViewController:alert animated:YES completion:nil];
+        return;
+    }
+    __weak typeof(self) weakSelf = self;
+    [[UIApplication sharedApplication] openURL:url options:@{}
+        completionHandler:^(BOOL success) {
+        if (success) return;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [UIPasteboard generalPasteboard].string = raw;
+            UIAlertController *alert = [UIAlertController
+                alertControllerWithTitle:@"链接打不开"
+                                 message:@"系统没能打开源站链接，"
+                                         @"已复制到剪贴板。"
+                          preferredStyle:UIAlertControllerStyleAlert];
+            [alert addAction:[UIAlertAction actionWithTitle:@"好"
+                                                      style:UIAlertActionStyleDefault
+                                                    handler:nil]];
+            [weakSelf presentViewController:alert animated:YES
+                                 completion:nil];
+        });
+    }];
 }
 
 @end
