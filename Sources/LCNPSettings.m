@@ -3766,6 +3766,7 @@ static dispatch_queue_t LCNPAppUpdatesRefreshQueue(void) {
 - (void)startUpdateRowsRefreshWithCompletions:(NSArray *)completions;
 - (NSDictionary *)computeUpdateRowsForInstalledApps:
     (NSArray<LCNPAppModel *> *)installedApps;
+- (void)startUpdateRow:(NSDictionary *)row;
 @end
 
 @implementation LCNPAppUpdatesViewController
@@ -4303,7 +4304,58 @@ viewForHeaderInSection:(NSInteger)section {
         label.text = @"最近更新";
     }
     [header addSubview:label];
+    if (section == 0) {
+        // 「可用更新」右侧蓝色「全部更新」：一键入队全部可下载
+        // 更新（锁定跳过），不用一个个点；无可下载更新时不显示，
+        // 全部已在入队中时禁用防重复点。
+        BOOL hasDownloadable = NO;
+        BOOL allPending = YES;
+        for (NSDictionary *row in self.availableRows) {
+            if (![row[@"action"] isEqualToString:@"更新"]) continue;
+            hasDownloadable = YES;
+            NSString *rowKey = LCNPStringFromObject(row[@"key"]) ?:
+                LCNPStringFromObject(row[@"bundleID"]);
+            if (![self.pendingUpdateBundleIDs containsObject:rowKey]) {
+                allPending = NO;
+            }
+        }
+        if (hasDownloadable) {
+            CGFloat width = CGRectGetWidth(tableView.bounds);
+            label.frame = CGRectMake(20.0, 8.0, width - 130.0, 30.0);
+            UIButton *allButton = [UIButton
+                buttonWithType:UIButtonTypeSystem];
+            allButton.frame = CGRectMake(width - 100.0, 4.0, 84.0, 36.0);
+            allButton.autoresizingMask =
+                UIViewAutoresizingFlexibleLeftMargin;
+            [allButton setTitle:@"全部更新"
+                       forState:UIControlStateNormal];
+            [allButton setTitleColor:[UIColor systemBlueColor]
+                            forState:UIControlStateNormal];
+            [allButton setTitleColor:[UIColor tertiaryLabelColor]
+                            forState:UIControlStateDisabled];
+            allButton.titleLabel.font =
+                [UIFont systemFontOfSize:17.0];
+            allButton.contentHorizontalAlignment =
+                UIControlContentHorizontalAlignmentRight;
+            allButton.enabled = !allPending;
+            [allButton addTarget:self
+                          action:@selector(startAllUpdates)
+                forControlEvents:UIControlEventTouchUpInside];
+            [header addSubview:allButton];
+        }
+    }
     return header;
+}
+
+/// 商店全部更新：逐行走单行同一入队流程，只入队可下载
+/// （action=更新），锁定需解锁跳过；已在入队中的行由
+/// startUpdateRow: 自行防重复。
+- (void)startAllUpdates {
+    for (NSDictionary *row in [self.availableRows copy]) {
+        if (![row[@"action"] isEqualToString:@"更新"]) continue;
+        [self startUpdateRow:row];
+    }
+    [self.tableView reloadData];
 }
 
 - (CGFloat)tableView:(UITableView *)tableView
