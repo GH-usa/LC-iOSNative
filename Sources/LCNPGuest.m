@@ -51,6 +51,12 @@ static BOOL LCNPSuppressingNativeChrome = NO;
 @property (nonatomic, assign) BOOL minimizedByPlugin;
 /// 已尝试补最大化（maximizeWindow 是开关式切换，绝不能每轮轮询重复调）。
 @property (nonatomic, assign) BOOL maximizeAttempted;
+/// 已发出 closeWindow 真关闭：LC 的 closeWindow 是异步终止
+/// （terminate 后等 appDidExit 才摘视图，没开「跳过终止屏」
+/// 时终止屏视图还留在宿主层级里），期间发现/刷新绝不能把
+/// 这张卡重新捞回切换器/竖列，否则上滑关掉又冒出来、要滑
+/// 第二次（第二次 closeWindow 才触发 LC 清理摘视图）。
+@property (nonatomic, assign) BOOL closeRequested;
 @property (nonatomic, assign) NSUInteger dismissGeneration;
 @property (nonatomic, assign) CGAffineTransform originalTransform;
 @property (nonatomic, assign) CGFloat originalCornerRadius;
@@ -2140,6 +2146,10 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
     }
     state.guestView = guestView;
     state.guestViewController = viewController;
+    // 已发出真关闭的客体：终止屏/残留视图还在宿主层级时发现
+    // 流程会反复碰到它，绝不重新登记，否则切换器刷新把刚
+    // 上滑关掉的卡捞回来。关闭核实失败时会清标记再登记。
+    if (state.closeRequested) return;
     if (![self.states containsObject:state]) {
         [self.states addObject:state];
     }
@@ -2735,6 +2745,15 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
             guestView.superview == nil) {
             return NO;
         }
+        // 已发出真关闭（含原生标题栏关闭）：异步终止期间视图
+        // 还在、甚至终止屏还几何可见，也绝不进切换器/竖列。
+        if (state.closeRequested) return NO;
+        id terminationRequested = LCNPValueForKeySafe(
+            guestViewController, @"isAppTerminationRequested");
+        if ([terminationRequested isKindOfClass:[NSNumber class]] &&
+            [terminationRequested boolValue]) {
+            return NO;
+        }
         id appSceneViewController =
             LCNPCallObjectInstanceMethod(guestViewController, @"appSceneVC");
         if (appSceneViewController == nil) {
@@ -2993,16 +3012,19 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
         for (LCNPGuestState *state in states) {
             state.transitioning = NO;
             state.dismissGeneration += 1;
+            state.closeRequested = YES;
             BOOL closed = [self
                 callPluginGuestDismissalSelector:@"closeWindow"
                               onViewController:state.guestViewController];
             if (!closed) {
                 // closeWindow 不可用时藏掉兜底，不假装已真关闭进程。
+                state.closeRequested = NO;
                 state.guestView.hidden = YES;
                 state.hiddenFallback = YES;
                 state.minimizedByPlugin = NO;
             } else {
                 [self.states removeObject:state];
+                [self verifyGuestClosed:state retried:NO];
             }
             [self restoreGuestViewAppearance:state];
         }
@@ -3253,6 +3275,10 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
     scroll.delegate = self;
     scroll.showsHorizontalScrollIndicator = NO;
     scroll.showsVerticalScrollIndicator = NO;
+    // 竖直方向只归卡片上滑关闭：滚动视图不竖弹、不抢竖滑，
+    // 免得第一次上滑被滚动视图吞掉只回弹、第二次才关。
+    scroll.alwaysBounceVertical = NO;
+    scroll.directionalLockEnabled = YES;
     scroll.decelerationRate = UIScrollViewDecelerationRateFast;
     scroll.backgroundColor = [UIColor clearColor];
     scroll.contentSize = CGSizeMake(
@@ -3413,13 +3439,16 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
     [self activateSwitcherStateAtIndex:gesture.view.tag];
 }
 
-- (void)closeSwitcherStateAtIndex:(NSInteger)index {
-    if (index < 0 || index >= (NSInteger)self.switcherStates.count) return;
-    LCNPGuestState *state = self.switcherStates[index];
+- (void)closeSwitcherState:(LCNPGuestState *)state {
+    if (state == nil) return;
     __weak typeof(self) weakSelf = self;
     void (^refresh)(void) = ^{
         __strong typeof(weakSelf) strongSelf = weakSelf;
-        if (strongSelf == nil || !strongSelf.switcherPresented) return;
+        if (strongSelf == nil) return;
+        // 竖列/红点同步不等 2 秒轮询。
+        [[LCNPFloatingBallManager sharedManager]
+            syncHostGuestVisible:[strongSelf hasVisibleGuestWindow]];
+        if (!strongSelf.switcherPresented) return;
         NSArray<LCNPGuestState *> *states =
             [strongSelf orderedSwitcherStates];
         if (states.count == 0) {
@@ -3505,8 +3534,10 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
     if ([gestureRecognizer isKindOfClass:[UIPanGestureRecognizer class]]) {
         CGPoint velocity = [(UIPanGestureRecognizer *)gestureRecognizer
             velocityInView:gestureRecognizer.view];
-        // 只接竖直上滑关卡，横滑留给切换器滚动。
-        return velocity.y < -40.0 && fabs(velocity.y) > fabs(velocity.x);
+        // 只接竖直上滑关卡，横滑留给切换器滚动。起手慢滑
+        // 速度小也不能判失败吞掉整次上滑，阈值放宽。
+        return velocity.y < -20.0 &&
+               fabs(velocity.y) > fabs(velocity.x) * 0.7;
     }
     return YES;
 }
@@ -3526,13 +3557,19 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
         BOOL shouldClose = translation.y < -90.0 || projected < -180.0;
         if (shouldClose &&
             gesture.state == UIGestureRecognizerStateEnded) {
+            // 按原客体对象关，不按下标：飞走动画期间列表刷新/
+            // 下标平移不会关错或关到已消失的下标被吞。
             NSInteger index = card.tag;
+            LCNPGuestState *state =
+                (index >= 0 && index < (NSInteger)self.switcherStates.count)
+                    ? self.switcherStates[index] : nil;
+            card.userInteractionEnabled = NO;
             [UIView animateWithDuration:0.26 animations:^{
                 card.transform = CGAffineTransformMakeTranslation(
                     0.0, -CGRectGetHeight(card.bounds));
                 card.alpha = 0.0;
             } completion:^(BOOL finished) {
-                [self closeSwitcherStateAtIndex:index];
+                [self closeSwitcherState:state];
             }];
         } else {
             [UIView animateWithDuration:0.28 delay:0
@@ -3725,6 +3762,100 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
                       completion:completion];
 }
 
+/// 客体进程是否还在跑：YES/NO 有确证，nil 判定不了。
+- (NSNumber *)guestStillRunning:(LCNPGuestState *)state {
+    @try {
+        UIViewController *viewController = state.guestViewController;
+        if (viewController == nil) return @NO;
+        id appSceneViewController =
+            LCNPCallObjectInstanceMethod(viewController, @"appSceneVC");
+        if (appSceneViewController == nil) {
+            appSceneViewController =
+                LCNPValueForKeySafe(viewController, @"appSceneVC");
+        }
+        if (appSceneViewController != nil &&
+            [appSceneViewController respondsToSelector:
+                NSSelectorFromString(@"isAppRunning")]) {
+            id running = LCNPValueForKeySafe(appSceneViewController,
+                                             @"isAppRunning");
+            if ([running isKindOfClass:[NSNumber class]]) {
+                return running;
+            }
+        }
+    } @catch (NSException *exception) {
+    }
+    return nil;
+}
+
+- (void)showGuestCloseFailureFeedback {
+    @try {
+        UIViewController *presenter =
+            self.switcherPresented ? self.switcherRootViewController
+                                   : [LCNPEnv currentKeyWindow]
+                                         .rootViewController;
+        if (presenter == nil || presenter.presentedViewController != nil) {
+            return;
+        }
+        UIAlertController *alert = [UIAlertController
+            alertControllerWithTitle:@"关闭失败"
+                             message:@"应用还在运行，请再上滑一次关闭。"
+                      preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"好"
+                                                  style:UIAlertActionStyleDefault
+                                                handler:nil]];
+        [presenter presentViewController:alert animated:YES completion:nil];
+    } @catch (NSException *exception) {
+    }
+}
+
+/// closeWindow 发出后的核实：LC 异步终止，视图摘除要等
+/// appDidExit；没开「跳过终止屏」时第一次只终止进程、留
+/// 终止屏视图，第二次 closeWindow 才走清理摘视图——这正是
+/// 「上滑第一次不生效、第二次才彻底关」的来源。核实时视图
+/// 还在就自动补发一次，不让用户滑第二次；补发后进程确证
+/// 还在跑才判失败：清关闭标记、恢复登记与卡片并提示，
+/// 不装死假装已关。
+- (void)verifyGuestClosed:(LCNPGuestState *)state retried:(BOOL)retried {
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(0.8 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf == nil || !state.closeRequested) return;
+        UIView *guestView = state.guestView;
+        if (guestView == nil || guestView.superview == nil) {
+            return; // 已彻底摘除，真关完成
+        }
+        if (!retried) {
+            [strongSelf callPluginGuestDismissalSelector:@"closeWindow"
+                                      onViewController:
+                                          state.guestViewController];
+            [strongSelf verifyGuestClosed:state retried:YES];
+            return;
+        }
+        NSNumber *running = [strongSelf guestStillRunning:state];
+        if (running != nil && running.boolValue) {
+            // 确证没关掉：恢复登记，卡片/竖列如实显示仍在运行。
+            state.closeRequested = NO;
+            state.hiddenFallback = NO;
+            if (![strongSelf.states containsObject:state]) {
+                [strongSelf.states addObject:state];
+            }
+            if (strongSelf.switcherPresented) {
+                strongSelf.switcherStates =
+                    [strongSelf orderedSwitcherStates];
+                [strongSelf buildAppSwitcherAnimated:YES];
+            }
+            [strongSelf showGuestCloseFailureFeedback];
+            return;
+        }
+        // 进程已不在、只剩终止屏残留视图：藏掉别盖桌面，
+        // 卡片保持消失（closeRequested 不清，防刷新捞回）。
+        guestView.hidden = YES;
+        [strongSelf syncDesktopAfterGuestRemoval];
+    });
+}
+
 /// 按原客体对象真关闭（身份已在调用方认准，不再按模型强标识查找）。
 /// completion 只在真关闭时回调：桌面删除靠它删文件，隐藏兜底
 /// （客体还在运行）绝不能回调，否则会占着目录删文件。
@@ -3765,15 +3896,19 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, IMP hookIMP,
         // 关闭前先暂停视频：隐藏兜底时客体进程还在，不暂停会
         // 继续出声；真关闭时发暂停信号也无害。
         [self pauseVideoForState:state];
+        // 先标记再发关闭：异步终止期间的发现/刷新不得把卡捞回。
+        state.closeRequested = YES;
         BOOL closed = [self
             callPluginGuestDismissalSelector:@"closeWindow"
                           onViewController:state.guestViewController];
         if (!closed) {
+            state.closeRequested = NO;
             guestView.hidden = YES;
             state.hiddenFallback = YES;
             state.minimizedByPlugin = NO;
         } else {
             [self.states removeObject:state];
+            [self verifyGuestClosed:state retried:NO];
         }
         [self restoreGuestViewAppearance:state];
         state.transitioning = NO;

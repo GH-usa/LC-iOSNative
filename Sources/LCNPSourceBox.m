@@ -4812,8 +4812,20 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
         // 确证身份取最高版一次更到位，非确证取最小新版防虚高。
         BOOL exact = [candidate[@"exactIdentity"] boolValue];
         BOOL existingExact = [existingCandidate[@"exactIdentity"] boolValue];
+        BOOL locked = [candidate[@"locked"] boolValue];
+        BOOL existingLocked =
+            [existingCandidate[@"locked"] boolValue];
+        BOOL manual = [candidate[@"manualBinding"] boolValue];
+        BOOL existingManual =
+            [existingCandidate[@"manualBinding"] boolValue];
         BOOL replace = NO;
-        if (exact != existingExact) replace = exact;
+        // 可下载赢家优先于锁定：果多 2.0 可下载、91Sign
+        // GuoDuo 7.4.7 锁定，旧口径只比版本让锁定高版赢，
+        // 更新页/商店认锁定条目、可下载更新反被压掉。
+        // 手动绑定候选优先于自动认领，同理防认错组赢。
+        if (locked != existingLocked) replace = !locked;
+        else if (manual != existingManual) replace = manual;
+        else if (exact != existingExact) replace = exact;
         else {
             NSComparisonResult byVersion =
                 [self compareVersionEntry:latest
@@ -5040,6 +5052,9 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
                 self->_derivedDirty) {
                 // 计算期间输入又变了：丢弃这轮，用最新输入重算，
                 // completion 继续等最新结果，不拿旧的交差。
+                // 发布意图不能跟着丢：下一轮若只要求更新汇总，
+                // 商店信息会停在旧轮、与更新页分叉。
+                if (publishInfos) self->_derivedPublishPending = YES;
                 [self startDerivedRecomputeIfNeeded];
                 return;
             }
@@ -5062,7 +5077,13 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
                                               @"upToDate": @[],
                                               @"ignored": @[]};
             }
-            if (result != nil && publishInfos && !publishGuarded) {
+            // 同一轮结果原子发布：汇总/候选表换新时商店信息
+            // 必须同轮换，按钮⇔更新页⇔商店同一判定。旧口径
+            // publishInfos=NO 的轮次只换汇总不发商店，商店
+            // 停在上一轮版本/来源。目录为空且源还在加载时
+            // 仍守卫不清旧信息。
+            if (result != nil && !publishGuarded &&
+                (publishInfos || catalog.count > 0)) {
                 LCNPStoreSourceAppInfos(result[@"infos"]);
                 [[NSNotificationCenter defaultCenter]
                     postNotificationName:@"LCNPSourceVersionsUpdated"
@@ -6002,11 +6023,14 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
 - (NSDictionary *)cardStateForEntry:(NSDictionary *)entry {
     // 版本串任一输入变了整表失效：派生代次、已装名单代次、
     // 任务快照指针（进度发布换新快照）、目录指针。
-    NSString *version = [NSString stringWithFormat:@"%lu|%lu|%p|%p",
+    // 令牌带已发布汇总/候选表指针：代次在调度时就递增，
+    // 计算中建的卡会把旧状态缓存到新代次下，算完不失效
+    // 按钮就停在旧判定、与更新页分叉。
+    NSString *version = [NSString stringWithFormat:@"%lu|%lu|%p|%p|%p|%p",
         (unsigned long)_derivedGeneration,
         (unsigned long)_installedGeneration,
         [LCNPSBDownloadEngine sharedEngine].jobsSnapshot,
-        _catalog];
+        _catalog, _updateSummaryCache, _candidateByGroupKey];
     if (![_cardStateCacheVersion isEqualToString:version]) {
         [_cardStateCache removeAllObjects];
         _cardStateCacheVersion = version;
@@ -6154,9 +6178,46 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     }
     if (candidate != nil) {
         LCNPAppModel *installed = candidate[@"installed"];
+        // 候选是同一已装应用的赢家、会回填到同名各组，
+        // 但本条卡片自己版本不比已装新时不许跟着显示
+        // 「更新」：已装果多 1.3.2，AltGallery GuoDuo
+        // 1.3.2 同版本曾显示更新（run #76 真机）。搜索
+        // 按源分卡只看该成员，合并卡看全组成员；本条
+        // 可下载新版才「更新」，只有锁定新版才「需解锁」，
+        // 都不新回落「打开」。
+        NSString *preferredID = entry[@"preferredMemberID"];
+        BOOL entryDownloadableNewer = NO;
+        BOOL entryLockedNewer = NO;
+        for (NSDictionary *member in [self membersForEntry:entry]) {
+            if (preferredID.length > 0 &&
+                ![member[@"id"] isEqualToString:preferredID]) {
+                continue;
+            }
+            NSDictionary *downloadable =
+                [self downloadableVersionForApp:member[@"app"]];
+            NSDictionary *latestAll =
+                [self latestVersionForApp:member[@"app"]];
+            if (downloadable != nil &&
+                [self version:downloadable
+                    isNewerThanInstalled:installed]) {
+                entryDownloadableNewer = YES;
+            }
+            if (latestAll != nil && latestAll != downloadable &&
+                [self version:latestAll
+                    isNewerThanInstalled:installed]) {
+                entryLockedNewer = YES;
+            }
+        }
+        if (!entryDownloadableNewer && !entryLockedNewer) {
+            return @{@"kind": @"installed",
+                     @"installedVersion": installed.versionString ?: @""};
+        }
         // 锁定新版候选：按钮显示需解锁，不显示更新误导点按
-        // 入队（无可下载链接）；更新页行仍在。
-        if ([candidate[@"locked"] boolValue]) {
+        // 入队（无可下载链接）；更新页行仍在。本条只有
+        // 锁定新版（如 91Sign 卡）同样需解锁，不借别源
+        // 可下载赢家显示更新。
+        if ([candidate[@"locked"] boolValue] ||
+            !entryDownloadableNewer) {
             return @{@"kind": @"locked",
                      @"installedVersion": installed.versionString ?: @""};
         }
@@ -6366,7 +6427,10 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
 }
 
 - (BOOL)entryIsUpdate:(NSDictionary *)entry {
-    return [self updateCandidateForEntry:entry] != nil;
+    // 与按钮同一判定：同版本回填候选不算本条更新。
+    NSString *kind = [self installStateForEntry:entry][@"kind"];
+    return [kind isEqualToString:@"updateAvailable"] ||
+           [kind isEqualToString:@"locked"];
 }
 
 - (NSDictionary *)updateSummary {
@@ -6375,7 +6439,8 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     // 发通知自动刷新），不为等新结果卡住切页/滚动。
     if (_updateSummaryCache != nil) return _updateSummaryCache;
     if (!_derivedRunning && !_derivedScheduled && !_derivedDirty) {
-        [self scheduleDerivedRecomputePublishInfos:NO completion:nil];
+        [self scheduleDerivedRecomputePublishInfos:_catalog.count > 0
+                                        completion:nil];
     }
     return @{@"updates": @[], @"upToDate": @[], @"ignored": @[]};
 }
@@ -6986,12 +7051,39 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     BOOL entitled = ![url.scheme.lowercaseString isEqualToString:@"http"] &&
         (LCNPSBString(record[@"unlockCode"]).length > 0 ||
          udid.length > 0 || hasActivation || knownStore);
-    if (entitled && udid.length > 0) {
-        [items addObject:[NSURLQueryItem queryItemWithName:@"udid"
-                                                      value:udid]];
-    }
     components.queryItems = items.count > 0 ? items : nil;
-    return components.URL ?: url;
+    NSURL *fetchURL = components.URL ?: url;
+    if (entitled && udid.length > 0) {
+        // 源地址自带 {udid} 占位（路径或 query）：替换占位，
+        // 不再另拼 ?udid=，与解锁页模板口径一致；无占位才
+        // 按三合一口径拼 ?udid= query。
+        NSString *absolute = fetchURL.absoluteString ?: @"";
+        NSRegularExpression *udidRE = [NSRegularExpression
+            regularExpressionWithPattern:@"(?i)(?:\\{udid\\}|%7budid%7d)"
+                                 options:0 error:NULL];
+        if ([udidRE firstMatchInString:absolute options:0
+                range:NSMakeRange(0, absolute.length)] != nil) {
+            NSString *encoded = [udid
+                stringByAddingPercentEncodingWithAllowedCharacters:
+                    [NSCharacterSet characterSetWithCharactersInString:
+                        @"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"]]
+                ?: udid;
+            absolute = [udidRE stringByReplacingMatchesInString:absolute
+                options:0 range:NSMakeRange(0, absolute.length)
+                withTemplate:encoded];
+            fetchURL = [NSURL URLWithString:absolute] ?: fetchURL;
+        } else {
+            NSURLComponents *withUDID = [NSURLComponents
+                componentsWithURL:fetchURL resolvingAgainstBaseURL:NO];
+            NSMutableArray<NSURLQueryItem *> *merged =
+                [(withUDID.queryItems ?: @[]) mutableCopy];
+            [merged addObject:[NSURLQueryItem queryItemWithName:@"udid"
+                                                          value:udid]];
+            withUDID.queryItems = merged;
+            fetchURL = withUDID.URL ?: fetchURL;
+        }
+    }
+    return fetchURL;
 }
 
 - (void)autoRefreshIfNeeded {
@@ -8029,6 +8121,64 @@ didCompleteWithError:(NSError *)error {
                 }
                 return;
             }
+            // 「体验卡每个设备仅限使用一次/已使用/已激活」：卡已
+            // 在本机用过=服务器有激活记录，不直接判失败。存绑定、
+            // 清校验头（防锁定响应 ETag 304 继续锁定），带 UDID
+            // 真拉一次核实：拉回可下载列表判解锁成功，仍锁定才
+            // 如实提示并保留服务器原文。
+            NSString *fullText = data.length > 0
+                ? ([[NSString alloc] initWithData:data
+                    encoding:NSUTF8StringEncoding] ?: @"") : @"";
+            NSString *probe = message.length > 0 ? message : fullText;
+            BOOL alreadyUsed =
+                [probe containsString:@"仅限使用一次"] ||
+                [probe containsString:@"已使用"] ||
+                [probe containsString:@"已激活"] ||
+                [probe containsString:@"已绑定"] ||
+                [probe.lowercaseString containsString:@"already used"] ||
+                [probe.lowercaseString containsString:@"already activated"];
+            BOOL payloadDownloadable = NO;
+            for (NSDictionary *app in payload[@"apps"] ?: @[]) {
+                if ([strongSelf downloadableVersionForApp:app] != nil) {
+                    payloadDownloadable = YES;
+                    break;
+                }
+            }
+            if (alreadyUsed && !payloadDownloadable && error == nil) {
+                NSMutableDictionary *target =
+                    [strongSelf recordWithID:record[@"id"]];
+                if (target != nil) {
+                    NSString *serverMessage = message.length > 0
+                        ? message : @"激活失败";
+                    target[@"udid"] = cleanUDID;
+                    target[@"unlockCode"] = cleanCode;
+                    target[@"isStore"] = @YES;
+                    [target removeObjectForKey:@"etag"];
+                    [target removeObjectForKey:@"lastModified"];
+                    [strongSelf rememberActivationForRecord:record
+                                                       udid:cleanUDID
+                                                       code:cleanCode];
+                    [strongSelf rememberDeviceUDID:cleanUDID];
+                    [strongSelf saveRecords];
+                    [strongSelf->_unlockingRecordIDs
+                        addObject:unlockRecordID];
+                    [strongSelf refreshRecord:target force:YES
+                        bypassStoreThrottle:YES completion:^{
+                        [strongSelf->_unlockingRecordIDs
+                            removeObject:unlockRecordID];
+                        NSMutableDictionary *after =
+                            [strongSelf recordWithID:record[@"id"]];
+                        BOOL reclaimed = after != nil &&
+                            [strongSelf downloadableCountForRecord:after] > 0;
+                        if (completion != nil) {
+                            completion(reclaimed, reclaimed
+                                ? @"已激活，已认回解锁内容"
+                                : serverMessage);
+                        }
+                    }];
+                    return;
+                }
+            }
             if (error != nil || status < 200 || status >= 300) {
                 if (completion != nil) {
                     completion(NO, message.length > 0 ? message
@@ -8483,6 +8633,8 @@ didCompleteWithError:(NSError *)error {
     NSInteger queued = 0;
     for (NSDictionary *entry in entries) {
         NSDictionary *candidate = [self updateCandidateForEntry:entry];
+        // 锁定候选不进批量入队（需解锁行只展示）。
+        if ([candidate[@"locked"] boolValue]) continue;
         NSDictionary *best = candidate[@"member"] ?:
             [self bestEntryForEntry:entry];
         NSDictionary *app = best[@"app"];
@@ -10446,8 +10598,22 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
                                 @"title": @"已是最新",
                                 @"message": @"容器里已安装的应用没有可用更新"}];
     } else {
-        [updateRows addObject:@{@"kind": @"allUpdate",
-                                @"count": @(updates.count)}];
+        // 全部更新只入队可下载：计数只算可下载候选，
+        // 锁定需解锁行留在列表里但不进批量。全锁定时
+        // 不显示全部更新按钮。
+        NSInteger downloadableUpdates = 0;
+        for (NSDictionary *entry in updates) {
+            NSDictionary *candidate =
+                [_store updateCandidateForEntry:entry];
+            if (candidate != nil &&
+                ![candidate[@"locked"] boolValue]) {
+                downloadableUpdates++;
+            }
+        }
+        if (downloadableUpdates > 0) {
+            [updateRows addObject:@{@"kind": @"allUpdate",
+                                    @"count": @(downloadableUpdates)}];
+        }
         [updateRows addObjectsFromArray:[self groupedRows:updates kind:@"update" page:2]];
     }
     if (upToDate.count > 0) {
