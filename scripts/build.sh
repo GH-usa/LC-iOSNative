@@ -16,9 +16,10 @@ if [[ -z "$VERSION" ]]; then
   exit 2
 fi
 OUTPUT="dist/LC-iOSNative_v${VERSION}.dylib"
-# 打开效果变体测试包：一次编 4 个明确标注的包（含对照），
-# B 另复制为正式包名供 workflow 校验/发布。选定后删此循环。
-# OPEN_VARIANTS=single 时只编正式包（B原生揭示）。
+# 变体测试包：打开 6 版与切换卡滑动 6 版同号配对，一次编 6 个
+# 明确标注的包（open<打开号>-<名>_switch<切换号>-<名>），1号另
+# 复制为正式包名供 workflow 校验/发布。选定后删此循环。
+# OPEN_VARIANTS=single 时只编正式包（打开1号+切换1号）。
 
 build() {
   local sdk_path
@@ -36,20 +37,26 @@ build() {
   fi
   echo "Sources: ${sources[*]}"
 
-  rm -f "$OUTPUT" dist/LC-iOSNative_v"${VERSION}"_open*.dylib
-  local variants="0:A-control 1:B-native-reveal 2:C-pop-expand 3:D-icon-morph"
+  rm -f "$OUTPUT" dist/LC-iOSNative_v"${VERSION}"_open*.dylib dist/LC-iOSNative_v"${VERSION}"_switch*.dylib
+  # 每项：打开宏:打开标注:切换宏:切换标注（同号配对）
+  local variants="2:1-C-base:1:1-native-stack 4:2-fast-pop:2:2-fast-slide 5:3-jelly-pop:3:3-glide 6:4-width-first:4:4-depth-stack 7:5-tilt-pop:5:5-tilt-carousel 8:6-depth-pop:6:6-parallax"
   if [[ "${OPEN_VARIANTS:-all}" == "single" ]]; then
-    variants="1:B-native-reveal"
+    variants="2:1-C-base:1:1-native-stack"
   fi
   local entry
   for entry in $variants; do
   local variant="${entry%%:*}"
-  local label="${entry#*:}"
-  local variant_output="dist/LC-iOSNative_v${VERSION}_open${label}.dylib"
-  echo "Variant: ${label} -> ${variant_output}"
+  local rest="${entry#*:}"
+  local label="${rest%%:*}"
+  rest="${rest#*:}"
+  local switch_variant="${rest%%:*}"
+  local switch_label="${rest#*:}"
+  local variant_output="dist/LC-iOSNative_v${VERSION}_open${label}_switch${switch_label}.dylib"
+  echo "Variant: open${label} switch${switch_label} -> ${variant_output}"
   set -x
   xcrun --sdk iphoneos clang \
     -DLCNP_OPEN_VARIANT="${variant}" \
+    -DLCNP_SWITCHER_VARIANT="${switch_variant}" \
     -isysroot "$sdk_path" \
     -arch arm64 \
     -miphoneos-version-min=16.0 \
@@ -80,7 +87,7 @@ build() {
     return 1
   fi
   strip -x "$variant_output" || true
-  if [[ "$variant" == "1" ]]; then
+  if [[ "$variant" == "2" ]]; then
     cp "$variant_output" "$OUTPUT"
   fi
   done

@@ -1557,6 +1557,7 @@ static void LCNPVideoSignalCallback(CFNotificationCenterRef center,
 @property (nonatomic, assign) CGFloat switcherPanBaseScale;
 @property (nonatomic, assign) CGFloat switcherPanBaseAlpha;
 @property (nonatomic, assign) CGFloat switcherPanBaseTranslationY;
+@property (nonatomic, assign) CGFloat switcherPanBaseTranslationX;
 @property (nonatomic, assign) CGFloat switcherPanStartOffsetX;
 @property (nonatomic, weak) LCNPGuestState *switcherInPlaceClosingState;
 @property (nonatomic, strong) NSMutableSet<UIWindow *> *transitionWindows;
@@ -2812,7 +2813,7 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
     // 硬兜底：动画 completion 被打断/暂停时也必须撤过渡窗并回调，
     // 否则恢复保活客体时桌面永远不藏，第二次点应用像没进去。
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                 (int64_t)(0.6 * NSEC_PER_SEC)),
+                                 (int64_t)((opening ? 0.85 : 0.6) * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), finish);
     // 打开：窗口从图标位置弹出四周扩大，内容被窗口揭示、
     // 图标固定小尺寸淡出。关闭收回保持原参数不动。
@@ -2837,10 +2838,19 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
         iconView.layer.cornerCurve = kCACornerCurveContinuous;
         iconView.clipsToBounds = YES;
         iconView.alpha = 1.0;
+        if (openParams.style == 4) {
+            CGFloat tilt = CGRectGetMidX(fromFrame) <
+                CGRectGetMidX(scene.coordinateSpace.bounds) ? -0.035 : 0.035;
+            clone.transform = CGAffineTransformMakeRotation(tilt);
+        } else if (openParams.style == 5) {
+            clone.layer.borderWidth = 1.0;
+            clone.layer.borderColor =
+                [UIColor colorWithWhite:1.0 alpha:0.45].CGColor;
+        }
         if (snapshotView != nil) {
             CGRect full = scene.coordinateSpace.bounds;
             if (openParams.contentMode == 1) {
-                // B原生揭示：快照固定在全屏坐标，窗口四周扩大时
+                // 屏幕固定揭示（本批未用）：快照固定在全屏坐标，窗口四周扩大时
                 // 内容被逐步揭示，画面本身不缩放不漂移。
                 snapshotView.frame = CGRectMake(
                     -CGRectGetMinX(fromFrame), -CGRectGetMinY(fromFrame),
@@ -2853,7 +2863,7 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
                     UIViewAutoresizingFlexibleWidth |
                     UIViewAutoresizingFlexibleHeight;
             } else {
-                // A对照：现版居中裁切揭示。
+                // 居中裁切揭示（本批未用）。
                 snapshotView.frame = CGRectMake(
                     (CGRectGetWidth(clone.bounds) - CGRectGetWidth(full)) / 2.0,
                     (CGRectGetHeight(clone.bounds) - CGRectGetHeight(full)) / 2.0,
@@ -2890,7 +2900,7 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
         [clone.layer addAnimation:shadowAnim forKey:@"lcnpShadowPath"];
     }
     if (opening) {
-        // 打开变体（A/B/C/D 参数见 LCNPOpenEffectParamsForVariant）。
+        // 打开变体（6 版围绕 C 弹出四周，参数见 LCNPOpenEffectParamsForVariant）。
         if (openParams.damping > 0.0) {
             CASpringAnimation *radiusAnim =
                 [CASpringAnimation animationWithKeyPath:@"cornerRadius"];
@@ -2939,6 +2949,11 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
         CGFloat iconSide = MIN(CGRectGetWidth(fromFrame), 72.0);
         void (^expandBlock)(void) = ^{
             clone.frame = toFrame;
+            clone.transform = CGAffineTransformIdentity;
+            if (openParams.style == 5) {
+                root.view.backgroundColor =
+                    [UIColor colorWithWhite:0.0 alpha:0.22];
+            }
             if (openParams.contentMode == 1) {
                 // 内容与图标本地坐标同曲线补偿，屏幕位置固定。
                 snapshotView.frame = fullBounds;
@@ -2949,7 +2964,26 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
             }
         };
         void (^expandDone)(BOOL) = ^(BOOL finished) { finish(); };
-        if (openParams.damping > 0.0) {
+        if (openParams.style == 3) {
+            CGFloat bandHeight = MIN(CGRectGetHeight(fullBounds),
+                                     CGRectGetHeight(fromFrame) * 1.9);
+            CGRect band = CGRectMake(0.0,
+                CGRectGetMidY(fromFrame) - bandHeight / 2.0,
+                CGRectGetWidth(fullBounds), bandHeight);
+            [UIView animateKeyframesWithDuration:openParams.duration
+                                           delay:0.0
+                                         options:UIViewKeyframeAnimationOptionCalculationModeCubic
+                                      animations:^{
+                [UIView addKeyframeWithRelativeStartTime:0.0
+                                        relativeDuration:0.45
+                                              animations:^{
+                    clone.frame = band;
+                }];
+                [UIView addKeyframeWithRelativeStartTime:0.45
+                                        relativeDuration:0.55
+                                              animations:expandBlock];
+            } completion:expandDone];
+        } else if (openParams.damping > 0.0) {
             [UIView animateWithDuration:openParams.duration
                                   delay:0.0
                  usingSpringWithDamping:openParams.damping
@@ -3600,20 +3634,33 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
         return;
     }
     CGFloat centerIndex = scroll.contentOffset.x / self.switcherCardStride;
+    // 切换卡滑动 6 版：邻卡缩放/变淡/下沉/微倾/视差按变体参数
+    // 逐帧连续插值（参数见 LCNPSwitcherEffectParamsForVariant）。
+    LCNPSwitcherEffectParams fx = LCNPSwitcherEffectParamsForVariant();
+    CGFloat farAlpha = 1.0 - fx.alphaDrop - fx.farAlphaDrop;
     for (UIView *card in scroll.subviews) {
         if (![card.layer.name isEqualToString:@"LCNPSwitcherCard"]) continue;
         if (card == self.switcherPanningCard) continue;
-        CGFloat distance = fabs((CGFloat)card.tag - centerIndex);
-        if (distance > 2.5 && card.alpha <= 0.85) continue;
+        CGFloat signedDistance = (CGFloat)card.tag - centerIndex;
+        CGFloat distance = fabs(signedDistance);
+        if (distance > 2.5 && card.alpha <= farAlpha + 0.01) continue;
         CGFloat near = MIN(distance, 1.0);
         CGFloat smooth = near * near * (3.0 - 2.0 * near);
         CGFloat far = MAX(0.0, MIN(distance - 1.0, 1.0));
-        CGFloat scale = 1.0 - 0.035 * smooth - 0.012 * far;
-        card.alpha = 1.0 - 0.10 * smooth - 0.06 * far;
-        card.transform = CGAffineTransformConcat(
-            CGAffineTransformMakeScale(scale, scale),
+        CGFloat scale = 1.0 - fx.scaleDrop * smooth - fx.farScaleDrop * far;
+        card.alpha = 1.0 - fx.alphaDrop * smooth - fx.farAlphaDrop * far;
+        CGFloat direction = signedDistance > 0 ? 1.0
+            : (signedDistance < 0 ? -1.0 : 0.0);
+        CGAffineTransform transform = CGAffineTransformMakeScale(scale, scale);
+        if (fx.rotation != 0.0) {
+            transform = CGAffineTransformConcat(transform,
+                CGAffineTransformMakeRotation(
+                    direction * fx.rotation * smooth));
+        }
+        card.transform = CGAffineTransformConcat(transform,
             CGAffineTransformMakeTranslation(
-                0.0, 6.0 * smooth + 4.0 * far));
+                -direction * fx.parallaxX * smooth,
+                fx.yDrop * smooth + fx.farYDrop * far));
         card.layer.zPosition = 100.0 - MIN(distance, 3.0) * 10.0;
     }
 }
@@ -3855,10 +3902,10 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
     scroll.directionalLockEnabled = NO;
     scroll.delaysContentTouches = NO;
     scroll.canCancelContentTouches = YES;
-    // 照原生 14-18 秒：轻甩滑一张顺势吸附停稳，不长距离
-    // 慢爬。Fast 档减速 + 投影吸附，停点在 willEndDragging
-    // 里封顶，不一甩飞过好几张再慢慢爬回来。
-    scroll.decelerationRate = UIScrollViewDecelerationRateFast;
+    // 减速档按切换卡滑动变体（1号=Fast 原生档）；停点在
+    // willEndDragging 里按变体封顶滑行张数再吸附居中。
+    scroll.decelerationRate =
+        LCNPSwitcherEffectParamsForVariant().decelerationRate;
     scroll.backgroundColor = [UIColor clearColor];
     scroll.contentSize = CGSizeMake(
         width + stride * MAX((NSInteger)0, (NSInteger)count - 1), height);
@@ -4230,18 +4277,21 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
     // 连甩可滑过数张后顺势停在投影点最近的卡。
     NSInteger index = [self nearestSwitcherIndexForOffset:
         targetContentOffset->x];
-    // 封顶单次滑行张数：轻甩一张、快甩最多三张，照原生
-    // 一张张滑的手感，不投影飞远再慢爬吸附。
+    // 封顶单次滑行张数按变体：快滑版一次一张、惯性版可连滑
+    // 数张、其余照原生一张张滑，不投影飞远再慢爬吸附。
+    LCNPSwitcherEffectParams fx = LCNPSwitcherEffectParamsForVariant();
     if (self.switcherCardStride > 0) {
         NSInteger start = [self nearestSwitcherIndexForOffset:
             scrollView.contentOffset.x];
-        NSInteger maxTravel = fabs(velocity.x) > 2.2 ? 3
-            : (fabs(velocity.x) > 0.55 ? 2 : 1);
+        NSInteger maxTravel = fabs(velocity.x) > 2.2 ? fx.maxTravelFast
+            : (fabs(velocity.x) > fx.flickThreshold
+                   ? fx.maxTravelLight : 1);
         index = MAX(start - maxTravel, MIN(start + maxTravel, index));
         index = MAX(0, MIN(index,
             (NSInteger)self.switcherStates.count - 1));
     }
-    if (fabs(velocity.x) > 0.55 && self.switcherCardStride > 0) {
+    if (fabs(velocity.x) > fx.flickThreshold &&
+        self.switcherCardStride > 0) {
         NSInteger current = [self nearestSwitcherIndexForOffset:
             scrollView.contentOffset.x];
         NSInteger direction = velocity.x > 0 ? 1 : -1;
@@ -4318,6 +4368,7 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
             ? card.transform.a : 1.0;
         self.switcherPanBaseAlpha = card.alpha;
         self.switcherPanBaseTranslationY = card.transform.ty;
+        self.switcherPanBaseTranslationX = card.transform.tx;
         self.switcherPanStartOffsetX = scroll.contentOffset.x;
         if (gesture.state == UIGestureRecognizerStateBegan) return;
     }
@@ -4336,7 +4387,8 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
         card.transform = CGAffineTransformConcat(
             CGAffineTransformMakeScale(scale, scale),
             CGAffineTransformMakeTranslation(
-                0.0, self.switcherPanBaseTranslationY + y));
+                self.switcherPanBaseTranslationX,
+                self.switcherPanBaseTranslationY + y));
         // 拖出大半才开始变淡，近距离跟手不发虚。
         CGFloat fade = MAX(0.0, MIN(1.0, (-y - 180.0) / 240.0));
         card.alpha = self.switcherPanBaseAlpha * (1.0 - 0.65 * fade);
@@ -4398,6 +4450,7 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
         (card.center.y + CGRectGetHeight(card.bounds) / 2.0 + 48.0);
     CGFloat distance = fabs(flyY - (self.switcherPanBaseTranslationY +
                                     MIN(0.0, translation.y)));
+    CGFloat flyX = self.switcherPanBaseTranslationX;
     CGFloat duration = MAX(0.18, MIN(0.34,
         distance / MAX(900.0, fabs(velocity.y))));
     __weak typeof(self) weakSelf = self;
@@ -4408,7 +4461,7 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
             animations:^{
             card.transform = CGAffineTransformConcat(
                 CGAffineTransformMakeScale(flyScale, flyScale),
-                CGAffineTransformMakeTranslation(0.0, flyY));
+                CGAffineTransformMakeTranslation(flyX, flyY));
             scroll.contentOffset = CGPointMake(targetOffsetX, 0.0);
         }];
         [UIView addKeyframeWithRelativeStartTime:0.65 relativeDuration:0.35

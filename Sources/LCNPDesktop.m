@@ -7381,7 +7381,7 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     // 只在小尺寸停留一瞬后淡出，展开的是窗口与启动底色。
     LCNPOpenEffectParams openParams = LCNPOpenEffectParamsForVariant();
     if (openParams.contentMode == 1) {
-        // B原生揭示：图标锚定原位，下方动画把它的本地坐标反向
+        // 屏幕固定揭示（本批未用）：图标锚定原位，下方动画把它的本地坐标反向
         // 补偿窗口扩张，屏幕位置纹丝不动，只淡出不放大不漂移。
         cloneIcon.autoresizingMask = UIViewAutoresizingNone;
     } else {
@@ -7392,6 +7392,17 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     }
     cloneIcon.tag = 2001;
     [clone addSubview:cloneIcon];
+    if (openParams.style == 4) {
+        // 5号微倾摆正：按图标在屏幕左右决定倾斜方向，扩大中摆正。
+        CGFloat tilt = CGRectGetMidX(iconFrame) < CGRectGetMidX(window.bounds)
+            ? -0.035 : 0.035;
+        clone.transform = CGAffineTransformMakeRotation(tilt);
+    } else if (openParams.style == 5) {
+        // 6号深景下沉：窗口带一圈细亮边浮在压暗的桌面之上。
+        clone.layer.borderWidth = 1.0;
+        clone.layer.borderColor =
+            [UIColor colorWithWhite:1.0 alpha:0.45].CGColor;
+    }
     [window addSubview:clone];
     self.launchCloneView = clone;
 
@@ -7432,8 +7443,8 @@ oppositeMultitask:(BOOL)currentlyMultitask {
             }
         });
     }
-    // 打开变体动画（A对照/B原生揭示/C弹出四周/D图标morph 共用
-    // 入口，参数见 LCNPOpenEffectParamsForVariant）。
+    // 打开变体动画（6 版围绕 C 弹出四周，参数见
+    // LCNPOpenEffectParamsForVariant）。
     if (openParams.damping > 0.0) {
         LCNPAnimateLaunchCornerRadius(clone, 0.0,
                                       openParams.duration,
@@ -7463,6 +7474,7 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     } completion:nil];
     void (^expandBlock)(void) = ^{
         clone.frame = window.bounds;
+        clone.transform = CGAffineTransformIdentity;
         if (openParams.contentMode == 1) {
             // 图标本地坐标补到全屏坐标系的原图标位置，与窗口
             // 扩张同曲线，屏幕位置固定（锚定原位揭示）。
@@ -7473,10 +7485,33 @@ oppositeMultitask:(BOOL)currentlyMultitask {
                 openParams.desktopScale, openParams.desktopScale);
             weakSelf.contentView.transform = zoom;
             weakSelf.wallpaperView.transform = zoom;
-            weakSelf.contentView.alpha = 0.88;
+            weakSelf.contentView.alpha = openParams.desktopAlpha;
+            weakSelf.wallpaperView.alpha =
+                openParams.style == 5 ? 0.80 : 1.0;
         }
     };
-    if (openParams.damping > 0.0) {
+    if (openParams.style == 3) {
+        // 4号先横后纵：前段横向拉满屏宽（高度只涨一点），
+        // 后段纵向撑满；桌面退后在后段同步完成。
+        CGFloat bandHeight = MIN(CGRectGetHeight(window.bounds),
+                                 CGRectGetHeight(iconFrame) * 1.9);
+        CGRect band = CGRectMake(0.0,
+            CGRectGetMidY(iconFrame) - bandHeight / 2.0,
+            CGRectGetWidth(window.bounds), bandHeight);
+        [UIView animateKeyframesWithDuration:openParams.duration
+                                       delay:0.0
+                                     options:UIViewKeyframeAnimationOptionCalculationModeCubic
+                                  animations:^{
+            [UIView addKeyframeWithRelativeStartTime:0.0
+                                    relativeDuration:0.45
+                                          animations:^{
+                clone.frame = band;
+            }];
+            [UIView addKeyframeWithRelativeStartTime:0.45
+                                    relativeDuration:0.55
+                                          animations:expandBlock];
+        } completion:nil];
+    } else if (openParams.damping > 0.0) {
         [UIView animateWithDuration:openParams.duration
                               delay:0.0
              usingSpringWithDamping:openParams.damping
@@ -7519,6 +7554,8 @@ oppositeMultitask:(BOOL)currentlyMultitask {
                         options:UIViewAnimationOptionBeginFromCurrentState
                      animations:^{
         clone.frame = iconFrame;
+        clone.transform = CGAffineTransformIdentity;
+        clone.layer.borderWidth = 0.0;
         cloneIcon.frame = CGRectMake(0, 0, CGRectGetWidth(iconFrame),
                                      CGRectGetHeight(iconFrame));
         cloneIcon.transform = CGAffineTransformIdentity;
