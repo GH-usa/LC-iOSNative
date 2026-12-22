@@ -80,14 +80,11 @@ static NSString *LCNPSBString(id value) {
 }
 
 // 默认源（顺序即首次添加顺序）：GuoDuo 官方源（GitHub）、
-// 热门软件合集、热门应用源①、热门应用源②、
-// DouDuo 官方源（备用）、AltGallery。
+// 热门软件合集、DouDuo 官方源（备用）、AltGallery。
 static NSArray<NSString *> *LCNPSBDefaultSourceURLs(void) {
     return @[
         @"https://raw.githubusercontent.com/81199000/GuoDuo/main/docs/source/guoduo-github.json",
         @"https://raw.githubusercontent.com/vaeann/AltSource/main/apps-all.json",
-        @"https://raw.githubusercontent.com/vaeann/AltSource/main/apps.json",
-        @"https://raw.githubusercontent.com/vaeann/AltSource/main/apps-2.json",
         @"https://dl.oneduo.app/douduo/douduo.json",
         @"https://gh-proxy.com/https://raw.githubusercontent.com/bebound/AltGallery/refs/heads/master/all-apps-proxy.json",
     ];

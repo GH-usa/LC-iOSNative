@@ -1766,7 +1766,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
         }
         // 只写本版相对上一版的新改，不重复上一版更新内容。
         NSString *updateText =
-            @"更新内容\n"
+            @"更新内容：\n"
             @"• 商店全部更新 / 全部暂停\n"
             @"• 商店与桌面安装进度百分比\n"
             @"• 更新检测与最近更新同步修复\n"
@@ -1776,7 +1776,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
             @"• 切换器滑动，打开更顺\n"
             @"• 检查更新双目录修复\n\n";
         NSString *floatingText =
-            @"悬浮按钮使用说明\n"
+            @"悬浮按钮使用说明：\n"
             @"• 单击：展开竖列\n"
             @"• 双击：应用切换卡\n"
             @"• 长按：关闭全部应用\n"
@@ -1793,42 +1793,68 @@ oppositeMultitask:(BOOL)currentlyMultitask;
         // UIAlertController 无公开富文本接口，走 KVC 并兜底，
         // 失败时保留上面的纯文本标题/正文照常弹出。
         @try {
+            // 排版：标题居中加粗；小标题放大一号；正文左对齐、
+            // 悬挂缩进对齐圆点后的文字，行距/段距拉开呼吸感。
+            NSMutableParagraphStyle *titleStyle =
+                [[NSMutableParagraphStyle alloc] init];
+            titleStyle.alignment = NSTextAlignmentCenter;
+            titleStyle.lineSpacing = 2.0;
+            NSMutableParagraphStyle *headingStyle =
+                [[NSMutableParagraphStyle alloc] init];
+            headingStyle.alignment = NSTextAlignmentLeft;
+            headingStyle.paragraphSpacing = 6.0;
+            headingStyle.paragraphSpacingBefore = 2.0;
+            NSMutableParagraphStyle *bodyStyle =
+                [[NSMutableParagraphStyle alloc] init];
+            bodyStyle.alignment = NSTextAlignmentLeft;
+            bodyStyle.lineSpacing = 4.0;
+            bodyStyle.paragraphSpacing = 3.0;
+            bodyStyle.firstLineHeadIndent = 0.0;
+            bodyStyle.headIndent = 13.0;
+            UIFont *titleFont = [UIFont systemFontOfSize:18.0
+                                                  weight:UIFontWeightSemibold];
+            UIFont *headingFont = [UIFont systemFontOfSize:15.0
+                                                    weight:UIFontWeightSemibold];
+            UIFont *bodyFont = [UIFont systemFontOfSize:13.5
+                                                 weight:UIFontWeightRegular];
             NSAttributedString *attributedTitle =
                 [[NSAttributedString alloc] initWithString:title attributes:@{
-                    NSFontAttributeName:
-                        [UIFont boldSystemFontOfSize:17.0],
+                    NSFontAttributeName: titleFont,
                     NSForegroundColorAttributeName:
                         [UIColor systemBlueColor],
+                    NSParagraphStyleAttributeName: titleStyle,
+                    NSKernAttributeName: @0.2,
                 }];
             NSMutableAttributedString *attributedMessage =
                 [[NSMutableAttributedString alloc] init];
             [attributedMessage appendAttributedString:
                 [[NSAttributedString alloc] initWithString:updateText
                     attributes:@{
-                        NSFontAttributeName:
-                            [UIFont systemFontOfSize:13.0],
+                        NSFontAttributeName: bodyFont,
                         NSForegroundColorAttributeName:
-                            [UIColor blackColor],
+                            [UIColor labelColor],
+                        NSParagraphStyleAttributeName: bodyStyle,
                     }]];
             [attributedMessage appendAttributedString:
                 [[NSAttributedString alloc] initWithString:floatingText
                     attributes:@{
-                        NSFontAttributeName:
-                            [UIFont systemFontOfSize:13.0],
+                        NSFontAttributeName: bodyFont,
                         NSForegroundColorAttributeName:
                             [UIColor systemRedColor],
+                        NSParagraphStyleAttributeName: bodyStyle,
                     }]];
             // 两段小标题加粗红色；更新内容正文黑色，悬浮说明正文红色。
-            [attributedMessage addAttribute:NSFontAttributeName
-                value:[UIFont boldSystemFontOfSize:13.0]
-                range:NSMakeRange(0, @"更新内容".length)];
-            [attributedMessage addAttribute:NSForegroundColorAttributeName
-                value:[UIColor systemRedColor]
-                range:NSMakeRange(0, @"更新内容".length)];
-            [attributedMessage addAttribute:NSFontAttributeName
-                value:[UIFont boldSystemFontOfSize:13.0]
+            NSDictionary *headingAttributes = @{
+                NSFontAttributeName: headingFont,
+                NSForegroundColorAttributeName: [UIColor systemRedColor],
+                NSParagraphStyleAttributeName: headingStyle,
+                NSKernAttributeName: @0.3,
+            };
+            [attributedMessage addAttributes:headingAttributes
+                range:NSMakeRange(0, @"更新内容：".length)];
+            [attributedMessage addAttributes:headingAttributes
                 range:NSMakeRange(updateText.length,
-                                  @"悬浮按钮使用说明".length)];
+                                  @"悬浮按钮使用说明：".length)];
             [alert setValue:attributedTitle forKey:@"attributedTitle"];
             [alert setValue:attributedMessage forKey:@"attributedMessage"];
         } @catch (NSException *exception) {
