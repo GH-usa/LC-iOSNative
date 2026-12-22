@@ -9125,6 +9125,11 @@ didCompleteWithError:(NSError *)error {
             @"appName": LCNPSBString(job[@"appName"]) ?: @"",
             @"iconURL": LCNPSBString(job[@"iconURL"]) ?: @"",
             @"version": LCNPSBString(job[@"version"]) ?: @"",
+            // 更新任务（带覆盖目标）桌面只压暗原格，绝不出占位格：
+            // 替换中原文件夹短暂消失/新文件夹先落位时占位会与
+            // 原格并排成两份。
+            @"isUpdate": @(LCNPSBString(job[@"targetFolderName"]).length > 0 ||
+                           LCNPSBString(job[@"targetBundleIdentifier"]).length > 0),
         } mutableCopy];
         NSString *iconURL = item[@"iconURL"];
         if (iconURL.length > 0) {
@@ -9720,7 +9725,25 @@ static BOOL LCNPSBHostSupportsAutoReplaceInstall(void) {
     BOOL needsRewrite = overwriteBundleID.length > 0;
     BOOL autoReplace = overwriteBundleID.length > 0 &&
         (exactIdentity || alreadyInstalled || targetBundleID.length > 0);
+    // 派发前基线：同名/同包已装文件夹集合。宿主替换常先把新包
+    // 解到新文件夹再删旧的，对账靠基线认「新出现的拷贝」：
+    // 包名对上目标=替换完成（文件夹变了也算成功，不卡 92%），
+    // 包名对不上=装成第二份立刻判失败。
+    NSMutableArray<NSString *> *baselineFolders = [NSMutableArray array];
+    for (LCNPAppModel *copy in [self allInstalledApps]) {
+        BOOL sameBundle = copy.bundleId.length > 0 &&
+            ([copy.bundleId isEqualToString:targetBundleID ?: @""] ||
+             [copy.bundleId isEqualToString:effectiveBundleID ?: @""] ||
+             [copy.bundleId isEqualToString:sourceBundleID ?: @""]);
+        BOOL sameName = [LCNPSBLooseNameKey(copy.displayName)
+            isEqualToString:LCNPSBLooseNameKey(job[@"appName"])];
+        if ((sameBundle || sameName) && copy.folderName.length > 0 &&
+            ![baselineFolders containsObject:copy.folderName]) {
+            [baselineFolders addObject:copy.folderName];
+        }
+    }
     [engine updateJob:job values:@{
+        @"dispatchBaselineFolders": baselineFolders,
         @"dispatchState": @"waitingResult",
         @"dispatchStartedAt": @([NSDate date].timeIntervalSince1970),
         @"dispatchMessage": [NSNull null],
@@ -9934,8 +9957,20 @@ static BOOL LCNPSBHostSupportsAutoReplaceInstall(void) {
                 ![copy.bundleId isEqualToString:targetBundleID]) {
                 continue;
             }
+            NSArray *baseline = [job[@"dispatchBaselineFolders"]
+                isKindOfClass:[NSArray class]]
+                ? job[@"dispatchBaselineFolders"] : @[];
+            BOOL isNewFolderCopy = copy.folderName.length > 0 &&
+                ![baseline containsObject:copy.folderName] &&
+                ![copy.folderName isEqualToString:targetFolderName];
             if (targetFolderName.length > 0 &&
-                ![copy.folderName isEqualToString:targetFolderName]) {
+                ![copy.folderName isEqualToString:targetFolderName] &&
+                // 宿主替换把新包落到新文件夹、旧的随后删：包名已
+                // 改回目标且不在派发基线里，就是替换完成那份，
+                // 文件夹对不上也认成功，否则永远等不到原文件夹
+                // 变新版，商店估算进度卡 92% 不动。
+                !(isNewFolderCopy && targetBundleID.length > 0 &&
+                  [copy.bundleId isEqualToString:targetBundleID])) {
                 continue;
             }
             BOOL versionOK = targetVersion.length == 0 ||
@@ -9949,6 +9984,13 @@ static BOOL LCNPSBHostSupportsAutoReplaceInstall(void) {
             BOOL freshlyInstalled = copy.installationDate != nil &&
                 started > 0 &&
                 copy.installationDate.timeIntervalSince1970 > started - 2.0;
+            // 基线外新文件夹 + 包名对上目标 + 版本达标：新文件夹
+            // 本身就是替换落位证据，不等 installationDate（签名
+            // 后才写），否则商店估算进度卡 92% 干等。
+            if (isNewFolderCopy &&
+                [job[@"dispatchBaselineFolders"] isKindOfClass:[NSArray class]]) {
+                freshlyInstalled = YES;
+            }
             // 新文件夹在签名完成前就已落位、版本号先变新，不能
             // 据此提前成功（圈停了其实还在签名）；只有宿主不写
             // installationDate 时，等足 90 秒才拿版本变新兜底。
@@ -9994,24 +10036,46 @@ static BOOL LCNPSBHostSupportsAutoReplaceInstall(void) {
         if (targetBundleID.length > 0 && targetVersion.length > 0 &&
             started > 0) {
             LCNPAppModel *duplicate = nil;
-            for (LCNPAppModel *copy in
-                 _installedByNameKey[LCNPSBNormalizedName(job[@"appName"])]
-                     ?: @[]) {
+            NSArray *baseline = [job[@"dispatchBaselineFolders"]
+                isKindOfClass:[NSArray class]]
+                ? job[@"dispatchBaselineFolders"] : @[];
+            // 宽松同名 + 不在派发基线 = 这次新装出的第二份。
+            // 旧口径要求规范名全等、版本达标、installationDate
+            // 新鲜三条全中：源名带「独立版/测试版」后缀、包内
+            // 版本不带 beta、签名未完没写 installationDate 时
+            // 一条都对不上，对账永远不判，92% 冻住。
+            for (LCNPAppModel *copy in [self allInstalledApps]) {
                 if ([copy.bundleId isEqualToString:targetBundleID]) {
                     continue;
                 }
-                if (targetFolderName.length > 0 &&
+                if (copy.folderName.length == 0 ||
+                    [baseline containsObject:copy.folderName] ||
                     [copy.folderName isEqualToString:targetFolderName]) {
                     continue;
                 }
-                if (LCNPCompareVersions(copy.versionString,
-                                        targetVersion) ==
-                        NSOrderedAscending) {
+                // 无基线的旧任务（升级前已在等待）不能拿「不在
+                // 基线」当新拷贝证据，退回 installationDate 新鲜
+                // 口径防误判已有第二份。
+                if (![job[@"dispatchBaselineFolders"]
+                        isKindOfClass:[NSArray class]] &&
+                    (copy.installationDate == nil ||
+                     copy.installationDate.timeIntervalSince1970 <=
+                         started - 2.0)) {
                     continue;
                 }
-                if (copy.installationDate == nil ||
-                    copy.installationDate.timeIntervalSince1970 <=
-                        started - 2.0) {
+                if (![LCNPSBLooseNameKey(copy.displayName)
+                        isEqualToString:
+                            LCNPSBLooseNameKey(job[@"appName"])]) {
+                    continue;
+                }
+                // 基线外新拷贝但版本明显更旧：多半无关旧包刚被
+                // 扫到，不误判；版本接近/达标才算第二份。
+                if (copy.versionString.length > 0 &&
+                    LCNPCompareVersions(copy.versionString,
+                                        targetVersion) ==
+                        NSOrderedAscending &&
+                    [self majorVersionOf:copy.versionString] <
+                        [self majorVersionOf:targetVersion]) {
                     continue;
                 }
                 duplicate = copy;

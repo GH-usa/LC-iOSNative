@@ -1248,6 +1248,8 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     *installStatesByFolderName;
 @property (nonatomic, strong) NSArray<LCNPAppModel *>
     *installingPlaceholderApps;
+@property (nonatomic, strong) NSSet<NSString *>
+    *installingSuppressedFolderNames;
 @property (nonatomic, copy) NSString *installStateSignature;
 - (CGPoint)dragIconCenter;
 - (void)clearFolderCandidate;
@@ -2941,6 +2943,14 @@ oppositeMultitask:(BOOL)currentlyMultitask;
                 [@"m:" stringByAppendingString:target.folderName]];
             continue;
         }
+        if ([state[@"isUpdate"] boolValue]) {
+            // 更新任务原格暂时扫不到（替换中旧文件夹已删/新
+            // 文件夹未扫到）也不出占位格：占位与原格并排就是
+            // 桌面两份。等扫描跟上原格/新格自然出现。
+            [signatureParts addObject:[NSString stringWithFormat:
+                @"u:%@|%@", folderName, state[@"bundleId"] ?: @""]];
+            continue;
+        }
         // 新装未上桌面：占位格（源图标压暗+进度环），装完任务
         // 消失、已装扫描把真应用带上桌面，占位随之撤掉。
         LCNPAppModel *placeholder = [[LCNPAppModel alloc] init];
@@ -2966,6 +2976,38 @@ oppositeMultitask:(BOOL)currentlyMultitask;
             placeholder.folderName,
             placeholder.customIconImage != nil ? @"icon" : @"noicon"]];
     }
+    // 安装中临时副本不提前上桌面：宿主替换先把新包落到新
+    // 文件夹、旧格还在压暗时，扫描会扫出正常图标的新格，
+    // 与原格并排成两份。任务未结束前，同包名/同名同版本
+    // 且不是被压暗原格的拷贝先藏起来；装完任务消失，
+    // 剩下的那份（原格或新格）正常显示，不新增格。
+    NSMutableSet<NSString *> *suppressed = [NSMutableSet set];
+    for (NSDictionary *state in states) {
+        if (![state[@"kind"] isEqualToString:@"installing"]) continue;
+        if (![state[@"isUpdate"] boolValue]) continue;
+        for (LCNPAppModel *app in realApps) {
+            if (app.folderName.length == 0 ||
+                matched[app.folderName] != nil) {
+                continue;
+            }
+            BOOL sameBundle = app.bundleId.length > 0 &&
+                ([app.bundleId isEqualToString:state[@"bundleId"] ?: @""] ||
+                 [app.bundleId isEqualToString:state[@"realBundleId"] ?: @""] ||
+                 [app.bundleId isEqualToString:state[@"sourceBundleId"] ?: @""]);
+            BOOL sameNameVersion =
+                [app.displayName caseInsensitiveCompare:
+                    state[@"appName"] ?: @""] == NSOrderedSame &&
+                [app.versionString isEqualToString:
+                    state[@"version"] ?: @""];
+            if (sameBundle || sameNameVersion) {
+                [suppressed addObject:app.folderName];
+            }
+        }
+    }
+    for (NSString *name in suppressed) {
+        [signatureParts addObject:[@"s:" stringByAppendingString:name]];
+    }
+    self.installingSuppressedFolderNames = [suppressed copy];
     [signatureParts sortUsingSelector:@selector(compare:)];
     self.installStatesByFolderName = [matched copy];
     self.installingPlaceholderApps = [placeholders copy];
@@ -3175,6 +3217,16 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     NSMutableArray<LCNPAppModel *> *displayApps =
         [NSMutableArray arrayWithArray:
             [self displayAppsFromAllApps:ordered]];
+    if (self.installingSuppressedFolderNames.count > 0) {
+        NSMutableArray<LCNPAppModel *> *kept = [NSMutableArray array];
+        for (LCNPAppModel *app in displayApps) {
+            if (![self.installingSuppressedFolderNames
+                    containsObject:app.folderName ?: @""]) {
+                [kept addObject:app];
+            }
+        }
+        displayApps = kept;
+    }
     [displayApps addObjectsFromArray:
         self.installingPlaceholderApps ?: @[]];
     self.apps = [displayApps copy];

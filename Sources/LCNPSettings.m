@@ -3408,6 +3408,8 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
 @property (nonatomic, strong) CAShapeLayer *progressTrackLayer;
 @property (nonatomic, strong) CAShapeLayer *progressLayer;
 @property (nonatomic, strong) UIImageView *progressSymbolView;
+/// 百分比小字放圈中央，圈外不再显示。
+@property (nonatomic, strong) UILabel *progressPercentLabel;
 @property (nonatomic, copy) NSString *actionTitle;
 @property (nonatomic, strong) NSDictionary *downloadState;
 @property (nonatomic, strong) UILabel *descriptionLabel;
@@ -3505,6 +3507,15 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
     _progressSymbolView.contentMode = UIViewContentModeScaleAspectFit;
     _progressSymbolView.tintColor = [UIColor secondaryLabelColor];
     [_progressView addSubview:_progressSymbolView];
+    _progressPercentLabel = [[UILabel alloc] init];
+    _progressPercentLabel.font = [UIFont systemFontOfSize:11.0
+                                                  weight:UIFontWeightSemibold];
+    _progressPercentLabel.textColor = [UIColor systemBlueColor];
+    _progressPercentLabel.textAlignment = NSTextAlignmentCenter;
+    _progressPercentLabel.adjustsFontSizeToFitWidth = YES;
+    _progressPercentLabel.minimumScaleFactor = 0.8;
+    _progressPercentLabel.hidden = YES;
+    [_progressView addSubview:_progressPercentLabel];
     [_cardView addSubview:_progressView];
 
     _descriptionLabel = [[UILabel alloc] init];
@@ -3620,14 +3631,19 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
         // 不再只转圈看不出进度。
         double shown = [kind isEqualToString:@"installing"]
             ? MAX(progress, 0.25) : progress;
-        statusTitle = [NSString stringWithFormat:@"%ld%%",
+        // 百分比进圈中央，圈外不显示；statusTitle 只留排队/限流。
+        NSString *percentTitle = [NSString stringWithFormat:@"%ld%%",
             (long)lround(shown * 100.0)];
+        self.progressPercentLabel.text = percentTitle;
+        self.progressPercentLabel.hidden = NO;
+        statusTitle = nil;
         accessibility = [kind isEqualToString:@"paused"]
-            ? [NSString stringWithFormat:@"已暂停 %@", statusTitle]
+            ? [NSString stringWithFormat:@"已暂停 %@", percentTitle]
             : ([kind isEqualToString:@"installing"]
-                ? [NSString stringWithFormat:@"安装中 %@", statusTitle]
-                : [NSString stringWithFormat:@"下载中 %@", statusTitle]);
+                ? [NSString stringWithFormat:@"安装中 %@", percentTitle]
+                : [NSString stringWithFormat:@"下载中 %@", percentTitle]);
     } else if ([kind isEqualToString:@"queued"]) {
+        self.progressPercentLabel.hidden = YES;
         if ([message hasPrefix:@"服务器限流"]) {
             NSString *seconds = @"";
             NSCharacterSet *digits =
@@ -3647,6 +3663,7 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
         }
     }
     self.progressView.hidden = !active;
+    if (!active) self.progressPercentLabel.hidden = YES;
     self.actionButton.backgroundColor = active
         ? [UIColor clearColor] : [UIColor tertiarySystemFillColor];
     self.actionButton.titleLabel.font = active
@@ -3654,7 +3671,7 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
         : [UIFont systemFontOfSize:15.0 weight:UIFontWeightBold];
     self.actionButton.titleEdgeInsets =
         (active && statusTitle.length > 0)
-            ? UIEdgeInsetsMake(0.0, 34.0, 0.0, 0.0) : UIEdgeInsetsZero;
+            ? UIEdgeInsetsMake(0.0, 44.0, 0.0, 0.0) : UIEdgeInsetsZero;
     [self.actionButton setTitle:active ? statusTitle
                                     : (failed ? @"重试" : self.actionTitle)
                        forState:UIControlStateNormal];
@@ -3746,8 +3763,8 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
     self.cardView.clipsToBounds = YES;
     CGFloat cardWidth = CGRectGetWidth(self.cardView.bounds);
     self.iconView.frame = CGRectMake(16.0, 16.0, 60.0, 60.0);
-    // 原生转圈：按钮 88 宽，有百分比/排队小字时圈在左侧、
-    // 文字单行在右侧；安装中无文字时圈居中。
+    // 原生转圈加大到 40：百分比在圈中央时圈居中，
+    // 排队/限流小字在圈外右侧时圈靠左。
     self.actionButton.frame =
         CGRectMake(cardWidth - 16.0 - 88.0, 24.0, 88.0, 44.0);
     // 点按区置顶：圈不吃触摸，按钮整块 88x44 都能点暂停。
@@ -3757,16 +3774,24 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
         self.actionButton.currentTitle.length > 0;
     self.progressView.frame = CGRectMake(
         ringHasTitle ? CGRectGetMinX(self.actionButton.frame) + 2.0
-                     : CGRectGetMidX(self.actionButton.frame) - 15.0,
-        CGRectGetMidY(self.actionButton.frame) - 15.0, 30.0, 30.0);
+                     : CGRectGetMidX(self.actionButton.frame) - 20.0,
+        CGRectGetMidY(self.actionButton.frame) - 20.0, 40.0, 40.0);
     self.progressTrackLayer.frame = self.progressView.bounds;
     self.progressLayer.frame = self.progressView.bounds;
     UIBezierPath *ring = [UIBezierPath
-        bezierPathWithArcCenter:CGPointMake(15.0, 15.0) radius:13.5
+        bezierPathWithArcCenter:CGPointMake(20.0, 20.0) radius:18.0
                      startAngle:-M_PI_2 endAngle:M_PI * 1.5 clockwise:YES];
     self.progressTrackLayer.path = ring.CGPath;
     self.progressLayer.path = ring.CGPath;
-    self.progressSymbolView.frame = CGRectMake(10.0, 10.0, 10.0, 10.0);
+    // 暂停/播放小图标在上、百分比在下，都在圈内看清；
+    // 无图标（安装中）百分比居中。
+    BOOL hasSymbol = self.progressSymbolView.image != nil;
+    self.progressSymbolView.frame = hasSymbol
+        ? CGRectMake(16.0, 7.0, 8.0, 8.0)
+        : CGRectMake(15.0, 15.0, 10.0, 10.0);
+    self.progressPercentLabel.frame = hasSymbol
+        ? CGRectMake(2.0, 16.0, 36.0, 14.0)
+        : CGRectMake(2.0, 13.0, 36.0, 14.0);
     CGFloat nameX = 88.0;
     CGFloat nameWidth = MAX(80.0, cardWidth - nameX - 88.0 - 24.0);
     CGSize nameSize = [self.nameLabel sizeThatFits:
