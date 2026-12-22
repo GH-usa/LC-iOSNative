@@ -3474,7 +3474,7 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
         [UIFont systemFontOfSize:15.0 weight:UIFontWeightBold];
     _actionButton.titleLabel.adjustsFontSizeToFitWidth = YES;
     _actionButton.titleLabel.minimumScaleFactor = 0.75;
-    _actionButton.titleLabel.numberOfLines = 2;
+    _actionButton.titleLabel.numberOfLines = 1;
     _actionButton.titleLabel.textAlignment = NSTextAlignmentCenter;
     [_actionButton setTitleColor:[UIColor systemBlueColor]
                         forState:UIControlStateNormal];
@@ -3584,12 +3584,11 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
     [self setNeedsLayout];
 }
 
-/// 原生商店式明确状态：排队中/限流等待（带秒数）/
-/// 准备中/下载中 x% + 速度/已暂停 x%/安装中，文字与
-/// 进度圈同显，不再只转圈不知道什么情况。转圈动画只留
-/// preparing 与下载 0 进度；失败原地变「重试」，不弹框。
-/// 点按仍走 onAction（下载中暂停、暂停续传、排队优先，
-/// 与源内更新胶囊同一动作）。
+/// 原生商店式转圈：下载/暂停显进度圈+百分比（单行），
+/// 准备/排队/安装中原生转圈，排队/限流只留小字提示，
+/// 不再两行文字按钮。失败原地变「重试」，不弹框。
+/// 点圈仍走 onAction（下载中暂停、暂停续传、排队优先，
+/// 与源内更新胶囊同一动作）；批量入队逻辑不在此层。
 - (void)setDownloadState:(NSDictionary *)downloadState {
     // 必须写 ivar：self.downloadState 会再次调用本 setter 无限递归，
     // 商店一有行配置 cell 就栈溢出闪退。
@@ -3597,35 +3596,31 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
     id kindValue = downloadState[@"kind"];
     NSString *kind = [kindValue isKindOfClass:[NSString class]]
         ? kindValue : @"";
-    BOOL ring = [kind isEqualToString:@"preparing"] ||
+    BOOL active = [kind isEqualToString:@"preparing"] ||
+        [kind isEqualToString:@"queued"] ||
         [kind isEqualToString:@"downloading"] ||
-        [kind isEqualToString:@"paused"];
-    BOOL queued = [kind isEqualToString:@"queued"];
-    BOOL installing = [kind isEqualToString:@"installing"];
+        [kind isEqualToString:@"paused"] ||
+        [kind isEqualToString:@"installing"];
     BOOL failed = [kind isEqualToString:@"downloadFailed"] ||
         [kind isEqualToString:@"installFailed"];
     id progressValue = downloadState[@"progress"];
     double progress = [progressValue isKindOfClass:[NSNumber class]]
         ? MIN(1.0, MAX(0.0, [progressValue doubleValue])) : 0.0;
-    id speedValue = downloadState[@"speed"];
-    double speed = [speedValue isKindOfClass:[NSNumber class]]
-        ? MAX(0.0, [speedValue doubleValue]) : 0.0;
-    NSString *speedText = @"";
-    if (speed >= 1024.0 * 1024.0) {
-        speedText = [NSString stringWithFormat:@"%.1f MB/s",
-            speed / (1024.0 * 1024.0)];
-    } else if (speed >= 1024.0) {
-        speedText = [NSString stringWithFormat:@"%.0f KB/s", speed / 1024.0];
-    } else if (speed > 0.0) {
-        speedText = [NSString stringWithFormat:@"%.0f B/s", speed];
-    }
     NSString *message = [downloadState[@"message"]
         isKindOfClass:[NSString class]] ? downloadState[@"message"] : @"";
+    // 主显示原生圈；文字只留百分比或排队/限流小字，单行。
     NSString *statusTitle = nil;
-    if (queued) {
+    NSString *accessibility = nil;
+    if ([kind isEqualToString:@"downloading"] ||
+        [kind isEqualToString:@"paused"] ||
+        ([kind isEqualToString:@"preparing"] && progress > 0.0)) {
+        statusTitle = [NSString stringWithFormat:@"%ld%%",
+            (long)lround(progress * 100.0)];
+        accessibility = [kind isEqualToString:@"paused"]
+            ? [NSString stringWithFormat:@"已暂停 %@", statusTitle]
+            : [NSString stringWithFormat:@"下载中 %@", statusTitle];
+    } else if ([kind isEqualToString:@"queued"]) {
         if ([message hasPrefix:@"服务器限流"]) {
-            // message 形如「服务器限流，12 秒后自动重试…」，
-            // 抽秒数显「限流等待 12秒」，抽不到只显限流等待。
             NSString *seconds = @"";
             NSCharacterSet *digits =
                 [NSCharacterSet decimalDigitCharacterSet];
@@ -3633,45 +3628,43 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
             [scanner scanUpToCharactersFromSet:digits intoString:NULL];
             [scanner scanCharactersFromSet:digits intoString:&seconds];
             statusTitle = seconds.length > 0
+                ? [NSString stringWithFormat:@"限流%@秒", seconds]
+                : @"限流";
+            accessibility = seconds.length > 0
                 ? [NSString stringWithFormat:@"限流等待 %@秒", seconds]
                 : @"限流等待";
         } else {
-            statusTitle = @"排队中";
+            statusTitle = @"排队";
+            accessibility = @"排队中";
         }
-    } else if (installing) {
-        statusTitle = @"安装中";
+    } else if ([kind isEqualToString:@"installing"]) {
+        accessibility = @"安装中";
     } else if ([kind isEqualToString:@"preparing"]) {
-        statusTitle = progress > 0.0
-            ? [NSString stringWithFormat:@"准备中 %ld%%",
-                  (long)lround(progress * 100.0)]
-            : @"准备中…";
-    } else if ([kind isEqualToString:@"downloading"]) {
-        statusTitle = speedText.length > 0
-            ? [NSString stringWithFormat:@"下载中 %ld%%\n%@",
-                  (long)lround(progress * 100.0), speedText]
-            : [NSString stringWithFormat:@"下载中 %ld%%",
-                  (long)lround(progress * 100.0)];
-    } else if ([kind isEqualToString:@"paused"]) {
-        statusTitle = [NSString stringWithFormat:@"已暂停 %ld%%",
-            (long)lround(progress * 100.0)];
+        accessibility = @"准备中";
     }
-    self.progressView.hidden = !ring;
-    self.actionButton.backgroundColor =
-        [UIColor tertiarySystemFillColor];
-    self.actionButton.titleEdgeInsets = ring
-        ? UIEdgeInsetsMake(0.0, 30.0, 0.0, 2.0) : UIEdgeInsetsZero;
-    [self.actionButton setTitle:statusTitle != nil ? statusTitle
-        : (failed ? @"重试" : self.actionTitle)
+    self.progressView.hidden = !active;
+    self.actionButton.backgroundColor = active
+        ? [UIColor clearColor] : [UIColor tertiarySystemFillColor];
+    self.actionButton.titleLabel.font = active
+        ? [UIFont systemFontOfSize:13.0 weight:UIFontWeightSemibold]
+        : [UIFont systemFontOfSize:15.0 weight:UIFontWeightBold];
+    self.actionButton.titleEdgeInsets =
+        (active && statusTitle.length > 0)
+            ? UIEdgeInsetsMake(0.0, 34.0, 0.0, 0.0) : UIEdgeInsetsZero;
+    [self.actionButton setTitle:active ? statusTitle
+                                    : (failed ? @"重试" : self.actionTitle)
                        forState:UIControlStateNormal];
-    self.actionButton.accessibilityLabel = statusTitle != nil
-        ? statusTitle
+    self.actionButton.accessibilityLabel = active
+        ? accessibility
         : (failed ? @"重试" : self.actionTitle);
     [self.progressLayer removeAnimationForKey:@"lcnpSpin"];
-    if (!ring) {
+    if (!active) {
         [self setNeedsLayout];
         return;
     }
-    BOOL indeterminate = [kind isEqualToString:@"preparing"] ||
+    BOOL indeterminate = ([kind isEqualToString:@"preparing"] && progress <= 0.0) ||
+        [kind isEqualToString:@"queued"] ||
+        [kind isEqualToString:@"installing"] ||
         ([kind isEqualToString:@"downloading"] && progress <= 0.0);
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
@@ -3708,7 +3701,7 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
                 expanded:(BOOL)expanded
                    width:(CGFloat)width {
     CGFloat cardWidth = MAX(200.0, width - 32.0);
-    CGFloat textWidth = cardWidth - 16.0 - 60.0 - 12.0 - 108.0 - 8.0;
+    CGFloat textWidth = cardWidth - 16.0 - 60.0 - 12.0 - 88.0 - 8.0;
     CGRect nameRect = [name ?: @""
         boundingRectWithSize:CGSizeMake(MAX(80.0, textWidth), 48.0)
                      options:NSStringDrawingUsesLineFragmentOrigin
@@ -3748,12 +3741,15 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
     self.cardView.clipsToBounds = YES;
     CGFloat cardWidth = CGRectGetWidth(self.cardView.bounds);
     self.iconView.frame = CGRectMake(16.0, 16.0, 60.0, 60.0);
-    // 状态文案（下载中 x%+速度）要宽一点：按钮 108 宽，
-    // 进度圈在按钮内左侧，文字在右侧两行。
+    // 原生转圈：按钮 88 宽，有百分比/排队小字时圈在左侧、
+    // 文字单行在右侧；安装中无文字时圈居中。
     self.actionButton.frame =
-        CGRectMake(cardWidth - 16.0 - 108.0, 26.0, 108.0, 40.0);
+        CGRectMake(cardWidth - 16.0 - 88.0, 29.0, 88.0, 34.0);
+    BOOL ringHasTitle = !self.progressView.hidden &&
+        self.actionButton.currentTitle.length > 0;
     self.progressView.frame = CGRectMake(
-        CGRectGetMinX(self.actionButton.frame) + 4.0,
+        ringHasTitle ? CGRectGetMinX(self.actionButton.frame) + 2.0
+                     : CGRectGetMidX(self.actionButton.frame) - 15.0,
         CGRectGetMidY(self.actionButton.frame) - 15.0, 30.0, 30.0);
     self.progressTrackLayer.frame = self.progressView.bounds;
     self.progressLayer.frame = self.progressView.bounds;
@@ -3764,7 +3760,7 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
     self.progressLayer.path = ring.CGPath;
     self.progressSymbolView.frame = CGRectMake(10.0, 10.0, 10.0, 10.0);
     CGFloat nameX = 88.0;
-    CGFloat nameWidth = MAX(80.0, cardWidth - nameX - 108.0 - 24.0);
+    CGFloat nameWidth = MAX(80.0, cardWidth - nameX - 88.0 - 24.0);
     CGSize nameSize = [self.nameLabel sizeThatFits:
         CGSizeMake(nameWidth, 48.0)];
     CGFloat nameHeight = MIN(48.0, MAX(23.0, ceil(nameSize.height)));
