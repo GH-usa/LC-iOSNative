@@ -2978,16 +2978,25 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     }
     // 安装中临时副本不提前上桌面：宿主替换先把新包落到新
     // 文件夹、旧格还在压暗时，扫描会扫出正常图标的新格，
-    // 与原格并排成两份。任务未结束前，同包名/同名同版本
-    // 且不是被压暗原格的拷贝先藏起来；装完任务消失，
-    // 剩下的那份（原格或新格）正常显示，不新增格。
+    // 与原格并排成两份。只藏派发基线外新出现的临时文件夹：
+    // 基线是派发前同名/同包已装集合，基线内的都是正常应用
+    // （抖多/果多/红果共用包名，旧口径同包名全藏把正常
+    // 应用藏没了）。无基线（旧任务）不藏，宁可短暂两份。
+    // 装完/失败任务消失，抑制集清空、签名变化触发重建恢复。
     NSMutableSet<NSString *> *suppressed = [NSMutableSet set];
     for (NSDictionary *state in states) {
         if (![state[@"kind"] isEqualToString:@"installing"]) continue;
         if (![state[@"isUpdate"] boolValue]) continue;
+        NSArray *baseline = [state[@"baselineFolders"]
+            isKindOfClass:[NSArray class]] ? state[@"baselineFolders"] : @[];
+        if (baseline.count == 0) continue;
+        NSSet<NSString *> *baselineSet = [NSSet setWithArray:baseline];
         for (LCNPAppModel *app in realApps) {
             if (app.folderName.length == 0 ||
-                matched[app.folderName] != nil) {
+                matched[app.folderName] != nil ||
+                [baselineSet containsObject:app.folderName] ||
+                [app.folderName isEqualToString:
+                    state[@"folderName"] ?: @""]) {
                 continue;
             }
             BOOL sameBundle = app.bundleId.length > 0 &&

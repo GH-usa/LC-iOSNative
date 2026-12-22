@@ -9130,6 +9130,12 @@ didCompleteWithError:(NSError *)error {
             // 原格并排成两份。
             @"isUpdate": @(LCNPSBString(job[@"targetFolderName"]).length > 0 ||
                            LCNPSBString(job[@"targetBundleIdentifier"]).length > 0),
+            // 派发基线（派发前同名/同包已装文件夹）：桌面只藏
+            // 基线外新出现的临时文件夹，基线内的正常应用
+            // （含共用包名的抖多/果多/红果）绝不藏。
+            @"baselineFolders":
+                [job[@"dispatchBaselineFolders"] isKindOfClass:[NSArray class]]
+                    ? job[@"dispatchBaselineFolders"] : @[],
         } mutableCopy];
         NSString *iconURL = item[@"iconURL"];
         if (iconURL.length > 0) {

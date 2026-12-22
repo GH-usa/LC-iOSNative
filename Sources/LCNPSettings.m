@@ -3358,6 +3358,26 @@ didFinishPickingMediaWithInfo:(NSDictionary *)info {
 
 #pragma mark - App 更新页（原生 App Store 风）
 
+/// 商店行名称核对：去空白/大小写后全等，或短名至少 2 字
+/// 且被长名包含（源名带后缀）。单字包含不算，防「果」
+/// 把果多/红果/有个果全认成一份串图标。
+static NSString *LCNPStoreNormalizedName(NSString *name) {
+    NSString *value = [[name ?: @""
+        componentsSeparatedByCharactersInSet:
+            [NSCharacterSet whitespaceAndNewlineCharacterSet]]
+        componentsJoinedByString:@""];
+    return value.lowercaseString;
+}
+static BOOL LCNPStoreNamesMatch(NSString *a, NSString *b) {
+    NSString *x = LCNPStoreNormalizedName(a);
+    NSString *y = LCNPStoreNormalizedName(b);
+    if (x.length == 0 || y.length == 0) return NO;
+    if ([x isEqualToString:y]) return YES;
+    NSString *shorter = x.length < y.length ? x : y;
+    NSString *longer = x.length < y.length ? y : x;
+    return shorter.length >= 2 && [longer containsString:shorter];
+}
+
 static NSString *LCNPUpdateDateText(NSDate *date) {
     if (date == nil) return @"";
     NSCalendar *calendar = [NSCalendar currentCalendar];
@@ -3408,7 +3428,7 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
 @property (nonatomic, strong) CAShapeLayer *progressTrackLayer;
 @property (nonatomic, strong) CAShapeLayer *progressLayer;
 @property (nonatomic, strong) UIImageView *progressSymbolView;
-/// 百分比小字放圈中央，圈外不再显示。
+/// 百分比/排队小字放圈正下方居中对齐，不挡暂停图标。
 @property (nonatomic, strong) UILabel *progressPercentLabel;
 @property (nonatomic, copy) NSString *actionTitle;
 @property (nonatomic, strong) NSDictionary *downloadState;
@@ -3515,8 +3535,9 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
     _progressPercentLabel.adjustsFontSizeToFitWidth = YES;
     _progressPercentLabel.minimumScaleFactor = 0.8;
     _progressPercentLabel.hidden = YES;
-    [_progressView addSubview:_progressPercentLabel];
+    _progressPercentLabel.userInteractionEnabled = NO;
     [_cardView addSubview:_progressView];
+    [_cardView addSubview:_progressPercentLabel];
 
     _descriptionLabel = [[UILabel alloc] init];
     _descriptionLabel.font = [UIFont systemFontOfSize:15.0];
@@ -3631,10 +3652,11 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
         // 不再只转圈看不出进度。
         double shown = [kind isEqualToString:@"installing"]
             ? MAX(progress, 0.25) : progress;
-        // 百分比进圈中央，圈外不显示；statusTitle 只留排队/限流。
+        // 百分比放圈正下方居中，圈内只留暂停/播放图标可点。
         NSString *percentTitle = [NSString stringWithFormat:@"%ld%%",
             (long)lround(shown * 100.0)];
         self.progressPercentLabel.text = percentTitle;
+        self.progressPercentLabel.textColor = [UIColor systemBlueColor];
         self.progressPercentLabel.hidden = NO;
         statusTitle = nil;
         accessibility = [kind isEqualToString:@"paused"]
@@ -3643,7 +3665,9 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
                 ? [NSString stringWithFormat:@"安装中 %@", percentTitle]
                 : [NSString stringWithFormat:@"下载中 %@", percentTitle]);
     } else if ([kind isEqualToString:@"queued"]) {
-        self.progressPercentLabel.hidden = YES;
+        self.progressPercentLabel.hidden = NO;
+        self.progressPercentLabel.textColor =
+            [UIColor secondaryLabelColor];
         if ([message hasPrefix:@"服务器限流"]) {
             NSString *seconds = @"";
             NSCharacterSet *digits =
@@ -3651,14 +3675,16 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
             NSScanner *scanner = [NSScanner scannerWithString:message];
             [scanner scanUpToCharactersFromSet:digits intoString:NULL];
             [scanner scanCharactersFromSet:digits intoString:&seconds];
-            statusTitle = seconds.length > 0
+            self.progressPercentLabel.text = seconds.length > 0
                 ? [NSString stringWithFormat:@"限流%@秒", seconds]
                 : @"限流";
+            statusTitle = nil;
             accessibility = seconds.length > 0
                 ? [NSString stringWithFormat:@"限流等待 %@秒", seconds]
                 : @"限流等待";
         } else {
-            statusTitle = @"排队";
+            self.progressPercentLabel.text = @"排队";
+            statusTitle = nil;
             accessibility = @"排队中";
         }
     }
@@ -3710,7 +3736,7 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
         symbol = @"play.fill";
     }
     UIImageSymbolConfiguration *configuration =
-        [UIImageSymbolConfiguration configurationWithPointSize:10.0
+        [UIImageSymbolConfiguration configurationWithPointSize:12.0
                                                         weight:UIImageSymbolWeightBold];
     self.progressSymbolView.image = symbol.length > 0
         ? [UIImage systemImageNamed:symbol withConfiguration:configuration]
@@ -3763,35 +3789,35 @@ static NSDate *LCNPParseSourceDate(NSString *value) {
     self.cardView.clipsToBounds = YES;
     CGFloat cardWidth = CGRectGetWidth(self.cardView.bounds);
     self.iconView.frame = CGRectMake(16.0, 16.0, 60.0, 60.0);
-    // 原生转圈加大到 40：百分比在圈中央时圈居中，
-    // 排队/限流小字在圈外右侧时圈靠左。
-    self.actionButton.frame =
-        CGRectMake(cardWidth - 16.0 - 88.0, 24.0, 88.0, 44.0);
-    // 点按区置顶：圈不吃触摸，按钮整块 88x44 都能点暂停。
-    [self.cardView bringSubviewToFront:self.actionButton];
-    [self.cardView bringSubviewToFront:self.progressView];
-    BOOL ringHasTitle = !self.progressView.hidden &&
-        self.actionButton.currentTitle.length > 0;
-    self.progressView.frame = CGRectMake(
-        ringHasTitle ? CGRectGetMinX(self.actionButton.frame) + 2.0
-                     : CGRectGetMidX(self.actionButton.frame) - 20.0,
-        CGRectGetMidY(self.actionButton.frame) - 20.0, 40.0, 40.0);
+    // 进度圈居中、暂停/播放图标在圈中央；百分比/排队小字
+    // 放圈正下方居中对齐，不再横排圈外、不挡点按。
+    // 按钮整块 88x64 置顶吃触摸，圈和文字不吃触摸。
+    BOOL progressActive = !self.progressView.hidden;
+    self.actionButton.frame = progressActive
+        ? CGRectMake(cardWidth - 16.0 - 88.0, 12.0, 88.0, 64.0)
+        : CGRectMake(cardWidth - 16.0 - 88.0, 24.0, 88.0, 44.0);
+    CGFloat ringSize = 36.0;
+    CGFloat ringX = CGRectGetMidX(self.actionButton.frame) - ringSize / 2.0;
+    CGFloat ringY = 14.0;
+    self.progressView.frame = CGRectMake(ringX, ringY, ringSize, ringSize);
     self.progressTrackLayer.frame = self.progressView.bounds;
     self.progressLayer.frame = self.progressView.bounds;
     UIBezierPath *ring = [UIBezierPath
-        bezierPathWithArcCenter:CGPointMake(20.0, 20.0) radius:18.0
+        bezierPathWithArcCenter:CGPointMake(ringSize / 2.0, ringSize / 2.0)
+                         radius:ringSize / 2.0 - 2.0
                      startAngle:-M_PI_2 endAngle:M_PI * 1.5 clockwise:YES];
     self.progressTrackLayer.path = ring.CGPath;
     self.progressLayer.path = ring.CGPath;
-    // 暂停/播放小图标在上、百分比在下，都在圈内看清；
-    // 无图标（安装中）百分比居中。
-    BOOL hasSymbol = self.progressSymbolView.image != nil;
-    self.progressSymbolView.frame = hasSymbol
-        ? CGRectMake(16.0, 7.0, 8.0, 8.0)
-        : CGRectMake(15.0, 15.0, 10.0, 10.0);
-    self.progressPercentLabel.frame = hasSymbol
-        ? CGRectMake(2.0, 16.0, 36.0, 14.0)
-        : CGRectMake(2.0, 13.0, 36.0, 14.0);
+    // 暂停/播放图标恢复圈中央（12x12 居中）。
+    self.progressSymbolView.frame = CGRectMake(
+        (ringSize - 12.0) / 2.0, (ringSize - 12.0) / 2.0, 12.0, 12.0);
+    // 百分比/排队小字：圈正下方，宽度与按钮区一致居中对齐圈心。
+    self.progressPercentLabel.frame = CGRectMake(
+        CGRectGetMinX(self.actionButton.frame),
+        ringY + ringSize + 2.0, 88.0, 14.0);
+    [self.cardView bringSubviewToFront:self.progressView];
+    [self.cardView bringSubviewToFront:self.progressPercentLabel];
+    [self.cardView bringSubviewToFront:self.actionButton];
     CGFloat nameX = 88.0;
     CGFloat nameWidth = MAX(80.0, cardWidth - nameX - 88.0 - 24.0);
     CGSize nameSize = [self.nameLabel sizeThatFits:
@@ -4128,10 +4154,21 @@ static dispatch_queue_t LCNPAppUpdatesRefreshQueue(void) {
     // 才认。绝不回落同包名第一份——抖多/果多/红果共用包名
     // 不同文件夹，回落就把图标串成抖多的（真机截图）。
     // record[@"key"] 旧口径只是 bundleId，同样不能作身份。
+    NSString *recordNameEarly =
+        LCNPStringFromObject(record[@"name"]) ?: @"";
     if (folderName.length > 0) {
         for (LCNPAppModel *app in installedApps) {
-            if (!app.isPluginPseudoApp &&
-                [app.folderName isEqualToString:folderName]) return app;
+            if (app.isPluginPseudoApp ||
+                ![app.folderName isEqualToString:folderName]) continue;
+            // 文件夹会被宿主复用/替换：包名、名称对不上就不是
+            // 记录那份，绝不拿它的图标顶（图标混乱主漏口）。
+            if (bundleId.length > 0 && app.bundleId.length > 0 &&
+                ![app.bundleId isEqualToString:bundleId]) continue;
+            if (recordNameEarly.length > 0 &&
+                !LCNPStoreNamesMatch(app.displayName, recordNameEarly)) {
+                continue;
+            }
+            return app;
         }
     }
     if (bundleId.length == 0) return nil;
@@ -4147,8 +4184,34 @@ static dispatch_queue_t LCNPAppUpdatesRefreshQueue(void) {
             [versionMatches addObject:app];
         }
     }
+    // 同包名多份再核名称：版本唯一但名称对不上的是另一份
+    // （抖多/果多/红果共用包名），认了图标就串。
+    NSString *recordName = LCNPStringFromObject(record[@"name"]) ?: @"";
+    if (recordName.length > 0) {
+        NSMutableArray<LCNPAppModel *> *nameMatches =
+            [NSMutableArray array];
+        for (LCNPAppModel *app in copies) {
+            if (LCNPStoreNamesMatch(app.displayName, recordName)) {
+                [nameMatches addObject:app];
+            }
+        }
+        NSMutableArray<LCNPAppModel *> *both =
+            [NSMutableArray array];
+        for (LCNPAppModel *app in nameMatches) {
+            if ([versionMatches containsObject:app]) [both addObject:app];
+        }
+        if (both.count == 1) return both.firstObject;
+        if (nameMatches.count == 1 &&
+            (versionMatches.count == 0 ||
+             [versionMatches containsObject:nameMatches.firstObject])) {
+            return nameMatches.firstObject;
+        }
+        // 名称一份都对不上：同包名剩下的就是别的软件，
+        // 单份/版本唯一也不认，宁可占位不串图标。
+        return nil;
+    }
+    // 记录没名称：同包名多份不靠版本猜哪份。
     if (copies.count == 1) return copies.firstObject;
-    if (versionMatches.count == 1) return versionMatches.firstObject;
     return nil;
 }
 
@@ -4417,7 +4480,17 @@ static dispatch_queue_t LCNPAppUpdatesRefreshQueue(void) {
         result[@"available"] = available;
 
         NSMutableArray *recent = [NSMutableArray array];
+        NSMutableSet<NSString *> *seenRecent = [NSMutableSet set];
         for (NSDictionary *record in LCNPUpdateRecords()) {
+            // 同包名+同名+同目标版本只留最新一条：文件夹换过
+            // 的旧记录与新记录并排会出两行不同图标，看着混乱。
+            NSString *dedupeRecent = [NSString stringWithFormat:@"%@|%@|%@",
+                LCNPStringFromObject(record[@"bundleId"]) ?: @"",
+                LCNPStoreNormalizedName(
+                    LCNPStringFromObject(record[@"name"])),
+                LCNPStringFromObject(record[@"toVersion"]) ?: @""];
+            if ([seenRecent containsObject:dedupeRecent]) continue;
+            [seenRecent addObject:dedupeRecent];
             LCNPAppModel *app = [self installedAppForRecord:record installedApps:installedApps];
             NSString *recordBundleId =
                 LCNPStringFromObject(record[@"bundleId"]) ?: @"";
@@ -4442,12 +4515,27 @@ static dispatch_queue_t LCNPAppUpdatesRefreshQueue(void) {
             NSString *recordUpdateKey = [NSString stringWithFormat:
                 @"%@|%@", recordBundleId, recordFolder];
             NSDictionary *info = infos[recordUpdateKey];
+            NSString *recordName =
+                LCNPStringFromObject(record[@"name"]) ?: @"";
+            // 源信息必须核身份才用图标：名称对得上，或它记的
+            // 文件夹正是记录文件夹。包名键/全目录最高版信息
+            // 是同包名另一份时名称对不上，直接弃用不串图。
+            if (info != nil &&
+                !LCNPStoreNamesMatch(
+                    LCNPStringFromObject(info[@"name"]), recordName) &&
+                ![LCNPStringFromObject(info[@"folderName"])
+                    isEqualToString:recordFolder]) {
+                info = nil;
+            }
             if (info == nil && recordBundleId.length > 0) {
                 NSDictionary *byBundle = infos[recordBundleId];
                 NSString *infoFolder =
                     LCNPStringFromObject(byBundle[@"folderName"]) ?: @"";
-                if (infoFolder.length == 0 ||
-                    [infoFolder isEqualToString:recordFolder]) {
+                if (LCNPStoreNamesMatch(
+                        LCNPStringFromObject(byBundle[@"name"]),
+                        recordName) &&
+                    (infoFolder.length == 0 ||
+                     [infoFolder isEqualToString:recordFolder])) {
                     info = byBundle;
                 }
             }
@@ -4487,16 +4575,20 @@ static dispatch_queue_t LCNPAppUpdatesRefreshQueue(void) {
                 @"updateKey": recordUpdateKey,
                 @"iconURL":
                     LCNPStringFromObject(info[@"iconURL"]) ?: @"",
-                @"iconKey": [NSString stringWithFormat:@"%@|%@|%@",
+                @"iconKey": [NSString stringWithFormat:@"%@|%@|%@|%@",
                     recordUpdateKey, recordFolder,
+                    LCNPStringFromObject(record[@"name"]) ?: @"",
                     LCNPStringFromObject(info[@"iconURL"]) ?: @""],
                 @"date": LCNPUpdateDateText(date),
                 @"description": description,
                 @"action": @"打开",
                 @"info": info ?: @{},
-                @"key": [NSString stringWithFormat:@"recent-%@-%@",
+                @"key": [NSString stringWithFormat:@"recent-%@-%@-%@-%lld",
                     recordUpdateKey,
-                    LCNPStringFromObject(record[@"toVersion"]) ?: @""],
+                    LCNPStringFromObject(record[@"name"]) ?: @"",
+                    LCNPStringFromObject(record[@"toVersion"]) ?: @"",
+                    (long long)(date != nil
+                        ? [date timeIntervalSince1970] : 0)],
             }];
         }
         result[@"recent"] = recent;
@@ -4753,9 +4845,12 @@ heightForRowAtIndexPath:(NSIndexPath *)indexPath {
 /// 自身 iconURL 异步加载，缓存键带 updateKey/文件夹，
 /// 同包名多份不串。加载中先占位，回来只刷对应行。
 - (UIImage *)iconForRow:(NSDictionary *)row app:(LCNPAppModel *)app {
+    UIImage *appIcon = nil;
     if (app != nil) {
         UIImage *icon = [app cachedIconImage] ?: [app iconImage];
-        if (icon != nil) return icon;
+        if (icon != nil && icon != [app placeholderIconImage]) {
+            appIcon = icon;
+        }
     }
     NSString *iconURL = LCNPStringFromObject(row[@"iconURL"]) ?: @"";
     NSString *iconKey = LCNPStringFromObject(row[@"iconKey"]) ?: @"";
@@ -4764,6 +4859,9 @@ heightForRowAtIndexPath:(NSIndexPath *)indexPath {
             LCNPStringFromObject(row[@"updateKey"]) ?: @"",
             LCNPStringFromObject(row[@"folderName"]) ?: @"", iconURL];
     }
+    // 已装图标缓存只按包路径：路径被复用/更新换图标时是旧图。
+    // 行带已核身份的 iconURL 时以源图标为准异步换上，
+    // 加载中先显已装图标不闪占位。
     UIImage *cached = self.rowIconCache[iconKey];
     if (cached != nil) return cached;
     NSURL *url = iconURL.length > 0 ? [NSURL URLWithString:iconURL] : nil;
@@ -4796,26 +4894,35 @@ heightForRowAtIndexPath:(NSIndexPath *)indexPath {
                 }
                 strongSelf.rowIconCache[iconKey] = image;
                 if (!strongSelf.isViewLoaded) return;
+                // 回来核对行身份：只刷 iconKey 仍一致的行
+                // （同图标多行全刷），行已换内容不刷防串图。
+                NSMutableArray<NSIndexPath *> *paths =
+                    [NSMutableArray array];
                 for (NSInteger section = 0; section < 2; section++) {
                     NSArray<NSDictionary *> *rows =
                         [strongSelf rowsForSection:section];
                     for (NSInteger i = 0; i < (NSInteger)rows.count; i++) {
-                        if ([LCNPStringFromObject(rows[i][@"key"])
-                                isEqualToString:rowKey]) {
-                            [strongSelf.tableView
-                                reloadRowsAtIndexPaths:@[
-                                    [NSIndexPath indexPathForRow:i
-                                                       inSection:section]]
-                                      withRowAnimation:
-                                          UITableViewRowAnimationNone];
-                            return;
+                        NSString *rowIconKey =
+                            LCNPStringFromObject(rows[i][@"iconKey"]) ?: @"";
+                        if ([rowIconKey isEqualToString:iconKey] ||
+                            (rowIconKey.length == 0 &&
+                             [LCNPStringFromObject(rows[i][@"key"])
+                                 isEqualToString:rowKey])) {
+                            [paths addObject:
+                                [NSIndexPath indexPathForRow:i
+                                                   inSection:section]];
                         }
                     }
+                }
+                if (paths.count > 0) {
+                    [strongSelf.tableView reloadRowsAtIndexPaths:paths
+                        withRowAnimation:UITableViewRowAnimationNone];
                 }
             });
         }];
         [task resume];
     }
+    if (appIcon != nil) return appIcon;
     if (app != nil) return [app placeholderIconImage];
     UIImageSymbolConfiguration *configuration =
         [UIImageSymbolConfiguration configurationWithPointSize:28.0
