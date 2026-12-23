@@ -1777,8 +1777,17 @@ static NSString *LCNPKeepAliveSavedCategory = nil;
 static AVAudioSessionCategoryOptions LCNPKeepAliveSavedOptions = 0;
 static BOOL LCNPKeepAliveOtherAudioWasPlaying = NO;
 static BOOL LCNPKeepAliveInstalled = NO;
-static UIBackgroundTaskIdentifier LCNPKeepAliveBGTask =
-    UIBackgroundTaskInvalid;
+// UIBackgroundTaskInvalid 是 extern 常量、非编译期常量，不能用作
+// 静态变量初始值（CI 红叉：initializer element is not a compile-time
+// constant），首次使用时再运行时赋值。
+static UIBackgroundTaskIdentifier LCNPKeepAliveBGTask;
+static BOOL LCNPKeepAliveBGTaskInitialized = NO;
+static void LCNPKeepAliveEnsureBGTaskInitialized(void) {
+    if (!LCNPKeepAliveBGTaskInitialized) {
+        LCNPKeepAliveBGTask = UIBackgroundTaskInvalid;
+        LCNPKeepAliveBGTaskInitialized = YES;
+    }
+}
 static NSInteger LCNPKeepAliveRetryGeneration = 0;
 
 static NSData *LCNPKeepAliveSilentWAV(void) {
@@ -1817,6 +1826,7 @@ static BOOL LCNPKeepAliveShouldRun(void) {
 }
 
 static void LCNPKeepAliveEndBGTask(void) {
+    LCNPKeepAliveEnsureBGTaskInitialized();
     if (LCNPKeepAliveBGTask != UIBackgroundTaskInvalid) {
         [UIApplication.sharedApplication
             endBackgroundTask:LCNPKeepAliveBGTask];
@@ -1930,6 +1940,7 @@ static void LCNPKeepAliveStart(void) {
 // 时代次递增，旧复查自动作废。
 static void LCNPKeepAliveScheduleRetries(void) {
     if (!LCNPKeepAliveShouldRun()) return;
+    LCNPKeepAliveEnsureBGTaskInitialized();
     if (LCNPKeepAliveBGTask == UIBackgroundTaskInvalid) {
         LCNPKeepAliveBGTask = [UIApplication.sharedApplication
             beginBackgroundTaskWithName:@"LCNPKeepAlive"
