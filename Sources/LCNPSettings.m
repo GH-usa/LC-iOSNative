@@ -63,6 +63,9 @@ static NSString *const LCNPUpdateRepo = @"boshao1996/LC-iOSNative";
 }
 + (BOOL)dockEnabled { return [self boolForKey:@"module.dock"]; }
 + (BOOL)searchEnabled { return [self boolForKey:@"module.search"]; }
++ (BOOL)backgroundKeepAliveEnabled {
+    return [self boolForKey:@"module.backgroundKeepAlive" defaultValue:YES];
+}
 + (BOOL)cardSmartTintEnabled {
     return [self boolForKey:@"appearance.cardSmartTint" defaultValue:YES];
 }
@@ -177,6 +180,9 @@ static NSString *const LCNPUpdateRepo = @"boshao1996/LC-iOSNative";
 }
 + (void)setDockEnabled:(BOOL)enabled { [self setBool:enabled forKey:@"module.dock"]; }
 + (void)setSearchEnabled:(BOOL)enabled { [self setBool:enabled forKey:@"module.search"]; }
++ (void)setBackgroundKeepAliveEnabled:(BOOL)enabled {
+    [self setBool:enabled forKey:@"module.backgroundKeepAlive"];
+}
 + (void)setCardSmartTintEnabled:(BOOL)enabled {
     [self setBool:enabled forKey:@"appearance.cardSmartTint"];
 }
@@ -1134,12 +1140,18 @@ didCompleteWithError:(NSError *)error {
           @"symbol": @"dock.rectangle", @"color": [UIColor systemTealColor]},
         @{@"title": @"搜索", @"detail": @"桌面搜索入口", @"key": @"search",
           @"symbol": @"magnifyingglass", @"color": [UIColor systemGrayColor]},
+        @{@"title": @"后台保活", @"detail": @"切到微信等后台不被系统终止",
+          @"key": @"backgroundKeepAlive", @"symbol": @"bolt.heart.fill",
+          @"color": [UIColor systemGreenColor]},
     ];
 }
 
 - (BOOL)valueForSwitchKey:(NSString *)key {
     if ([key isEqualToString:@"launchAnimation"]) return [LCNPSettings launchAnimationEnabled];
     if ([key isEqualToString:@"dock"]) return [LCNPSettings dockEnabled];
+    if ([key isEqualToString:@"backgroundKeepAlive"]) {
+        return [LCNPSettings backgroundKeepAliveEnabled];
+    }
     return [LCNPSettings searchEnabled];
 }
 
@@ -1151,6 +1163,10 @@ didCompleteWithError:(NSError *)error {
             [LCNPSettings setLaunchAnimationEnabled:enabled];
         } else if ([key isEqualToString:@"dock"]) {
             [LCNPSettings setDockEnabled:enabled];
+        } else if ([key isEqualToString:@"backgroundKeepAlive"]) {
+            [LCNPSettings setBackgroundKeepAliveEnabled:enabled];
+            // 即时生效：关掉立刻停播（宿主进程内），客体下次进后台按新值。
+            [LCNPGuestManager syncBackgroundKeepAlive];
         } else if ([key isEqualToString:@"search"]) {
             [LCNPSettings setSearchEnabled:enabled];
         }
@@ -1195,7 +1211,7 @@ titleForFooterInSection:(NSInteger)section {
         // 悬浮球入口 + 功能开关 + 隐藏应用说明 + 原生设置入口。
         return 1 + (NSInteger)[self switchRows].count + 2;
     }
-    if (section == 1) return 5;
+    if (section == 1) return 6;
     if (section == 2) return (NSInteger)[self updateRows].count;
     return 3;
 }
@@ -1250,18 +1266,24 @@ titleForFooterInSection:(NSInteger)section {
     if (indexPath.section == 1) {
         if (indexPath.row == 0) {
             LCNPConfigureNativeCell(cell,
+                LCNPSymbolSquareImage(@"moon.stars.fill", [UIColor systemIndigoColor]),
+                @"日夜间模式",
+                LCNPAppearanceModeName(LCNPAppearanceModeCurrent()));
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        } else if (indexPath.row == 1) {
+            LCNPConfigureNativeCell(cell,
                 LCNPSymbolSquareImage(@"square.grid.2x2.fill", [UIColor systemBlueColor]),
                 @"桌面布局",
                 [LCNPSettings nameForDesktopLayoutMode:[LCNPSettings desktopLayoutMode]]);
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-        } else if (indexPath.row == 1) {
+        } else if (indexPath.row == 2) {
             LCNPConfigureNativeCell(cell,
                 LCNPSymbolSquareImage(@"rectangle.grid.1x2.fill", [UIColor systemIndigoColor]),
                 @"布局密度",
                 [LCNPSettings nameForDesktopLayoutDensity:
                     [LCNPSettings desktopLayoutDensity]]);
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-        } else if (indexPath.row == 2) {
+        } else if (indexPath.row == 3) {
             NSString *themeName = [LCNPSettings selectedWallpaperThemeName];
             LCNPConfigureNativeCell(cell,
                 LCNPSymbolSquareImage(@"photo.fill", [UIColor systemPinkColor]),
@@ -1272,7 +1294,7 @@ titleForFooterInSection:(NSInteger)section {
                         ? [NSString stringWithFormat:@"主题 · %@", themeName]
                         : @"选风景主题，或从相册选择图片"));
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-        } else if (indexPath.row == 3) {
+        } else if (indexPath.row == 4) {
             LCNPConfigureNativeCell(cell,
                 LCNPSymbolSquareImage(@"paintpalette.fill", [UIColor systemPurpleColor]),
                 @"卡片智能取色",
@@ -1283,7 +1305,7 @@ titleForFooterInSection:(NSInteger)section {
                 forControlEvents:UIControlEventValueChanged];
             cell.accessoryView = toggle;
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
-        } else if (indexPath.row == 4) {
+        } else if (indexPath.row == 5) {
             LCNPConfigureNativeCell(cell,
                 LCNPSymbolSquareImage(@"arrow.counterclockwise", [UIColor systemGrayColor]),
                 @"恢复默认背景", @"清除自定义图片与主题");
@@ -1444,6 +1466,39 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
         }
         if (indexPath.section == 1 && indexPath.row == 0) {
             UIAlertController *sheet = [UIAlertController
+                alertControllerWithTitle:@"日夜间模式"
+                                 message:@"只作用于插件桌面与界面，不改应用本身"
+                          preferredStyle:UIAlertControllerStyleActionSheet];
+            __weak typeof(self) weakSelf = self;
+            for (NSNumber *value in @[@(LCNPAppearanceModeSystem),
+                                      @(LCNPAppearanceModeLight),
+                                      @(LCNPAppearanceModeDark)]) {
+                LCNPAppearanceMode mode =
+                    (LCNPAppearanceMode)value.integerValue;
+                NSString *title = LCNPAppearanceModeName(mode);
+                if (LCNPAppearanceModeCurrent() == mode) {
+                    title = [@"✓ " stringByAppendingString:title];
+                }
+                [sheet addAction:[UIAlertAction actionWithTitle:title
+                    style:UIAlertActionStyleDefault
+                    handler:^(UIAlertAction *action) {
+                        // 即时生效：全部插件窗口 + 桌面壁纸压暗一起切。
+                        LCNPSetAppearanceMode(mode);
+                        [[LCNPDesktopManager sharedManager]
+                            applyModuleSettings];
+                        [weakSelf.tableView reloadData];
+                    }]];
+            }
+            [sheet addAction:[UIAlertAction actionWithTitle:@"取消"
+                style:UIAlertActionStyleCancel handler:nil]];
+            sheet.popoverPresentationController.sourceView = tableView;
+            sheet.popoverPresentationController.sourceRect =
+                [tableView rectForRowAtIndexPath:indexPath];
+            [self presentViewController:sheet animated:YES completion:nil];
+            return;
+        }
+        if (indexPath.section == 1 && indexPath.row == 1) {
+            UIAlertController *sheet = [UIAlertController
                 alertControllerWithTitle:@"桌面布局" message:nil
                           preferredStyle:UIAlertControllerStyleActionSheet];
             __weak typeof(self) weakSelf = self;
@@ -1473,7 +1528,7 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
             [self presentViewController:sheet animated:YES completion:nil];
             return;
         }
-        if (indexPath.section == 1 && indexPath.row == 1) {
+        if (indexPath.section == 1 && indexPath.row == 2) {
             UIAlertController *sheet = [UIAlertController
                 alertControllerWithTitle:@"布局密度" message:@"紧凑档一屏放更多，桌面下方空位会被利用起来"
                           preferredStyle:UIAlertControllerStyleActionSheet];
@@ -1500,14 +1555,14 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
             [self presentViewController:sheet animated:YES completion:nil];
             return;
         }
-        if (indexPath.section == 1 && indexPath.row == 2) {
+        if (indexPath.section == 1 && indexPath.row == 3) {
             LCNPWallpaperThemeViewController *themes =
                 [[LCNPWallpaperThemeViewController alloc] init];
             [self.navigationController pushViewController:themes
                                                  animated:YES];
             return;
         }
-        if (indexPath.section == 1 && indexPath.row == 4) {
+        if (indexPath.section == 1 && indexPath.row == 5) {
             if (![LCNPSettings hasCustomWallpaper] &&
                 [LCNPSettings selectedWallpaperThemeID].length == 0) return;
             if ([LCNPSettings setCustomWallpaperData:nil]) {

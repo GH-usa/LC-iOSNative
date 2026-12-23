@@ -11,6 +11,7 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <QuartzCore/QuartzCore.h>
+#import <AVFoundation/AVFoundation.h>
 
 static const void *LCNPGuestStateKey = &LCNPGuestStateKey;
 /// 插件自己调 minimizeWindow/closeWindow 的嵌套深度。原生标题栏/灰坞
@@ -1745,6 +1746,161 @@ static void LCNPVideoSignalCallback(CFNotificationCenterRef center,
     [LCNPGuestVideoAutoPause startClassic:classic];
 }
 
+#pragma mark 后台保活（无声音频）
+
+// 此前插件只有 minimize 收起的“保活恢复”，没有后台保活：LC 切到
+// 微信等后台几分钟，系统就把宿主/客体进程回收，回来只剩
+// “App 已被终止”。LC 与 LiveProcess 的 Info.plist 都声明了 audio
+// 后台模式，进后台循环播近乎无声的音频即可防回收，回前台停播。
+// 宿主与每个客体进程各播各的（进程分开，宿主播保不住客体）；
+// 宿主没运行客体时不播省电。MixWithOthers 不打断正在放的音乐，
+// 停播恢复进后台前的音频类别，原本有音频在放时不 deactivate
+// 会话，免得把客体自己的播放一起掐了。
+static AVAudioPlayer *LCNPKeepAlivePlayer = nil;
+static NSTimer *LCNPKeepAliveTimer = nil;
+static NSString *LCNPKeepAliveSavedCategory = nil;
+static AVAudioSessionCategoryOptions LCNPKeepAliveSavedOptions = 0;
+static BOOL LCNPKeepAliveOtherAudioWasPlaying = NO;
+static BOOL LCNPKeepAliveInstalled = NO;
+
+static NSData *LCNPKeepAliveSilentWAV(void) {
+    const int rate = 8000, seconds = 1, bytes = rate * seconds * 2;
+    NSMutableData *data = [NSMutableData dataWithLength:44 + bytes];
+    unsigned char *b = data.mutableBytes;
+    memcpy(b, "RIFF", 4);
+    uint32_t riff = 36 + bytes; memcpy(b + 4, &riff, 4);
+    memcpy(b + 8, "WAVEfmt ", 8);
+    uint32_t fmt = 16; memcpy(b + 16, &fmt, 4);
+    uint16_t audioFmt = 1, channels = 1, bits = 16;
+    memcpy(b + 20, &audioFmt, 2); memcpy(b + 22, &channels, 2);
+    uint32_t r = rate, byteRate = rate * 2;
+    memcpy(b + 24, &r, 4); memcpy(b + 28, &byteRate, 4);
+    uint16_t blockAlign = 2; memcpy(b + 32, &blockAlign, 2);
+    memcpy(b + 34, &bits, 2);
+    memcpy(b + 36, "data", 4);
+    uint32_t dataSize = bytes; memcpy(b + 40, &dataSize, 4);
+    int16_t *samples = (int16_t *)(b + 44);
+    // 近乎无声，避免全零被系统判定无音频。
+    for (int i = 0; i < rate * seconds; i++) samples[i] = (i % 2) ? 1 : -1;
+    return data;
+}
+
+static BOOL LCNPKeepAliveShouldRun(void) {
+    if (![LCNPSettings backgroundKeepAliveEnabled]) return NO;
+    if (UIApplication.sharedApplication.applicationState ==
+        UIApplicationStateActive) {
+        return NO;
+    }
+    // 宿主没运行客体就不保活省电；客体进程自己就是那个任务。
+    if ([LCNPEnv isHostProcess] &&
+        [LCNPGuestManager sharedManager].states.count == 0) {
+        return NO;
+    }
+    return YES;
+}
+
+static void LCNPKeepAliveStop(void) {
+    [LCNPKeepAliveTimer invalidate];
+    LCNPKeepAliveTimer = nil;
+    if (LCNPKeepAlivePlayer == nil) return;
+    if (LCNPKeepAlivePlayer.isPlaying) [LCNPKeepAlivePlayer stop];
+    LCNPKeepAlivePlayer = nil;
+    AVAudioSession *session = [AVAudioSession sharedInstance];
+    BOOL savedWasPlayback = [LCNPKeepAliveSavedCategory
+        isEqualToString:AVAudioSessionCategoryPlayback];
+    if (LCNPKeepAliveSavedCategory.length > 0) {
+        [session setCategory:LCNPKeepAliveSavedCategory
+                 withOptions:LCNPKeepAliveSavedOptions error:nil];
+        LCNPKeepAliveSavedCategory = nil;
+    }
+    // 进后台前类别已是 Playback 的（客体自己在放音乐/视频），
+    // 不 deactivate，免得回前台把客体自己的播放一起掐了。
+    if (!LCNPKeepAliveOtherAudioWasPlaying &&
+        !savedWasPlayback) {
+        [session setActive:NO
+               withOptions:
+                   AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation
+                     error:nil];
+    }
+    LCNPKeepAliveOtherAudioWasPlaying = NO;
+}
+
+static void LCNPKeepAliveStart(void) {
+    @try {
+        if (!LCNPKeepAliveShouldRun()) return;
+        if (LCNPKeepAlivePlayer.isPlaying) return;
+        AVAudioSession *session = [AVAudioSession sharedInstance];
+        LCNPKeepAliveSavedCategory = session.category;
+        LCNPKeepAliveSavedOptions = session.categoryOptions;
+        LCNPKeepAliveOtherAudioWasPlaying = session.isOtherAudioPlaying;
+        [session setCategory:AVAudioSessionCategoryPlayback
+                 withOptions:AVAudioSessionCategoryOptionMixWithOthers
+                       error:nil];
+        [session setActive:YES error:nil];
+        NSError *error = nil;
+        LCNPKeepAlivePlayer = [[AVAudioPlayer alloc]
+            initWithData:LCNPKeepAliveSilentWAV() error:&error];
+        if (LCNPKeepAlivePlayer == nil) return;
+        LCNPKeepAlivePlayer.numberOfLoops = -1;
+        LCNPKeepAlivePlayer.volume = 0.01;
+        [LCNPKeepAlivePlayer prepareToPlay];
+        if (![LCNPKeepAlivePlayer play]) {
+            LCNPKeepAlivePlayer = nil;
+            return;
+        }
+        [LCNPKeepAliveTimer invalidate];
+        LCNPKeepAliveTimer = [NSTimer
+            scheduledTimerWithTimeInterval:30.0 repeats:YES
+                                     block:^(NSTimer *timer) {
+            // 后台里客体被关完/开关被关/已回前台：停播省电；
+            // 播放被系统打断停了：原地续播，别等下次切后台。
+            if (!LCNPKeepAliveShouldRun()) {
+                LCNPKeepAliveStop();
+            } else if (!LCNPKeepAlivePlayer.isPlaying) {
+                LCNPKeepAlivePlayer = nil;
+                LCNPKeepAliveStart();
+            }
+        }];
+    } @catch (NSException *exception) {
+        // 保活失败绝不带崩宿主/客体。
+    }
+}
+
++ (void)startBackgroundKeepAlive {
+    if (LCNPKeepAliveInstalled) return;
+    LCNPKeepAliveInstalled = YES;
+    NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
+    [center addObserverForName:UIApplicationDidEnterBackgroundNotification
+                        object:nil queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification *note) {
+        LCNPKeepAliveStart();
+    }];
+    [center addObserverForName:UIApplicationDidBecomeActiveNotification
+                        object:nil queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification *note) {
+        LCNPKeepAliveStop();
+    }];
+    [center addObserverForName:AVAudioSessionInterruptionNotification
+                        object:nil queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification *note) {
+        if ([note.userInfo[AVAudioSessionInterruptionTypeKey]
+                unsignedIntegerValue] ==
+            AVAudioSessionInterruptionTypeEnded) {
+            LCNPKeepAliveStart();
+        }
+    }];
+    // 装载时已在后台（客体后台拉起等）：直接开播。
+    LCNPKeepAliveStart();
+}
+
++ (void)syncBackgroundKeepAlive {
+    if (LCNPKeepAliveShouldRun()) {
+        LCNPKeepAliveStart();
+    } else {
+        LCNPKeepAliveStop();
+    }
+}
+
 #pragma mark 视频自动暂停/恢复（宿主信号）
 
 // LC 自己的画中画在播时不发暂停信号（客体侧另有画中画判定兜底）。
@@ -2772,6 +2928,7 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
         return;
     }
     UIWindow *window = [[UIWindow alloc] initWithWindowScene:scene];
+    LCNPApplyAppearanceModeToWindow(window);
     window.frame = scene.coordinateSpace.bounds;
     // 桌面 Normal+1 之上、切换器 StatusBar+1 与悬浮球 StatusBar+2 之下。
     window.windowLevel = UIWindowLevelNormal + 2.0;
@@ -2806,9 +2963,25 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
         if (completed) return;
         completed = YES;
         __strong typeof(weakSelf) strongSelf = weakSelf;
-        window.hidden = YES;
-        [strongSelf.transitionWindows removeObject:window];
-        if (completion != nil) completion();
+        void (^teardown)(void) = ^{
+            window.hidden = YES;
+            [strongSelf.transitionWindows removeObject:window];
+            if (completion != nil) completion();
+        };
+        if (opening && clone.alpha > 0.01) {
+            // 打开交接：全屏快照克隆淡出露底下真实客体，
+            // 不在展开末帧整层撤掉硬切。
+            [UIView animateWithDuration:0.14 delay:0.0
+                                options:UIViewAnimationOptionCurveEaseOut |
+                                        UIViewAnimationOptionBeginFromCurrentState
+                             animations:^{
+                clone.alpha = 0.0;
+            } completion:^(BOOL finished) {
+                teardown();
+            }];
+        } else {
+            teardown();
+        }
     };
     // 硬兜底：动画 completion 被打断/暂停时也必须撤过渡窗并回调，
     // 否则恢复保活客体时桌面永远不藏，第二次点应用像没进去。
@@ -2869,6 +3042,9 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
     }
     if (opening) {
         // C 打开效果：弹簧弹出四周扩大，圆角同程收平。
+        // 先提交起始帧，图标/快照/圆角/frame 同一时刻起步。
+        [clone layoutIfNeeded];
+        [CATransaction flush];
         CASpringAnimation *radiusAnim =
             [CASpringAnimation animationWithKeyPath:@"cornerRadius"];
         radiusAnim.fromValue = @(clone.layer.cornerRadius);
@@ -2882,8 +3058,8 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
         clone.layer.cornerRadius = 0.0;
         [clone.layer addAnimation:radiusAnim
                            forKey:@"lcnpLaunchCornerRadius"];
-        [UIView animateWithDuration:0.22
-                              delay:0.05
+        [UIView animateWithDuration:openParams.iconFadeDuration
+                              delay:openParams.iconFadeDelay
                             options:UIViewAnimationOptionCurveEaseOut |
                                     UIViewAnimationOptionBeginFromCurrentState
                          animations:^{
@@ -3579,6 +3755,7 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
         return YES;
     }
     UIWindow *window = [[UIWindow alloc] initWithWindowScene:scene];
+    LCNPApplyAppearanceModeToWindow(window);
     window.frame = scene.coordinateSpace.bounds;
     // 盖住客体与桌面，但在悬浮球（StatusBar+2）之下，球手势仍可达。
     window.windowLevel = UIWindowLevelStatusBar + 1.0;
@@ -4992,6 +5169,7 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
 
         CGRect screenBounds = scene.coordinateSpace.bounds;
         UIWindow *overlay = [[UIWindow alloc] initWithWindowScene:scene];
+        LCNPApplyAppearanceModeToWindow(overlay);
         overlay.frame = screenBounds;
         overlay.windowLevel = UIWindowLevelStatusBar;
         overlay.backgroundColor = [UIColor clearColor];

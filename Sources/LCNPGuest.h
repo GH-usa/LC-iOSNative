@@ -18,6 +18,13 @@ NS_ASSUME_NONNULL_BEGIN
 /// 客体自身前后台通知暂停/恢复（经典客体没有宿主客体状态可信号）。
 + (void)startGuestVideoAutoPauseClassic:(BOOL)classic;
 
+/// 后台保活（宿主/客体进程都装）：LC 切后台时播无声音频防系统
+/// 回收进程（果多放后台几分钟回微信就被终止即缺这个），回前台
+/// 自动停播。宿主没运行客体时不播省电。开关默认开。
++ (void)startBackgroundKeepAlive;
+/// 开关切换后即时同步（关掉立刻停播）。
++ (void)syncBackgroundKeepAlive;
+
 /// 宿主进程：开始轮询多任务客体窗口，同步桌面与悬浮球显隐。
 - (void)startHostMonitoring;
 /// 立刻轮询一次（启动应用后快速发现客体，不等 0.8 秒常规轮询）。

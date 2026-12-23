@@ -19,6 +19,24 @@ static inline CGFloat LCNPClamp(CGFloat value, CGFloat low, CGFloat high) {
 }
 /// NSUserDefaults 键前缀。
 extern NSString *const LCNPDefaultsPrefix;
+
+/// 日夜间模式（外观）：跟随系统 / 浅色 / 深色。只作用于插件自己的
+/// 窗口（桌面、悬浮球、切换卡等），不改客体应用与 LC 本体的外观。
+typedef NS_ENUM(NSInteger, LCNPAppearanceMode) {
+    LCNPAppearanceModeSystem = 0,   // 跟随系统（默认）
+    LCNPAppearanceModeLight = 1,    // 浅色
+    LCNPAppearanceModeDark = 2,     // 深色
+};
+extern NSString *const LCNPAppearanceModeChangedNotification;
+LCNPAppearanceMode LCNPAppearanceModeCurrent(void);
+NSString *LCNPAppearanceModeName(LCNPAppearanceMode mode);
+/// 存选择（双写 defaults）、即时套到全部插件窗口并广播通知。
+void LCNPSetAppearanceMode(LCNPAppearanceMode mode);
+/// 给插件窗口套当前外观并打标记，之后切换模式时自动跟随刷新。
+/// 插件每个自建窗口创建后都要调用；客体/LC 本体窗口绝不调用。
+void LCNPApplyAppearanceModeToWindow(UIWindow *_Nullable window);
+/// 当前实际是否深色：深色模式恒真、浅色恒假、跟随系统看 trait。
+BOOL LCNPAppearanceIsDark(UITraitCollection *_Nullable traits);
 /// 钩子签名校验：目标与钩子方法类型编码去偏移后一致才许换实现，
 /// LC/系统版本改签名时跳过钩子降级，绝不按旧签名硬钩带崩。
 BOOL LCNPMethodSignaturesMatch(Method _Nullable target, Method _Nullable hook);

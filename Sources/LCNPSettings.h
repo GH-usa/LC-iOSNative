@@ -28,6 +28,9 @@ typedef NS_ENUM(NSInteger, LCNPDesktopLayoutMode) {
 + (BOOL)floatingBallEnabled;
 + (BOOL)dockEnabled;
 + (BOOL)searchEnabled;
+/// 后台保活：LC 切到后台（回微信等）时播无声音频防系统回收客体，
+/// 回前台自动停播。默认开。
++ (BOOL)backgroundKeepAliveEnabled;
 /// 卡片智能取色（原版列表/iOS 桌面网格/二次元游戏卡片的卡片底
 /// 按应用图标主色染色，极简图标模式无卡片不受影响）。默认开。
 + (BOOL)cardSmartTintEnabled;
@@ -62,6 +65,7 @@ typedef NS_ENUM(NSInteger, LCNPDesktopLayoutMode) {
 + (void)setFloatingBallRedDotBlinkEnabled:(BOOL)enabled;
 + (void)setDockEnabled:(BOOL)enabled;
 + (void)setSearchEnabled:(BOOL)enabled;
++ (void)setBackgroundKeepAliveEnabled:(BOOL)enabled;
 + (void)setCardSmartTintEnabled:(BOOL)enabled;
 + (void)setDesktopLayoutMode:(LCNPDesktopLayoutMode)mode;
 + (void)setDesktopLayoutDensity:(NSInteger)density;

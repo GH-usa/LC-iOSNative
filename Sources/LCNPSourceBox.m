@@ -1399,10 +1399,12 @@ static const void *LCNPSBEngineQueueKey = &LCNPSBEngineQueueKey;
         NSURLSessionConfiguration *configuration =
             [NSURLSessionConfiguration defaultSessionConfiguration];
         configuration.HTTPMaximumConnectionsPerHost = 8;
-        configuration.timeoutIntervalForRequest = 60.0;
+        configuration.timeoutIntervalForRequest = 30.0;
         configuration.timeoutIntervalForResource = 24 * 60 * 60;
         configuration.allowsCellularAccess = YES;
-        configuration.waitsForConnectivity = YES;
+        // 不等连通性：境外直连不通时 waitsForConnectivity 会让任务
+        // 长时间停在 0% 不报错，关掉才能尽快超时换镜像重试。
+        configuration.waitsForConnectivity = NO;
         _session = [NSURLSession sessionWithConfiguration:configuration
                                                  delegate:self delegateQueue:nil];
         [self loadJobs];
@@ -1599,7 +1601,9 @@ static const void *LCNPSBEngineQueueKey = &LCNPSBEngineQueueKey;
 
 - (NSString *)hostForJob:(NSDictionary *)job {
     NSURL *url = [NSURL URLWithString:
-        LCNPSBString(job[@"finalURLString"]) ?: LCNPSBString(job[@"urlString"]) ?: @""];
+        LCNPSBString(job[@"finalURLString"]) ?:
+        LCNPSBString(job[@"mirrorURLString"]) ?:
+        LCNPSBString(job[@"urlString"]) ?: @""];
     return url.host.lowercaseString ?: @"";
 }
 
@@ -1926,7 +1930,7 @@ static const void *LCNPSBEngineQueueKey = &LCNPSBEngineQueueKey;
         return [_tasks[job[@"id"]] count] > 0 || age < 10.0;
     }
     if ([state isEqualToString:@"preparing"]) {
-        return [job[@"stateChangedAt"] doubleValue] <= 0 || age < 50.0;
+        return [job[@"stateChangedAt"] doubleValue] <= 0 || age < 30.0;
     }
     return NO;
 }
@@ -2038,6 +2042,99 @@ static const void *LCNPSBEngineQueueKey = &LCNPSBEngineQueueKey;
     LCNPSBPostChanged();
 }
 
+
+// 没魔法时境外直连常停在 0%/超时：GitHub 系地址失败后自动
+// 换代理前缀镜像重试（gh-proxy 与内置 AltGallery 源同款），
+// 已下分段保留、探活核总大小/ETag 后断点续传，只补缺口。
+// 非 GitHub 地址没有通用镜像，不乱套前缀。
+- (NSArray<NSString *> *)mirrorCandidateURLStringsForJob:(NSDictionary *)job {
+    NSString *original = LCNPSBString(job[@"urlString"]) ?: @"";
+    NSString *canonical = original;
+    for (NSString *prefix in @[@"https://gh-proxy.com/",
+                               @"https://ghfast.top/",
+                               @"https://mirror.ghproxy.com/"]) {
+        if ([canonical hasPrefix:prefix]) {
+            canonical = [canonical substringFromIndex:prefix.length];
+            break;
+        }
+    }
+    NSURL *url = [NSURL URLWithString:canonical];
+    NSString *host = url.host.lowercaseString ?: @"";
+    BOOL githubHost = [host isEqualToString:@"github.com"] ||
+        [host isEqualToString:@"raw.githubusercontent.com"] ||
+        [host isEqualToString:@"objects.githubusercontent.com"] ||
+        [host isEqualToString:@"codeload.github.com"] ||
+        [host hasSuffix:@".githubusercontent.com"];
+    if (!githubHost || canonical.length == 0) return @[];
+    NSMutableArray<NSString *> *candidates = [NSMutableArray array];
+    // 原地址本身已是代理时，先试直连再试另一镜像；直连原址
+    // 则依次试两个镜像。当前正在用的地址不重复试。
+    if (![canonical isEqualToString:original]) {
+        [candidates addObject:canonical];
+    }
+    for (NSString *prefix in @[@"https://gh-proxy.com/",
+                               @"https://ghfast.top/",
+                               @"https://mirror.ghproxy.com/"]) {
+        NSString *candidate = [prefix stringByAppendingString:canonical];
+        if (![candidate isEqualToString:original] &&
+            ![candidates containsObject:candidate]) {
+            [candidates addObject:candidate];
+        }
+    }
+    return candidates;
+}
+
+/// 失败换镜像：还有候选就排队重试并返回 YES。reason 是给
+/// 用户看的失败原因（超时/HTTP 码），拼进提示说明正在换镜像、
+/// 已下进度保留。候选试完返回 NO，调用方标失败。
+- (BOOL)tryNextMirrorForJob:(NSMutableDictionary *)job
+                     reason:(NSString *)reason {
+    if (job == nil) return NO;
+    if ([_mergingJobIDs containsObject:job[@"id"] ?: @""]) return NO;
+    NSString *state = job[@"state"];
+    if ([state isEqualToString:@"paused"] ||
+        [state isEqualToString:@"completed"]) return NO;
+    NSArray<NSString *> *candidates =
+        [self mirrorCandidateURLStringsForJob:job];
+    NSInteger index = [job[@"mirrorIndex"] integerValue];
+    if (index < 0) index = 0;
+    if (index >= (NSInteger)candidates.count) return NO;
+    NSString *jobID = job[@"id"];
+    [self bumpGenerationForJob:job];
+    for (NSURLSessionDataTask *task in _tasks[jobID] ?: @[]) [task cancel];
+    [_tasks removeObjectForKey:jobID];
+    [self closeSegmentHandlesForJobID:jobID];
+    job[@"mirrorIndex"] = @(index + 1);
+    job[@"mirrorURLString"] = candidates[index];
+    [job removeObjectForKey:@"finalURLString"];
+    [job removeObjectForKey:@"finalURLFallbackUsed"];
+    [job removeObjectForKey:@"segmentRetryNotBefore"];
+    [job removeObjectForKey:@"retryNotBefore"];
+    job[@"retryCount"] = @0;
+    job[@"needsProbe"] = @YES;
+    job[@"state"] = @"queued";
+    job[@"stateChangedAt"] = @([NSDate date].timeIntervalSince1970);
+    job[@"errorMessage"] = [NSString stringWithFormat:
+        @"%@，正在换镜像重试（已下进度保留，断点续传）",
+        reason.length > 0 ? reason : @"下载失败"];
+    [self saveJobs];
+    LCNPSBPostChanged();
+    [self pumpQueue];
+    return YES;
+}
+
+- (NSString *)downloadFailureReasonForError:(NSError *)error
+                                     status:(NSInteger)status {
+    if (error != nil && error.code == NSURLErrorTimedOut) {
+        return @"连接超时（网络无响应）";
+    }
+    if (status > 0) {
+        return [NSString stringWithFormat:@"下载失败（HTTP %ld）",
+            (long)status];
+    }
+    return error.localizedDescription ?: @"下载失败";
+}
+
 - (void)startJob:(NSMutableDictionary *)job {
     if (LCNPSBBool(job[@"isLocalFile"], NO)) {
         job[@"state"] = @"completed";
@@ -2048,7 +2145,9 @@ static const void *LCNPSBEngineQueueKey = &LCNPSBEngineQueueKey;
         [self pumpQueue];
         return;
     }
-    NSURL *url = [NSURL URLWithString:LCNPSBString(job[@"urlString"]) ?: @""];
+    NSURL *url = [NSURL URLWithString:
+        LCNPSBString(job[@"mirrorURLString"]) ?:
+        LCNPSBString(job[@"urlString"]) ?: @""];
     if (url == nil || url.host.length == 0) {
         job[@"state"] = @"failed";
         job[@"errorMessage"] = @"下载地址无效";
@@ -2059,7 +2158,11 @@ static const void *LCNPSBEngineQueueKey = &LCNPSBEngineQueueKey;
     }
     job[@"state"] = @"preparing";
     job[@"stateChangedAt"] = @([NSDate date].timeIntervalSince1970);
-    [job removeObjectForKey:@"errorMessage"];
+    // 换镜像重试的提示留着，用户知道为什么还停在 0%；
+    // 普通开始清掉旧错误。
+    if (![[job[@"errorMessage"] description] containsString:@"换镜像"]) {
+        [job removeObjectForKey:@"errorMessage"];
+    }
     [self saveJobs];
     LCNPSBPostChanged();
     NSString *jobID = job[@"id"];
@@ -2075,7 +2178,7 @@ static const void *LCNPSBEngineQueueKey = &LCNPSBEngineQueueKey;
     }
     [job removeObjectForKey:@"needsProbe"];
     NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
-    request.timeoutInterval = 45.0;
+    request.timeoutInterval = 20.0;
     [request setValue:@"bytes=0-0" forHTTPHeaderField:@"Range"];
     NSString *validator = LCNPSBString(job[@"etag"]) ?:
         LCNPSBString(job[@"lastModified"]);
@@ -2111,10 +2214,13 @@ static const void *LCNPSBEngineQueueKey = &LCNPSBEngineQueueKey;
         return;
     }
     if (error != nil || (status != 206 && status != 200)) {
+        NSString *reason = [self downloadFailureReasonForError:error
+                                                        status:status];
+        if ([self tryNextMirrorForJob:target reason:reason]) return;
         target[@"state"] = @"failed";
-        target[@"errorMessage"] = status > 0
-            ? [NSString stringWithFormat:@"下载失败（HTTP %ld）", (long)status]
-            : (error.localizedDescription ?: @"下载失败");
+        target[@"errorMessage"] = [NSString stringWithFormat:
+            @"%@。已下进度保留，点重试可断点续传；仍失败可开魔法或换网络再试",
+            reason];
         [self saveJobs];
         LCNPSBPostChanged();
         [self pumpQueue];
@@ -2200,7 +2306,9 @@ static const void *LCNPSBEngineQueueKey = &LCNPSBEngineQueueKey;
 - (void)beginSegmentsForJob:(NSMutableDictionary *)job {
     NSString *jobID = job[@"id"];
     NSURL *url = [NSURL URLWithString:
-        LCNPSBString(job[@"finalURLString"]) ?: LCNPSBString(job[@"urlString"]) ?: @""];
+        LCNPSBString(job[@"finalURLString"]) ?:
+        LCNPSBString(job[@"mirrorURLString"]) ?:
+        LCNPSBString(job[@"urlString"]) ?: @""];
     if (url == nil) {
         job[@"state"] = @"failed";
         job[@"errorMessage"] = @"下载地址无效";
@@ -2242,7 +2350,9 @@ static const void *LCNPSBEngineQueueKey = &LCNPSBEngineQueueKey;
         return;
     }
     NSURL *url = [NSURL URLWithString:
-        LCNPSBString(job[@"finalURLString"]) ?: LCNPSBString(job[@"urlString"]) ?: @""];
+        LCNPSBString(job[@"finalURLString"]) ?:
+        LCNPSBString(job[@"mirrorURLString"]) ?:
+        LCNPSBString(job[@"urlString"]) ?: @""];
     if (url == nil) return;
     NSArray *segments = job[@"segments"];
     NSURL *directory = [self jobDirectory:jobID];
@@ -2279,7 +2389,7 @@ static const void *LCNPSBEngineQueueKey = &LCNPSBEngineQueueKey;
             continue;
         }
         NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
-        request.timeoutInterval = 60.0;
+        request.timeoutInterval = 30.0;
         [request setValue:@"LC-iOSNative/1 SourceBox" forHTTPHeaderField:@"User-Agent"];
         if (end >= start) {
             [request setValue:[NSString stringWithFormat:@"bytes=%lld-%lld",
@@ -2473,6 +2583,8 @@ static const void *LCNPSBEngineQueueKey = &LCNPSBEngineQueueKey;
     target[@"rateLimitCount"] = @0;
     target[@"totalRetryCount"] = @0;
     [target removeObjectForKey:@"finalURLFallbackUsed"];
+    [target removeObjectForKey:@"mirrorIndex"];
+    [target removeObjectForKey:@"mirrorURLString"];
     [target removeObjectForKey:@"retryProgressBytes"];
     [target removeObjectForKey:@"retryNotBefore"];
     [target removeObjectForKey:@"segmentRetryNotBefore"];
@@ -2914,9 +3026,14 @@ didReceiveResponse:(NSURLResponse *)response
                 [self fallbackToOriginalURLForJob:job]) {
                 return;
             }
+            NSString *reason =
+                [self downloadFailureReasonForError:nil status:status];
+            if ([self tryNextMirrorForJob:job reason:reason]) return;
             [self bumpGenerationForJob:job];
             job[@"state"] = @"failed";
-            job[@"errorMessage"] = [NSString stringWithFormat:@"下载失败（HTTP %ld）", (long)status];
+            job[@"errorMessage"] = [NSString stringWithFormat:
+                @"%@。已下进度保留，点重试可断点续传；仍失败可开魔法或换网络再试",
+                reason];
             for (NSURLSessionDataTask *task in self->_tasks[job[@"id"]] ?: @[]) [task cancel];
             [self->_tasks removeObjectForKey:job[@"id"]];
             [self closeSegmentHandlesForJobID:job[@"id"]];
@@ -3150,9 +3267,14 @@ didCompleteWithError:(NSError *)error {
                 [self scheduleSegmentsForJob:job];
                 return;
             }
+            NSString *reason =
+                [self downloadFailureReasonForError:error status:0];
+            if ([self tryNextMirrorForJob:job reason:reason]) return;
             [self bumpGenerationForJob:job];
             job[@"state"] = @"failed";
-            job[@"errorMessage"] = error.localizedDescription ?: @"下载失败";
+            job[@"errorMessage"] = [NSString stringWithFormat:
+                @"%@。已下进度保留，点重试可断点续传；仍失败可开魔法或换网络再试",
+                reason];
             for (NSURLSessionDataTask *other in tasks) [other cancel];
             [self->_tasks removeObjectForKey:jobID];
             [self closeSegmentHandlesForJobID:jobID];
@@ -13365,6 +13487,27 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
 - (void)dealloc {
     [[NSNotificationCenter defaultCenter] removeObserver:self];
     [_reloadTimer invalidate];
+}
+
+- (void)traitCollectionDidChange:(UITraitCollection *)previous {
+    [super traitCollectionDidChange:previous];
+    // 日夜间切换：底部栏/批量栏是写死明暗色，手动跟上；
+    // 其余系统动态色与卡片由 UIKit 自动适配，列表重刷一遍保底。
+    if (previous == nil ||
+        previous.userInterfaceStyle ==
+            self.traitCollection.userInterfaceStyle) {
+        return;
+    }
+    BOOL dark = self.traitCollection.userInterfaceStyle ==
+        UIUserInterfaceStyleDark;
+    _dockView.backgroundColor = dark
+        ? [UIColor colorWithWhite:0.16 alpha:0.82]
+        : [UIColor colorWithWhite:1.0 alpha:0.82];
+    _batchBar.backgroundColor = dark
+        ? [UIColor colorWithWhite:0.16 alpha:0.92]
+        : [UIColor colorWithWhite:1.0 alpha:0.92];
+    [self refreshDock];
+    [self reloadAll];
 }
 
 - (void)viewWillAppear:(BOOL)animated {

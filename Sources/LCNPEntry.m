@@ -23,6 +23,7 @@ static void LCNPEntryAttempt(void) {
             // 视频自动暂停：播放器在客体进程里，宿主只按应用+容器
             // 发信号，这里暂停/恢复自己真正在播的视频。
             [LCNPGuestManager startGuestVideoAutoPauseClassic:NO];
+            [LCNPGuestManager startBackgroundKeepAlive];
             LCNPEntryInstalled = YES;
             return;
         }
@@ -32,11 +33,13 @@ static void LCNPEntryAttempt(void) {
             [LCNPEnv ensureMultitaskLaunchDefaultsWithVirtualWindow:NO];
             [[LCNPDesktopManager sharedManager] installDesktop];
             [[LCNPGuestManager sharedManager] startHostMonitoring];
+            [LCNPGuestManager startBackgroundKeepAlive];
             LCNPEntryInstalled = YES;
             return;
         }
         if ([LCNPEnv isClassicGuestProcess]) {
             [LCNPGuestManager startGuestVideoAutoPauseClassic:YES];
+            [LCNPGuestManager startBackgroundKeepAlive];
             [[LCNPFloatingBallManager sharedManager] installClassicFloatingBall];
             LCNPEntryInstalled = YES;
             return;

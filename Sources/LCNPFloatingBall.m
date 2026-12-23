@@ -388,6 +388,7 @@ static IMP LCNPFloatingBallOriginalSendEventIMP = NULL;
     }
     LCNPFloatingWindow *window =
         [[LCNPFloatingWindow alloc] initWithWindowScene:scene];
+    LCNPApplyAppearanceModeToWindow(window);
     window.frame = scene.coordinateSpace.bounds;
     window.windowLevel = UIWindowLevelStatusBar + 2.0;
     window.backgroundColor = [UIColor clearColor];

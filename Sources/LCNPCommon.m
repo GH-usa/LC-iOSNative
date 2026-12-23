@@ -12,6 +12,120 @@
 NSString *const LCNPVersion = @"1.1";
 NSString *const LCNPDisplayName = @"LC原生插件（LC-iOSNative）";
 NSString *const LCNPDefaultsPrefix = @"LCNP.";
+NSString *const LCNPAppearanceModeChangedNotification =
+    @"LCNPAppearanceModeChanged";
+
+#pragma mark - 日夜间模式（外观）
+
+static const void *LCNPAppearanceWindowTagKey =
+    &LCNPAppearanceWindowTagKey;
+
+LCNPAppearanceMode LCNPAppearanceModeCurrent(void) {
+    // 不缓存：宿主改了选择，经典客体进程下次建窗也要读到新值。
+    @try {
+        NSString *key = [LCNPDefaultsPrefix
+            stringByAppendingString:@"appearance.mode"];
+        for (NSUserDefaults *defaults in
+             @[[LCNPEnv pluginDefaults],
+               [NSUserDefaults standardUserDefaults]]) {
+            id value = [defaults objectForKey:key];
+            if ([value isKindOfClass:[NSNumber class]]) {
+                NSInteger mode = [value integerValue];
+                if (mode >= LCNPAppearanceModeSystem &&
+                    mode <= LCNPAppearanceModeDark) {
+                    return (LCNPAppearanceMode)mode;
+                }
+            }
+        }
+    } @catch (NSException *exception) {
+    }
+    return LCNPAppearanceModeSystem;
+}
+
+NSString *LCNPAppearanceModeName(LCNPAppearanceMode mode) {
+    switch (mode) {
+        case LCNPAppearanceModeLight: return @"浅色";
+        case LCNPAppearanceModeDark: return @"深色";
+        case LCNPAppearanceModeSystem:
+        default: return @"跟随系统";
+    }
+}
+
+static UIUserInterfaceStyle LCNPAppearanceOverrideStyle(void) {
+    switch (LCNPAppearanceModeCurrent()) {
+        case LCNPAppearanceModeLight: return UIUserInterfaceStyleLight;
+        case LCNPAppearanceModeDark: return UIUserInterfaceStyleDark;
+        case LCNPAppearanceModeSystem:
+        default: return UIUserInterfaceStyleUnspecified;
+    }
+}
+
+void LCNPApplyAppearanceModeToWindow(UIWindow *window) {
+    if (window == nil) return;
+    @try {
+        objc_setAssociatedObject(window, LCNPAppearanceWindowTagKey,
+                                 @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        window.overrideUserInterfaceStyle =
+            LCNPAppearanceOverrideStyle();
+    } @catch (NSException *exception) {
+    }
+}
+
+static void LCNPApplyAppearanceModeToPluginWindows(void) {
+    @try {
+        for (UIWindow *window in [LCNPEnv allWindows]) {
+            if (objc_getAssociatedObject(window,
+                    LCNPAppearanceWindowTagKey) != nil) {
+                window.overrideUserInterfaceStyle =
+                    LCNPAppearanceOverrideStyle();
+            }
+        }
+    } @catch (NSException *exception) {
+    }
+}
+
+void LCNPSetAppearanceMode(LCNPAppearanceMode mode) {
+    LCNPAppearanceMode valid =
+        (mode >= LCNPAppearanceModeSystem &&
+         mode <= LCNPAppearanceModeDark)
+            ? mode : LCNPAppearanceModeSystem;
+    @try {
+        NSString *key = [LCNPDefaultsPrefix
+            stringByAppendingString:@"appearance.mode"];
+        // 双写：appGroup 与 standard 都存，任一进程读路径都拿到。
+        for (NSUserDefaults *defaults in
+             @[[LCNPEnv pluginDefaults],
+               [NSUserDefaults standardUserDefaults]]) {
+            [defaults setInteger:valid forKey:key];
+            [defaults synchronize];
+        }
+    } @catch (NSException *exception) {
+    }
+    LCNPApplyAppearanceModeToPluginWindows();
+    [[NSNotificationCenter defaultCenter]
+        postNotificationName:LCNPAppearanceModeChangedNotification
+                      object:nil];
+}
+
+BOOL LCNPAppearanceIsDark(UITraitCollection *traits) {
+    switch (LCNPAppearanceModeCurrent()) {
+        case LCNPAppearanceModeDark: return YES;
+        case LCNPAppearanceModeLight: return NO;
+        case LCNPAppearanceModeSystem:
+        default: break;
+    }
+    if (traits != nil) {
+        return traits.userInterfaceStyle == UIUserInterfaceStyleDark;
+    }
+    if ([NSThread isMainThread]) {
+        @try {
+            return UIScreen.mainScreen.traitCollection
+                       .userInterfaceStyle == UIUserInterfaceStyleDark;
+        } @catch (NSException *exception) {
+        }
+    }
+    return NO;
+}
 
 BOOL LCNPMethodSignaturesMatch(Method target, Method hook) {
     if (target == NULL || hook == NULL) return NO;
@@ -357,12 +471,12 @@ static UIVisualEffect *LCNPLiquidGlassEffect(BOOL backdrop, BOOL folder) {
         }
     } @catch (NSException *exception) {
     }
-    // 旧系统退回：超薄材质本身最透，色彩能透出来；绝不用深色材质压灰。
-    // 文件夹与全屏背景用自适应超薄材质，随壁纸明暗透色；
-    // 通用小玻璃保留浅色材质。都不用深色块压灰。
+    // 旧系统退回：超薄材质本身最透，色彩能透出来。
+    // 全部用自适应超薄材质跟随日夜间：浅色透亮、深色压暗，
+    // 不再写死浅色材质（深色模式下玻璃发白刺眼）。
+    (void)backdrop; (void)folder;
     return [UIBlurEffect effectWithStyle:
-        (backdrop || folder) ? UIBlurEffectStyleSystemUltraThinMaterial
-                             : UIBlurEffectStyleSystemUltraThinMaterialLight];
+        UIBlurEffectStyleSystemUltraThinMaterial];
 }
 
 static void LCNPDecorateLiquidGlassView(LCNPLiquidGlassView *view,
@@ -491,9 +605,10 @@ UIColor *LCNPAverageColorForImage(UIImage *image) {
 }
 
 LCNPOpenEffectParams LCNPOpenEffectParamsCurrent(void) {
-    // C 弹出四周扩大：0.42 秒弹簧，图标放大 1.35 倍淡出，
-    // 桌面放大 1.02 退后并轻微变淡。
-    return (LCNPOpenEffectParams){0.42, 0.80, 0.55, 1.35, 0.05, 0.20, 1.02, 0.88};
+    // C 弹出四周扩大（丝滑优化）：0.38 秒近临界阻尼弹簧，
+    // 少回弹不拖尾；图标轻放大 1.22 倍与内容同步交叉淡出，
+    // 桌面放大 1.03 退后。初速降低避免起步猛冲、末段发飘。
+    return (LCNPOpenEffectParams){0.38, 0.86, 0.32, 1.22, 0.03, 0.18, 1.03, 0.92};
 }
 
 LCNPSwitcherEffectParams LCNPSwitcherEffectParamsCurrent(void) {
@@ -583,9 +698,10 @@ static NSInteger LCNPPreferredIconStyle(void) {
     @synchronized ([LCNPAppModel class]) {
         if ([NSThread isMainThread]) {
             @try {
-                UIUserInterfaceStyle style =
-                    UIScreen.mainScreen.traitCollection.userInterfaceStyle;
-                cachedStyle = style == UIUserInterfaceStyleDark ? 1 : 0;
+                // 图标明暗跟插件日夜间模式走（强制深色时用深色图标，
+                // 不再只看系统）；跟随系统时看屏幕 trait。
+                cachedStyle = LCNPAppearanceIsDark(
+                    UIScreen.mainScreen.traitCollection) ? 1 : 0;
                 hasCachedStyle = YES;
             } @catch (NSException *exception) {
                 if (!hasCachedStyle) {

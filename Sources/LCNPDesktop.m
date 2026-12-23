@@ -1012,7 +1012,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         }
     }
     CGFloat side = self.nativeIconSide > 0.0
-        ? LCNPClamp(self.nativeIconSide, 56.0, 72.0) : 72.0;
+        ? LCNPClamp(self.nativeIconSide, 44.0, 72.0) : 72.0;
     side = MIN(side, MAX(40.0, CGRectGetWidth(self.bounds) - 8.0));
     CGFloat x = (CGRectGetWidth(self.bounds) - side) / 2.0;
     // 带标题时图标+标题整组在格内垂直居中（行高随密度/屏高均摊，
@@ -1337,6 +1337,9 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 - (void)prepareForForegroundReturn;
 - (void)selectTab:(NSInteger)tab;
 - (void)launchApp:(LCNPAppModel *)app fromRect:(CGRect)iconFrame;
+/// 客体已可见但展开动画未完：等动画走完再淡出克隆交接，
+/// 返回 YES 表示已接管交接，调用方不要立刻藏桌面硬切。
+- (BOOL)deferLaunchRevealWithCompletion:(void (^)(void))completion;
 - (void)refreshBlueDots;
 - (void)maybePresentVersionNoticeIfNeeded;
 @end
@@ -1368,12 +1371,16 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 @property (nonatomic, assign) BOOL launching;
 @property (nonatomic, assign) BOOL versionNoticePresented;
 @property (nonatomic, assign) NSUInteger launchToken;
+@property (nonatomic, assign) NSTimeInterval launchAnimationStartTime;
+@property (nonatomic, assign) BOOL launchRevealDeferred;
 @property (nonatomic, assign) NSInteger currentPage;
 @property (nonatomic, assign) BOOL didRestorePage;
 @property (nonatomic, assign) CGSize lastLayoutSize;
 @property (nonatomic, assign) BOOL needsRebuild;
 @property (nonatomic, assign) NSUInteger iconLoadToken;
 @property (nonatomic, strong) UIImageView *wallpaperImageView;
+/// 深色模式壁纸压暗层（照 iOS 深色壁纸压暗，浅色全透）。
+@property (nonatomic, strong) UIView *wallpaperDimView;
 @property (nonatomic, strong) UINavigationController *settingsNavigationController;
 @property (nonatomic, assign) NSInteger selectedTab;
 @property (nonatomic, strong) LCNPSourcesViewController *sourcesViewController;
@@ -1419,6 +1426,8 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 @property (nonatomic, assign) CGFloat gridOriginY;
 @property (nonatomic, assign) CGFloat gridItemWidth;
 @property (nonatomic, assign) CGFloat gridItemHeight;
+/// 极简桌面实际图标边长（横屏按格高收小，拖动预览/候选中心同口径）。
+@property (nonatomic, assign) CGFloat gridNativeIconSide;
 @property (nonatomic, strong) NSArray<LCNPAppModel *> *allApps;
 /// LC 隐藏应用：未解锁时桌面/Dock/搜索/文件夹/更新页都不露，
 /// 严格隐藏（LCStrictHiding）时连占位/入口都不露；双击数量验证后显示在桌面。
@@ -1455,6 +1464,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 @property (nonatomic, strong) UITapGestureRecognizer *editBlankTapGesture;
 - (void)selectTab:(NSInteger)tab;
 - (void)reloadCustomWallpaper;
+- (void)updateWallpaperDimAnimated:(BOOL)animated;
 - (void)refreshBlueDots;
 - (void)computeBlueDots;
 - (void)computeAvailableUpdateBadges;
@@ -1796,8 +1806,11 @@ oppositeMultitask:(BOOL)currentlyMultitask;
             @"• 切换器滑动，打开更顺\n"
             @"• 检查更新双目录修复\n"
             @"• 兼容收紧、跳过忽略修复、建文件夹判定、模块签名入口、添加源键盘、默认3源\n"
-            @"• 打开效果弹出扩大、Dock角标完整露出\n"
-            @"• 悬浮球双击不展开竖列、单击竖列默认上方\n\n";
+            @"• 打开过渡动画优化、Dock角标完整露出\n"
+            @"• 悬浮球双击不展开竖列、单击竖列默认上方\n"
+            @"• 后台保活，切到微信等后台不被系统终止\n"
+            @"• 日夜间模式：跟随系统 / 浅色 / 深色\n"
+            @"• 下载失败自动换镜像重试，断点续传\n\n";
         NSString *floatingText =
             @"悬浮按钮使用说明：\n"
             @"• 单击：展开竖列\n"
@@ -1932,7 +1945,40 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     self.wallpaperImageView.clipsToBounds = YES;
     self.wallpaperImageView.userInteractionEnabled = NO;
     [self.wallpaperView addSubview:self.wallpaperImageView];
+    // 深色压暗层盖在壁纸之上、桌面内容之下（contentView 后加）。
+    self.wallpaperDimView = [[UIView alloc] initWithFrame:self.view.bounds];
+    self.wallpaperDimView.backgroundColor = [UIColor blackColor];
+    self.wallpaperDimView.alpha = 0.0;
+    self.wallpaperDimView.userInteractionEnabled = NO;
+    [self.view addSubview:self.wallpaperDimView];
     [self reloadCustomWallpaper];
+    [self updateWallpaperDimAnimated:NO];
+}
+
+/// 深色实际生效时壁纸压暗（主题/相册图/默认渐变统一口径），
+/// 浅色恢复全透；图标文字仍白色，压暗后更清楚。
+- (void)updateWallpaperDimAnimated:(BOOL)animated {
+    if (self.wallpaperDimView == nil) return;
+    CGFloat target = LCNPAppearanceIsDark(self.traitCollection)
+        ? 0.32 : 0.0;
+    if (animated && fabs(self.wallpaperDimView.alpha - target) > 0.01) {
+        [UIView animateWithDuration:0.25 animations:^{
+            self.wallpaperDimView.alpha = target;
+        }];
+    } else {
+        self.wallpaperDimView.alpha = target;
+    }
+}
+
+- (void)traitCollectionDidChange:(UITraitCollection *)previous {
+    [super traitCollectionDidChange:previous];
+    // 跟随系统时系统日夜间切换、或设置里强制切换，都会走到这里：
+    // 壁纸压暗跟上；玻璃材质与系统动态色由 UIKit 自动适配。
+    if (previous == nil ||
+        previous.userInterfaceStyle !=
+            self.traitCollection.userInterfaceStyle) {
+        [self updateWallpaperDimAnimated:YES];
+    }
 }
 
 /// 无相册图时铺已选风景主题图；未选主题回默认渐变+光斑。
@@ -2352,6 +2398,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
         // 自定义背景只属于桌面应用列表；设置/源/模块/App 更新页
         // 盖在桌面上时整层隐藏，避免导航栏、回弹等透明区域透出壁纸。
         self.wallpaperView.hidden = !isDesktopPage;
+        self.wallpaperDimView.hidden = !isDesktopPage;
         self.contentView.hidden = !isDesktopPage;
         if (!isDesktopPage) [self hideSearchOverlay];
         UIViewController *settingsPage = [self pageViewControllerForTab:3];
@@ -2406,6 +2453,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     // 每步隔离：壁纸/蓝点异常不能挡住布局重建（此前整段一个 @try，
     // 前面抛错后面重建就不跑，表现为选布局桌面无效）。
     @try { [self reloadCustomWallpaper]; } @catch (NSException *e) {}
+    @try { [self updateWallpaperDimAnimated:YES]; } @catch (NSException *e) {}
     @try { [self refreshBlueDots]; } @catch (NSException *e) {}
     @try {
         self.dockView.hidden = ![LCNPSettings dockEnabled];
@@ -2503,6 +2551,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
         return;
     }
     self.wallpaperView.frame = bounds;
+    self.wallpaperDimView.frame = bounds;
     self.wallpaperGradient.frame = bounds;
     self.wallpaperImageView.frame = bounds;
     [self layoutBlobsInBounds:bounds];
@@ -4362,10 +4411,14 @@ oppositeMultitask:(BOOL)currentlyMultitask;
 
     CGFloat pageWidth = CGRectGetWidth(self.scrollView.bounds);
     CGFloat pageHeight = CGRectGetHeight(self.scrollView.bounds);
+    // 横屏（含 iPad 横屏）按实际宽高自适应：列数随宽度增、
+    // 行数随高度减，图标不超格高。竖屏几何一字不动。
+    BOOL landscape = pageWidth > pageHeight;
     LCNPDesktopLayoutMode layoutMode = [LCNPSettings desktopLayoutMode];
     NSInteger columns;
     NSInteger rows;
     CGFloat originX, originY, itemWidth, itemHeight, pitchX, pitchY;
+    CGFloat nativeIconSide = LCNPNativeIconSideForScreenWidth(pageWidth);
     if (layoutMode != LCNPDesktopLayoutModeNative) {
         // 四套布局几何（列数/卡高按各布局规格，边距左右 16/上 12/下 22）。
         CGFloat spacing = 14.0;
@@ -4378,6 +4431,16 @@ oppositeMultitask:(BOOL)currentlyMultitask;
             default:
                 // iOS 桌面网格：2 列、图标 58、间距 14、行距 16、卡高 92。
                 columns = 2; itemHeight = 92.0; break;
+        }
+        if (landscape) {
+            // 横屏/iPad 宽屏加列，卡片不被拉成一整条：
+            // 每列目标宽约 340（列表约 420），列数随宽度算。
+            CGFloat targetColumnWidth =
+                layoutMode == LCNPDesktopLayoutModeNativeList ? 420.0 : 340.0;
+            NSInteger wideColumns = (NSInteger)floor(
+                (pageWidth - 32.0 + spacing) /
+                (targetColumnWidth + spacing));
+            columns = MAX(columns, MIN(4, wideColumns));
         }
         // 布局密度：缩放卡高与间距，紧凑档一屏多放几行；
         // 行距再均摊填满可用高度，桌面下方不留一大块空位。
@@ -4401,21 +4464,42 @@ oppositeMultitask:(BOOL)currentlyMultitask;
         // 图标 69），间距由屏宽反算。Dock 本身不动。
         // 格宽=步距（含半个间距），标题/点按区随格走；
         // 原点左移半个间距差，使首尾图标外缘正好落在边距上。
-        columns = 4;
-        rows = [self rowCountForScrollHeight:pageHeight];
-        CGFloat iconSide = LCNPNativeIconSideForScreenWidth(pageWidth);
+        CGFloat iconSide = nativeIconSide;
         CGFloat edgeMargin =
             LCNPNativeEdgeMarginForScreenWidth(pageWidth);
+        if (landscape) {
+            // 横屏自适应（重点 iPad）：列数按宽度算（每列约
+            // 120pt：手机横屏约 7 列、iPad 横屏约 10 列），
+            // 不再固定 4 列把间距拉到一百多；行数按可用高度
+            // 算（每行至少图标+标题约 96pt），手机横屏 2 行、
+            // iPad 横屏最多 6 行，不再硬凑最少 3 行把格高
+            // 压到图标以下造成上下重叠。
+            columns = (NSInteger)llround(pageWidth / 120.0);
+            columns = MAX(4, MIN(10, columns));
+            rows = (NSInteger)floor(pageHeight / 96.0);
+            rows = MAX(1, MIN(6, rows));
+            edgeMargin = LCNPClamp(pageWidth * 0.03, 20.0, 40.0);
+            // 格高不够时图标随格高收小（留标题 22pt），
+            // 保证图标+标题完整落在格内不重叠。
+            CGFloat cellHeight = pageHeight / (CGFloat)rows;
+            iconSide = MIN(iconSide, MAX(48.0, floor(cellHeight - 24.0)));
+            nativeIconSide = iconSide;
+        } else {
+            columns = 4;
+            rows = [self rowCountForScrollHeight:pageHeight];
+        }
         CGFloat iconGap = (pageWidth - edgeMargin * 2.0 -
                            iconSide * (CGFloat)columns) /
                           (CGFloat)(columns - 1);
         if (iconGap < 16.0) {
-            iconSide = floor((pageWidth - edgeMargin * 2.0 - 48.0) /
+            iconSide = floor((pageWidth - edgeMargin * 2.0 -
+                              16.0 * (CGFloat)(columns - 1)) /
                              (CGFloat)columns);
             iconGap = (pageWidth - edgeMargin * 2.0 -
                        iconSide * (CGFloat)columns) /
                       (CGFloat)(columns - 1);
         }
+        nativeIconSide = iconSide;
         pitchX = iconSide + iconGap;
         itemWidth = pitchX;
         originX = edgeMargin - iconGap / 2.0;
@@ -4432,6 +4516,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     self.gridOriginY = originY;
     self.gridItemWidth = itemWidth;
     self.gridItemHeight = itemHeight;
+    self.gridNativeIconSide = nativeIconSide;
     NSInteger pageCount = self.apps.count == 0
         ? 1 : (NSInteger)ceil((double)self.apps.count / (double)perPage);
     CGFloat cellWidth = itemWidth;
@@ -4448,8 +4533,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
             CGRectMake(page * pageWidth + originX + column * pitchX,
                        originY + row * pitchY, cellWidth, cellHeight)];
         iconView.layoutMode = layoutMode;
-        iconView.nativeIconSide =
-            LCNPNativeIconSideForScreenWidth(pageWidth);
+        iconView.nativeIconSide = nativeIconSide;
         iconView.isNativeDesktopIcon =
             layoutMode == LCNPDesktopLayoutModeNative;
         if (app.folderMemberNames.count > 1) {
@@ -6398,8 +6482,10 @@ oppositeMultitask:(BOOL)currentlyMultitask {
             view.isNativeDesktopIcon = showsLabel &&
                 view.layoutMode == LCNPDesktopLayoutModeNative;
             view.nativeIconSide = view.isNativeDesktopIcon
-                ? LCNPNativeIconSideForScreenWidth(
-                      CGRectGetWidth(strongSelf.scrollView.bounds))
+                ? (strongSelf.gridNativeIconSide > 0.0
+                       ? strongSelf.gridNativeIconSide
+                       : LCNPNativeIconSideForScreenWidth(
+                             CGRectGetWidth(strongSelf.scrollView.bounds)))
                 : 60.0;
             view.showsLabel = showsLabel;
             if (view.superview != targetSuperview) {
@@ -6614,7 +6700,9 @@ oppositeMultitask:(BOOL)currentlyMultitask {
         case LCNPDesktopLayoutModeNative:
         default: {
             CGFloat pageWidth = CGRectGetWidth(self.scrollView.bounds);
-            CGFloat iconSide = LCNPNativeIconSideForScreenWidth(pageWidth);
+            CGFloat iconSide = self.gridNativeIconSide > 0.0
+                ? self.gridNativeIconSide
+                : LCNPNativeIconSideForScreenWidth(pageWidth);
             CGFloat iconTop = MAX(2.0,
                 (CGRectGetHeight(frame) - iconSide - 19.0) / 2.0);
             return CGPointMake(CGRectGetMidX(frame),
@@ -7354,6 +7442,7 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     }
 
     self.launching = YES;
+    self.launchRevealDeferred = NO;
     self.launchToken += 1;
     NSUInteger token = self.launchToken;
     [self saveCurrentPage];
@@ -7426,10 +7515,12 @@ oppositeMultitask:(BOOL)currentlyMultitask {
         [[LCNPDesktopManager sharedManager] noteAppLaunched:app];
     }];
     });
-    // 客体出现快速轮询：不等 0.8 秒常规轮询，出来立刻藏桌面。
-    for (NSInteger step = 1; step <= 16; step++) {
+    // 客体出现轮询：首查避开动画起步帧，之后 0.1 秒一查；
+    // 查到客体也不立刻藏桌面，由 deferLaunchReveal 等展开
+    // 走完再淡出交接，轮询本身不再抢动画主线程帧。
+    for (NSInteger step = 1; step <= 14; step++) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-            (int64_t)(step * 0.08 * NSEC_PER_SEC)),
+            (int64_t)((0.12 + step * 0.10) * NSEC_PER_SEC)),
             dispatch_get_main_queue(), ^{
             __strong typeof(weakSelf) pollSelf = weakSelf;
             if (pollSelf != nil && pollSelf.launchToken == token &&
@@ -7438,7 +7529,12 @@ oppositeMultitask:(BOOL)currentlyMultitask {
             }
         });
     }
-    // C 打开效果：弹簧弹出四周扩大，圆角同程收平。
+    // C 打开效果：弹簧弹出四周扩大，圆角同程收平。先提交
+    // 起始帧再挂动画，避免克隆首帧未上屏就跳到展开中段。
+    [clone layoutIfNeeded];
+    [CATransaction flush];
+    self.launchAnimationStartTime =
+        [NSProcessInfo processInfo].systemUptime;
     LCNPAnimateLaunchCornerRadius(clone, 0.0,
                                   openParams.duration,
                                   openParams.damping);
@@ -7468,6 +7564,41 @@ oppositeMultitask:(BOOL)currentlyMultitask {
                         options:UIViewAnimationOptionBeginFromCurrentState |
                                 UIViewAnimationOptionAllowUserInteraction
                      animations:expandBlock completion:nil];
+}
+
+- (BOOL)deferLaunchRevealWithCompletion:(void (^)(void))completion {
+    if (!self.launching || self.launchCloneView == nil ||
+        self.launchRevealDeferred) {
+        return self.launchRevealDeferred;
+    }
+    self.launchRevealDeferred = YES;
+    NSUInteger token = self.launchToken;
+    UIView *clone = self.launchCloneView;
+    LCNPOpenEffectParams openParams = LCNPOpenEffectParamsCurrent();
+    NSTimeInterval elapsed =
+        [NSProcessInfo processInfo].systemUptime -
+        self.launchAnimationStartTime;
+    // 等展开基本走完（留末段 0.04 秒与淡出重叠），再把
+    // 全屏克隆淡出露底下已就绪的客体，不再半路硬切。
+    NSTimeInterval wait = MAX(0.0, openParams.duration - elapsed - 0.04);
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(wait * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf == nil || strongSelf.launchToken != token) {
+            return;
+        }
+        [UIView animateWithDuration:0.14 delay:0.0
+                            options:UIViewAnimationOptionCurveEaseOut |
+                                    UIViewAnimationOptionBeginFromCurrentState
+                         animations:^{
+            clone.alpha = 0.0;
+        } completion:^(BOOL finished) {
+            if (completion != nil) completion();
+        }];
+    });
+    return YES;
 }
 
 - (void)reverseLaunchAnimationToRect:(CGRect)iconFrame {
@@ -7519,6 +7650,7 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     // 扫到的孤儿克隆一并移除，不等动画 completion。
     self.launchToken += 1;
     self.launching = NO;
+    self.launchRevealDeferred = NO;
     UIView *clone = self.launchCloneView;
     self.launchCloneView = nil;
     [clone.layer removeAllAnimations];
@@ -8089,6 +8221,7 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
             LCNPDesktopViewController *viewController =
                 [[LCNPDesktopViewController alloc] init];
             UIWindow *window = [[UIWindow alloc] initWithWindowScene:scene];
+            LCNPApplyAppearanceModeToWindow(window);
             window.frame = scene.coordinateSpace.bounds;
             window.windowLevel = UIWindowLevelNormal + 1.0;
             window.backgroundColor = [UIColor blackColor];
@@ -8432,6 +8565,18 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
             return;
         }
         if (guestVisible) {
+            // 打开展开动画未完时客体先可见：等展开走完、克隆
+            // 淡出后再藏桌面交接，不半路截断动画硬切到客体。
+            if (self.mode == LCNPDesktopModeVisible &&
+                [self.desktopViewController
+                    deferLaunchRevealWithCompletion:^{
+                    [self clearLaunchVisuals];
+                    self.mode = LCNPDesktopModeAutoHiddenByGuest;
+                    self.desktopWindow.alpha = 1.0;
+                    self.desktopWindow.hidden = YES;
+                }]) {
+                return;
+            }
             // 不管当前模式（UnderGuest/AutoHidden 也一样）客体一可见
             // 就清进应用克隆，否则回桌面时白雾还盖在桌面窗口上。
             [self clearLaunchVisuals];
@@ -8622,6 +8767,7 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
         CGFloat width = 76.0;
         CGFloat height = 40.0;
         UIWindow *window = [[UIWindow alloc] initWithWindowScene:scene];
+        LCNPApplyAppearanceModeToWindow(window);
         window.frame = CGRectMake(CGRectGetWidth(screenBounds) - width - 14.0,
                                   CGRectGetHeight(screenBounds) * 0.72,
                                   width, height);
