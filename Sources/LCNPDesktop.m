@@ -1443,10 +1443,13 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 @property (nonatomic, assign) CGPoint folderCandidateRadii;
 @property (nonatomic, assign) BOOL folderArmed;
 @property (nonatomic, assign) NSTimeInterval folderCandidateSince;
+/// 进候选区时的拖动点：区内大幅移动（换位途中）重置停留，
+/// 微抖不重置，避免慢慢拖动换位时误武装成文件夹。
+@property (nonatomic, assign) CGPoint folderCandidateEntryPoint;
 @property (nonatomic, assign) NSInteger folderCandidateToken;
 /// 停留起算时间见 folderCandidateSince：进候选区起算，区内
-/// 移动不重置（真机手持叠住必然微动，重置/抑制会让文件夹
-/// 永远武装不了）；拖出判定区才取消候选。
+/// 微抖不重置、大幅移动重置（换位途中不误武装）；拖出判定
+/// 区取消候选。
 @property (nonatomic, assign) CGPoint lastDragPoint;
 @property (nonatomic, assign) BOOL sourcesPrefetchStarted;
 /// 桌面安装中状态缓存：folderName -> 状态（已装那份），
@@ -1801,7 +1804,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
             @"• 横屏 / iPad 自适应，图标不重叠\n"
             @"• 日夜间模式：跟随系统 / 浅色 / 深色\n"
             @"• 下载失败自动换镜像重试，断点续传\n"
-            @"• 软件源按钮统一液态玻璃，文字完整显示\n\n";
+            @"• 主题变更：新增动漫晴空、城市夜景、极简渐变，自定义支持动态 GIF（相册 / 文件）\n\n";
         NSString *floatingText =
             @"悬浮按钮使用说明：\n"
             @"• 单击：展开竖列\n"
@@ -2001,6 +2004,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
         for (CAGradientLayer *blob in self.blobLayers) {
             blob.hidden = NO;
         }
+        [self.wallpaperImageView stopAnimating];
         self.wallpaperImageView.image = nil;
         self.wallpaperImageView.hidden = YES;
     }
@@ -2013,6 +2017,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
             self.cachedWallpaperImage = nil;
             self.cachedWallpaperDataLength = 0;
             self.cachedWallpaperDataHash = 0;
+            [self.wallpaperImageView stopAnimating];
             self.wallpaperImageView.image = nil;
             self.wallpaperImageView.hidden = YES;
             [self applyWallpaperThemeOrDefault];
@@ -2024,35 +2029,26 @@ oppositeMultitask:(BOOL)currentlyMultitask;
             self.cachedWallpaperDataHash == hash) {
             self.wallpaperImageView.image = self.cachedWallpaperImage;
             self.wallpaperImageView.hidden = NO;
+            self.wallpaperImageView.frame = self.wallpaperView.bounds;
             [self.wallpaperView bringSubviewToFront:self.wallpaperImageView];
-            return;
-        }
-        UIImage *image = [UIImage imageWithData:data];
-        if (image == nil || image.size.width <= 0 || image.size.height <= 0) {
-            self.wallpaperImageView.image = nil;
-            self.wallpaperImageView.hidden = YES;
-            [self applyWallpaperThemeOrDefault];
+            if (self.cachedWallpaperImage.images.count > 1) {
+                [self.wallpaperImageView startAnimating];
+            }
             return;
         }
         CGSize screenSize = [UIScreen mainScreen].bounds.size;
         CGFloat screenScale = [UIScreen mainScreen].scale;
         CGFloat targetLongest = MAX(screenSize.width, screenSize.height) * screenScale;
         targetLongest = MAX(1024.0, MIN(targetLongest, 2048.0));
-        CGFloat longest = MAX(image.size.width, image.size.height);
-        if (longest > targetLongest) {
-            CGFloat scale = targetLongest / longest;
-            CGSize size = CGSizeMake(floor(image.size.width * scale),
-                                     floor(image.size.height * scale));
-            UIGraphicsImageRendererFormat *format =
-                [UIGraphicsImageRendererFormat defaultFormat];
-            format.scale = 1.0;
-            format.opaque = YES;
-            UIGraphicsImageRenderer *renderer =
-                [[UIGraphicsImageRenderer alloc] initWithSize:size format:format];
-            image = [renderer imageWithActions:
-                ^(UIGraphicsImageRendererContext *ctx) {
-                [image drawInRect:CGRectMake(0, 0, size.width, size.height)];
-            }];
+        // 动态 GIF 解成动画图（帧数/长边在解码处封顶），静态图缩图。
+        UIImage *image = [LCNPSettings wallpaperImageFromData:data
+                                                  maxLongEdge:targetLongest];
+        if (image == nil || image.size.width <= 0 || image.size.height <= 0) {
+            [self.wallpaperImageView stopAnimating];
+            self.wallpaperImageView.image = nil;
+            self.wallpaperImageView.hidden = YES;
+            [self applyWallpaperThemeOrDefault];
+            return;
         }
         self.cachedWallpaperImage = image;
         self.cachedWallpaperDataLength = data.length;
@@ -2061,7 +2057,13 @@ oppositeMultitask:(BOOL)currentlyMultitask;
         self.wallpaperImageView.hidden = NO;
         self.wallpaperImageView.frame = self.wallpaperView.bounds;
         [self.wallpaperView bringSubviewToFront:self.wallpaperImageView];
+        if (image.images.count > 1) {
+            [self.wallpaperImageView startAnimating];
+        } else {
+            [self.wallpaperImageView stopAnimating];
+        }
     } @catch (NSException *exception) {
+        [self.wallpaperImageView stopAnimating];
         self.wallpaperImageView.hidden = YES;
     }
 }
@@ -6709,13 +6711,13 @@ oppositeMultitask:(BOOL)currentlyMultitask {
 /// 只认可见位置时，目标随预览反复逃，候选身份/中心跟着漂。
 /// 双锚点下叠原位停住、追可见图标停住都认同一目标，候选身份
 /// 按应用稳定，停留计时不因锚点切换重置。
-/// 判定区取步距约 0.40 倍（椭圆）：叠上图标大半即进候选，
+/// 判定区取步距约 0.34 倍（椭圆）：中心叠准大半才进候选，
 /// 是否成文件夹由停住判定决定（见 updateDragAtPoint），
-/// 划过不停照常换位。
+/// 划过/换位途中不停照常换位，不易误成文件夹。
 - (LCNPAppIconView *)folderCandidateAtPoint:(CGPoint)point
                                      center:(CGPoint *)outCenter {
-    CGFloat radiusX = MIN(48.0, MAX(34.0, self.gridCellWidth * 0.40));
-    CGFloat radiusY = MIN(48.0, MAX(34.0, self.gridCellHeight * 0.40));
+    CGFloat radiusX = MIN(42.0, MAX(30.0, self.gridCellWidth * 0.34));
+    CGFloat radiusY = MIN(42.0, MAX(30.0, self.gridCellHeight * 0.34));
     LCNPAppIconView *candidate = nil;
     CGPoint candidateCenter = CGPointZero;
     CGFloat bestDistance = 1.0;
@@ -6760,27 +6762,35 @@ oppositeMultitask:(BOOL)currentlyMultitask {
 }
 
 - (void)clearFolderCandidate {
-    self.folderCandidateView.alpha = 1.0;
-    self.folderCandidateView.transform = CGAffineTransformIdentity;
+    LCNPAppIconView *candidate = self.folderCandidateView;
+    if (candidate != nil) {
+        [UIView animateWithDuration:0.20 delay:0
+             usingSpringWithDamping:0.85 initialSpringVelocity:0.2
+                            options:UIViewAnimationOptionBeginFromCurrentState |
+                                    UIViewAnimationOptionAllowUserInteraction
+                         animations:^{
+            candidate.alpha = 1.0;
+            candidate.transform = CGAffineTransformIdentity;
+        } completion:nil];
+    }
     self.folderCandidateView = nil;
     self.folderCandidateCenter = CGPointZero;
     self.folderCandidateRadii = CGPointZero;
     self.folderArmed = NO;
     self.folderCandidateSince = 0;
+    self.folderCandidateEntryPoint = CGPointZero;
     self.folderCandidateToken++;
 }
 
-/// 候选停留 0.35 秒武装。计时只在进候选区时起算，区内
-/// 移动/微抖不重置、更不抑制该目标——真机叠住停留必然
-/// 有小幅移动，旧逻辑移动超 18pt 重置、叠准中心后偏离
-/// 超 34pt 直接抑制，叠住几秒也永远武装不了。拖出判定区
-/// 才取消；快速划过（区内停留不足）不武装、照常换位。
+/// 候选停留 0.60 秒武装。区内微抖不重置、不抑制目标；
+/// 大幅移动（>30pt，换位途中）重置计时，须叠准停稳才
+/// 武装，避免慢慢拖动换位误成文件夹。拖出判定区取消。
 - (void)scheduleFolderArmForCandidate:(LCNPAppIconView *)candidate {
     NSInteger token = ++self.folderCandidateToken;
     __weak typeof(self) weakSelf = self;
     __weak LCNPAppIconView *weakCandidate = candidate;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                 (int64_t)(0.35 * NSEC_PER_SEC)),
+                                 (int64_t)(0.60 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         __strong typeof(weakSelf) strongSelf = weakSelf;
         LCNPAppIconView *c = weakCandidate;
@@ -6794,13 +6804,21 @@ oppositeMultitask:(BOOL)currentlyMultitask {
         }
         CGPoint ctr = strongSelf.folderCandidateCenter;
         CGPoint last = strongSelf.lastDragPoint;
-        CGFloat rx = MAX(1.0, strongSelf.folderCandidateRadii.x + 14.0);
-        CGFloat ry = MAX(1.0, strongSelf.folderCandidateRadii.y + 14.0);
+        CGFloat rx = MAX(1.0, strongSelf.folderCandidateRadii.x + 8.0);
+        CGFloat ry = MAX(1.0, strongSelf.folderCandidateRadii.y + 8.0);
         if (hypot((last.x - ctr.x) / rx,
                   (last.y - ctr.y) / ry) > 1.0) return;
         strongSelf.folderArmed = YES;
-        c.alpha = 0.78;
-        c.transform = CGAffineTransformMakeScale(1.18, 1.18);
+        // 原生手感：叠准停稳后目标明显放大动画，看到动画
+        // 松手才建文件夹；未出现此动画绝不建（见松手判定）。
+        [UIView animateWithDuration:0.28 delay:0
+             usingSpringWithDamping:0.72 initialSpringVelocity:0.35
+                            options:UIViewAnimationOptionBeginFromCurrentState |
+                                    UIViewAnimationOptionAllowUserInteraction
+                         animations:^{
+            c.alpha = 0.78;
+            c.transform = CGAffineTransformMakeScale(1.24, 1.24);
+        } completion:nil];
         // 克隆叠在原始槽位时画面回原始布局，目标滑回克隆正
         // 下方；克隆叠的是让位后可见目标时保持当前布局，
         // 不把目标从克隆下方抽走（松手判定认当前锚点）。
@@ -6866,9 +6884,8 @@ oppositeMultitask:(BOOL)currentlyMultitask {
 
     // 原生拖叠：叠上目标判定区进候选（双锚点，见
     // folderCandidateAtPoint），画面冻结在当前让位布局、目标
-    // 微放大提示；停留 0.35 秒武装，松手成文件夹。区内移动
-    // 不重置计时、不抑制目标（旧逻辑正是叠住几秒也不成
-    // 文件夹的真因）；拖出判定区取消候选、恢复换位布局；
+    // 微放大提示；停留 0.60 秒武装，松手成文件夹。区内微抖
+    // 不重置、大幅移动重置计时；拖出判定区取消候选、恢复换位；
     // 快速划过停留不足不武装。未武装松手按已存换位预览落位。
     CGPoint dragPoint = [self dragIconCenter];
     self.lastDragPoint = dragPoint;
@@ -6883,14 +6900,32 @@ oppositeMultitask:(BOOL)currentlyMultitask {
             self.folderCandidateCenter = candidateCenter;
             self.folderCandidateSince =
                 [NSDate timeIntervalSinceReferenceDate];
+            self.folderCandidateEntryPoint = dragPoint;
             self.folderArmed = NO;
-            candidate.alpha = 0.90;
-            candidate.transform = CGAffineTransformMakeScale(1.08, 1.08);
+            // 刚叠上先轻微放大提示候选，停稳后才进入明显
+            // 放大的武装动画；只有武装动画出现松手才建文件夹。
+            [UIView animateWithDuration:0.22 delay:0
+                 usingSpringWithDamping:0.80 initialSpringVelocity:0.25
+                                options:UIViewAnimationOptionBeginFromCurrentState |
+                                        UIViewAnimationOptionAllowUserInteraction
+                             animations:^{
+                candidate.alpha = 0.90;
+                candidate.transform =
+                    CGAffineTransformMakeScale(1.10, 1.10);
+            } completion:nil];
             [self scheduleFolderArmForCandidate:candidate];
         } else {
-            // 同一候选：只更新锚点（原始/可见双锚点取近者），
-            // 停留计时连续累计，手持微动不打断。
+            // 同一候选：更新锚点；微抖计时连续累计，大幅移动
+            // 说明还在换位途中，重置停留须重新停稳才武装。
             self.folderCandidateCenter = candidateCenter;
+            if (!self.folderArmed &&
+                hypot(dragPoint.x - self.folderCandidateEntryPoint.x,
+                      dragPoint.y - self.folderCandidateEntryPoint.y) > 30.0) {
+                self.folderCandidateEntryPoint = dragPoint;
+                self.folderCandidateSince =
+                    [NSDate timeIntervalSinceReferenceDate];
+                [self scheduleFolderArmForCandidate:candidate];
+            }
         }
         if (self.folderArmed) {
             // 已武装：冻结布局，目标稳定不动等松手成文件夹；
@@ -7073,15 +7108,14 @@ oppositeMultitask:(BOOL)currentlyMultitask {
                                point.y - self.dragTouchOffset.y);
     self.lastDragPoint = [self dragIconCenter];
     BOOL armedInRange = NO;
-    BOOL dwellElapsed = self.folderCandidateSince > 0 &&
-        [NSDate timeIntervalSinceReferenceDate] -
-            self.folderCandidateSince >= 0.35;
-    if (!cancelled && (self.folderArmed || dwellElapsed) &&
+    // 只认已出现的武装放大动画：停留时间到了但动画还没触发
+    // 就松手，只换位不建文件夹，和原生一致。
+    if (!cancelled && self.folderArmed &&
         self.folderCandidateView != nil) {
         CGPoint iconCenter = [self dragIconCenter];
         CGPoint ctr = self.folderCandidateCenter;
-        CGFloat rx = MAX(1.0, self.folderCandidateRadii.x + 14.0);
-        CGFloat ry = MAX(1.0, self.folderCandidateRadii.y + 14.0);
+        CGFloat rx = MAX(1.0, self.folderCandidateRadii.x + 8.0);
+        CGFloat ry = MAX(1.0, self.folderCandidateRadii.y + 8.0);
         armedInRange = hypot((iconCenter.x - ctr.x) / rx,
                              (iconCenter.y - ctr.y) / ry) <= 1.0;
     }

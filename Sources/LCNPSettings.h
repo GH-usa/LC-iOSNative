@@ -87,8 +87,15 @@ typedef NS_ENUM(NSInteger, LCNPDesktopLayoutMode) {
 
 + (nullable NSData *)customWallpaperData;
 /// 保存/清除自定义背景。图片写文件（不塞 NSUserDefaults，避免大图同步失败），
+/// 动态 GIF 原样存 wallpaper.gif、静态图存 wallpaper.jpg，两者只留一份。
 /// 成功返回 YES，调用方失败时给中文提示。
 + (BOOL)setCustomWallpaperData:(nullable NSData *)data;
+/// 是否为多帧动态 GIF（单帧 GIF 按静态图处理）。
++ (BOOL)isAnimatedGIFData:(nullable NSData *)data;
+/// 壁纸数据解码：动态 GIF 返回可直接给 UIImageView 播放的动画图
+/// （帧数与长边封顶防爆内存），静态图按长边缩图后返回。
++ (nullable UIImage *)wallpaperImageFromData:(nullable NSData *)data
+                                maxLongEdge:(CGFloat)maxLongEdge;
 
 @end
 

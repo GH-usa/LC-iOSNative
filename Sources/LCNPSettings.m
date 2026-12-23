@@ -11,6 +11,7 @@
 #import <dlfcn.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <PhotosUI/PhotosUI.h>
+#import <ImageIO/ImageIO.h>
 #import <CommonCrypto/CommonDigest.h>
 #import <sys/stat.h>
 
@@ -22,6 +23,7 @@ static NSString *const LCNPUpdateRepo = @"boshao1996/LC-iOSNative";
 
 @interface LCNPSettings ()
 + (NSURL *)customWallpaperFileURL;
++ (NSURL *)customWallpaperGIFFileURL;
 /// 是否已设置自定义背景图片：只查文件大小/旧存值长度，
 /// 不把整张图读进内存（设置页每行配置都要问一次）。
 + (BOOL)hasCustomWallpaper;
@@ -959,10 +961,110 @@ static BOOL LCNPWallpaperThemeCacheLoaded = NO;
         return nil;
     }
 }
++ (NSURL *)customWallpaperGIFFileURL {
+    NSURL *jpg = [self customWallpaperFileURL];
+    if (jpg == nil) return nil;
+    return [[jpg URLByDeletingPathExtension]
+        URLByAppendingPathExtension:@"gif"];
+}
+
++ (BOOL)isGIFData:(NSData *)data {
+    if (data.length < 6) return NO;
+    const unsigned char *bytes = data.bytes;
+    return memcmp(bytes, "GIF87a", 6) == 0 ||
+        memcmp(bytes, "GIF89a", 6) == 0;
+}
+
++ (BOOL)isAnimatedGIFData:(NSData *)data {
+    @try {
+        if (![self isGIFData:data]) return NO;
+        CGImageSourceRef source = CGImageSourceCreateWithData(
+            (__bridge CFDataRef)data, NULL);
+        if (source == NULL) return NO;
+        size_t count = CGImageSourceGetCount(source);
+        CFRelease(source);
+        return count > 1;
+    } @catch (NSException *exception) { return NO; }
+}
+
++ (UIImage *)wallpaperImageFromData:(NSData *)data
+                        maxLongEdge:(CGFloat)maxLongEdge {
+    @try {
+        if (data.length == 0) return nil;
+        CGFloat cap = maxLongEdge > 0 ? maxLongEdge : 1600.0;
+        if (![self isAnimatedGIFData:data]) {
+            UIImage *image = [UIImage imageWithData:data];
+            if (image == nil || image.size.width <= 0 ||
+                image.size.height <= 0) return nil;
+            CGFloat longest = MAX(image.size.width, image.size.height);
+            if (longest <= cap) return image;
+            CGFloat scale = cap / longest;
+            CGSize size = CGSizeMake(MAX(1.0, floor(image.size.width * scale)),
+                                     MAX(1.0, floor(image.size.height * scale)));
+            UIGraphicsImageRendererFormat *format =
+                [UIGraphicsImageRendererFormat defaultFormat];
+            format.scale = 1.0;
+            format.opaque = YES;
+            UIGraphicsImageRenderer *renderer =
+                [[UIGraphicsImageRenderer alloc] initWithSize:size
+                                                       format:format];
+            return [renderer imageWithActions:
+                ^(UIGraphicsImageRendererContext *ctx) {
+                    [image drawInRect:CGRectMake(0, 0, size.width, size.height)];
+                }];
+        }
+        // 动态 GIF：逐帧解码成动画图。帧数与长边双封顶，
+        // 动画图全部帧常驻内存，不封顶大 GIF 会爆内存被系统杀。
+        CGImageSourceRef source = CGImageSourceCreateWithData(
+            (__bridge CFDataRef)data, NULL);
+        if (source == NULL) return nil;
+        size_t count = CGImageSourceGetCount(source);
+        const size_t maxFrames = 90;
+        size_t step = count > maxFrames
+            ? (count + maxFrames - 1) / maxFrames : 1;
+        CGFloat gifCap = MIN(cap, 1200.0);
+        NSDictionary *thumbOptions = @{
+            (id)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+            (id)kCGImageSourceCreateThumbnailWithTransform: @YES,
+            (id)kCGImageSourceThumbnailMaxPixelSize: @(gifCap),
+        };
+        NSMutableArray<UIImage *> *frames = [NSMutableArray array];
+        NSTimeInterval duration = 0;
+        for (size_t i = 0; i < count; i++) {
+            NSDictionary *props = (__bridge_transfer NSDictionary *)
+                CGImageSourceCopyPropertiesAtIndex(source, i, NULL);
+            NSDictionary *gifProps =
+                props[(id)kCGImagePropertyGIFDictionary];
+            NSNumber *delay = gifProps[
+                (id)kCGImagePropertyGIFUnclampedDelayTime];
+            if (delay == nil) {
+                delay = gifProps[(id)kCGImagePropertyGIFDelayTime];
+            }
+            NSTimeInterval frameDelay = delay.doubleValue;
+            if (frameDelay <= 0) frameDelay = 0.1;
+            duration += frameDelay;
+            if (i % step != 0) continue;
+            CGImageRef cgImage = CGImageSourceCreateThumbnailAtIndex(
+                source, i, (__bridge CFDictionaryRef)thumbOptions);
+            if (cgImage == NULL) continue;
+            [frames addObject:[UIImage imageWithCGImage:cgImage]];
+            CGImageRelease(cgImage);
+        }
+        CFRelease(source);
+        if (frames.count == 0) return nil;
+        if (frames.count == 1) return frames.firstObject;
+        if (duration < frames.count * 0.02) {
+            duration = frames.count * 0.02;
+        }
+        return [UIImage animatedImageWithImages:frames duration:duration];
+    } @catch (NSException *exception) { return nil; }
+}
+
 + (BOOL)hasCustomWallpaper {
     @try {
-        NSURL *fileURL = [self customWallpaperFileURL];
-        if (fileURL != nil) {
+        for (NSURL *fileURL in @[[self customWallpaperGIFFileURL] ?: [NSNull null],
+                                 [self customWallpaperFileURL] ?: [NSNull null]]) {
+            if (![fileURL isKindOfClass:[NSURL class]]) continue;
             NSDictionary *attributes = [[NSFileManager defaultManager]
                 attributesOfItemAtPath:fileURL.path error:NULL];
             if ([attributes[NSFileSize] unsignedLongLongValue] > 0) {
@@ -981,9 +1083,23 @@ static BOOL LCNPWallpaperThemeCacheLoaded = NO;
 }
 + (NSData *)customWallpaperData {
     @try {
-        NSURL *fileURL = [self customWallpaperFileURL];
-        NSData *data = fileURL != nil
-            ? [NSData dataWithContentsOfURL:fileURL] : nil;
+        // GIF 与静态图只应有一份；两份都在时取较新的一份。
+        NSURL *bestURL = nil;
+        NSDate *bestDate = nil;
+        for (NSURL *fileURL in @[[self customWallpaperGIFFileURL] ?: [NSNull null],
+                                 [self customWallpaperFileURL] ?: [NSNull null]]) {
+            if (![fileURL isKindOfClass:[NSURL class]]) continue;
+            NSDictionary *attributes = [[NSFileManager defaultManager]
+                attributesOfItemAtPath:fileURL.path error:NULL];
+            if ([attributes[NSFileSize] unsignedLongLongValue] == 0) continue;
+            NSDate *modified = attributes[NSFileModificationDate];
+            if (bestURL == nil || [modified compare:bestDate] == NSOrderedDescending) {
+                bestURL = fileURL;
+                bestDate = modified;
+            }
+        }
+        NSData *data = bestURL != nil
+            ? [NSData dataWithContentsOfURL:bestURL] : nil;
         if ([data isKindOfClass:[NSData class]] && data.length > 0) {
             return data;
         }
@@ -1006,8 +1122,9 @@ static BOOL LCNPWallpaperThemeCacheLoaded = NO;
 }
 + (BOOL)setCustomWallpaperData:(NSData *)data {
     @try {
-        NSURL *fileURL = [self customWallpaperFileURL];
-        if (fileURL == nil) return NO;
+        NSURL *jpgURL = [self customWallpaperFileURL];
+        NSURL *gifURL = [self customWallpaperGIFFileURL];
+        if (jpgURL == nil || gifURL == nil) return NO;
         NSFileManager *fileManager = [NSFileManager defaultManager];
         if (data.length == 0) {
             // 旧版 defaults 里的图片一并清掉，否则文件删了旧图
@@ -1016,23 +1133,32 @@ static BOOL LCNPWallpaperThemeCacheLoaded = NO;
             [defaults removeObjectForKey:[LCNPDefaultsPrefix
                 stringByAppendingString:@"wallpaper.imageData"]];
             [defaults synchronize];
-            if ([fileManager fileExistsAtPath:fileURL.path]) {
-                NSError *error = nil;
-                if (![fileManager removeItemAtURL:fileURL error:&error]) {
+            for (NSURL *fileURL in @[jpgURL, gifURL]) {
+                if ([fileManager fileExistsAtPath:fileURL.path] &&
+                    ![fileManager removeItemAtURL:fileURL error:NULL]) {
                     return NO;
                 }
             }
-            return ![fileManager fileExistsAtPath:fileURL.path];
+            return ![fileManager fileExistsAtPath:jpgURL.path] &&
+                ![fileManager fileExistsAtPath:gifURL.path];
         }
+        BOOL isGIF = [self isGIFData:data];
+        NSURL *targetURL = isGIF ? gifURL : jpgURL;
+        NSURL *otherURL = isGIF ? jpgURL : gifURL;
         NSError *error = nil;
-        if (![data writeToURL:fileURL
+        if (![data writeToURL:targetURL
                       options:NSDataWritingAtomic
                         error:&error]) {
             return NO;
         }
         // 回读校验长度，写坏了当场报失败，不假装已设置。
-        NSData *verify = [NSData dataWithContentsOfURL:fileURL];
-        return verify.length == data.length;
+        NSData *verify = [NSData dataWithContentsOfURL:targetURL];
+        if (verify.length != data.length) return NO;
+        // 新图落盘后再删另一格式，桌面只认一份。
+        if ([fileManager fileExistsAtPath:otherURL.path]) {
+            [fileManager removeItemAtURL:otherURL error:NULL];
+        }
+        return YES;
     } @catch (NSException *exception) { return NO; }
 }
 
@@ -2912,12 +3038,15 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
 #pragma mark - 自定义背景页（渐变主题网格 + 相册 + 恢复默认）
 
 @interface LCNPWallpaperThemeViewController ()
-    <PHPickerViewControllerDelegate>
+    <PHPickerViewControllerDelegate, UIDocumentPickerDelegate>
 @property (nonatomic, strong) UIView *photoLoadingView;
 @property (nonatomic, assign) BOOL photoLoading;
 - (void)showPhotoLoading:(NSString *)text;
 - (void)hidePhotoLoading;
-- (void)savePickedWallpaperFromInfo:(NSDictionary *)info;
+- (void)finishPickedWallpaperSaved:(BOOL)saved
+                      failureMessage:(NSString *)failureMessage;
+- (void)processPickedImage:(UIImage *)image;
+- (void)processPickedGIFData:(NSData *)data;
 @end
 
 @implementation LCNPWallpaperThemeViewController
@@ -3014,7 +3143,7 @@ titleForFooterInSection:(NSInteger)section {
 
 - (NSInteger)tableView:(UITableView *)tableView
  numberOfRowsInSection:(NSInteger)section {
-    return section == 0 ? 1 : 2;
+    return section == 0 ? 1 : 3;
 }
 
 - (CGFloat)tableView:(UITableView *)tableView
@@ -3116,7 +3245,14 @@ heightForRowAtIndexPath:(NSIndexPath *)indexPath {
                 [UIColor systemPinkColor]),
             @"从相册选择图片",
             [LCNPSettings hasCustomWallpaper]
-                ? @"已设置图片，点按更换" : @"用自己的图片作桌面背景");
+                ? @"已设置图片，点按更换" : @"用自己的图片作桌面背景，支持动态 GIF");
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    } else if (indexPath.row == 1) {
+        LCNPConfigureNativeCell(cell,
+            LCNPSymbolSquareImage(@"folder",
+                [UIColor systemBlueColor]),
+            @"从文件选择 GIF",
+            @"选动态 GIF 作桌面背景");
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
     } else {
         LCNPConfigureNativeCell(cell,
@@ -3173,6 +3309,23 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
         });
         return;
     }
+    if (indexPath.row == 1) {
+        if (self.photoLoading) return;
+        [self showPhotoLoading:@"正在打开文件…"];
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            UIDocumentPickerViewController *picker =
+                [[UIDocumentPickerViewController alloc]
+                    initForOpeningContentTypes:@[UTTypeGIF]
+                                        asCopy:YES];
+            picker.delegate = weakSelf;
+            picker.allowsMultipleSelection = NO;
+            [weakSelf presentViewController:picker animated:YES completion:^{
+                [weakSelf hidePhotoLoading];
+            }];
+        });
+        return;
+    }
     if (![LCNPSettings hasCustomWallpaper] &&
         [LCNPSettings selectedWallpaperThemeID].length == 0) return;
     if ([LCNPSettings setCustomWallpaperData:nil]) {
@@ -3184,10 +3337,103 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     }
 }
 
+- (void)finishPickedWallpaperSaved:(BOOL)saved
+                      failureMessage:(NSString *)failureMessage {
+    [self hidePhotoLoading];
+    if (!saved) {
+        LCNPShowAlert(self, @"设置失败", failureMessage);
+        return;
+    }
+    [LCNPSettings setSelectedWallpaperThemeID:nil];
+    [[LCNPDesktopManager sharedManager] applyModuleSettings];
+    [self.tableView reloadData];
+}
+
+- (void)processPickedGIFData:(NSData *)data {
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        BOOL animated = [LCNPSettings isAnimatedGIFData:data];
+        BOOL saved = animated &&
+            data.length <= 16 * 1024 * 1024 &&
+            [LCNPSettings setCustomWallpaperData:data];
+        NSString *message = !animated
+            ? @"请选择动态 GIF。"
+            : @"GIF 太大或无法保存，请换一个（16 MB 以内）。";
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf finishPickedWallpaperSaved:saved
+                                  failureMessage:message];
+        });
+    });
+}
+
+- (void)processPickedImage:(UIImage *)image {
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @try {
+            CGFloat longEdge = MAX(image.size.width, image.size.height);
+            UIImage *output = image;
+            if (longEdge > 1600.0) {
+                CGFloat scale = 1600.0 / longEdge;
+                CGSize size = CGSizeMake(MAX(1.0, image.size.width * scale),
+                                         MAX(1.0, image.size.height * scale));
+                UIGraphicsImageRendererFormat *format =
+                    [UIGraphicsImageRendererFormat defaultFormat];
+                format.scale = 1.0;
+                format.opaque = YES;
+                UIGraphicsImageRenderer *renderer =
+                    [[UIGraphicsImageRenderer alloc] initWithSize:size format:format];
+                output = [renderer imageWithActions:
+                    ^(UIGraphicsImageRendererContext *context) {
+                        [image drawInRect:CGRectMake(0, 0, size.width, size.height)];
+                    }];
+            }
+            NSData *data = UIImageJPEGRepresentation(output, 0.82);
+            BOOL saved = data.length > 0 &&
+                data.length <= 8 * 1024 * 1024 &&
+                [LCNPSettings setCustomWallpaperData:data];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [weakSelf finishPickedWallpaperSaved:saved
+                    failureMessage:@"图片太大或无法保存，请换一张。"];
+            });
+        } @catch (NSException *exception) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [weakSelf finishPickedWallpaperSaved:NO
+                    failureMessage:@"设置背景时出错，请重试。"];
+            });
+        }
+    });
+}
+
+- (void)documentPicker:(UIDocumentPickerViewController *)controller
+    didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    NSURL *url = urls.firstObject;
+    if (url == nil) return;
+    [self showPhotoLoading:@"正在处理图片…"];
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        BOOL scoped = [url startAccessingSecurityScopedResource];
+        NSData *data = [NSData dataWithContentsOfURL:url];
+        if (scoped) [url stopAccessingSecurityScopedResource];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (data.length == 0) {
+                [weakSelf finishPickedWallpaperSaved:NO
+                    failureMessage:@"没有读到所选 GIF。"];
+                return;
+            }
+            [weakSelf processPickedGIFData:data];
+        });
+    });
+}
+
+- (void)documentPickerWasCancelled:
+    (UIDocumentPickerViewController *)controller {
+    [self hidePhotoLoading];
+}
+
 - (void)picker:(PHPickerViewController *)picker
 didFinishPicking:(NSArray<PHPickerResult *> *)results {
     NSItemProvider *provider = results.firstObject.itemProvider;
-    if (![provider canLoadObjectOfClass:[UIImage class]]) {
+    if (provider == nil) {
         [picker dismissViewControllerAnimated:YES completion:nil];
         return;
     }
@@ -3196,57 +3442,51 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
     [picker dismissViewControllerAnimated:YES completion:^{
         [weakSelf showPhotoLoading:@"正在处理图片…"];
     }];
+    // 动态 GIF 必须拿原始数据：走 UIImage 再转 JPEG 只剩第一帧。
+    NSString *gifType = UTTypeGIF.identifier;
+    if ([provider hasItemConformingToTypeIdentifier:gifType]) {
+        [provider loadDataRepresentationForTypeIdentifier:gifType
+            completionHandler:^(NSData *data, NSError *error) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (data.length == 0) {
+                        [weakSelf finishPickedWallpaperSaved:NO
+                            failureMessage:@"没有读到所选 GIF。"];
+                        return;
+                    }
+                    if ([LCNPSettings isAnimatedGIFData:data]) {
+                        [weakSelf processPickedGIFData:data];
+                        return;
+                    }
+                    UIImage *image = [UIImage imageWithData:data];
+                    if (image == nil) {
+                        [weakSelf finishPickedWallpaperSaved:NO
+                            failureMessage:@"没有读到所选图片。"];
+                        return;
+                    }
+                    [weakSelf processPickedImage:image];
+                });
+            }];
+        return;
+    }
+    if (![provider canLoadObjectOfClass:[UIImage class]]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf finishPickedWallpaperSaved:NO
+                failureMessage:@"没有读到所选图片。"];
+        });
+        return;
+    }
     [provider loadObjectOfClass:[UIImage class]
               completionHandler:^(id<NSItemProviderReading> object,
                                   NSError *error) {
         UIImage *image = [object isKindOfClass:[UIImage class]]
             ? (UIImage *)object : nil;
-        if (!image) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                [weakSelf hidePhotoLoading];
-                LCNPShowAlert(weakSelf, @"设置失败", @"没有读到所选图片。");
-            });
-            return;
-        }
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            @try {
-                CGFloat longEdge = MAX(image.size.width, image.size.height);
-                UIImage *output = image;
-                if (longEdge > 1600.0) {
-                    CGFloat scale = 1600.0 / longEdge;
-                    CGSize size = CGSizeMake(MAX(1.0, image.size.width * scale),
-                                             MAX(1.0, image.size.height * scale));
-                    UIGraphicsImageRendererFormat *format =
-                        [UIGraphicsImageRendererFormat defaultFormat];
-                    format.scale = 1.0;
-                    format.opaque = YES;
-                    UIGraphicsImageRenderer *renderer =
-                        [[UIGraphicsImageRenderer alloc] initWithSize:size format:format];
-                    output = [renderer imageWithActions:
-                        ^(UIGraphicsImageRendererContext *context) {
-                            [image drawInRect:CGRectMake(0, 0, size.width, size.height)];
-                        }];
-                }
-                NSData *data = UIImageJPEGRepresentation(output, 0.82);
-                BOOL saved = data.length > 0 &&
-                    data.length <= 8 * 1024 * 1024 &&
-                    [LCNPSettings setCustomWallpaperData:data];
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    [weakSelf hidePhotoLoading];
-                    if (!saved) {
-                        LCNPShowAlert(weakSelf, @"设置失败", @"图片太大或无法保存，请换一张。");
-                        return;
-                    }
-                    [LCNPSettings setSelectedWallpaperThemeID:nil];
-                    [[LCNPDesktopManager sharedManager] applyModuleSettings];
-                    [weakSelf.tableView reloadData];
-                });
-            } @catch (NSException *exception) {
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    [weakSelf hidePhotoLoading];
-                    LCNPShowAlert(weakSelf, @"设置失败", @"设置背景时出错，请重试。");
-                });
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (image == nil) {
+                [weakSelf finishPickedWallpaperSaved:NO
+                    failureMessage:@"没有读到所选图片。"];
+                return;
             }
+            [weakSelf processPickedImage:image];
         });
     }];
 }

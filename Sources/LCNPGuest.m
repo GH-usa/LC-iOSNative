@@ -3795,7 +3795,10 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
             cachedHash == hash) {
             return cachedImage;
         }
-        UIImage *image = [UIImage imageWithData:data];
+        UIImage *image = [LCNPSettings wallpaperImageFromData:data
+                                                  maxLongEdge:1024.0];
+        // 切换卡背景强模糊，只用第一帧，不陪桌面一起动省电。
+        if (image.images.count > 1) image = image.images.firstObject;
         if (image == nil || image.size.width <= 0 ||
             image.size.height <= 0) {
             return nil;
