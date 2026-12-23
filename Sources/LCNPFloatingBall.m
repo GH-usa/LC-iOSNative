@@ -2,14 +2,14 @@
 // LC原生插件（LC-iOSNative）v1.1
 // 悬浮球：原液态玻璃白环红点外观（照三合一原球：内圈白环+中心红点，
 // 默认 44pt，竖列图标跟随设置大小与球同大，大小/不透明度/贴边露半/
-// 闲置淡化/红点闪烁设置恢复，旧键名尊重旧存值）+ 新功能：
+// 闲置隐藏/红点闪烁设置恢复，旧键名尊重旧存值）+ 新功能：
 // - 单击展开/收起竖列（圆图标与球同大、同轴居中，默认排在球上方），
 //   点当前软件留在该软件、点其他切换、首页回桌面，点后收起；
 //   竖列应用图标右上角红叉、长按竖列应用图标都真关闭该应用
 //   （长按只限竖列列表里的应用图标，别处长按不变）；
 // - 双击只开应用切换卡、不展开竖列；长按 0.5 秒关闭全部应用回桌面（中等震动）；
 // - 拖动松手按速度投影吸附左/右/上/下四边；
-// - 闲置先贴边露半、再淡化、最后完全隐藏，摸屏幕任意处恢复。
+// - 闲置先贴边露半、再直接完全隐藏（无淡化），摸屏幕任意处恢复。
 
 #import "LCNPFloatingBall.h"
 #import "LCNPCommon.h"
@@ -21,7 +21,6 @@
 #import <objc/runtime.h>
 
 static const CGFloat LCNPFloatingButtonEdgeMargin = 8.0;
-static const NSTimeInterval LCNPFloatingButtonIdleHideDelay = 5.0;
 static const NSTimeInterval LCNPFloatingButtonLongPressDelay = 0.5;
 
 /// 三合一原球的玻璃壳：原生 UIGlassEffect（Regular）无额外高光/描边/
@@ -61,8 +60,7 @@ static UIVisualEffectView *LCNPCreateOriginalBallGlassView(CGFloat diameter) {
 typedef NS_ENUM(NSInteger, LCNPFloatingBallIdleStage) {
     LCNPFloatingBallIdleStageNormal = 0,
     LCNPFloatingBallIdleStageEdgePeek = 1,
-    LCNPFloatingBallIdleStageFaded = 2,
-    LCNPFloatingBallIdleStageHidden = 3,
+    LCNPFloatingBallIdleStageHidden = 2,
 };
 
 typedef NS_ENUM(NSInteger, LCNPFloatingButtonEdge) {
@@ -309,7 +307,7 @@ static IMP LCNPFloatingBallOriginalSendEventIMP = NULL;
             // refreshVisibility 会按新设置重新排（闲置关则不排）。
             [self cancelIdleTimers];
             if ([LCNPSettings floatingBallEnabled]) {
-                // 刚打开开关/改设置就露出来，不停留在闲置隐藏/淡化/露半态：
+                // 刚打开开关/改设置就露出来，不停留在闲置隐藏/露半态：
                 // 立即恢复不透明度与正常贴边位置。
                 self.idleHidden = NO;
                 self.idleStage = LCNPFloatingBallIdleStageNormal;
@@ -342,9 +340,9 @@ static IMP LCNPFloatingBallOriginalSendEventIMP = NULL;
         return;
     }
     [self installScreenTouchHook];
-    if (![LCNPSettings floatingBallIdleFadeEnabled]) {
+    if (![LCNPSettings floatingBallIdleHideEnabled]) {
         // 闲置总开关关：任何路径（改设置/客体轮询/经典客体进程读到新值）
-        // 都立即退出贴边露半/淡化/完全隐藏，计时停，不再排。
+        // 都立即退出贴边露半/完全隐藏，计时停，不再排。
         [self cancelIdleTimers];
         self.idleHidden = NO;
         self.idleStage = LCNPFloatingBallIdleStageNormal;
@@ -481,23 +479,18 @@ static void LCNPInstallScreenTouchHook(BOOL observeGuestTouch) {
 
 - (void)scheduleIdleHide {
     [self cancelIdleTimers];
-    // 闲置淡化是闲置总开关：关掉后贴边露半/淡化/完全隐藏整条时间线
-    // 都不排、计时停（以前只停淡化一步，贴边和隐藏照样触发，像没反应）。
+    // 闲置隐藏是闲置总开关：关掉后贴边露半/完全隐藏整条时间线
+    // 都不排、计时停。
     if (!self.enabledCached || self.window == nil || self.idleHidden ||
         self.dockExpanded ||
-        ![LCNPSettings floatingBallIdleFadeEnabled]) return;
-    // 闲置时间线：贴边露半（贴边开关开时，设置秒）→ 淡化（设置秒）
-    // → 完全隐藏。完全隐藏取 5 秒与各阶段后 1 秒的最晚者，默认露半
-    // 3 秒、淡化 5 秒、隐藏 6 秒，各设置都真生效不互相 preempt。
+        ![LCNPSettings floatingBallIdleHideEnabled]) return;
+    // 闲置时间线：贴边露半（贴边开关开时，设置秒）→ 直接完全隐藏
+    // （设置秒，默认露半 3 秒、隐藏 5 秒），无淡化阶段。隐藏等待比
+    // 贴边短时至少排在贴边后 1 秒，不跳过露半；贴边关时按设置秒。
     NSTimeInterval edgeDelay = [LCNPSettings floatingBallEdgeSnapEnabled]
         ? [LCNPSettings floatingBallEdgeSnapDelay]
         : 0;
-    // 顺序固定先贴后淡：淡化等待比贴边短时，淡化至少排在贴边后 1 秒，
-    // 不出现先淡化、贴边阶段被跳过/顺序乱。贴边关时淡化按设置秒。
-    NSTimeInterval fadeDelay = [LCNPSettings floatingBallIdleFadeDelay];
-    if (edgeDelay > 0) fadeDelay = MAX(fadeDelay, edgeDelay + 1.0);
-    NSTimeInterval hideDelay = LCNPFloatingButtonIdleHideDelay;
-    if (fadeDelay > 0) hideDelay = MAX(hideDelay, fadeDelay + 1.0);
+    NSTimeInterval hideDelay = [LCNPSettings floatingBallIdleHideDelay];
     if (edgeDelay > 0) hideDelay = MAX(hideDelay, edgeDelay + 1.0);
     self.idleStageTimers = [NSMutableArray array];
     __weak typeof(self) weakSelf = self;
@@ -510,7 +503,7 @@ static void LCNPInstallScreenTouchHook(BOOL observeGuestTouch) {
             if (strongSelf == nil || !strongSelf.enabledCached ||
                 strongSelf.window.hidden || strongSelf.dockExpanded) return;
             // 触发时再核开关：排队期间关了闲置/贴边，旧计时器不许再推进。
-            if (![LCNPSettings floatingBallIdleFadeEnabled] ||
+            if (![LCNPSettings floatingBallIdleHideEnabled] ||
                 (stage == LCNPFloatingBallIdleStageEdgePeek &&
                  ![LCNPSettings floatingBallEdgeSnapEnabled])) {
                 return;
@@ -537,12 +530,11 @@ static void LCNPInstallScreenTouchHook(BOOL observeGuestTouch) {
         }
     };
     addStageTimer(edgeDelay, LCNPFloatingBallIdleStageEdgePeek);
-    addStageTimer(fadeDelay, LCNPFloatingBallIdleStageFaded);
     addStageTimer(hideDelay, LCNPFloatingBallIdleStageHidden);
 }
 
 - (void)hideForIdle {
-    if (![LCNPSettings floatingBallIdleFadeEnabled]) return;
+    if (![LCNPSettings floatingBallIdleHideEnabled]) return;
     self.idleHidden = YES;
     self.idleStage = LCNPFloatingBallIdleStageHidden;
     [self cancelIdleTimers];
@@ -700,11 +692,6 @@ static void LCNPInstallScreenTouchHook(BOOL observeGuestTouch) {
 - (void)applyBallAlphaAnimated:(BOOL)animated {
     if (self.ball == nil) return;
     CGFloat alpha = [LCNPSettings floatingBallOpacity];
-    if (self.idleStage == LCNPFloatingBallIdleStageFaded) {
-        if ([LCNPSettings floatingBallIdleFadeEnabled]) {
-            alpha *= [LCNPSettings floatingBallIdleFadeAlpha];
-        }
-    }
     if (self.idleHidden) alpha = 0.0;
     if (animated && !UIAccessibilityIsReduceMotionEnabled()) {
         [UIView animateWithDuration:0.30 animations:^{
@@ -770,9 +757,8 @@ static void LCNPInstallScreenTouchHook(BOOL observeGuestTouch) {
 - (CGRect)ballRestFrame {
     CGPoint center = [self restCenterForEdge:self.edge ratio:self.edgeRatio];
     CGFloat diameter = [self ballDiameter];
-    if ((self.idleStage == LCNPFloatingBallIdleStageEdgePeek ||
-         self.idleStage == LCNPFloatingBallIdleStageFaded) &&
-        [LCNPSettings floatingBallIdleFadeEnabled] &&
+    if (self.idleStage == LCNPFloatingBallIdleStageEdgePeek &&
+        [LCNPSettings floatingBallIdleHideEnabled] &&
         [LCNPSettings floatingBallEdgeSnapEnabled] &&
         !self.dockExpanded && self.activeTouch == nil && !self.panning) {
         // 贴边露半：球心移到所在边上，只露半颗；摸屏/点球恢复。

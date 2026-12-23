@@ -607,27 +607,27 @@ static void LCNPSBApplyFlatStyle(UIView *view, CGFloat cornerRadius,
     }
 }
 
-/// 源导航选中色：跟当前风景主题代表色；没选主题/相册图回系统蓝。
-/// 饱和度与明度钳住，浅蓝/深蓝主题上白字白图标都看得清。
-static UIColor *LCNPSBNavigationAccentColor(void) {
-    UIColor *color = [LCNPSettings selectedWallpaperThemeAccentColor];
-    if (color == nil) return [UIColor systemBlueColor];
-    CGFloat hue = 0, saturation = 0, brightness = 0, alpha = 1;
-    if ([color getHue:&hue saturation:&saturation
-           brightness:&brightness alpha:&alpha]) {
-        return [UIColor colorWithHue:hue
-                          saturation:MIN(MAX(saturation, 0.55), 0.85)
-                          brightness:MIN(MAX(brightness, 0.55), 0.78)
-                               alpha:1.0];
-    }
-    return color;
-}
-
 /// 中性按钮底（导航/次要操作）：原来的实色系统分组底。
 static void LCNPSBStyleNeutralButton(UIButton *button,
                                      CGFloat cornerRadius) {
     LCNPSBApplyFlatStyle(button, cornerRadius,
         [UIColor secondarySystemGroupedBackgroundColor]);
+}
+
+/// 软件源导航选中色：跟随当前主题代表色；未选主题/相册图回系统蓝。
+/// 饱和度/明度钳制，避免浅色主题白字看不清、深色主题发黑。
+static UIColor *LCNPSBNavigationAccentColor(void) {
+    UIColor *accent = [LCNPSettings selectedWallpaperThemeAccentColor];
+    if (accent == nil) return [UIColor systemBlueColor];
+    CGFloat hue = 0, saturation = 0, brightness = 0, alpha = 1;
+    if (![accent getHue:&hue saturation:&saturation
+             brightness:&brightness alpha:&alpha]) {
+        return [UIColor systemBlueColor];
+    }
+    saturation = MIN(MAX(saturation, 0.55), 0.85);
+    brightness = MIN(MAX(brightness, 0.55), 0.78);
+    return [UIColor colorWithHue:hue saturation:saturation
+                      brightness:brightness alpha:1.0];
 }
 
 static UIButton *LCNPSBBlueCapsule(NSString *title, NSString *symbol) {
@@ -13864,11 +13864,14 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
         }
         if (page == 3) {
             UIButton *importButton = LCNPSBBlueCapsule(@"导入安装", @"square.and.arrow.down");
+            // 导入/链接两按钮跟随主题色（同导航选中色），白字白图标不变。
+            importButton.backgroundColor = LCNPSBNavigationAccentColor();
             importButton.tag = 9006;
             [importButton addTarget:self action:@selector(importLocalFiles)
                    forControlEvents:UIControlEventTouchUpInside];
             [pageView addSubview:importButton];
             UIButton *linkButton = LCNPSBBlueCapsule(@"链接下载", @"link");
+            linkButton.backgroundColor = LCNPSBNavigationAccentColor();
             linkButton.tag = 9007;
             [linkButton addTarget:self action:@selector(presentLinkDownload)
                  forControlEvents:UIControlEventTouchUpInside];
@@ -13996,7 +13999,7 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
         for (NSInteger i = 0; i < (NSInteger)_dockButtons.count; i++) {
             UIButton *button = _dockButtons[i];
             BOOL selected = i == _page;
-            // 选中主题色底白字/白图标，未选中透明底原图标色。
+            // 选中底色跟随主题色白字/白图标，未选中透明底原图标色。
             LCNPSBApplyFlatStyle(button, 24.0,
                 selected ? LCNPSBNavigationAccentColor()
                          : [UIColor clearColor]);
@@ -14013,7 +14016,7 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
         }
     };
     if (pageChanged && !UIAccessibilityIsReduceMotionEnabled()) {
-        // 切换动画保持：蓝底随切页渐变移动观感，页内容仍渐隐切换。
+        // 切换动画保持：选中底随切页渐变移动观感，页内容仍渐隐切换。
         [UIView animateWithDuration:0.25
                               delay:0
                             options:UIViewAnimationOptionBeginFromCurrentState |
@@ -14118,6 +14121,10 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
     _chipsScroll.frame = CGRectMake(0, 206.0, width, 42.0);
     UIButton *importButton = [_pageViews[3] viewWithTag:9006];
     UIButton *linkButton = [_pageViews[3] viewWithTag:9007];
+    // 换主题后回源页布局即刷新两按钮主题色。
+    UIColor *downloadAccent = LCNPSBNavigationAccentColor();
+    importButton.backgroundColor = downloadAccent;
+    linkButton.backgroundColor = downloadAccent;
     UIButton *clearButton = [_pageViews[3] viewWithTag:9008];
     // 一行两个自适应宽度：均分可用宽度，文字完整显示；
     // 有已完成时右侧留清除按钮，两蓝按钮均分剩余宽度。
@@ -15985,16 +15992,24 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
     dateLabel.frame = CGRectMake(compact ? 12.0 : textX,
                                  height - 24.0, textWidth, 15.0);
     [card addSubview:dateLabel];
+    // 与已是最新状态胶囊统一：打开绿底、白字、13pt 半粗，
+    // 圆角取高度一半的真胶囊（旧蓝按钮圆角 18 大于半高，
+    // 两端被压成尖角椭圆）。认不准的「已更新」同形灰底。
     UIButton *action = LCNPSBBlueCapsule(app != nil ? @"打开" : @"已更新",
                                          nil);
-    if (app == nil) {
-        LCNPSBApplyFlatStyle(action, 18.0, [UIColor tertiarySystemFillColor]);
-        [action setTitleColor:[UIColor secondaryLabelColor]
-                     forState:UIControlStateNormal];
-    }
     action.frame = compact
         ? CGRectMake(width - 104.0, height - 35.0, 92.0, 26.0)
         : CGRectMake(width - 116.0, height - 39.0, 104.0, 30.0);
+    LCNPSBApplyFlatStyle(action, action.frame.size.height / 2.0,
+        app != nil ? [UIColor systemGreenColor]
+                   : [UIColor tertiarySystemFillColor]);
+    [action setTitleColor:app != nil ? [UIColor whiteColor]
+                                     : [UIColor secondaryLabelColor]
+                 forState:UIControlStateNormal];
+    action.tintColor = app != nil ? [UIColor whiteColor]
+                                  : [UIColor secondaryLabelColor];
+    action.titleLabel.font = [UIFont systemFontOfSize:13.0
+                                               weight:UIFontWeightSemibold];
     [card addSubview:action];
     __weak typeof(self) weakSelf = self;
     void (^open)(void) = ^{
@@ -16323,7 +16338,7 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
 }
 
 /// 复制成功提示：顶部蓝色胶囊，白字；不挡触摸，
-/// 与源导航/底部导航选中蓝底统一。其他提示仍走底部 showToast。
+/// 顶部提示。其他提示仍走底部 showToast。
 - (void)showCopyToast:(NSString *)text {
     for (UIView *old in [self.view.subviews copy]) {
         if (old.tag == 741001) [old removeFromSuperview];
