@@ -69,11 +69,11 @@ static NSString *const LCNPUpdateRepo = @"boshao1996/LC-iOSNative";
 + (BOOL)backgroundKeepAliveEnabled {
     return [self boolForKey:@"module.backgroundKeepAlive" defaultValue:YES];
 }
-// 三合一同款判定，时长改选项：无限（默认）/15/30 分钟/1/2/4/8 小时；
+// 三合一同款判定，时长改选项：无限（默认）/15/30 分钟/1/2/4 小时；
 // 最小化省电保护默认开。已选过尊重存值。
 + (CGFloat)backgroundKeepAliveMinutes {
     return [self doubleForKey:@"module.backgroundKeepAliveMinutes"
-                 defaultValue:0 min:0 max:480];
+                 defaultValue:0 min:0 max:240];
 }
 + (BOOL)backgroundKeepAlivePowerSaveEnabled {
     return [self boolForKey:@"module.backgroundKeepAlivePowerSave"
@@ -112,7 +112,7 @@ static NSString *const LCNPUpdateRepo = @"boshao1996/LC-iOSNative";
 }
 // 旧悬浮球设置键原样恢复，用户以前调过的大小/透明度等继续生效。
 + (CGFloat)floatingBallDiameter {
-    // 默认 60，单击展开的竖列图标跟随此大小与球同大；范围 36–72。
+    // 默认 60，单击展开的竖列图标跟随此大小与球同大；范围 24–72。
     // 旧默认 72/44 的存值一次性迁到 60（之后手动调回旧值不再迁）；
     // 其他已手动调过的大小尊重存值。
     @try {
@@ -136,11 +136,11 @@ static NSString *const LCNPUpdateRepo = @"boshao1996/LC-iOSNative";
     } @catch (NSException *exception) {
     }
     return [self doubleForKey:@"floatingBall.diameter"
-                 defaultValue:60.0 min:36.0 max:72.0];
+                 defaultValue:60.0 min:24.0 max:72.0];
 }
 + (CGFloat)floatingBallOpacity {
-    // 默认 72%，范围仍为 54%–100%；旧默认 54% 的存值一次性迁到 72%
-    // （之后手动调回 54% 不再迁），其他已手动调过的不透明度尊重存值。
+    // 默认 72%，选项 0%/30%/50%/80%/100%，范围 0%–100%；
+    // 旧默认 54% 的存值一次性迁到 72%，其他已选过的不透明度尊重存值。
     @try {
         NSUserDefaults *defaults = [LCNPEnv pluginDefaults];
         NSString *key = [LCNPDefaultsPrefix
@@ -161,7 +161,7 @@ static NSString *const LCNPUpdateRepo = @"boshao1996/LC-iOSNative";
     } @catch (NSException *exception) {
     }
     return [self doubleForKey:@"floatingBall.opacity"
-                 defaultValue:0.72 min:0.54 max:1.0];
+                 defaultValue:0.72 min:0.0 max:1.0];
 }
 + (BOOL)floatingBallIdleHideEnabled {
     // 沿用旧闲置淡化开关的存值：以前关过闲置的仍关，默认开。
@@ -184,11 +184,11 @@ static NSString *const LCNPUpdateRepo = @"boshao1996/LC-iOSNative";
     return [self boolForKey:@"floatingBall.redDotBlinkEnabled"];
 }
 + (void)setFloatingBallDiameter:(CGFloat)diameter {
-    [self setDouble:LCNPClamp(diameter, 36.0, 72.0)
+    [self setDouble:LCNPClamp(diameter, 24.0, 72.0)
              forKey:@"floatingBall.diameter"];
 }
 + (void)setFloatingBallOpacity:(CGFloat)opacity {
-    [self setDouble:LCNPClamp(opacity, 0.54, 1.0)
+    [self setDouble:LCNPClamp(opacity, 0.0, 1.0)
              forKey:@"floatingBall.opacity"];
 }
 + (void)setFloatingBallIdleHideEnabled:(BOOL)enabled {
@@ -214,7 +214,7 @@ static NSString *const LCNPUpdateRepo = @"boshao1996/LC-iOSNative";
     [self setBool:enabled forKey:@"module.backgroundKeepAlive"];
 }
 + (void)setBackgroundKeepAliveMinutes:(CGFloat)minutes {
-    [self setDouble:LCNPClamp(round(minutes), 0, 480)
+    [self setDouble:LCNPClamp(round(minutes), 0, 240)
              forKey:@"module.backgroundKeepAliveMinutes"];
 }
 + (void)setBackgroundKeepAlivePowerSaveEnabled:(BOOL)enabled {
@@ -3740,6 +3740,12 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
 @interface LCNPFloatingBallSettingsViewController ()
 - (void)applyBallSettings;
 - (void)configureBallTripleSwitchCell:(UITableViewCell *)cell;
+- (void)configureBallPairCell:(UITableViewCell *)cell
+                     leftKind:(NSInteger)leftKind
+                    rightKind:(NSInteger)rightKind;
+- (void)presentBallOptionKind:(NSInteger)kind
+                   sourceView:(UIView *)sourceView
+                   sourceRect:(CGRect)sourceRect;
 @end
 
 @implementation LCNPFloatingBallSettingsViewController
@@ -3770,7 +3776,7 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
     return @"闲置隐藏后摸屏幕恢复；红点闪烁为悬浮球中心红点呼吸闪烁。";
 }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    return [@[@6, @2, @3][section] integerValue];
+    return [@[@6, @1, @2][section] integerValue];
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView
@@ -3800,36 +3806,19 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
             toggle.tag = 100;
             toggle.on = [LCNPSettings floatingBallEnabled];
         }
-    } else if (indexPath.section == 1) {
-        // 大小/不透明度不用滑杆、不直接显示选项：点行弹出选择。
-        if (indexPath.row == 0) {
-            title = @"大小";
-            detail = [NSString stringWithFormat:@"%.0f",
-                [LCNPSettings floatingBallDiameter]];
-        } else {
-            title = @"不透明度";
-            detail = [NSString stringWithFormat:@"%.0f%%",
-                [LCNPSettings floatingBallOpacity] * 100.0];
-        }
-    } else if (indexPath.section == 2 && indexPath.row > 0) {
-        // 吸附/隐藏等待不用滑杆、不直接显示选项：点行弹出选择。
-        if (indexPath.row == 1) {
-            title = @"吸附等待";
-            detail = [NSString stringWithFormat:@"%.0f 秒",
-                [LCNPSettings floatingBallEdgeSnapDelay]];
-        } else {
-            title = @"隐藏等待";
-            detail = [NSString stringWithFormat:@"%.0f 秒",
-                [LCNPSettings floatingBallIdleHideDelay]];
-        }
     }
-    if (indexPath.section == 1 ||
-        (indexPath.section == 2 && indexPath.row > 0)) {
-        cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    // 大小/不透明度一排两列、吸附/隐藏等待一排两列：
+    // 不直接显示选项，点左右任一列弹出选择。
+    if (indexPath.section == 1) {
+        [self configureBallPairCell:cell leftKind:0 rightKind:1];
+        return cell;
     }
     if (indexPath.section == 2 && indexPath.row == 0) {
         [self configureBallTripleSwitchCell:cell];
+        return cell;
+    }
+    if (indexPath.section == 2 && indexPath.row == 1) {
+        [self configureBallPairCell:cell leftKind:2 rightKind:3];
         return cell;
     }
     LCNPConfigureNativeCell(cell,
@@ -3851,6 +3840,102 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
         default: [LCNPSettings setFloatingBallRedDotBlinkEnabled:sender.isOn]; break;
     }
     [self applyBallSettings];
+}
+
+
+- (void)configureBallPairCell:(UITableViewCell *)cell
+                     leftKind:(NSInteger)leftKind
+                    rightKind:(NSInteger)rightKind {
+    cell.contentConfiguration = nil;
+    cell.textLabel.hidden = YES;
+    cell.detailTextLabel.hidden = YES;
+    cell.imageView.hidden = YES;
+    cell.backgroundColor = [UIColor colorWithDynamicProvider:
+        ^UIColor *(UITraitCollection *traits) {
+        return traits.userInterfaceStyle == UIUserInterfaceStyleDark
+            ? [UIColor colorWithWhite:1.0 alpha:0.14]
+            : [UIColor colorWithWhite:1.0 alpha:0.62];
+    }];
+
+    UIView *container = [[UIView alloc] init];
+    container.tag = 9101;
+    container.translatesAutoresizingMaskIntoConstraints = NO;
+    [cell.contentView addSubview:container];
+
+    // 左右两列等宽：上标题、下当前值带箭头，点列弹出选项。
+    NSArray<NSNumber *> *kinds = @[@(leftKind), @(rightKind)];
+    NSMutableArray<UIView *> *columns = [NSMutableArray array];
+    for (NSNumber *kindNumber in kinds) {
+        NSInteger kind = kindNumber.integerValue;
+        NSString *title = kind == 0 ? @"大小"
+            : kind == 1 ? @"不透明度"
+            : kind == 2 ? @"吸附等待" : @"隐藏等待";
+        NSString *detail = kind == 0
+            ? [NSString stringWithFormat:@"%.0f",
+                [LCNPSettings floatingBallDiameter]]
+            : kind == 1
+            ? [NSString stringWithFormat:@"%.0f%%",
+                [LCNPSettings floatingBallOpacity] * 100.0]
+            : kind == 2
+            ? [NSString stringWithFormat:@"%.0f 秒",
+                [LCNPSettings floatingBallEdgeSnapDelay]]
+            : [NSString stringWithFormat:@"%.0f 秒",
+                [LCNPSettings floatingBallIdleHideDelay]];
+        NSMutableAttributedString *text = [[NSMutableAttributedString alloc]
+            initWithString:[NSString stringWithFormat:@"%@\n%@ ›",
+                title, detail]];
+        [text addAttributes:@{
+            NSFontAttributeName: [UIFont systemFontOfSize:16.0],
+            NSForegroundColorAttributeName: [UIColor labelColor],
+        } range:NSMakeRange(0, title.length)];
+        [text addAttributes:@{
+            NSFontAttributeName: [UIFont systemFontOfSize:14.0],
+            NSForegroundColorAttributeName: [UIColor secondaryLabelColor],
+        } range:NSMakeRange(title.length + 1,
+                            text.length - title.length - 1)];
+        UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom];
+        button.tag = 210 + kind;
+        [button setAttributedTitle:text forState:UIControlStateNormal];
+        button.titleLabel.numberOfLines = 2;
+        button.titleLabel.textAlignment = NSTextAlignmentCenter;
+        button.accessibilityLabel =
+            [NSString stringWithFormat:@"%@，%@", title, detail];
+        [button addTarget:self action:@selector(handleBallPairTap:)
+            forControlEvents:UIControlEventTouchUpInside];
+        [columns addObject:button];
+    }
+    UIStackView *rowStack = [[UIStackView alloc]
+        initWithArrangedSubviews:columns];
+    rowStack.axis = UILayoutConstraintAxisHorizontal;
+    rowStack.alignment = UIStackViewAlignmentCenter;
+    rowStack.distribution = UIStackViewDistributionFillEqually;
+    rowStack.spacing = 8.0;
+    rowStack.translatesAutoresizingMaskIntoConstraints = NO;
+    [container addSubview:rowStack];
+    [NSLayoutConstraint activateConstraints:@[
+        [container.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor
+                                            constant:10.0],
+        [container.leadingAnchor
+            constraintEqualToAnchor:cell.contentView.leadingAnchor
+                           constant:16.0],
+        [container.trailingAnchor
+            constraintEqualToAnchor:cell.contentView.trailingAnchor
+                           constant:-16.0],
+        [container.bottomAnchor
+            constraintEqualToAnchor:cell.contentView.bottomAnchor
+                           constant:-12.0],
+        [rowStack.topAnchor constraintEqualToAnchor:container.topAnchor],
+        [rowStack.leadingAnchor constraintEqualToAnchor:container.leadingAnchor],
+        [rowStack.trailingAnchor
+            constraintEqualToAnchor:container.trailingAnchor],
+        [rowStack.bottomAnchor constraintEqualToAnchor:container.bottomAnchor],
+    ]];
+}
+
+- (void)handleBallPairTap:(UIButton *)sender {
+    [self presentBallOptionKind:sender.tag - 210
+                     sourceView:sender
+                     sourceRect:sender.bounds];
 }
 
 - (void)configureBallTripleSwitchCell:(UITableViewCell *)cell {
@@ -3932,18 +4017,21 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
 - (void)tableView:(UITableView *)tableView
 didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    BOOL isSize = (indexPath.section == 1 && indexPath.row == 0);
-    BOOL isOpacity = (indexPath.section == 1 && indexPath.row == 1);
-    BOOL isEdge = (indexPath.section == 2 && indexPath.row == 1);
-    BOOL isHide = (indexPath.section == 2 && indexPath.row == 2);
-    if (!isSize && !isOpacity && !isEdge && !isHide) return;
+}
+
+- (void)presentBallOptionKind:(NSInteger)kind
+                   sourceView:(UIView *)sourceView
+                   sourceRect:(CGRect)sourceRect {
+    BOOL isSize = (kind == 0);
+    BOOL isOpacity = (kind == 1);
+    BOOL isEdge = (kind == 2);
 
     NSString *title = isSize ? @"大小"
         : isOpacity ? @"不透明度"
         : isEdge ? @"吸附等待" : @"隐藏等待";
     NSArray<NSNumber *> *options = isSize
-        ? @[@36, @44, @52, @60, @66, @72]
-        : isOpacity ? @[@0.54, @0.63, @0.72, @0.81, @0.90, @1.0]
+        ? @[@24, @36, @48, @60, @72]
+        : isOpacity ? @[@0.0, @0.30, @0.50, @0.80, @1.0]
         : isEdge ? @[@1, @3, @5, @10, @15]
                  : @[@1, @3, @5, @8, @10];
     CGFloat current = isSize ? [LCNPSettings floatingBallDiameter]
@@ -3983,9 +4071,8 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     }
     [sheet addAction:[UIAlertAction actionWithTitle:@"取消"
         style:UIAlertActionStyleCancel handler:nil]];
-    sheet.popoverPresentationController.sourceView = tableView;
-    sheet.popoverPresentationController.sourceRect =
-        [tableView rectForRowAtIndexPath:indexPath];
+    sheet.popoverPresentationController.sourceView = sourceView;
+    sheet.popoverPresentationController.sourceRect = sourceRect;
     [self presentViewController:sheet animated:YES completion:nil];
 }
 
@@ -4087,7 +4174,6 @@ titleForFooterInSection:(NSInteger)section {
     if (minutes == 60) return @"1 小时";
     if (minutes == 120) return @"2 小时";
     if (minutes == 240) return @"4 小时";
-    if (minutes == 480) return @"8 小时";
     return [NSString stringWithFormat:@"%.0f 分钟", minutes];
 }
 
@@ -4101,7 +4187,7 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
                   preferredStyle:UIAlertControllerStyleActionSheet];
     __weak typeof(self) weakSelf = self;
     CGFloat current = [LCNPSettings backgroundKeepAliveMinutes];
-    for (NSNumber *value in @[@0, @15, @30, @60, @120, @240, @480]) {
+    for (NSNumber *value in @[@0, @15, @30, @60, @120, @240]) {
         CGFloat minutes = value.doubleValue;
         NSString *title = [self keepAliveDurationName:minutes];
         if (current == minutes) {

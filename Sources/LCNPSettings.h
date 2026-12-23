@@ -30,7 +30,7 @@ typedef NS_ENUM(NSInteger, LCNPDesktopLayoutMode) {
 + (BOOL)searchEnabled;
 /// 后台保活（三合一同款设置）：LC 切到后台（回微信等）时播无声音频
 /// 防系统回收客体，回前台自动停播。功能开关默认开；保活时长
-/// 选项：无限（默认）/15/30 分钟/1/2/4/8 小时；最小化省电保护默认开（宿主里
+/// 选项：无限（默认）/15/30 分钟/1/2/4 小时；最小化省电保护默认开（宿主里
 /// 任务关完自动停保活，客体进程里由该应用自己播、关掉即停）。
 + (BOOL)backgroundKeepAliveEnabled;
 + (CGFloat)backgroundKeepAliveMinutes;
@@ -48,8 +48,8 @@ typedef NS_ENUM(NSInteger, LCNPDesktopLayoutMode) {
 
 + (void)setLaunchAnimationEnabled:(BOOL)enabled;
 + (void)setFloatingBallEnabled:(BOOL)enabled;
-/// 原悬浮球外观/闲置设置（旧键名，尊重旧存值）：大小默认 60（36–72，竖列图标跟随同大）、
-/// 不透明度默认 72%（54%–100%，未选过默认 72%，已选尊重存值）、贴边露半默认开（等待 5 秒）、
+/// 原悬浮球外观/闲置设置（旧键名，尊重旧存值）：大小默认 60（24–72，竖列图标跟随同大）、
+/// 不透明度默认 72%（选项 0%/30%/50%/80%/100%，未选过默认 72%，已选尊重存值）、贴边露半默认开（等待 5 秒）、
 /// 闲置隐藏默认开（等待 10 秒直接隐藏，摸屏恢复）、红点闪烁默认开；等待秒数已选过尊重存值。
 + (CGFloat)floatingBallDiameter;
 + (CGFloat)floatingBallOpacity;
@@ -117,7 +117,7 @@ typedef NS_ENUM(NSInteger, LCNPDesktopLayoutMode) {
 @end
 
 /// 悬浮球设置页：开关与手势、大小与不透明度，贴边吸附/闲置隐藏/红点闪烁三开关一排，
-/// 大小/不透明度/吸附等待/隐藏等待点行弹出选项，不直接显示。
+/// 大小与不透明度一排两列、吸附与隐藏等待一排两列，点列弹出选项，不直接显示。
 @interface LCNPFloatingBallSettingsViewController : UITableViewController
 - (void)lcnp_refreshPage;
 @end
