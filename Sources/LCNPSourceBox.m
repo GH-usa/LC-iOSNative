@@ -3680,6 +3680,9 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
           payloadBundleID:(nullable NSString *)payloadBundleID
          effectiveBundleID:(nullable NSString *)effectiveBundleID;
 - (void)checkPendingDispatches;
+- (void)startManualPromptWatcherIfNeeded;
+- (void)stopManualPromptWatcher;
+- (void)noteManualPromptTerminatedForJobID:(NSString *)jobID;
 - (void)removeDispatchFileForJob:(NSDictionary *)job;
 - (NSTimeInterval)dispatchLastHostActivityForJob:(NSDictionary *)job;
 - (NSString *)activationKeyForURLString:(NSString *)urlString;
@@ -3835,6 +3838,9 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
     BOOL _dispatching;
     NSMutableArray<NSString *> *_dispatchQueue;
     NSTimer *_dispatchTimer;
+    // 手动导入同包选项框轻量盯守：2 秒对账可能错过弹窗
+    // 出现又被点终止，终止后还一直显示等待确认/覆盖安装。
+    NSTimer *_manualPromptWatcherTimer;
     NSMutableDictionary<NSString *, NSDictionary *> *_dispatchPayloads;
     NSTimeInterval _lastDispatchInstalledRefreshAt;
     NSDictionary *_updateSummaryCache;
@@ -12186,6 +12192,9 @@ didCompleteWithError:(NSError *)error {
     // 看图标安装进度；选取消无落位活动，留在下载页。
     if (manualPrompt) {
         [[LCNPDesktopManager sharedManager] reclaimKeyWindow];
+        // 派发前就盯住宿主选项框：弹窗一出现立刻认领终止
+        // 按钮，点终止当场结束等待，不靠 2 秒轮询猜消失。
+        [self startManualPromptWatcherIfNeeded];
     }
     [[NSNotificationCenter defaultCenter]
         postNotificationName:@"InstallAppNotification"
@@ -12327,11 +12336,11 @@ didCompleteWithError:(NSError *)error {
     }
 }
 
-/// 宿主同包选项框是否正显示：遍历各窗口呈现链/子 VC 找
-/// 带「终止安装/安装为新」动作或相同包名文案的
+/// 宿主同包选项框：遍历各窗口呈现链/子 VC 找带
+/// 「终止安装/安装为新」动作或相同包名文案的
 /// UIAlertController。手动导入选终止后宿主不落位、也不
-/// 回报，插件只能靠选项框出现又消失认取消（见对账）。
-- (BOOL)manualPromptAlertVisible {
+/// 回报，插件须自己认领终止动作（见盯守与对账兜底）。
+- (UIAlertController *)manualPromptAlertController {
     NSMutableArray<UIViewController *> *stack = [NSMutableArray array];
     for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
         if (![scene isKindOfClass:[UIWindowScene class]]) continue;
@@ -12350,11 +12359,10 @@ didCompleteWithError:(NSError *)error {
         if ([vc isKindOfClass:[UIAlertController class]]) {
             UIAlertController *alert = (UIAlertController *)vc;
             NSString *message = alert.message ?: @"";
-            if ([message containsString:@"相同包名"] ||
-                [message.lowercaseString
-                    containsString:@"same bundle"]) {
-                return YES;
-            }
+            BOOL sameBundlePrompt =
+                [message containsString:@"相同包名"] ||
+                [message.lowercaseString containsString:@"same bundle"];
+            BOOL hasPromptAction = NO;
             for (UIAlertAction *action in alert.actions) {
                 NSString *title = action.title ?: @"";
                 if ([title containsString:@"终止安装"] ||
@@ -12363,16 +12371,197 @@ didCompleteWithError:(NSError *)error {
                         containsString:@"abort installation"] ||
                     [title.lowercaseString
                         containsString:@"install as new"]) {
-                    return YES;
+                    hasPromptAction = YES;
+                    break;
                 }
             }
+            if (sameBundlePrompt && hasPromptAction) return alert;
         }
         if (vc.presentedViewController != nil) {
             [stack addObject:vc.presentedViewController];
         }
         [stack addObjectsFromArray:vc.childViewControllers];
     }
+    return nil;
+}
+
+/// 选项框是不是本任务那份：覆盖选项标题就是同包拷贝的
+/// 文件夹名，须与派发前基线同包文件夹对上。宿主原生导入
+/// 另一份包的选项框不能误认成本任务终止/消失。基线为空
+/// （旧任务）才退回文案口径。
+- (BOOL)alert:(UIAlertController *)alert
+    matchesManualPromptJob:(NSDictionary *)job {
+    if (alert == nil || job == nil) return NO;
+    NSDictionary *baselineFolderMtimes =
+        [job[@"dispatchBaselineFolderMtimes"]
+            isKindOfClass:[NSDictionary class]]
+            ? job[@"dispatchBaselineFolderMtimes"] : @{};
+    if (baselineFolderMtimes.count == 0) return YES;
+    for (UIAlertAction *action in alert.actions) {
+        NSString *title = action.title ?: @"";
+        if (baselineFolderMtimes[title] != nil) return YES;
+    }
     return NO;
+}
+
+- (void)startManualPromptWatcherIfNeeded {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self startManualPromptWatcherIfNeeded];
+        });
+        return;
+    }
+    if (_manualPromptWatcherTimer != nil) return;
+    _manualPromptWatcherTimer =
+        [NSTimer timerWithTimeInterval:0.25
+                                target:self
+                              selector:@selector(manualPromptWatcherTick)
+                              userInfo:nil
+                               repeats:YES];
+    _manualPromptWatcherTimer.tolerance = 0.05;
+    [[NSRunLoop mainRunLoop] addTimer:_manualPromptWatcherTimer
+                              forMode:NSRunLoopCommonModes];
+}
+
+- (void)stopManualPromptWatcher {
+    [_manualPromptWatcherTimer invalidate];
+    _manualPromptWatcherTimer = nil;
+}
+
+/// 用户在宿主选项框点了「终止安装」：宿主随即中止不落位，
+/// 插件同步把本任务判已终止、放行队列，下载页/桌面立刻
+/// 结束等待确认/安装中，不再看着像还在覆盖安装。原包保留，
+/// 点安装图标可重新发送并再次弹选项。
+- (void)noteManualPromptTerminatedForJobID:(NSString *)jobID {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self noteManualPromptTerminatedForJobID:jobID];
+        });
+        return;
+    }
+    if (jobID.length == 0) return;
+    LCNPSBDownloadEngine *engine = [LCNPSBDownloadEngine sharedEngine];
+    NSDictionary *job = [engine jobWithID:jobID];
+    if (job == nil) return;
+    NSString *dispatch = LCNPSBString(job[@"dispatchState"]) ?: @"";
+    BOOL pausedWaiting =
+        [dispatch isEqualToString:@"pausedDispatch"] &&
+        LCNPSBBool(job[@"dispatchWasWaiting"], NO);
+    if (!LCNPSBBool(job[@"isLocalFile"], NO) ||
+        !LCNPSBBool(job[@"dispatchManualPrompt"], NO) ||
+        (![dispatch isEqualToString:@"waitingResult"] &&
+         !pausedWaiting)) {
+        return;
+    }
+    [self invalidateDispatchGenerationForJobID:jobID];
+    [_dispatchPayloads removeObjectForKey:jobID];
+    [_dispatchQueue removeObject:jobID];
+    [self removeDispatchFileForJob:job];
+    [engine updateJob:job values:@{
+        @"dispatchState": @"failed",
+        @"dispatchMessage": @"已终止安装，点安装可重新发送",
+        @"dispatchWasWaiting": @NO,
+        @"dispatchManualPromptGoneAt":
+            @([NSDate date].timeIntervalSince1970),
+    }];
+    [self clearDispatchingIfJobID:jobID];
+    [self stopManualPromptWatcher];
+    [self refreshInstalled];
+    LCNPSBPostChanged();
+    [self pumpDispatchQueue];
+}
+
+/// 轻量盯守宿主选项框（0.25 秒，只在手动导入等待选项时跑）：
+/// 弹窗一出现就记录并包装「终止安装」动作，点终止先走宿主
+/// 原中止逻辑、再立刻收尾本任务。包装失败（宿主换实现）时
+/// 仍记录出现/消失时刻，交给对账 15 秒宽限兜底判终止。
+- (void)manualPromptWatcherTick {
+    LCNPSBDownloadEngine *engine = [LCNPSBDownloadEngine sharedEngine];
+    NSDictionary *selected = nil;
+    for (NSDictionary *job in [engine jobsSnapshot]) {
+        NSString *dispatch = LCNPSBString(job[@"dispatchState"]) ?: @"";
+        BOOL pausedWaiting =
+            [dispatch isEqualToString:@"pausedDispatch"] &&
+            LCNPSBBool(job[@"dispatchWasWaiting"], NO);
+        if (!LCNPSBBool(job[@"isLocalFile"], NO) ||
+            !LCNPSBBool(job[@"dispatchManualPrompt"], NO) ||
+            LCNPSBBool(job[@"dispatchRewriting"], NO) ||
+            (![dispatch isEqualToString:@"waitingResult"] &&
+             !pausedWaiting)) {
+            continue;
+        }
+        if ([LCNPSBString(job[@"id"]) isEqualToString:
+                _dispatchingJobID ?: @""]) {
+            selected = job;
+            break;
+        }
+        if (selected == nil) selected = job;
+    }
+    if (selected == nil) {
+        [self stopManualPromptWatcher];
+        return;
+    }
+    NSString *jobID = LCNPSBString(selected[@"id"]) ?: @"";
+    NSTimeInterval now = [NSDate date].timeIntervalSince1970;
+    NSTimeInterval seenAt =
+        [selected[@"dispatchManualPromptSeenAt"] doubleValue];
+    NSTimeInterval goneAt =
+        [selected[@"dispatchManualPromptGoneAt"] doubleValue];
+    UIAlertController *alert = [self manualPromptAlertController];
+    BOOL matches = [self alert:alert matchesManualPromptJob:selected];
+    if (alert == nil || !matches) {
+        if (seenAt > 0 && goneAt <= 0) {
+            [engine updateJob:selected values:@{
+                @"dispatchManualPromptGoneAt": @(now),
+            }];
+            // 选新装/覆盖的新文件夹要重扫才进索引：立刻扫
+            // 一轮，宽限内认到落位活动就不判终止。
+            [self refreshInstalled];
+            [self stopManualPromptWatcher];
+        }
+        return;
+    }
+    if (seenAt <= 0 || goneAt > 0) {
+        [engine updateJob:selected values:@{
+            @"dispatchManualPromptSeenAt": @(now),
+            @"dispatchManualPromptGoneAt": @0,
+        }];
+    }
+    static const void *LCNPManualPromptWrappedKey =
+        &LCNPManualPromptWrappedKey;
+    if (objc_getAssociatedObject(alert, LCNPManualPromptWrappedKey) != nil) {
+        return;
+    }
+    for (UIAlertAction *action in alert.actions) {
+        NSString *title = action.title ?: @"";
+        BOOL terminate =
+            [title containsString:@"终止安装"] ||
+            [title.lowercaseString containsString:@"abort installation"];
+        if (!terminate) continue;
+        @try {
+            id originalHandler = [action valueForKey:@"handler"];
+            if (originalHandler == nil) return;
+            void (^original)(UIAlertAction *) =
+                (void (^)(UIAlertAction *))originalHandler;
+            __weak typeof(self) weakSelf = self;
+            void (^wrapped)(UIAlertAction *) =
+                ^(UIAlertAction *tappedAction) {
+                    // 先走宿主原中止（抛 InstallUserAbort、
+                    // 清 Payload、不落位），再收尾插件任务；
+                    // 不重复派发、不静默覆盖。
+                    original(tappedAction);
+                    [weakSelf noteManualPromptTerminatedForJobID:jobID];
+                };
+            [action setValue:wrapped forKey:@"handler"];
+            if ([action valueForKey:@"handler"] == nil) return;
+            objc_setAssociatedObject(alert, LCNPManualPromptWrappedKey,
+                                     jobID,
+                                     OBJC_ASSOCIATION_COPY_NONATOMIC);
+        } @catch (NSException *exception) {
+            // 包装失败不影响宿主弹窗与终止本身，对账兜底。
+        }
+        return;
+    }
 }
 
 - (void)checkPendingDispatches {
@@ -12401,8 +12590,10 @@ didCompleteWithError:(NSError *)error {
         }
     }
     BOOL anyWaiting = NO;
-    // 宿主选项框可见性一轮只扫一次，多任务共用。
-    NSInteger manualPromptVisible = -1;
+    // 宿主选项框一轮只扫一次；是否本任务那份逐任务核对
+    // 覆盖选项文件夹名，防误认宿主原生导入的另一份弹窗。
+    UIAlertController *manualPromptAlert = nil;
+    BOOL manualPromptAlertScanned = NO;
     NSTimeInterval now = [NSDate date].timeIntervalSince1970;
     NSArray<NSDictionary *> *jobsSnapshot = [engine jobsSnapshot];
     for (NSDictionary *job in jobsSnapshot) {
@@ -12464,15 +12655,26 @@ didCompleteWithError:(NSError *)error {
             [[LCNPDesktopManager sharedManager]
                 showDesktopForManualImportInstallProgress];
         }
-        // 记宿主选项框出现/消失时刻：选终止后无落位活动，
-        // 靠消失时刻判取消，不再干等 5 分钟还显示安装中。
-        // 框没被认出（宿主换呈现方式）时不记，仍走 5 分钟
-        // 兜底。暂停等待不记，恢复后重新认。
+        // 记宿主选项框出现/消失时刻：终止按钮已被盯守包装
+        // 时点终止立刻收尾；包装失败才靠消失时刻+宽限兜底
+        // 判取消，不再干等 5 分钟还显示安装中。框没被认出
+        // （宿主换呈现方式）时不记，仍走 5 分钟兜底。
+        // 暂停等待不记，恢复后重新认。
+        NSInteger manualPromptVisible = -1;
+        if (manualPrompt && !rewriting &&
+            [job[@"dispatchManualPromptGoneAt"] doubleValue] <= 0) {
+            // 重启残留/暂停恢复的等待任务也重新盯住选项框；
+            // 框已消失（已选新装/覆盖落位中）不再重启盯守。
+            [self startManualPromptWatcherIfNeeded];
+        }
         if (manualPrompt && !pausedWaiting && !rewriting) {
-            if (manualPromptVisible < 0) {
-                manualPromptVisible =
-                    [self manualPromptAlertVisible] ? 1 : 0;
+            if (!manualPromptAlertScanned) {
+                manualPromptAlert = [self manualPromptAlertController];
+                manualPromptAlertScanned = YES;
             }
+            manualPromptVisible =
+                [self alert:manualPromptAlert
+                    matchesManualPromptJob:job] ? 1 : 0;
             NSTimeInterval seenAt =
                 [job[@"dispatchManualPromptSeenAt"] doubleValue];
             NSTimeInterval goneAt =
@@ -16541,10 +16743,49 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
             [buttons addObject:retry];
         } else {
             NSString *dispatch = job[@"dispatchState"];
-            if (![dispatch isEqualToString:@"succeeded"] &&
-                ![dispatch isEqualToString:@"waitingResult"]) {
-                UIButton *send = LCNPSBBlueCapsule(
-                    [dispatch isEqualToString:@"failed"] ? @"重新发送" : @"发送安装", nil);
+            BOOL dispatchFailed =
+                [dispatch isEqualToString:@"failed"];
+            BOOL reinstallInstalled =
+                [dispatch isEqualToString:@"succeeded"] &&
+                LCNPSBBool(job[@"isLocalFile"], NO) &&
+                !LCNPSBBool(job[@"isAPK"], NO);
+            if (dispatchFailed || reinstallInstalled) {
+                // 安装失败（含选终止）不再用蓝色「重新发送」
+                // 文字胶囊，改与导入包装完再装同一枚安装
+                // 图标按钮：底部 Dock「下载」同款云朵下
+                // 箭头，与分享/删除同底色、同 labelColor、
+                // 同尺寸（布局按无标题图标按钮给宽）。
+                // 导入过的包装完原包还在任务目录里，点按
+                // 直接再装（同包仍在当前页弹新装/覆盖/
+                // 取消），不用重新手动导一次；源/商店下载
+                // 装完不加，避免误触重装覆盖。
+                UIButton *install =
+                    [UIButton buttonWithType:UIButtonTypeCustom];
+                LCNPSBStyleNeutralButton(install, 14.0);
+                [install setImage:LCNPSBSymbol(
+                    @"icloud.and.arrow.down", 16.0,
+                    [UIColor labelColor])
+                    forState:UIControlStateNormal];
+                install.accessibilityLabel = @"安装";
+                [install addAction:[UIAction actionWithHandler:
+                    ^(__kindof UIAction *action) {
+                        if (reinstallInstalled) {
+                            NSURL *fileURL = [[LCNPSBDownloadEngine
+                                sharedEngine] finalFileURLForJob:job];
+                            if (![[NSFileManager defaultManager]
+                                    fileExistsAtPath:fileURL.path]) {
+                                [weakSelf showToast:
+                                    @"安装包文件不见了，请重新导入"];
+                                return;
+                            }
+                        }
+                        [weakSelf.store queueDispatchForJob:job
+                                                     manual:YES];
+                    }] forControlEvents:UIControlEventTouchUpInside];
+                [buttons addObject:install];
+            } else if (![dispatch isEqualToString:@"succeeded"] &&
+                       ![dispatch isEqualToString:@"waitingResult"]) {
+                UIButton *send = LCNPSBBlueCapsule(@"发送安装", nil);
                 [send addAction:[UIAction actionWithHandler:
                     ^(__kindof UIAction *action) {
                         if ([dispatch isEqualToString:@"deferred"] ||
@@ -16556,39 +16797,6 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
                         }
                     }] forControlEvents:UIControlEventTouchUpInside];
                 [buttons addObject:send];
-            } else if ([dispatch isEqualToString:@"succeeded"] &&
-                       LCNPSBBool(job[@"isLocalFile"], NO) &&
-                       !LCNPSBBool(job[@"isAPK"], NO)) {
-                // 导入过的包装完保留安装图标按钮：原包还在
-                // 任务目录里，点按直接再装（同包仍在当前页
-                // 弹新装/覆盖/取消），不用重新手动导一次。
-                // 源/商店下载装完不加，避免误触重装覆盖。
-                // 图标用底部 Dock「下载」同款云朵下箭头，
-                // 与分享/删除同款中性图标按钮：同底色、同
-                // labelColor、同尺寸（布局按无标题图标按钮
-                // 给宽），不用蓝色文字胶囊。
-                UIButton *install =
-                    [UIButton buttonWithType:UIButtonTypeCustom];
-                LCNPSBStyleNeutralButton(install, 14.0);
-                [install setImage:LCNPSBSymbol(
-                    @"icloud.and.arrow.down", 16.0,
-                    [UIColor labelColor])
-                    forState:UIControlStateNormal];
-                install.accessibilityLabel = @"安装";
-                [install addAction:[UIAction actionWithHandler:
-                    ^(__kindof UIAction *action) {
-                        NSURL *fileURL = [[LCNPSBDownloadEngine
-                            sharedEngine] finalFileURLForJob:job];
-                        if (![[NSFileManager defaultManager]
-                                fileExistsAtPath:fileURL.path]) {
-                            [weakSelf showToast:
-                                @"安装包文件不见了，请重新导入"];
-                            return;
-                        }
-                        [weakSelf.store queueDispatchForJob:job
-                                                     manual:YES];
-                    }] forControlEvents:UIControlEventTouchUpInside];
-                [buttons addObject:install];
             }
             UIButton *share = [UIButton buttonWithType:UIButtonTypeCustom];
             LCNPSBStyleNeutralButton(share, 14.0);
