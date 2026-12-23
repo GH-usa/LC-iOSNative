@@ -1,5 +1,5 @@
 // LCNPSourceBox.m
-// LC原生插件（LC-iOSNative）v1.1
+// LC原生插件（LC-iOSNative）v1.2
 // 软件源管理：照 Jonny SourceBox（Jonny-Zhou/Source 仓库 SourceBox 源码）
 // 四页结构与功能口径用 UIKit 复刻：软件源 / 应用 / 更新 / 下载，底部
 // Dock、渐隐切页、源卡片、应用横幅/双列卡、状态胶囊、搜索与源筛选、
@@ -16462,11 +16462,22 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
             } else if ([dispatch isEqualToString:@"succeeded"] &&
                        LCNPSBBool(job[@"isLocalFile"], NO) &&
                        !LCNPSBBool(job[@"isAPK"], NO)) {
-                // 导入过的包装完保留「安装」按钮：原包还在
+                // 导入过的包装完保留安装图标按钮：原包还在
                 // 任务目录里，点按直接再装（同包仍在当前页
                 // 弹新装/覆盖/取消），不用重新手动导一次。
                 // 源/商店下载装完不加，避免误触重装覆盖。
-                UIButton *install = LCNPSBBlueCapsule(@"安装", nil);
+                // 图标用底部 Dock「下载」同款云朵下箭头，
+                // 与分享/删除同款中性图标按钮：同底色、同
+                // labelColor、同尺寸（布局按无标题图标按钮
+                // 给宽），不用蓝色文字胶囊。
+                UIButton *install =
+                    [UIButton buttonWithType:UIButtonTypeCustom];
+                LCNPSBStyleNeutralButton(install, 14.0);
+                [install setImage:LCNPSBSymbol(
+                    @"icloud.and.arrow.down", 16.0,
+                    [UIColor labelColor])
+                    forState:UIControlStateNormal];
+                install.accessibilityLabel = @"安装";
                 [install addAction:[UIAction actionWithHandler:
                     ^(__kindof UIAction *action) {
                         NSURL *fileURL = [[LCNPSBDownloadEngine

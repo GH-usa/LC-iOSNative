@@ -1,5 +1,5 @@
 // LCNPCommon.h
-// LC原生插件（LC-iOSNative）v1.1
+// LC原生插件（LC-iOSNative）v1.2
 // 宿主判定、私有 API 防御调用、应用模型与扫描、启动与回首页。
 // 只用公开 UIKit/Foundation API；私有 API 一律运行时防御调用。
 
@@ -190,6 +190,10 @@ BOOL LCNPInstanceMethodSignatureMatches(Class _Nullable cls,
 /// 同步更新模型，成功返回 YES。
 + (BOOL)setCustomIconImage:(nullable UIImage *)image
                     forApp:(LCNPAppModel *)app;
+/// 把当前重命名/换图标存档重新套到模型上。后台扫描落地前调用：
+/// 扫描期间刚改的名不能被扫描开始时读到的旧存档冲掉，
+/// 恢复默认后旧扫描模型上的自定义名也要清掉。
++ (void)applyAppCustomizationsToApps:(NSArray<LCNPAppModel *> *)apps;
 
 /// 插件自己的 defaults（优先 LC 应用组，宿主与经典客体进程能读到同一份开关；
 /// 取不到应用组时退回 standardUserDefaults）。永不返回 nil。

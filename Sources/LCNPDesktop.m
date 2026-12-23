@@ -1,5 +1,5 @@
 // LCNPDesktop.m
-// LC原生插件（LC-iOSNative）v1.1
+// LC原生插件（LC-iOSNative）v1.2
 // 桌面：分页图标、Dock、搜索、进应用放大动画、回原生界面逃生口。
 
 #import "LCNPDesktop.h"
@@ -1402,6 +1402,10 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 /// 长按换图标：相册选图期间记住目标应用与代次，迟到回调不串应用。
 @property (nonatomic, strong) LCNPAppModel *pendingCustomIconApp;
 @property (nonatomic, assign) NSUInteger customIconPickGeneration;
+/// 长按重命名弹窗输入框与提交动作：键盘「完成」与点「好」
+/// 走同一提交，不按完成键改了名却没反应。
+@property (nonatomic, weak) UITextField *pendingRenameTextField;
+@property (nonatomic, copy) void (^pendingRenameCommit)(void);
 #pragma mark 长按菜单 / 编辑桌面状态
 @property (nonatomic, assign, getter=isEditingDesktop) BOOL editingDesktop;
 @property (nonatomic, strong) UIButton *editDoneButton;
@@ -1512,6 +1516,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
                               app:(LCNPAppModel *)app
                       closeFolder:(BOOL)closeFolder;
 - (void)renameApp:(LCNPAppModel *)app;
+- (void)renameApp:(LCNPAppModel *)app attempt:(NSInteger)attempt;
 - (void)changeIconForApp:(LCNPAppModel *)app;
 - (void)refreshAfterCustomizationForApp:(LCNPAppModel *)app;
 - (void)confirmDeleteApp:(LCNPAppModel *)app;
@@ -1820,13 +1825,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
         // 只写本版相对上一版的新改，不重复上一版更新内容。
         NSString *updateText =
             @"更新内容：\n"
-            @"• 后台保活，切后台不被系统终止。\n"
-            @"• 横屏 / iPad 自适应，图标不重叠。\n"
-            @"• 日夜间模式：跟随系统 / 浅色 / 深色。\n"
-            @"• 下载失败自动换镜像重试，断点续传。\n"
-            @"• 主题变更：新增樱花春日、热带海岛、红枫秋日、极简渐变，自定义支持动态 GIF（相册 / 文件）。\n"
-            @"• 软件源下载页手动导入同包弹选项选新装 / 覆盖。\n"
-            @"• 桌面应用长按可重命名、更换图标。\n\n";
+            @"• 软件源下载页优化导入安装。\n\n";
         NSString *floatingText =
             @"悬浮按钮使用说明：\n"
             @"• 单击：展开竖列。\n"
@@ -5867,8 +5866,24 @@ oppositeMultitask:(BOOL)currentlyMultitask {
 }
 
 - (void)renameApp:(LCNPAppModel *)app {
-    if (app == nil || app.isPluginPseudoApp ||
-        self.presentedViewController != nil) {
+    [self renameApp:app attempt:0];
+}
+
+- (void)renameApp:(LCNPAppModel *)app attempt:(NSInteger)attempt {
+    if (app == nil || app.isPluginPseudoApp) {
+        return;
+    }
+    if (self.presentedViewController != nil) {
+        // 菜单/弹窗还在退场时点重命名：等它退完再弹，
+        // 不静默吞掉第一次点按（表现为点了没反应）。
+        if (attempt < 3) {
+            __weak typeof(self) weakSelf = self;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                         (int64_t)(0.30 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                [weakSelf renameApp:app attempt:attempt + 1];
+            });
+        }
         return;
     }
     UIAlertController *alert = [UIAlertController
@@ -5879,30 +5894,12 @@ oppositeMultitask:(BOOL)currentlyMultitask {
                              app.displayName ?: @"应用"]
                   preferredStyle:UIAlertControllerStyleAlert];
     __weak typeof(self) weakSelf = self;
-    [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
-        field.text = app.effectiveDisplayName;
-        field.placeholder = app.displayName ?: @"应用名称";
-        field.clearButtonMode = UITextFieldViewModeWhileEditing;
-        field.returnKeyType = UIReturnKeyDone;
-        field.autocapitalizationType = UITextAutocapitalizationTypeNone;
-        field.autocorrectionType = UITextAutocorrectionTypeNo;
-    }];
-    [alert addAction:[UIAlertAction actionWithTitle:@"取消"
-        style:UIAlertActionStyleCancel handler:nil]];
-    if (app.customDisplayName.length > 0) {
-        [alert addAction:[UIAlertAction actionWithTitle:@"恢复默认"
-            style:UIAlertActionStyleDefault
-          handler:^(UIAlertAction *action) {
-            if ([LCNPEnv setCustomDisplayName:nil forApp:app]) {
-                [weakSelf refreshAfterCustomizationForApp:app];
-            } else {
-                [weakSelf showMessage:@"恢复默认名称失败，请重试"];
-            }
-        }]];
-    }
-    [alert addAction:[UIAlertAction actionWithTitle:@"好"
-        style:UIAlertActionStyleDefault
-      handler:^(UIAlertAction *action) {
+    __block BOOL committed = NO;
+    void (^commit)(void) = ^{
+        if (committed) return;
+        committed = YES;
+        weakSelf.pendingRenameTextField = nil;
+        weakSelf.pendingRenameCommit = nil;
         NSString *name = [alert.textFields.firstObject.text
             stringByTrimmingCharactersInSet:
                 [NSCharacterSet whitespaceAndNewlineCharacterSet]];
@@ -5914,12 +5911,60 @@ oppositeMultitask:(BOOL)currentlyMultitask {
         }
         if ([LCNPEnv setCustomDisplayName:name forApp:app]) {
             [weakSelf refreshAfterCustomizationForApp:app];
+            // 弹窗退场后再补一次重建：退场动画期间的重建
+            // 偶尔没上屏，新名要当场看得见，不等下次刷新。
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [weakSelf refreshAfterCustomizationForApp:app];
+            });
         } else {
             [weakSelf showMessage:@"重命名失败，请重试"];
         }
+    };
+    self.pendingRenameCommit = commit;
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
+        field.text = app.effectiveDisplayName;
+        field.placeholder = app.displayName ?: @"应用名称";
+        field.clearButtonMode = UITextFieldViewModeWhileEditing;
+        field.returnKeyType = UIReturnKeyDone;
+        field.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        field.autocorrectionType = UITextAutocorrectionTypeNo;
+        field.delegate = weakSelf;
+        weakSelf.pendingRenameTextField = field;
+    }];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消"
+        style:UIAlertActionStyleCancel
+      handler:^(UIAlertAction *action) {
+        committed = YES;
+        weakSelf.pendingRenameTextField = nil;
+        weakSelf.pendingRenameCommit = nil;
+    }]];
+    if (app.customDisplayName.length > 0) {
+        [alert addAction:[UIAlertAction actionWithTitle:@"恢复默认"
+            style:UIAlertActionStyleDefault
+          handler:^(UIAlertAction *action) {
+            committed = YES;
+            weakSelf.pendingRenameTextField = nil;
+            weakSelf.pendingRenameCommit = nil;
+            if ([LCNPEnv setCustomDisplayName:nil forApp:app]) {
+                [weakSelf refreshAfterCustomizationForApp:app];
+            } else {
+                [weakSelf showMessage:@"恢复默认名称失败，请重试"];
+            }
+        }]];
+    }
+    [alert addAction:[UIAlertAction actionWithTitle:@"好"
+        style:UIAlertActionStyleDefault
+      handler:^(UIAlertAction *action) {
+        commit();
     }]];
     [self presentViewController:alert animated:YES completion:^{
-        [alert.textFields.firstObject selectAll:nil];
+        // 呈现完成后再全选：太早 selectAll 时输入框还没成
+        // 第一响应者，选中会被丢掉，第一次改名容易改错位。
+        dispatch_async(dispatch_get_main_queue(), ^{
+            UITextField *field = alert.textFields.firstObject;
+            [field becomeFirstResponder];
+            [field selectAll:nil];
+        });
     }];
 }
 
@@ -8190,6 +8235,16 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
 }
 
 - (BOOL)textFieldShouldReturn:(UITextField *)textField {
+    if (textField == self.pendingRenameTextField &&
+        self.pendingRenameCommit != nil) {
+        // 重命名弹窗按键盘「完成」= 点「好」：先收弹窗再提交，
+        // 不让改完名按完成却没反应、还要再改一次。
+        void (^commit)(void) = self.pendingRenameCommit;
+        [self dismissViewControllerAnimated:YES completion:^{
+            commit();
+        }];
+        return NO;
+    }
     [textField resignFirstResponder];
     return YES;
 }
@@ -8646,6 +8701,9 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 self.scanning = NO;
                 @try {
+                    // 扫描期间刚改的名以最新存档为准重套一遍，
+                    // 旧扫描模型落地不能把新名冲回原名。
+                    [LCNPEnv applyAppCustomizationsToApps:apps];
                     [self.desktopViewController applyApps:apps];
                 } @catch (NSException *exception) {
                     // 刷新失败保持旧列表。

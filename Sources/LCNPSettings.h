@@ -1,5 +1,5 @@
 // LCNPSettings.h
-// LC原生插件（LC-iOSNative）v1.1
+// LC原生插件（LC-iOSNative）v1.2
 // 功能开关（存插件自己的 defaults；全部默认开）与
 // iOS 原生列表风设置界面、更新检查。
 

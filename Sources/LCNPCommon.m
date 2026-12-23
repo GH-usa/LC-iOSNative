@@ -1,5 +1,5 @@
 // LCNPCommon.m
-// LC原生插件（LC-iOSNative）v1.1
+// LC原生插件（LC-iOSNative）v1.2
 
 #import "LCNPCommon.h"
 #import <objc/message.h>
@@ -10,7 +10,7 @@
 #import <CommonCrypto/CommonDigest.h>
 #include <string.h>
 
-NSString *const LCNPVersion = @"1.1";
+NSString *const LCNPVersion = @"1.2";
 NSString *const LCNPDisplayName = @"LC原生插件（LC-iOSNative）";
 NSString *const LCNPDefaultsPrefix = @"LCNP.";
 NSString *const LCNPAppearanceModeChangedNotification =
@@ -1633,7 +1633,6 @@ void LCNPMarkAppOpenedForUpdates(LCNPAppModel *app) {
 + (nullable NSURL *)customIconsDirectoryURLCreating:(BOOL)creating;
 + (nullable NSURL *)customIconFileURLForApp:(LCNPAppModel *)app
                                    creating:(BOOL)creating;
-+ (void)applyAppCustomizationsToApps:(NSArray<LCNPAppModel *> *)apps;
 @end
 
 #pragma mark - LCNPEnv
@@ -2085,7 +2084,6 @@ void LCNPMarkAppOpenedForUpdates(LCNPAppModel *app) {
 + (void)applyAppCustomizationsToApps:(NSArray<LCNPAppModel *> *)apps {
     @try {
         NSDictionary *map = [self appCustomizationsMap];
-        if (map.count == 0) return;
         NSURL *directory = nil;
         BOOL directoryResolved = NO;
         for (LCNPAppModel *app in apps) {
@@ -2093,14 +2091,20 @@ void LCNPMarkAppOpenedForUpdates(LCNPAppModel *app) {
                 continue;
             }
             NSDictionary *entry = map[app.folderName];
-            if (![entry isKindOfClass:[NSDictionary class]]) continue;
+            if (![entry isKindOfClass:[NSDictionary class]]) {
+                // 存档已无此应用（恢复默认/删记录）：清掉旧扫描
+                // 模型上残留的自定义名，不让它落地后复活。
+                app.customDisplayName = nil;
+                continue;
+            }
             NSString *name = [LCNPStringFromObject(entry[@"name"])
                 stringByTrimmingCharactersInSet:
                     [NSCharacterSet whitespaceAndNewlineCharacterSet]];
-            if (name.length > 0 &&
-                ![name isEqualToString:app.displayName]) {
-                app.customDisplayName = name;
-            }
+            // 无条件按当前存档赋值（含清掉）：扫描开始后刚改的
+            // 新名/刚恢复的默认名，落地时都以最新存档为准。
+            app.customDisplayName =
+                (name.length > 0 &&
+                 ![name isEqualToString:app.displayName]) ? name : nil;
             if ([entry[@"icon"] boolValue]) {
                 if (!directoryResolved) {
                     directoryResolved = YES;

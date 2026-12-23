@@ -1,5 +1,5 @@
 // LCNPSettings.m
-// LC原生插件（LC-iOSNative）v1.1
+// LC原生插件（LC-iOSNative）v1.2
 // 功能开关 + 设置/源/模块三页。风格照 iOS 原生（系统设置式分组列表、系统字体、
 // SF Symbols），不照抄 LC 界面。全部防御性：读不到 LC 数据给中文空状态，绝不闪退。
 
@@ -7053,7 +7053,7 @@ static dispatch_queue_t LCNPModuleSyncQueue(void) {
 }
 
 /// 本插件带版本与不带版本是同一模块：手动把
-/// LC-iOSNative_v1.1.dylib 改名成 LC-iOSNative.dylib 后，另一目录
+/// LC-iOSNative_v1.2.dylib 改名成 LC-iOSNative.dylib 后，另一目录
 /// 的旧名副本不能再被同步认回来，导入也不能再添第二份。
 static NSString *LCNPModuleBaseName(NSString *name) {
     return [name hasSuffix:@".disabled"]
