@@ -3062,7 +3062,8 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
     name.autoresizingMask = UIViewAutoresizingFlexibleWidth |
         UIViewAutoresizingFlexibleTopMargin |
         UIViewAutoresizingFlexibleBottomMargin;
-    name.text = app.displayName.length > 0 ? app.displayName
+    name.text = app.effectiveDisplayName.length > 0
+        ? app.effectiveDisplayName
         : (state.title.length > 0 ? state.title : @"应用");
     name.font = [UIFont systemFontOfSize:19.0 weight:UIFontWeightSemibold];
     name.textColor = [UIColor whiteColor];
@@ -4239,7 +4240,8 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
     card.tag = (NSInteger)index;
     card.layer.name = @"LCNPSwitcherCard";
     card.backgroundColor = [UIColor clearColor];
-    NSString *name = app.displayName.length > 0 ? app.displayName
+    NSString *name = app.effectiveDisplayName.length > 0
+        ? app.effectiveDisplayName
         : (state.title.length > 0 ? state.title : @"应用");
     card.isAccessibilityElement = YES;
     card.accessibilityTraits = UIAccessibilityTraitButton;

@@ -2149,10 +2149,28 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     return info;
 }
 
+/// 直连 api.github.com 遇 TLS/网络错误（代理或直连被掐时常见，
+/// 报错「TLS 错误导致安全连接失败」）不直接判失败：依次换
+/// 下载同款 GitHub 镜像前缀重试同一 API 地址，镜像返回的仍是
+/// GitHub 原始 JSON（含 digest 校验值）。全部失败才把错误
+/// 交回调用方，再走网页备用通道。
 - (void)fetchUpdateJSON:(NSURL *)url
+            mirrorIndex:(NSInteger)mirrorIndex
              completion:(void (^)(id json, NSInteger status,
                                    NSError *error))completion {
-    NSURLRequest *request = [self updateRequestForURL:url accept:nil];
+    NSArray<NSString *> *prefixes = @[@"https://gh-proxy.com/",
+                                      @"https://ghfast.top/",
+                                      @"https://mirror.ghproxy.com/"];
+    NSURL *attemptURL = url;
+    if (mirrorIndex >= 0 && mirrorIndex < (NSInteger)prefixes.count) {
+        attemptURL = [NSURL URLWithString:
+            [prefixes[mirrorIndex] stringByAppendingString:
+                url.absoluteString ?: @""]];
+    }
+    NSMutableURLRequest *request =
+        [self updateRequestForURL:attemptURL accept:nil];
+    if (mirrorIndex >= 0) request.timeoutInterval = 15.0;
+    __weak typeof(self) weakSelf = self;
     [[[NSURLSession sharedSession] dataTaskWithRequest:request
         completionHandler:^(NSData *data, NSURLResponse *response,
                             NSError *error) {
@@ -2163,8 +2181,26 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
             json = [NSJSONSerialization JSONObjectWithData:data
                 options:0 error:NULL];
         }
+        // 传输层错误（TLS/断连/超时）或镜像回了非 JSON 时换下一镜像；
+        // HTTP 状态码（403/429/404 等）是 GitHub 的真实答复，交回调用方。
+        if ((error != nil || (json == nil && status != 404)) &&
+            mirrorIndex + 1 < (NSInteger)prefixes.count) {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (strongSelf != nil) {
+                [strongSelf fetchUpdateJSON:url
+                                mirrorIndex:mirrorIndex + 1
+                                 completion:completion];
+                return;
+            }
+        }
         completion(json, status, error);
     }] resume];
+}
+
+- (void)fetchUpdateJSON:(NSURL *)url
+             completion:(void (^)(id json, NSInteger status,
+                                   NSError *error))completion {
+    [self fetchUpdateJSON:url mirrorIndex:-1 completion:completion];
 }
 
 /// API 403/429 备用通道：网页 releases/latest 跳转取 tag，
@@ -2191,7 +2227,7 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
                 range:NSMakeRange(0, version.length)] > 0;
         if (strongSelf == nil || error != nil || tag.length == 0 ||
             [tag isEqualToString:@"latest"] || !versionOK) {
-            completion(nil, @"GitHub 接口限流，备用通道也未取到版本，请稍后重试。");
+            completion(nil, @"连不上 GitHub（直连与备用通道都失败），请检查网络或代理后重试。");
             return;
         }
         NSString *assetsURL = [NSString stringWithFormat:
@@ -2262,7 +2298,7 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
             if (assetsError != nil || download.length == 0 ||
                 digest.length != 64) {
                 completion(nil,
-                    @"GitHub 接口限流，备用通道未取到安装包信息，请稍后重试。");
+                    @"连不上 GitHub（备用通道未取到安装包信息），请检查网络或代理后重试。");
                 return;
             }
             completion(@{
@@ -2322,7 +2358,9 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
                completion:^(id json, NSInteger status, NSError *error) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         if (strongSelf == nil) return;
-        if (status == 403 || status == 429) {
+        // 限流，或直连+镜像全遇 TLS/网络错误：走网页备用通道
+        // （github.com 与 api.github.com 不是同一条连接，可能通）。
+        if (status == 403 || status == 429 || error != nil) {
             [strongSelf fetchWebFallbackUpdateInfo:
                 ^(NSDictionary *info, NSString *message) {
                 [strongSelf finishUpdateCheckWithInfo:info
@@ -2338,7 +2376,8 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
             [strongSelf fetchUpdateJSON:[NSURL URLWithString:listURL]
                 completion:^(id list, NSInteger listStatus,
                              NSError *listError) {
-                if (listStatus == 403 || listStatus == 429) {
+                if (listStatus == 403 || listStatus == 429 ||
+                    listError != nil) {
                     [strongSelf fetchWebFallbackUpdateInfo:
                         ^(NSDictionary *info, NSString *message) {
                         [strongSelf finishUpdateCheckWithInfo:info
@@ -9862,7 +9901,7 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = self.app.displayName ?: @"应用设置";
+    self.title = self.app.effectiveDisplayName ?: @"应用设置";
     [self lcnp_installEdgeSwipeBackWithTarget:self
                                        action:@selector(handleDone)];
     self.tableView.backgroundColor = [UIColor systemGroupedBackgroundColor];

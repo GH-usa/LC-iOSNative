@@ -57,7 +57,13 @@ BOOL LCNPInstanceMethodSignatureMatches(Class _Nullable cls,
 /// .app 文件夹名（含 .app 后缀），启动 URL 的 bundle-name 参数用它。
 @property (nonatomic, copy) NSString *folderName;
 /// 显示名（CFBundleDisplayName / CFBundleName / 文件夹名兜底）。
+/// 恒为应用原名：更新对账/源匹配认它，长按重命名不改它。
 @property (nonatomic, copy) NSString *displayName;
+/// 长按重命名存的自定义名（没改过为 nil）。只改插件内显示，
+/// 不改应用包与 LC 原生界面里的名字。
+@property (nonatomic, copy, nullable) NSString *customDisplayName;
+/// 插件内实际显示名：有自定义名用自定义名，否则用原名。
+@property (nonatomic, readonly) NSString *effectiveDisplayName;
 /// CFBundleIdentifier，取不到为空串。
 @property (nonatomic, copy) NSString *bundleId;
 /// LCAppInfo 里的 LCOrignalBundleIdentifier（宿主拼写如此）：
@@ -98,7 +104,15 @@ BOOL LCNPInstanceMethodSignatureMatches(Class _Nullable cls,
 /// 设置/App Store/软件源/模块任一伪应用。
 @property (nonatomic, readonly) BOOL isPluginPseudoApp;
 /// 自绘图标（设置齿轮/App Store 三根圆头棒/软件源青色书架/模块紫色拼图），有值时 iconImage 直接用它。
+/// 长按换图标后也放这里（主线程从 customIconPath 懒加载）。
 @property (nonatomic, strong, nullable) UIImage *customIconImage;
+/// 长按换的自定义图标文件路径（没换过为 nil）。只改插件内显示，
+/// 不改应用包图标；扫描时只记路径不解码，回主线程懒加载。
+@property (nonatomic, copy, nullable) NSString *customIconPath;
+/// 是否有用户自定义图标（伪应用自绘图标不算，恢复默认入口认它）。
+@property (nonatomic, assign) BOOL hasUserCustomIcon;
+/// 自定义图标文件修改时间戳：换图/恢复后变，染色与缩略图缓存键认它防串旧图。
+@property (nonatomic, assign) NSTimeInterval customIconVersion;
 
 /// 图标（带缓存，永不返回 nil；私有生成失败时逐级兜底）。
 /// 涉及 UIKit 与私有图标生成，只在主线程真正加载；后台调用只返回缓存或占位。
@@ -167,6 +181,15 @@ BOOL LCNPInstanceMethodSignatureMatches(Class _Nullable cls,
 + (NSString *)selectedContainerFolderNameForApp:(LCNPAppModel *)app;
 + (void)setSelectedContainerFolderName:(NSString *)folderName
                                 forApp:(LCNPAppModel *)app;
+/// 长按重命名：存自定义名（按 folderName 逐份记，多开各改各的），
+/// name 为空/与原名相同则恢复默认名。同步更新模型，成功返回 YES。
++ (BOOL)setCustomDisplayName:(nullable NSString *)name
+                      forApp:(LCNPAppModel *)app;
+/// 长按换图标：图片存应用组 LC-iOSNative/CustomIcons（取不到应用组
+/// 退回 Documents），image 为 nil 则删文件恢复默认图标。
+/// 同步更新模型，成功返回 YES。
++ (BOOL)setCustomIconImage:(nullable UIImage *)image
+                    forApp:(LCNPAppModel *)app;
 
 /// 插件自己的 defaults（优先 LC 应用组，宿主与经典客体进程能读到同一份开关；
 /// 取不到应用组时退回 standardUserDefaults）。永不返回 nil。

@@ -1220,7 +1220,7 @@ static const CGFloat LCNPdockItemSpacing = 10.0;
             LCNPAppModel *app = apps[index];
             button = [UIButton buttonWithType:UIButtonTypeCustom];
             button.tag = (NSInteger)index;
-            button.accessibilityLabel = app.displayName ?: @"应用";
+            button.accessibilityLabel = app.effectiveDisplayName ?: @"应用";
             button.layer.shadowColor = [UIColor blackColor].CGColor;
             button.layer.shadowOpacity = 0.16;
             button.layer.shadowRadius = 10.0;
@@ -1271,7 +1271,7 @@ static const CGFloat LCNPdockItemSpacing = 10.0;
                 [LCNPCloseButton buttonWithType:UIButtonTypeCustom];
             closeButton.tag = 1000 + (NSInteger)index;
             closeButton.accessibilityLabel = [NSString stringWithFormat:
-                @"关闭%@", apps[index].displayName ?: @"应用"];
+                @"关闭%@", apps[index].effectiveDisplayName ?: @"应用"];
             closeButton.backgroundColor = [UIColor systemRedColor];
             closeButton.layer.cornerRadius = 9.0;
             closeButton.layer.cornerCurve = kCACornerCurveContinuous;

@@ -7,6 +7,7 @@
 #import <QuartzCore/QuartzCore.h>
 #import <LocalAuthentication/LocalAuthentication.h>
 #import <ImageIO/ImageIO.h>
+#import <CommonCrypto/CommonDigest.h>
 #include <string.h>
 
 NSString *const LCNPVersion = @"1.1";
@@ -728,6 +729,13 @@ return self.isPluginSettings || self.isPluginAppStore ||
            self.isPluginSources || self.isPluginModules;
 }
 
+- (NSString *)effectiveDisplayName {
+    NSString *custom = [self.customDisplayName
+        stringByTrimmingCharactersInSet:
+            [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    return custom.length > 0 ? custom : (self.displayName ?: @"");
+}
+
 - (NSString *)iconCacheKey {
     // 用应用包完整路径作键：同名/同 bundleId 多份拷贝也不能串图标，
     // App 更新页曾全显示成同一个应用的图标。
@@ -741,6 +749,23 @@ return self.isPluginSettings || self.isPluginAppStore ||
 
 - (UIImage *)cachedIconImage {
     if (self.customIconImage != nil) return self.customIconImage;
+    // 长按换的自定义图标：扫描时只记路径，主线程首次用到才解码
+    // 并回填 customIconImage，之后桌面/Dock/文件夹/搜索/切换卡
+    // 都走同一份。后台不碰 UIKit，只回原图标缓存/占位。
+    if (self.hasUserCustomIcon && self.customIconPath.length > 0 &&
+        [NSThread isMainThread]) {
+        @try {
+            UIImage *custom = [UIImage
+                imageWithContentsOfFile:self.customIconPath];
+            if (custom != nil && custom.size.width > 0 &&
+                custom.size.height > 0) {
+                self.customIconImage = custom;
+                return custom;
+            }
+        } @catch (NSException *exception) {
+            // 文件坏了落回原图标，不挡桌面。
+        }
+    }
     return LCNPCachedIconForKey([self iconCacheKey]);
 }
 
@@ -1602,6 +1627,13 @@ void LCNPMarkAppOpenedForUpdates(LCNPAppModel *app) {
                      fromPrivate:(BOOL)fromPrivate
                             into:(NSMutableDictionary<NSString *, LCNPAppModel *> *)bucket
                             seen:(NSMutableSet<NSString *> *)seenFolderNames;
+/// 长按重命名/换图标存档：folderName -> {name, icon, iconVersion}。
++ (NSMutableDictionary *)appCustomizationsMap;
++ (BOOL)saveAppCustomizationsMap:(NSDictionary *)map;
++ (nullable NSURL *)customIconsDirectoryURLCreating:(BOOL)creating;
++ (nullable NSURL *)customIconFileURLForApp:(LCNPAppModel *)app
+                                   creating:(BOOL)creating;
++ (void)applyAppCustomizationsToApps:(NSArray<LCNPAppModel *> *)apps;
 @end
 
 #pragma mark - LCNPEnv
@@ -1960,6 +1992,228 @@ void LCNPMarkAppOpenedForUpdates(LCNPAppModel *app) {
         }
         [defaults synchronize];
     } @catch (NSException *exception) {
+    }
+}
+
+#pragma mark 长按重命名 / 换图标（插件内覆盖层，不改应用包）
+
++ (NSMutableDictionary *)appCustomizationsMap {
+    @try {
+        id stored = [[self pluginDefaults] objectForKey:
+            [LCNPDefaultsPrefix stringByAppendingString:@"appCustomizations"]];
+        if (![stored isKindOfClass:[NSDictionary class]]) {
+            return [NSMutableDictionary dictionary];
+        }
+        NSMutableDictionary *result = [NSMutableDictionary dictionary];
+        for (id key in (NSDictionary *)stored) {
+            id value = stored[key];
+            if ([key isKindOfClass:[NSString class]] &&
+                [value isKindOfClass:[NSDictionary class]]) {
+                result[key] = [NSMutableDictionary
+                    dictionaryWithDictionary:(NSDictionary *)value];
+            }
+        }
+        return result;
+    } @catch (NSException *exception) {
+        return [NSMutableDictionary dictionary];
+    }
+}
+
++ (BOOL)saveAppCustomizationsMap:(NSDictionary *)map {
+    @try {
+        NSUserDefaults *defaults = [self pluginDefaults];
+        [defaults setObject:map ?: @{} forKey:
+            [LCNPDefaultsPrefix stringByAppendingString:@"appCustomizations"]];
+        [defaults synchronize];
+        return YES;
+    } @catch (NSException *exception) {
+        return NO;
+    }
+}
+
++ (NSURL *)customIconsDirectoryURLCreating:(BOOL)creating {
+    @try {
+        // 优先应用组容器：宿主与经典客体（切换卡/竖列）看到同一份；
+        // 取不到退回 Documents，与自定义背景同一口径。
+        NSString *groupID = LCNPStringFromObject(
+            LCNPCallObjectClassMethod(@"LCSharedUtils", @"appGroupID"));
+        NSURL *base = nil;
+        if (groupID.length > 0) {
+            base = [[NSFileManager defaultManager]
+                containerURLForSecurityApplicationGroupIdentifier:groupID];
+        }
+        if (base == nil) {
+            base = [[[NSFileManager defaultManager]
+                URLsForDirectory:NSDocumentDirectory
+                       inDomains:NSUserDomainMask] firstObject];
+        }
+        if (base == nil) return nil;
+        NSURL *directory = [[base URLByAppendingPathComponent:@"LC-iOSNative"
+                                                   isDirectory:YES]
+            URLByAppendingPathComponent:@"CustomIcons" isDirectory:YES];
+        if (creating) {
+            [[NSFileManager defaultManager] createDirectoryAtURL:directory
+                                     withIntermediateDirectories:YES
+                                                      attributes:nil
+                                                           error:NULL];
+        }
+        return directory;
+    } @catch (NSException *exception) {
+        return nil;
+    }
+}
+
++ (NSURL *)customIconFileURLForApp:(LCNPAppModel *)app
+                          creating:(BOOL)creating {
+    if (app.folderName.length == 0) return nil;
+    NSURL *directory = [self customIconsDirectoryURLCreating:creating];
+    if (directory == nil) return nil;
+    // 文件名用 folderName 的 SHA256：逐份拷贝各一份文件，
+    // 文件夹名里的特殊字符/长度都不进路径。
+    NSData *nameData = [app.folderName dataUsingEncoding:NSUTF8StringEncoding];
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(nameData.bytes, (CC_LONG)nameData.length, digest);
+    NSMutableString *hex = [NSMutableString stringWithCapacity:
+        CC_SHA256_DIGEST_LENGTH * 2];
+    for (NSInteger i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
+        [hex appendFormat:@"%02x", digest[i]];
+    }
+    return [directory URLByAppendingPathComponent:
+        [hex stringByAppendingPathExtension:@"png"]];
+}
+
++ (void)applyAppCustomizationsToApps:(NSArray<LCNPAppModel *> *)apps {
+    @try {
+        NSDictionary *map = [self appCustomizationsMap];
+        if (map.count == 0) return;
+        NSURL *directory = nil;
+        BOOL directoryResolved = NO;
+        for (LCNPAppModel *app in apps) {
+            if (app.isPluginPseudoApp || app.folderName.length == 0) {
+                continue;
+            }
+            NSDictionary *entry = map[app.folderName];
+            if (![entry isKindOfClass:[NSDictionary class]]) continue;
+            NSString *name = [LCNPStringFromObject(entry[@"name"])
+                stringByTrimmingCharactersInSet:
+                    [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if (name.length > 0 &&
+                ![name isEqualToString:app.displayName]) {
+                app.customDisplayName = name;
+            }
+            if ([entry[@"icon"] boolValue]) {
+                if (!directoryResolved) {
+                    directoryResolved = YES;
+                    directory = [self customIconsDirectoryURLCreating:NO];
+                }
+                NSURL *fileURL = directory == nil ? nil
+                    : [self customIconFileURLForApp:app creating:NO];
+                NSDictionary *attrs = fileURL == nil ? nil
+                    : [[NSFileManager defaultManager]
+                        attributesOfItemAtPath:fileURL.path error:NULL];
+                // 只记路径与版本不解码：扫描在后台，图标回主线程懒加载。
+                if (attrs != nil && [attrs fileSize] > 0 &&
+                    [attrs fileSize] < 4 * 1024 * 1024) {
+                    app.customIconPath = fileURL.path;
+                    app.hasUserCustomIcon = YES;
+                    NSTimeInterval version =
+                        [entry[@"iconVersion"] doubleValue];
+                    if (version <= 0) {
+                        version = [[attrs fileModificationDate]
+                            timeIntervalSince1970];
+                    }
+                    app.customIconVersion = version;
+                }
+            }
+        }
+    } @catch (NSException *exception) {
+        // 存档读不到就按原名原图标显示，不挡扫描。
+    }
+}
+
++ (BOOL)setCustomDisplayName:(NSString *)name
+                      forApp:(LCNPAppModel *)app {
+    if (app == nil || app.isPluginPseudoApp ||
+        app.folderName.length == 0) {
+        return NO;
+    }
+    @try {
+        NSString *trimmed = [name stringByTrimmingCharactersInSet:
+            [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        NSMutableDictionary *map = [self appCustomizationsMap];
+        NSMutableDictionary *entry = map[app.folderName];
+        if (entry == nil) {
+            entry = [NSMutableDictionary dictionary];
+            map[app.folderName] = entry;
+        }
+        // 空名/改回原名都算恢复默认，不留冗余存档。
+        if (trimmed.length == 0 ||
+            [trimmed isEqualToString:app.displayName]) {
+            [entry removeObjectForKey:@"name"];
+            trimmed = nil;
+        } else {
+            entry[@"name"] = trimmed;
+        }
+        if (entry.count == 0) [map removeObjectForKey:app.folderName];
+        if (![self saveAppCustomizationsMap:map]) return NO;
+        app.customDisplayName = trimmed;
+        return YES;
+    } @catch (NSException *exception) {
+        return NO;
+    }
+}
+
++ (BOOL)setCustomIconImage:(UIImage *)image
+                    forApp:(LCNPAppModel *)app {
+    if (app == nil || app.isPluginPseudoApp ||
+        app.folderName.length == 0) {
+        return NO;
+    }
+    @try {
+        NSMutableDictionary *map = [self appCustomizationsMap];
+        NSMutableDictionary *entry = map[app.folderName];
+        if (entry == nil) {
+            entry = [NSMutableDictionary dictionary];
+            map[app.folderName] = entry;
+        }
+        if (image == nil) {
+            // 恢复默认：删文件与存档标记，模型当场清掉，
+            // 桌面重建时回原图标（缓存有就直接上，没有分片加载）。
+            NSURL *fileURL = [self customIconFileURLForApp:app
+                                                  creating:NO];
+            if (fileURL != nil) {
+                [[NSFileManager defaultManager] removeItemAtURL:fileURL
+                                                          error:NULL];
+            }
+            [entry removeObjectForKey:@"icon"];
+            [entry removeObjectForKey:@"iconVersion"];
+            if (entry.count == 0) {
+                [map removeObjectForKey:app.folderName];
+            }
+            if (![self saveAppCustomizationsMap:map]) return NO;
+            app.customIconImage = nil;
+            app.customIconPath = nil;
+            app.hasUserCustomIcon = NO;
+            app.customIconVersion = 0;
+            return YES;
+        }
+        NSData *data = UIImagePNGRepresentation(image);
+        NSURL *fileURL = [self customIconFileURLForApp:app creating:YES];
+        if (data.length == 0 || fileURL == nil ||
+            ![data writeToURL:fileURL atomically:YES]) {
+            return NO;
+        }
+        NSTimeInterval version = [[NSDate date] timeIntervalSince1970];
+        entry[@"icon"] = @YES;
+        entry[@"iconVersion"] = @(version);
+        if (![self saveAppCustomizationsMap:map]) return NO;
+        app.customIconImage = image;
+        app.customIconPath = fileURL.path;
+        app.hasUserCustomIcon = YES;
+        app.customIconVersion = version;
+        return YES;
+    } @catch (NSException *exception) {
+        return NO;
     }
 }
 
@@ -2347,6 +2601,9 @@ void LCNPMarkAppOpenedForUpdates(LCNPAppModel *app) {
                               seen:seenFolderNames];
 
     NSMutableArray<LCNPAppModel *> *apps = [NSMutableArray arrayWithArray:bucket.allValues];
+    // 长按重命名/换图标存档套到模型（原名 displayName 不动，
+    // 更新对账/源匹配不受改名影响；图标只记路径不解码）。
+    [self applyAppCustomizationsToApps:apps];
     // 桌面顺序固定：绝不按 lastLaunched 最近打开重排（点开一个就
     // 置顶乱跳）。没存过自定义顺序时用稳定的名称序（同名按文件夹名
     // 定序，字典遍历顺序不影响结果）；存过自定义顺序的由桌面按

@@ -11619,8 +11619,8 @@ didCompleteWithError:(NSError *)error {
     // 包名认回原应用直接覆盖，不弹新装/覆盖选择。
     // 手动导入（下载页「导入安装」本地包）不静默覆盖：不认
     // 旧任务残留的覆盖目标、不改包名，原包交 LC，autoReplace
-    // 关掉后同包已装由宿主弹「新装/覆盖/取消」选项（见派发处
-    // 露原生界面）。源/商店/链接下载仍静默覆盖，不受影响。
+    // 关掉后同包已装由宿主在当前页弹「新装/覆盖/取消」选项，
+    // 不藏桌面、不切 LC 原生界面。源/商店/链接下载仍静默覆盖。
     BOOL manualImport = LCNPSBBool(job[@"isLocalFile"], NO);
     NSString *targetBundleID = manualImport ? nil
         : LCNPSBString(job[@"targetBundleIdentifier"]);
@@ -11881,7 +11881,7 @@ didCompleteWithError:(NSError *)error {
             BOOL targetAmbiguous = NO;
             // 手动导入同包已装才需宿主弹选项：核包后按真实
             // 包名查已装索引（含原包名挂载），回调里记标记，
-            // 派发时据此露原生界面让选项看得见、点得到。
+            // 派发时据此等用户在当前页选项里选新装/覆盖/取消。
             BOOL manualPrompt = manualImport &&
                 ipaBundleID.length > 0 &&
                 [byBundleSnapshot[ipaBundleID] count] > 0;
@@ -12133,16 +12133,14 @@ didCompleteWithError:(NSError *)error {
         LCNPSBString(job[@"iconURL"]) ?: @""];
     if (iconURL.host.length > 0) payload[@"iconURL"] = iconURL;
     // payload 留一份给看门狗：原地派发若完全没被宿主接住（无任何
-    // 宿主活动），超时露原生界面重发同一份，不让安装无声丢掉。
+    // 宿主活动），超时在当前页重发同一份，不让安装无声丢掉。
     if (job[@"id"] != nil) _dispatchPayloads[job[@"id"]] = [payload copy];
-    // 静默派发不藏桌面/不跳 LC 原生界面，当前页装完变打开。
-    // 唯一例外手动导入同包冲突：宿主选项框在 LC 原生界面，
-    // 先藏桌面露原生界面（带「桌面」浮动按钮可回），选项才
-    // 看得见点得到；装完成功收尾会自动回插件桌面。
+    // 不藏桌面/不跳 LC 原生界面：手动导入同包冲突也留在
+    // 当前下载页，宿主选项框从插件 key 窗口当前页弹出选
+    // 新装/覆盖/取消；派发前夺回 key window，防文件选择器
+    // 收起后 key 落在 LC 原生窗口、选项弹到原生界面去。
     if (manualPrompt) {
-        [engine updateJob:job values:@{@"dispatchRevealed": @YES}];
-        [[LCNPDesktopManager sharedManager]
-            hideDesktopToNativeInterface];
+        [[LCNPDesktopManager sharedManager] reclaimKeyWindow];
     }
     [[NSNotificationCenter defaultCenter]
         postNotificationName:@"InstallAppNotification"
@@ -12798,7 +12796,7 @@ didCompleteWithError:(NSError *)error {
             shouldFail = elapsed > 300.0;
             if (shouldFail) {
                 failMessage =
-                    @"等待选择安装方式超时（或已在 LC 里取消），已停止等待不堵后面的安装，点重试可重新发送";
+                    @"等待选择安装方式超时（或已取消），已停止等待不堵后面的安装，点重试可重新发送";
             }
         }
         if (shouldFail) {

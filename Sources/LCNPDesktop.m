@@ -7,6 +7,8 @@
 #import "LCNPSettings.h"
 #import "LCNPFloatingBall.h"
 #import <QuartzCore/QuartzCore.h>
+#import <PhotosUI/PhotosUI.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <objc/message.h>
 
 /// 商店单行转交桥（实现在 LCNPSourceBox.m）：桌面点按暂停/续传
@@ -687,7 +689,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
                                           (long)badgeCount];
     }
     if (self.app != nil) {
-        NSString *name = self.folderDisplayName ?: self.app.displayName;
+        NSString *name = self.folderDisplayName ?: self.app.effectiveDisplayName;
         NSMutableString *label =
             [NSMutableString stringWithString:name ?: @""];
         if (badgeCount > 0) [label appendString:@"，有可用更新"];
@@ -776,8 +778,9 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         sampleApp = self.folderMembers.firstObject;
     }
     if (outKey != NULL) {
-        *outKey = [NSString stringWithFormat:@"%@|%@",
-            sampleApp.folderName ?: @"", sampleApp.bundleId ?: @""];
+        *outKey = [NSString stringWithFormat:@"%@|%@|%.0f",
+            sampleApp.folderName ?: @"", sampleApp.bundleId ?: @"",
+            sampleApp.customIconVersion];
     }
     if (sampleApp.isPluginPseudoApp) {
         return sampleApp.customIconImage ?: [sampleApp cachedIconImage];
@@ -937,7 +940,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     }
     self.minusButton.hidden = !self.editing || app.isPluginPseudoApp ||
         self.installState != nil;
-    self.nameLabel.text = isFolder ? self.folderDisplayName : app.displayName;
+    self.nameLabel.text = isFolder ? self.folderDisplayName : app.effectiveDisplayName;
     self.nameLabel.hidden = !showsLabel;
     self.versionLabel.text = isFolder
         ? [NSString stringWithFormat:@"%ld 个应用",
@@ -1326,7 +1329,8 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 
 @interface LCNPDesktopViewController : UIViewController
     <UIScrollViewDelegate, UITableViewDataSource, UITableViewDelegate,
-     UITextFieldDelegate, UIGestureRecognizerDelegate>
+     UITextFieldDelegate, UIGestureRecognizerDelegate,
+     PHPickerViewControllerDelegate>
 @property (nonatomic, strong) NSArray<LCNPAppModel *> *apps;
 - (void)applyApps:(NSArray<LCNPAppModel *> *)apps;
 - (void)rebuildDock;
@@ -1395,6 +1399,9 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 @property (nonatomic, strong) LCNPAppUpdatesViewController *appUpdatesViewController;
 @property (nonatomic, strong) UIView *longPressMenuOverlayView;
 @property (nonatomic, assign) CGPoint longPressMenuStartPoint;
+/// 长按换图标：相册选图期间记住目标应用与代次，迟到回调不串应用。
+@property (nonatomic, strong) LCNPAppModel *pendingCustomIconApp;
+@property (nonatomic, assign) NSUInteger customIconPickGeneration;
 #pragma mark 长按菜单 / 编辑桌面状态
 @property (nonatomic, assign, getter=isEditingDesktop) BOOL editingDesktop;
 @property (nonatomic, strong) UIButton *editDoneButton;
@@ -1500,6 +1507,13 @@ oppositeMultitask:(BOOL)currentlyMultitask;
                   container:(NSString *)containerFolder;
 - (void)saveIconForApp:(LCNPAppModel *)app
               iconView:(LCNPAppIconView *)iconView;
+/// 长按重命名/换图标/恢复默认三项（桌面与文件夹成员菜单共用）。
+- (void)addCustomizationActionsTo:(NSMutableArray<NSDictionary *> *)actions
+                              app:(LCNPAppModel *)app
+                      closeFolder:(BOOL)closeFolder;
+- (void)renameApp:(LCNPAppModel *)app;
+- (void)changeIconForApp:(LCNPAppModel *)app;
+- (void)refreshAfterCustomizationForApp:(LCNPAppModel *)app;
 - (void)confirmDeleteApp:(LCNPAppModel *)app;
 - (void)confirmDeleteFolder:(LCNPAppModel *)app;
 - (void)showLongPressDeleteSheetForIconView:(LCNPAppIconView *)iconView;
@@ -1811,7 +1825,8 @@ oppositeMultitask:(BOOL)currentlyMultitask;
             @"• 日夜间模式：跟随系统 / 浅色 / 深色。\n"
             @"• 下载失败自动换镜像重试，断点续传。\n"
             @"• 主题变更：新增樱花春日、热带海岛、红枫秋日、极简渐变，自定义支持动态 GIF（相册 / 文件）。\n"
-            @"• 软件源下载页手动导入同包弹选项选新装 / 覆盖。\n\n";
+            @"• 软件源下载页手动导入同包弹选项选新装 / 覆盖。\n"
+            @"• 桌面应用长按可重命名、更换图标。\n\n";
         NSString *floatingText =
             @"悬浮按钮使用说明：\n"
             @"• 单击：展开竖列。\n"
@@ -4138,6 +4153,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
         [weakSelf removeFolderMember:member fromFolder:folder];
     }]];
     if (!member.isPluginPseudoApp) {
+        [self addCustomizationActionsTo:actions app:member closeFolder:YES];
         [actions addObject:[self glassMenuActionWithTitle:
             member.isHidden ? @"解锁隐藏应用" : @"隐藏应用"
             symbol:member.isHidden ? @"eye.fill" : @"eye.slash"
@@ -5571,6 +5587,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
             symbol:@"gear" destructive:NO handler:^{
             [weakSelf presentAppSettingsForApp:app];
         }]];
+        [self addCustomizationActionsTo:actions app:app closeFolder:NO];
         // LC 原生菜单原有选项一并保留（容器/数据/多任务/主屏幕/设置）。
         NSString *selectedContainer =
             [LCNPEnv selectedContainerFolderNameForApp:app];
@@ -5786,6 +5803,237 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     }
 }
 
+#pragma mark 长按重命名 / 换图标
+
+- (void)addCustomizationActionsTo:(NSMutableArray<NSDictionary *> *)actions
+                              app:(LCNPAppModel *)app
+                      closeFolder:(BOOL)closeFolder {
+    if (app == nil || app.isPluginPseudoApp ||
+        app.folderMemberNames.count > 1) {
+        return;
+    }
+    __weak typeof(self) weakSelf = self;
+    [actions addObject:[self glassMenuActionWithTitle:@"重命名"
+        symbol:@"pencil" destructive:NO handler:^{
+        if (closeFolder) [weakSelf closeFolderOverlayAnimated:NO];
+        [weakSelf renameApp:app];
+    }]];
+    [actions addObject:[self glassMenuActionWithTitle:@"更换图标"
+        symbol:@"photo" destructive:NO handler:^{
+        if (closeFolder) [weakSelf closeFolderOverlayAnimated:NO];
+        [weakSelf changeIconForApp:app];
+    }]];
+    if (app.customDisplayName.length > 0) {
+        [actions addObject:[self glassMenuActionWithTitle:@"恢复默认名称"
+            symbol:@"textformat" destructive:NO handler:^{
+            if (closeFolder) [weakSelf closeFolderOverlayAnimated:NO];
+            if ([LCNPEnv setCustomDisplayName:nil forApp:app]) {
+                [weakSelf refreshAfterCustomizationForApp:app];
+            } else {
+                [weakSelf showMessage:@"恢复默认名称失败，请重试"];
+            }
+        }]];
+    }
+    if (app.hasUserCustomIcon) {
+        [actions addObject:[self glassMenuActionWithTitle:@"恢复默认图标"
+            symbol:@"app.badge" destructive:NO handler:^{
+            if (closeFolder) [weakSelf closeFolderOverlayAnimated:NO];
+            if ([LCNPEnv setCustomIconImage:nil forApp:app]) {
+                [weakSelf refreshAfterCustomizationForApp:app];
+            } else {
+                [weakSelf showMessage:@"恢复默认图标失败，请重试"];
+            }
+        }]];
+    }
+}
+
+- (void)refreshAfterCustomizationForApp:(LCNPAppModel *)app {
+    // 缩略图/染色缓存键带图标版本，旧键自然失效；这里再清一份
+    // 搜索缩略图，免得搜索页还露旧图。整桌面重建同步
+    // 桌面/Dock/文件夹预览，当前页不跳（applyApps 保留页码）。
+    [self.thumbnailCache removeAllObjects];
+    // allApps 不含未显示的隐藏应用：合并 hiddenApps 再重建，
+    // 防临时显示的隐藏应用改名/换图标后其余隐藏记录被冲掉。
+    NSMutableArray<LCNPAppModel *> *all = [NSMutableArray
+        arrayWithArray:self.allApps ?: self.apps ?: @[]];
+    for (LCNPAppModel *candidate in self.hiddenApps ?: @[]) {
+        if (![all containsObject:candidate]) [all addObject:candidate];
+    }
+    [self applyApps:all];
+    if (self.searchOverlayView != nil &&
+        !self.searchOverlayView.hidden) {
+        [self refreshSearchResults];
+    }
+}
+
+- (void)renameApp:(LCNPAppModel *)app {
+    if (app == nil || app.isPluginPseudoApp ||
+        self.presentedViewController != nil) {
+        return;
+    }
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:@"重命名应用"
+                         message:[NSString stringWithFormat:
+                             @"原名称：%@\n只改插件桌面显示，"
+                             @"不改应用本身。清空恢复默认名称。",
+                             app.displayName ?: @"应用"]
+                  preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) weakSelf = self;
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
+        field.text = app.effectiveDisplayName;
+        field.placeholder = app.displayName ?: @"应用名称";
+        field.clearButtonMode = UITextFieldViewModeWhileEditing;
+        field.returnKeyType = UIReturnKeyDone;
+        field.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        field.autocorrectionType = UITextAutocorrectionTypeNo;
+    }];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消"
+        style:UIAlertActionStyleCancel handler:nil]];
+    if (app.customDisplayName.length > 0) {
+        [alert addAction:[UIAlertAction actionWithTitle:@"恢复默认"
+            style:UIAlertActionStyleDefault
+          handler:^(UIAlertAction *action) {
+            if ([LCNPEnv setCustomDisplayName:nil forApp:app]) {
+                [weakSelf refreshAfterCustomizationForApp:app];
+            } else {
+                [weakSelf showMessage:@"恢复默认名称失败，请重试"];
+            }
+        }]];
+    }
+    [alert addAction:[UIAlertAction actionWithTitle:@"好"
+        style:UIAlertActionStyleDefault
+      handler:^(UIAlertAction *action) {
+        NSString *name = [alert.textFields.firstObject.text
+            stringByTrimmingCharactersInSet:
+                [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        // 超长名桌面也只露一截，封顶 60 字防存档/标签被撑爆。
+        if (name.length > 60) {
+            name = [name substringToIndex:
+                [name rangeOfComposedCharacterSequencesForRange:
+                    NSMakeRange(0, 60)].length];
+        }
+        if ([LCNPEnv setCustomDisplayName:name forApp:app]) {
+            [weakSelf refreshAfterCustomizationForApp:app];
+        } else {
+            [weakSelf showMessage:@"重命名失败，请重试"];
+        }
+    }]];
+    [self presentViewController:alert animated:YES completion:^{
+        [alert.textFields.firstObject selectAll:nil];
+    }];
+}
+
+- (void)changeIconForApp:(LCNPAppModel *)app {
+    if (app == nil || app.isPluginPseudoApp ||
+        self.presentedViewController != nil) {
+        return;
+    }
+    self.pendingCustomIconApp = app;
+    self.customIconPickGeneration += 1;
+    PHPickerConfiguration *config = [[PHPickerConfiguration alloc] init];
+    config.selectionLimit = 1;
+    config.filter = [PHPickerFilter imagesFilter];
+    config.preferredAssetRepresentationMode =
+        PHPickerConfigurationAssetRepresentationModeCompatible;
+    PHPickerViewController *picker =
+        [[PHPickerViewController alloc] initWithConfiguration:config];
+    picker.delegate = self;
+    [self presentViewController:picker animated:YES completion:nil];
+}
+
+/// 选图居中方形裁切、缩到 512：图标格本身方形圆角，
+/// 长图不拉伸、超出部分裁掉，与原生图标口径一致。
+- (UIImage *)squareCustomIconFromImage:(UIImage *)image {
+    if (image == nil || image.size.width <= 0 ||
+        image.size.height <= 0) {
+        return nil;
+    }
+    CGFloat side = 512.0;
+    UIGraphicsImageRendererFormat *format =
+        [[UIGraphicsImageRendererFormat alloc] init];
+    format.scale = 1.0;
+    format.opaque = NO;
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc]
+        initWithSize:CGSizeMake(side, side) format:format];
+    return [renderer imageWithActions:
+        ^(UIGraphicsImageRendererContext *context) {
+        CGFloat scale = MAX(side / image.size.width,
+                            side / image.size.height);
+        CGSize drawSize = CGSizeMake(image.size.width * scale,
+                                     image.size.height * scale);
+        [image drawInRect:CGRectMake((side - drawSize.width) / 2.0,
+                                     (side - drawSize.height) / 2.0,
+                                     drawSize.width, drawSize.height)];
+    }];
+}
+
+- (void)finishCustomIconPickForApp:(LCNPAppModel *)app
+                        generation:(NSUInteger)generation
+                             image:(UIImage *)image {
+    if (generation != self.customIconPickGeneration ||
+        self.pendingCustomIconApp != app) {
+        return;
+    }
+    self.pendingCustomIconApp = nil;
+    UIImage *square = [self squareCustomIconFromImage:image];
+    if (square == nil ||
+        ![LCNPEnv setCustomIconImage:square forApp:app]) {
+        [self showMessage:@"更换图标失败，请换一张图片重试"];
+        return;
+    }
+    [self refreshAfterCustomizationForApp:app];
+}
+
+- (void)picker:(PHPickerViewController *)picker
+didFinishPicking:(NSArray<PHPickerResult *> *)results {
+    LCNPAppModel *app = self.pendingCustomIconApp;
+    NSUInteger generation = self.customIconPickGeneration;
+    NSItemProvider *provider = results.firstObject.itemProvider;
+    [picker dismissViewControllerAnimated:YES completion:nil];
+    if (app == nil || provider == nil) {
+        // 取消选图：清掉待选状态，不动原图标。
+        if (generation == self.customIconPickGeneration) {
+            self.pendingCustomIconApp = nil;
+        }
+        return;
+    }
+    __weak typeof(self) weakSelf = self;
+    // 静态图优先拿原始数据自己解码（同自定义背景口径），
+    // 拿不到再退回 loadObject 兜底一次。
+    [provider loadDataRepresentationForTypeIdentifier:UTTypeImage.identifier
+        completionHandler:^(NSData *data, NSError *error) {
+        UIImage *image = data.length > 0
+            ? [UIImage imageWithData:data] : nil;
+        if (image != nil) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [weakSelf finishCustomIconPickForApp:app
+                                          generation:generation
+                                               image:image];
+            });
+            return;
+        }
+        if (![provider canLoadObjectOfClass:[UIImage class]]) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [weakSelf finishCustomIconPickForApp:app
+                                          generation:generation
+                                               image:nil];
+            });
+            return;
+        }
+        [provider loadObjectOfClass:[UIImage class]
+                  completionHandler:^(id<NSItemProviderReading> object,
+                                      NSError *loadError) {
+            UIImage *loaded = [object isKindOfClass:[UIImage class]]
+                ? (UIImage *)object : nil;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [weakSelf finishCustomIconPickForApp:app
+                                          generation:generation
+                                               image:loaded];
+            });
+        }];
+    }];
+}
+
 - (void)confirmDeleteFolder:(LCNPAppModel *)folder {
     if (self.presentedViewController != nil) return;
     NSArray<LCNPAppModel *> *members = [self folderMembersForApp:folder];
@@ -5828,7 +6076,7 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     UIAlertController *alert = [UIAlertController
         alertControllerWithTitle:[NSString stringWithFormat:
                                      @"删除「%@」？",
-                                     app.displayName ?: @"应用"]
+                                     app.effectiveDisplayName ?: @"应用"]
                          message:@"保留数据只删应用包体，容器数据与"
                                  @"钥匙串保留，重装同包名可认回；"
                                  @"删除应用和数据无法撤销。"
@@ -6112,6 +6360,9 @@ oppositeMultitask:(BOOL)currentlyMultitask {
         }
     }
     [self saveFolderMap:map];
+    // 自定义名称/图标一并清：同 folderName 重装不串旧设置。
+    [LCNPEnv setCustomDisplayName:nil forApp:app];
+    [LCNPEnv setCustomIconImage:nil forApp:app];
     // Dock / 自定义排序 / 最近打开 / 选中容器一并清。
     NSMutableArray *dockNames = [NSMutableArray
         arrayWithArray:self.dockOrderNames ?: @[]];
@@ -7923,12 +8174,13 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     } else {
         NSMutableArray<LCNPAppModel *> *matches = [NSMutableArray array];
         for (LCNPAppModel *app in searchable) {
-            if (app.displayName.length == 0) {
-                continue;
-            }
-            NSRange range = [app.displayName rangeOfString:query
-                                                   options:NSCaseInsensitiveSearch];
-            if (range.location != NSNotFound) {
+            // 改名后新名原名都能搜到。
+            BOOL matched =
+                [app.effectiveDisplayName rangeOfString:query
+                    options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                [app.displayName rangeOfString:query
+                    options:NSCaseInsensitiveSearch].location != NSNotFound;
+            if (matched) {
                 [matches addObject:app];
             }
         }
@@ -7970,8 +8222,11 @@ heightForRowAtIndexPath:(NSIndexPath *)indexPath {
     if (app == nil) {
         return nil;
     }
-    UIImage *cached = app.folderName.length > 0
-        ? self.thumbnailCache[app.folderName] : nil;
+    NSString *thumbnailKey = app.folderName.length > 0
+        ? [NSString stringWithFormat:@"%@|%.0f", app.folderName,
+              app.customIconVersion] : nil;
+    UIImage *cached = thumbnailKey.length > 0
+        ? self.thumbnailCache[thumbnailKey] : nil;
     if (cached != nil) {
         return cached;
     }
@@ -7986,8 +8241,8 @@ heightForRowAtIndexPath:(NSIndexPath *)indexPath {
         [path addClip];
         [icon drawInRect:rect];
     }];
-    if (thumbnail != nil && app.folderName.length > 0) {
-        self.thumbnailCache[app.folderName] = thumbnail;
+    if (thumbnail != nil && thumbnailKey.length > 0) {
+        self.thumbnailCache[thumbnailKey] = thumbnail;
     }
     return thumbnail;
 }
@@ -8005,7 +8260,7 @@ heightForRowAtIndexPath:(NSIndexPath *)indexPath {
     }
     LCNPAppModel *app = self.searchResults[indexPath.row];
     cell.backgroundColor = [UIColor clearColor];
-    cell.textLabel.text = app.displayName;
+    cell.textLabel.text = app.effectiveDisplayName;
     cell.textLabel.textColor = [UIColor whiteColor];
     cell.textLabel.font = [UIFont systemFontOfSize:16.0];
     cell.imageView.image = [self thumbnailForApp:app];
