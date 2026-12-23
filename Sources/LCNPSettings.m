@@ -10,6 +10,7 @@
 #import <objc/message.h>
 #import <dlfcn.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <PhotosUI/PhotosUI.h>
 #import <CommonCrypto/CommonDigest.h>
 #import <sys/stat.h>
 
@@ -333,7 +334,7 @@ static UIColor *LCNPThemeColor(CGFloat r, CGFloat g, CGFloat b) {
 }
 
 + (NSArray<NSDictionary *> *)wallpaperThemes {
-    // 六套风景主题（程序绘制：天空渐变+光斑+剪影层次），无纯色。
+    // 九套主题（程序绘制）：八套风景（天空渐变+光斑+剪影层次）+ 一套极简渐变。
     static NSArray<NSDictionary *> *themes = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
@@ -356,6 +357,15 @@ static UIColor *LCNPThemeColor(CGFloat r, CGFloat g, CGFloat b) {
             @{@"id": @"desertDunes", @"name": @"沙丘黄昏", @"colors": @[
                 LCNPThemeColor(96, 48, 92), LCNPThemeColor(222, 110, 72),
                 LCNPThemeColor(252, 196, 110)]},
+            @{@"id": @"animeSky", @"name": @"动漫晴空", @"colors": @[
+                LCNPThemeColor(64, 128, 238), LCNPThemeColor(132, 188, 252),
+                LCNPThemeColor(255, 206, 224)]},
+            @{@"id": @"cityNight", @"name": @"城市夜景", @"colors": @[
+                LCNPThemeColor(8, 12, 42), LCNPThemeColor(34, 42, 104),
+                LCNPThemeColor(96, 58, 128)]},
+            @{@"id": @"minimalGradient", @"name": @"极简渐变", @"colors": @[
+                LCNPThemeColor(32, 48, 110), LCNPThemeColor(86, 96, 205),
+                LCNPThemeColor(46, 178, 190)]},
         ];
     });
     return themes;
@@ -375,6 +385,7 @@ static NSString *LCNPMappedWallpaperThemeID(NSString *themeID) {
             @"aurora": @"auroraLake",
             @"pureBlack": @"starrySnowMountain",
             @"pureWhite": @"beachDay",
+            @"nebulaSpace": @"minimalGradient",
         };
     });
     return legacy[themeID] ?: themeID;
@@ -519,6 +530,80 @@ static void LCNPDrawReflection(CGContextRef ctx, CGFloat w, CGFloat h,
     }
 }
 
+/// 动漫风飞鸟：两道小弧。
+static void LCNPDrawBirds(CGContextRef ctx, CGFloat w, CGFloat h,
+                          UIColor *color) {
+    const CGFloat birds[][3] = {{0.24, 0.24, 1.0}, {0.36, 0.19, 0.75},
+                                {0.62, 0.30, 0.85}, {0.72, 0.24, 0.6}};
+    CGContextSetStrokeColorWithColor(ctx, color.CGColor);
+    CGContextSetLineCap(ctx, kCGLineCapRound);
+    for (NSInteger i = 0; i < 4; i++) {
+        CGFloat cx = birds[i][0] * w, cy = birds[i][1] * h;
+        CGFloat s = w * 0.035 * birds[i][2];
+        CGContextSetLineWidth(ctx, MAX(1.4, w * 0.005 * birds[i][2]));
+        UIBezierPath *bird = [UIBezierPath bezierPath];
+        [bird moveToPoint:CGPointMake(cx - s, cy)];
+        [bird addQuadCurveToPoint:CGPointMake(cx, cy - s * 0.35)
+                     controlPoint:CGPointMake(cx - s * 0.5, cy - s * 0.55)];
+        [bird addQuadCurveToPoint:CGPointMake(cx + s, cy)
+                     controlPoint:CGPointMake(cx + s * 0.5, cy - s * 0.55)];
+        [bird stroke];
+    }
+}
+
+/// 城市天际线剪影 + 确定性亮窗；neon 为真时加粉/青霓虹竖条。
+static void LCNPDrawSkyline(CGContextRef ctx, CGFloat w, CGFloat h,
+                            CGFloat baseY, CGFloat maxH, uint32_t seed,
+                            UIColor *color, BOOL neon) {
+    uint32_t state = seed;
+    CGFloat x = -w * 0.02;
+    NSInteger index = 0;
+    while (x < w * 1.02) {
+        state = state * 1664525u + 1013904223u;
+        CGFloat bw = w * (0.07 + (state >> 8) % 60 / 1000.0);
+        state = state * 1664525u + 1013904223u;
+        CGFloat bh = h * maxH * (0.45 + (state >> 8) % 55 / 100.0);
+        CGFloat top = baseY * h - bh;
+        CGContextSetFillColorWithColor(ctx, color.CGColor);
+        CGContextFillRect(ctx, CGRectMake(x, top, bw, bh));
+        if (index % 3 == 1) { // 楼顶天线 + 红点
+            CGContextFillRect(ctx, CGRectMake(x + bw * 0.47, top - h * 0.035,
+                                              MAX(1.2, w * 0.004), h * 0.035));
+            LCNPDrawDisc(ctx, CGPointMake(x + bw * 0.49, top - h * 0.038),
+                         MAX(1.4, w * 0.005),
+                         [LCNPThemeColor(255, 70, 80)
+                             colorWithAlphaComponent:0.9]);
+        }
+        // 亮窗网格：确定性伪随机点亮，暖黄为主、少量青白。
+        CGFloat stepX = MAX(5.0, w * 0.022), stepY = MAX(7.0, h * 0.020);
+        for (CGFloat wy = top + stepY * 0.8; wy < baseY * h - stepY * 0.6;
+             wy += stepY) {
+            for (CGFloat wx = x + stepX * 0.6; wx < x + bw - stepX * 0.5;
+                 wx += stepX) {
+                state = state * 1664525u + 1013904223u;
+                if ((state >> 8) % 100 >= 42) continue;
+                UIColor *win = ((state >> 16) % 5 == 0)
+                    ? LCNPThemeColor(150, 230, 255)
+                    : LCNPThemeColor(255, 214, 140);
+                CGContextSetFillColorWithColor(ctx,
+                    [win colorWithAlphaComponent:0.85].CGColor);
+                CGContextFillRect(ctx, CGRectMake(wx, wy, stepX * 0.42,
+                                                  stepY * 0.45));
+            }
+        }
+        if (neon && index % 4 == 2) {
+            UIColor *sign = (index % 8 == 2) ? LCNPThemeColor(255, 90, 190)
+                                             : LCNPThemeColor(70, 225, 255);
+            CGContextSetFillColorWithColor(ctx,
+                [sign colorWithAlphaComponent:0.9].CGColor);
+            CGContextFillRect(ctx, CGRectMake(x + bw * 0.72, top + bh * 0.18,
+                                              MAX(2.0, w * 0.008), bh * 0.42));
+        }
+        x += bw + w * 0.008;
+        index++;
+    }
+}
+
 static void LCNPDrawScenery(CGContextRef ctx, NSString *themeID,
                             NSArray<UIColor *> *sky, CGSize size) {
     CGFloat w = size.width, h = size.height;
@@ -652,7 +737,7 @@ static void LCNPDrawScenery(CGContextRef ctx, NSString *themeID,
             [UIColor colorWithWhite:1.0 alpha:0.55]);
         const CGFloat sandTop[] = {0, 0.905, 0.34, 0.825, 0.68, 0.865, 1.0, 0.805};
         LCNPDrawRidge(ctx, w, h, sandTop, 4, LCNPThemeColor(250, 232, 182));
-    } else { // desertDunes
+    } else if ([themeID isEqualToString:@"desertDunes"]) {
         LCNPDrawGlow(ctx, CGPointMake(w * 0.68, h * 0.34), w * 0.52,
                      LCNPThemeColor(255, 190, 110));
         LCNPDrawDisc(ctx, CGPointMake(w * 0.68, h * 0.34), w * 0.085,
@@ -676,6 +761,67 @@ static void LCNPDrawScenery(CGContextRef ctx, NSString *themeID,
         CGContextSetStrokeColorWithColor(ctx,
             [LCNPThemeColor(255, 205, 140) colorWithAlphaComponent:0.8].CGColor);
         [crest stroke];
+    } else if ([themeID isEqualToString:@"animeSky"]) {
+        LCNPDrawGlow(ctx, CGPointMake(w * 0.82, h * 0.14), w * 0.45,
+                     LCNPThemeColor(255, 236, 170));
+        LCNPDrawDisc(ctx, CGPointMake(w * 0.82, h * 0.14), w * 0.06,
+                     LCNPThemeColor(255, 252, 226));
+        // 积云：粉影垫底、白云压上，动漫晴空感。
+        const CGFloat clouds[][3] = {{0.26, 0.20, 0.15}, {0.66, 0.34, 0.12},
+                                     {0.18, 0.44, 0.10}, {0.84, 0.52, 0.11},
+                                     {0.48, 0.58, 0.09}};
+        for (NSInteger i = 0; i < 5; i++) {
+            CGPoint c = CGPointMake(clouds[i][0] * w, clouds[i][1] * h);
+            LCNPDrawCloud(ctx, CGPointMake(c.x, c.y + h * 0.012),
+                          w * clouds[i][2],
+                          [LCNPThemeColor(255, 183, 213)
+                              colorWithAlphaComponent:0.75]);
+            LCNPDrawCloud(ctx, c, w * clouds[i][2],
+                          [UIColor colorWithWhite:1.0 alpha:0.96]);
+        }
+        LCNPDrawBirds(ctx, w, h,
+                      [LCNPThemeColor(44, 72, 140) colorWithAlphaComponent:0.8]);
+        const CGFloat far[] = {0, 0.74, 0.30, 0.64, 0.58, 0.73, 0.84, 0.65,
+                               1.0, 0.72};
+        LCNPDrawRidge(ctx, w, h, far, 5,
+            [LCNPThemeColor(116, 140, 220) colorWithAlphaComponent:0.75]);
+        const CGFloat hills[] = {0, 0.90, 0.36, 0.79, 0.70, 0.88, 1.0, 0.82};
+        LCNPDrawRidge(ctx, w, h, hills, 4, LCNPThemeColor(74, 184, 128));
+        const CGFloat meadow[] = {0, 1.0, 0.42, 0.90, 0.78, 0.97, 1.0, 0.93};
+        LCNPDrawRidge(ctx, w, h, meadow, 4, LCNPThemeColor(46, 160, 104));
+        // 樱花瓣点（确定性散布）。
+        uint32_t state = 13579;
+        for (NSInteger i = 0; i < 42; i++) {
+            state = state * 1664525u + 1013904223u;
+            CGFloat x = (state >> 8) % 1000 / 1000.0 * w;
+            state = state * 1664525u + 1013904223u;
+            CGFloat y = (0.30 + (state >> 8) % 1000 / 1000.0 * 0.62) * h;
+            state = state * 1664525u + 1013904223u;
+            CGFloat r = MAX(1.4, w * (0.004 + (state >> 8) % 50 / 10000.0));
+            LCNPDrawDisc(ctx, CGPointMake(x, y), r,
+                [LCNPThemeColor(255, 170, 205) colorWithAlphaComponent:0.85]);
+        }
+    } else if ([themeID isEqualToString:@"cityNight"]) {
+        LCNPDrawStars(ctx, w, h, 110, 97531, 0.46);
+        LCNPDrawGlow(ctx, CGPointMake(w * 0.80, h * 0.14), w * 0.30,
+                     LCNPThemeColor(210, 224, 255));
+        // 弯月：亮盘叠天空色圆咬掉一口。
+        LCNPDrawDisc(ctx, CGPointMake(w * 0.80, h * 0.14), w * 0.055,
+                     LCNPThemeColor(244, 247, 255));
+        LCNPDrawDisc(ctx, CGPointMake(w * 0.825, h * 0.128), w * 0.048,
+                     LCNPThemeColor(18, 24, 66));
+        LCNPDrawSkyline(ctx, w, h, 0.86, 0.42, 24680,
+                        LCNPThemeColor(30, 38, 84), NO);
+        LCNPDrawSkyline(ctx, w, h, 1.0, 0.34, 11223,
+                        LCNPThemeColor(10, 14, 38), YES);
+        // 街道暖光晕。
+        LCNPDrawGlow(ctx, CGPointMake(w * 0.5, h * 1.02), w * 0.65,
+                     LCNPThemeColor(255, 176, 96));
+    } else { // minimalGradient：只留渐变 + 两团柔光，无图形元素。
+        LCNPDrawGlow(ctx, CGPointMake(w * 0.18, h * 0.16), w * 0.75,
+                     LCNPThemeColor(110, 160, 255));
+        LCNPDrawGlow(ctx, CGPointMake(w * 0.88, h * 0.86), w * 0.70,
+                     LCNPThemeColor(70, 210, 200));
     }
 }
 
@@ -2766,7 +2912,11 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
 #pragma mark - 自定义背景页（渐变主题网格 + 相册 + 恢复默认）
 
 @interface LCNPWallpaperThemeViewController ()
-    <UIImagePickerControllerDelegate, UINavigationControllerDelegate>
+    <PHPickerViewControllerDelegate>
+@property (nonatomic, strong) UIView *photoLoadingView;
+@property (nonatomic, assign) BOOL photoLoading;
+- (void)showPhotoLoading:(NSString *)text;
+- (void)hidePhotoLoading;
 - (void)savePickedWallpaperFromInfo:(NSDictionary *)info;
 @end
 
@@ -2780,6 +2930,47 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [super viewDidLoad];
     LCNPApplyNativeTableStyle(self, @"自定义背景", nil);
     [self lcnp_installEdgeSwipeBackWithTarget:nil action:NULL];
+}
+
+- (void)showPhotoLoading:(NSString *)text {
+    self.photoLoading = YES;
+    [self.photoLoadingView removeFromSuperview];
+    UIView *overlay = [[UIView alloc] initWithFrame:self.view.bounds];
+    overlay.autoresizingMask =
+        UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    overlay.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.18];
+    UIView *card = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 168, 104)];
+    card.center = CGPointMake(CGRectGetMidX(overlay.bounds),
+                              CGRectGetMidY(overlay.bounds));
+    card.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin |
+        UIViewAutoresizingFlexibleRightMargin |
+        UIViewAutoresizingFlexibleTopMargin |
+        UIViewAutoresizingFlexibleBottomMargin;
+    card.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
+    card.layer.cornerRadius = 18;
+    card.layer.cornerCurve = kCACornerCurveContinuous;
+    UIActivityIndicatorView *spinner = [[UIActivityIndicatorView alloc]
+        initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleLarge];
+    spinner.center = CGPointMake(84, 38);
+    [spinner startAnimating];
+    UILabel *label = [[UILabel alloc] initWithFrame:CGRectMake(8, 66, 152, 24)];
+    label.text = text;
+    label.font = [UIFont systemFontOfSize:15 weight:UIFontWeightMedium];
+    label.textColor = [UIColor labelColor];
+    label.textAlignment = NSTextAlignmentCenter;
+    [card addSubview:spinner];
+    [card addSubview:label];
+    [overlay addSubview:card];
+    [self.view addSubview:overlay];
+    self.photoLoadingView = overlay;
+    [self.view layoutIfNeeded];
+    [CATransaction flush];
+}
+
+- (void)hidePhotoLoading {
+    self.photoLoading = NO;
+    [self.photoLoadingView removeFromSuperview];
+    self.photoLoadingView = nil;
 }
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -2797,7 +2988,7 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     }];
 }
 
-/// 网格几何：3 列 × 2 行六套风景，预览为竖版小壁纸比例，下方主题名。
+/// 网格几何：3 列九套风景（行数按主题数算），预览为竖版小壁纸比例，下方主题名。
 - (CGFloat)themeCellWidth {
     CGFloat available = CGRectGetWidth(self.tableView.bounds) - 32.0 - 32.0;
     return MAX(56.0, (available - 12.0 * 2.0) / 3.0);
@@ -2964,15 +3155,22 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     if (indexPath.section != 1) return;
     if (indexPath.row == 0) {
-        if (![UIImagePickerController isSourceTypeAvailable:
-                UIImagePickerControllerSourceTypePhotoLibrary]) {
-            LCNPShowAlert(self, @"打不开相册", @"这台设备暂时打不开相册。");
-            return;
-        }
-        UIImagePickerController *picker = [[UIImagePickerController alloc] init];
-        picker.sourceType = UIImagePickerControllerSourceTypePhotoLibrary;
-        picker.delegate = self;
-        [self presentViewController:picker animated:YES completion:nil];
+        if (self.photoLoading) return;
+        [self showPhotoLoading:@"正在打开相册…"];
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            PHPickerConfiguration *config = [[PHPickerConfiguration alloc] init];
+            config.selectionLimit = 1;
+            config.filter = [PHPickerFilter imagesFilter];
+            config.preferredAssetRepresentationMode =
+                PHPickerConfigurationAssetRepresentationModeCompatible;
+            PHPickerViewController *picker =
+                [[PHPickerViewController alloc] initWithConfiguration:config];
+            picker.delegate = weakSelf;
+            [weakSelf presentViewController:picker animated:YES completion:^{
+                [weakSelf hidePhotoLoading];
+            }];
+        });
         return;
     }
     if (![LCNPSettings hasCustomWallpaper] &&
@@ -2986,54 +3184,71 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     }
 }
 
-- (void)imagePickerController:(UIImagePickerController *)picker
-didFinishPickingMediaWithInfo:(NSDictionary *)info {
+- (void)picker:(PHPickerViewController *)picker
+didFinishPicking:(NSArray<PHPickerResult *> *)results {
+    NSItemProvider *provider = results.firstObject.itemProvider;
+    if (![provider canLoadObjectOfClass:[UIImage class]]) {
+        [picker dismissViewControllerAnimated:YES completion:nil];
+        return;
+    }
+    [self showPhotoLoading:@"正在处理图片…"];
     __weak typeof(self) weakSelf = self;
     [picker dismissViewControllerAnimated:YES completion:^{
-        [weakSelf savePickedWallpaperFromInfo:info];
+        [weakSelf showPhotoLoading:@"正在处理图片…"];
     }];
-}
-
-- (void)imagePickerControllerDidCancel:(UIImagePickerController *)picker {
-    [picker dismissViewControllerAnimated:YES completion:nil];
-}
-
-- (void)savePickedWallpaperFromInfo:(NSDictionary *)info {
-    @try {
-        UIImage *image = info[UIImagePickerControllerOriginalImage];
-        if (![image isKindOfClass:[UIImage class]]) {
-            LCNPShowAlert(self, @"设置失败", @"没有读到所选图片。");
+    [provider loadObjectOfClass:[UIImage class]
+              completionHandler:^(id<NSItemProviderReading> object,
+                                  NSError *error) {
+        UIImage *image = [object isKindOfClass:[UIImage class]]
+            ? (UIImage *)object : nil;
+        if (!image) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [weakSelf hidePhotoLoading];
+                LCNPShowAlert(weakSelf, @"设置失败", @"没有读到所选图片。");
+            });
             return;
         }
-        CGFloat longEdge = MAX(image.size.width, image.size.height);
-        UIImage *output = image;
-        if (longEdge > 2048.0) {
-            CGFloat scale = 2048.0 / longEdge;
-            CGSize size = CGSizeMake(MAX(1.0, image.size.width * scale),
-                                     MAX(1.0, image.size.height * scale));
-            UIGraphicsImageRenderer *renderer =
-                [[UIGraphicsImageRenderer alloc] initWithSize:size];
-            output = [renderer imageWithActions:
-                ^(UIGraphicsImageRendererContext *context) {
-                    [image drawInRect:CGRectMake(0, 0, size.width, size.height)];
-                }];
-        }
-        NSData *data = UIImageJPEGRepresentation(output, 0.88);
-        if (data.length == 0 || data.length > 8 * 1024 * 1024) {
-            LCNPShowAlert(self, @"设置失败", @"图片太大或无法保存，请换一张。");
-            return;
-        }
-        if (![LCNPSettings setCustomWallpaperData:data]) {
-            LCNPShowAlert(self, @"设置失败", @"背景保存失败，请重试。");
-            return;
-        }
-        // 相册图与主题二选一：选了图片取消主题，桌面只认图片。
-        [LCNPSettings setSelectedWallpaperThemeID:nil];
-        [[LCNPDesktopManager sharedManager] applyModuleSettings];
-        [self.tableView reloadData];
-    } @catch (NSException *exception) {
-        LCNPShowAlert(self, @"设置失败", @"设置背景时出错，请重试。");
-    }
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @try {
+                CGFloat longEdge = MAX(image.size.width, image.size.height);
+                UIImage *output = image;
+                if (longEdge > 1600.0) {
+                    CGFloat scale = 1600.0 / longEdge;
+                    CGSize size = CGSizeMake(MAX(1.0, image.size.width * scale),
+                                             MAX(1.0, image.size.height * scale));
+                    UIGraphicsImageRendererFormat *format =
+                        [UIGraphicsImageRendererFormat defaultFormat];
+                    format.scale = 1.0;
+                    format.opaque = YES;
+                    UIGraphicsImageRenderer *renderer =
+                        [[UIGraphicsImageRenderer alloc] initWithSize:size format:format];
+                    output = [renderer imageWithActions:
+                        ^(UIGraphicsImageRendererContext *context) {
+                            [image drawInRect:CGRectMake(0, 0, size.width, size.height)];
+                        }];
+                }
+                NSData *data = UIImageJPEGRepresentation(output, 0.82);
+                BOOL saved = data.length > 0 &&
+                    data.length <= 8 * 1024 * 1024 &&
+                    [LCNPSettings setCustomWallpaperData:data];
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [weakSelf hidePhotoLoading];
+                    if (!saved) {
+                        LCNPShowAlert(weakSelf, @"设置失败", @"图片太大或无法保存，请换一张。");
+                        return;
+                    }
+                    [LCNPSettings setSelectedWallpaperThemeID:nil];
+                    [[LCNPDesktopManager sharedManager] applyModuleSettings];
+                    [weakSelf.tableView reloadData];
+                });
+            } @catch (NSException *exception) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [weakSelf hidePhotoLoading];
+                    LCNPShowAlert(weakSelf, @"设置失败", @"设置背景时出错，请重试。");
+                });
+            }
+        });
+    }];
 }
 
 @end

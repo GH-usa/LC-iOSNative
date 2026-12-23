@@ -70,7 +70,7 @@ typedef NS_ENUM(NSInteger, LCNPDesktopLayoutMode) {
 + (void)setDesktopLayoutMode:(LCNPDesktopLayoutMode)mode;
 + (void)setDesktopLayoutDensity:(NSInteger)density;
 
-/// 内置风景主题六套（程序绘制，无纯色）：每项含 id / name / colors(天空渐变)。
+/// 内置主题九套（程序绘制，八套风景 + 一套极简渐变）：每项含 id / name / colors(渐变)。
 + (NSArray<NSDictionary *> *)wallpaperThemes;
 /// 已选主题 id（没选过或已恢复默认返回 nil）；选择双写 defaults 记住。
 + (nullable NSString *)selectedWallpaperThemeID;

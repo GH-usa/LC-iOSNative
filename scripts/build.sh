@@ -56,6 +56,7 @@ build() {
     -framework AVFoundation \
     -framework AVKit \
     -framework ImageIO \
+    -framework PhotosUI \
     -lz \
     -I Sources \
     "${sources[@]}" \
