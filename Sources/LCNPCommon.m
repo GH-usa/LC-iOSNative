@@ -1716,12 +1716,23 @@ void LCNPRecordInstalledUpdate(LCNPAppModel *app,
         }
         if (source.length > 0) record[@"sourceName"] = source;
         [records insertObject:record atIndex:0];
-        // 基线同步到当前版本，防随后对账重复记/把记录当存量清掉；
-        // lastOpened 不动，版本真变新时蓝点照常亮。
+        // 基线同步到当前版本，防随后对账重复记/把记录当存量清掉。
+        // 已装未打开蓝点双门控还要「打开版本比当前旧」：手动
+        // 导入新装/同版本覆盖时 lastOpened 已等于当前版本，
+        // 不压回去蓝点永远不亮。装完即未打开：打开版本记
+        // 更新前版本，同版本/新装记 0；打开后 MarkOpened
+        // 写回当前版本并标记录已打开，蓝点随之消失。
         known[key] = current;
+        NSMutableDictionary *lastOpened =
+            LCNPMutableDefaultsDictionary(@"lastOpenedVersionsV2");
+        lastOpened[key] = LCNPVersionIsNewer(current, from)
+            ? from : @"0";
+        app.hasUpdatedBlueDot = YES;
         NSUserDefaults *defaults = [LCNPEnv pluginDefaults];
         [defaults setObject:known
                      forKey:LCNPUpdateDefaultsKey(@"knownInstalledVersionsV2")];
+        [defaults setObject:lastOpened
+                     forKey:LCNPUpdateDefaultsKey(@"lastOpenedVersionsV2")];
         [defaults synchronize];
         LCNPSaveUpdateRecords(records);
     } @catch (NSException *exception) {

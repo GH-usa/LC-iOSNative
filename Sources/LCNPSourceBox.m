@@ -13254,17 +13254,22 @@ didCompleteWithError:(NSError *)error {
             // 终局才删改包、放行下一包。实际更新（含无 target
             // 但基线已有同名/同包）记最近更新，日期成功时刻
             // 由 Common 记 now。
-            // 手动导入只有落位在基线内旧文件夹（选了覆盖）
-            // 才记最近更新；选新装落新文件夹不记。
+            // 手动导入与商店/源更新同一套已装未打开标记：
+            // 选覆盖、选新装、新装落位都记未打开记录，回
+            // 桌面该软件标题左侧亮蓝点，打开后消失。旧口径
+            // 选新装不记、新装首次对账只记基线，蓝点不亮。
             BOOL recordUpdate = manualImport
-                ? (installed.folderName.length > 0 &&
-                   [baseline containsObject:installed.folderName])
+                ? YES
                 : (LCNPSBBool(job[@"dispatchWasUpdate"], NO) ||
                    fromVersion.length > 0 || baseline.count > 0 ||
                    targetBundleID.length > 0);
             if (recordUpdate) {
-                LCNPRecordInstalledUpdate(installed, fromVersion,
-                                          job[@"sourceName"]);
+                BOOL overwroteBaseline = installed.folderName.length > 0 &&
+                    [baseline containsObject:installed.folderName];
+                LCNPRecordInstalledUpdate(installed,
+                    (manualImport && !overwroteBaseline)
+                        ? @"" : fromVersion,
+                    job[@"sourceName"]);
             }
             [_dispatchPayloads removeObjectForKey:jobID];
             [_dispatchQueue removeObject:jobID];
