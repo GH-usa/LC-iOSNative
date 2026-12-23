@@ -605,10 +605,9 @@ UIColor *LCNPAverageColorForImage(UIImage *image) {
 }
 
 LCNPOpenEffectParams LCNPOpenEffectParamsCurrent(void) {
-    // C 弹出四周扩大（丝滑优化）：0.38 秒近临界阻尼弹簧，
-    // 少回弹不拖尾；图标轻放大 1.22 倍与内容同步交叉淡出，
-    // 桌面放大 1.03 退后。初速降低避免起步猛冲、末段发飘。
-    return (LCNPOpenEffectParams){0.38, 0.86, 0.32, 1.22, 0.03, 0.18, 1.03, 0.92};
+    // C 弹出四周扩大优化版：0.38 秒、阻尼 0.86、初速 0.32，
+    // 图标轻放大 1.22 倍淡出，桌面放大 1.03 退后。
+    return (LCNPOpenEffectParams){0.38, 0.86, 0.32, 1.22, 0.02, 0.20, 1.03, 0.88};
 }
 
 LCNPSwitcherEffectParams LCNPSwitcherEffectParamsCurrent(void) {

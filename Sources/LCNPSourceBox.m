@@ -575,16 +575,73 @@ static UILabel *LCNPSBLabel(NSString *text, CGFloat size, UIFontWeight weight, U
     return label;
 }
 
+/// 软件源全部按钮统一液态玻璃：真玻璃层（iOS 26 UIGlassEffect，
+/// 旧系统超薄材质）垫在标题/图标下，底色只作半透明 tint，
+/// 选中/锁定等状态改 backgroundColor 仍能透过玻璃显色。
+/// 文字一律单行完整显示：宽度够原字号，窄处自动缩字不截断。
+static void LCNPSBPrepareButtonText(UIButton *button) {
+    button.titleLabel.numberOfLines = 1;
+    button.titleLabel.lineBreakMode = NSLineBreakByClipping;
+    button.titleLabel.adjustsFontSizeToFitWidth = YES;
+    button.titleLabel.minimumScaleFactor = 0.70;
+    button.titleLabel.baselineAdjustment = UIBaselineAdjustmentAlignCenters;
+}
+
+static void LCNPSBApplyLiquidGlass(UIView *view, CGFloat cornerRadius,
+                                   UIColor *tint) {
+    if (view == nil) return;
+    view.layer.cornerRadius = cornerRadius;
+    view.layer.cornerCurve = kCACornerCurveContinuous;
+    view.clipsToBounds = YES;
+    if (tint != nil) {
+        // 实色 tint 降到 0.88 透玻璃；本就半透明的 tint 原样保留。
+        view.backgroundColor = CGColorGetAlpha(tint.CGColor) >= 0.99
+            ? [tint colorWithAlphaComponent:0.88] : tint;
+    }
+    UIVisualEffectView *glass = nil;
+    for (UIView *subview in view.subviews) {
+        if (subview.tag == 991001 &&
+            [subview isKindOfClass:[UIVisualEffectView class]]) {
+            glass = (UIVisualEffectView *)subview;
+            break;
+        }
+    }
+    if (glass == nil) {
+        glass = LCNPCreateLiquidGlassView(cornerRadius);
+        glass.tag = 991001;
+        glass.userInteractionEnabled = NO;
+        glass.frame = view.bounds;
+        glass.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                                 UIViewAutoresizingFlexibleHeight;
+        [view insertSubview:glass atIndex:0];
+    } else {
+        glass.frame = view.bounds;
+        glass.layer.cornerRadius = cornerRadius;
+        [view sendSubviewToBack:glass];
+    }
+    if ([view isKindOfClass:[UIButton class]]) {
+        LCNPSBPrepareButtonText((UIButton *)view);
+    }
+}
+
+/// 中性玻璃按钮底（导航/次要操作）：系统分组色半透明 + 玻璃层，
+/// 深浅色自动适配，不再用实灰底冒充玻璃。
+static void LCNPSBStyleNeutralGlassButton(UIButton *button,
+                                          CGFloat cornerRadius) {
+    LCNPSBApplyLiquidGlass(button, cornerRadius,
+        [[UIColor secondarySystemGroupedBackgroundColor]
+            colorWithAlphaComponent:0.62]);
+}
+
 static UIButton *LCNPSBBlueCapsule(NSString *title, NSString *symbol) {
-    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
-    button.backgroundColor = [UIColor colorWithRed:0.0 green:0.45 blue:0.95 alpha:1.0];
-    button.layer.cornerRadius = 18.0;
+    UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom];
+    LCNPSBApplyLiquidGlass(button, 18.0,
+        [UIColor colorWithRed:0.0 green:0.45 blue:0.95 alpha:1.0]);
     button.tintColor = [UIColor whiteColor];
     [button setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
     [button setTitle:title forState:UIControlStateNormal];
     button.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
-    button.titleLabel.lineBreakMode = NSLineBreakByClipping;
-    button.contentEdgeInsets = UIEdgeInsetsMake(0, 16, 0, 16);
+    button.contentEdgeInsets = UIEdgeInsetsMake(0, 14, 0, 14);
     if (symbol.length > 0) {
         [button setImage:LCNPSBSymbol(symbol, 15, [UIColor whiteColor])
                 forState:UIControlStateNormal];
@@ -12874,15 +12931,17 @@ static void LCNPSBStyleCard(UIView *card) {
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
     if (self == nil) return nil;
-    self.layer.cornerRadius = 15.0;
-    self.layer.cornerCurve = kCACornerCurveContinuous;
-    self.clipsToBounds = YES;
+    LCNPSBApplyLiquidGlass(self, 15.0, [UIColor systemBlueColor]);
     _fillView = [[UIView alloc] initWithFrame:CGRectZero];
     _fillView.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.38];
     _fillView.userInteractionEnabled = NO;
     [self addSubview:_fillView];
     _titleLabel = LCNPSBLabel(@"", 13.0, UIFontWeightSemibold, [UIColor whiteColor]);
     _titleLabel.textAlignment = NSTextAlignmentCenter;
+    _titleLabel.numberOfLines = 1;
+    _titleLabel.lineBreakMode = NSLineBreakByClipping;
+    _titleLabel.adjustsFontSizeToFitWidth = YES;
+    _titleLabel.minimumScaleFactor = 0.70;
     _titleLabel.userInteractionEnabled = NO;
     [self addSubview:_titleLabel];
     [self addTarget:self action:@selector(handleTap)
@@ -12897,7 +12956,7 @@ static void LCNPSBStyleCard(UIView *card) {
 - (void)layoutSubviews {
     [super layoutSubviews];
     self.layer.cornerRadius = self.bounds.size.height / 2.0;
-    _titleLabel.frame = self.bounds;
+    _titleLabel.frame = CGRectInset(self.bounds, 6.0, 0);
     CGFloat fraction = [(NSNumber *)objc_getAssociatedObject(self, @"fraction") doubleValue];
     _fillView.frame = CGRectMake(0, 0, self.bounds.size.width * fraction,
                                  self.bounds.size.height);
@@ -12981,7 +13040,8 @@ static void LCNPSBStyleCard(UIView *card) {
             title = @"安装失败"; color = [UIColor systemRedColor];
         }
     }
-    self.backgroundColor = color;
+    // 状态色作半透明 tint 透过玻璃，进度填充仍在玻璃上。
+    self.backgroundColor = [color colorWithAlphaComponent:0.88];
     _titleLabel.text = title;
     _titleLabel.font = [UIFont systemFontOfSize:compact ? 12.0 : 13.0
                                          weight:UIFontWeightSemibold];
@@ -13498,14 +13558,8 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
             self.traitCollection.userInterfaceStyle) {
         return;
     }
-    BOOL dark = self.traitCollection.userInterfaceStyle ==
-        UIUserInterfaceStyleDark;
-    _dockView.backgroundColor = dark
-        ? [UIColor colorWithWhite:0.16 alpha:0.82]
-        : [UIColor colorWithWhite:1.0 alpha:0.82];
-    _batchBar.backgroundColor = dark
-        ? [UIColor colorWithWhite:0.16 alpha:0.92]
-        : [UIColor colorWithWhite:1.0 alpha:0.92];
+    // 底部栏/批量栏已是液态玻璃 + 系统动态色 tint，
+    // 日夜间由玻璃材质与动态色自动适配，不再写死明暗底色。
     [self refreshDock];
     [self reloadAll];
 }
@@ -13546,8 +13600,9 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
     }
     UIButton *updates = _dockButtons.count > 2 ? _dockButtons[2] : nil;
     if (updates != nil) {
-        _dockBadge.frame = CGRectMake(CGRectGetMaxX(updates.frame) - 22.0,
-                                      CGRectGetMinY(updates.frame) - 2.0, 20.0, 16.0);
+        CGFloat badgeWidth = _dockBadge.text.length > 2 ? 26.0 : 20.0;
+        _dockBadge.frame = CGRectMake(CGRectGetMaxX(updates.frame) - badgeWidth - 2.0,
+                                      CGRectGetMinY(updates.frame) - 2.0, badgeWidth, 16.0);
     }
     _batchBar.frame = CGRectMake(16.0, CGRectGetMinY(_dockView.frame) - 62.0,
                                  width - 32.0, 52.0);
@@ -13699,9 +13754,7 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
 
 - (UIButton *)glassCircleButton:(NSString *)symbol action:(SEL)action {
     UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom];
-    button.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
-    button.layer.cornerRadius = 19.0;
-    button.layer.cornerCurve = kCACornerCurveContinuous;
+    LCNPSBStyleNeutralGlassButton(button, 19.0);
     [button setImage:LCNPSBSymbol(symbol, 16.0, [UIColor labelColor])
             forState:UIControlStateNormal];
     if (action != NULL) {
@@ -13712,9 +13765,8 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
 
 - (UIButton *)glassCapsuleButton:(NSString *)title action:(SEL)action {
     UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom];
-    button.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
-    button.layer.cornerRadius = 19.0;
-    button.layer.cornerCurve = kCACornerCurveContinuous;
+    LCNPSBStyleNeutralGlassButton(button, 19.0);
+    button.contentEdgeInsets = UIEdgeInsetsMake(0, 12, 0, 12);
     [button setTitle:title forState:UIControlStateNormal];
     [button setTitleColor:[UIColor labelColor] forState:UIControlStateNormal];
     button.titleLabel.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightSemibold];
@@ -13736,7 +13788,9 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
     CGFloat titleY = top + 46.0;
     UILabel *titleLabel = LCNPSBLabel(title, 38.0, UIFontWeightBold,
                                       [UIColor labelColor]);
-    titleLabel.frame = CGRectMake(20.0, titleY, 220.0, 46.0);
+    titleLabel.frame = CGRectMake(20.0, titleY, 260.0, 46.0);
+    titleLabel.adjustsFontSizeToFitWidth = YES;
+    titleLabel.minimumScaleFactor = 0.75;
     [pageView addSubview:titleLabel];
     CGFloat extraY = titleY + 52.0;
     CGFloat tableY = extraY;
@@ -13775,6 +13829,7 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
             [pageView addSubview:sort];
             [_sortButtons addObject:sort];
             _selectButton = [UIButton buttonWithType:UIButtonTypeCustom];
+            LCNPSBStyleNeutralGlassButton(_selectButton, 18.0);
             [_selectButton setImage:LCNPSBSymbol(@"circle", 24.0,
                 [UIColor secondaryLabelColor]) forState:UIControlStateNormal];
             _selectButton.frame = CGRectMake(0, titleY + 8.0, 36.0, 36.0);
@@ -13784,9 +13839,9 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
             [pageView addSubview:_selectButton];
             // 搜索框 + 源筛选 chips
             UIView *searchBox = [[UIView alloc] initWithFrame:CGRectZero];
-            searchBox.backgroundColor = LCNPSBCardColor();
-            searchBox.layer.cornerRadius = 14.0;
-            searchBox.layer.cornerCurve = kCACornerCurveContinuous;
+            LCNPSBApplyLiquidGlass(searchBox, 14.0,
+                [[UIColor secondarySystemGroupedBackgroundColor]
+                    colorWithAlphaComponent:0.62]);
             searchBox.tag = 9001;
             [pageView addSubview:searchBox];
             UIImageView *magnifier = [[UIImageView alloc]
@@ -13889,14 +13944,9 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
 
 - (void)buildDock {
     _dockView = [[UIView alloc] initWithFrame:CGRectZero];
-    BOOL dark = self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark;
-    _dockView.backgroundColor = dark
-        ? [UIColor colorWithWhite:0.16 alpha:0.82]
-        : [UIColor colorWithWhite:1.0 alpha:0.82];
-    _dockView.layer.cornerRadius = 28.0;
-    _dockView.layer.cornerCurve = kCACornerCurveContinuous;
-    _dockView.layer.borderWidth = 0.5;
-    _dockView.layer.borderColor = [UIColor separatorColor].CGColor;
+    LCNPSBApplyLiquidGlass(_dockView, 28.0,
+        [[UIColor secondarySystemGroupedBackgroundColor]
+            colorWithAlphaComponent:0.55]);
     _dockView.layer.shadowColor = [UIColor blackColor].CGColor;
     _dockView.layer.shadowOpacity = 0.14;
     _dockView.layer.shadowRadius = 16.0;
@@ -13909,8 +13959,8 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
     for (NSInteger i = 0; i < 4; i++) {
         UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom];
         button.tag = i;
-        button.layer.cornerRadius = 24.0;
-        button.layer.cornerCurve = kCACornerCurveContinuous;
+        LCNPSBApplyLiquidGlass(button, 24.0, [UIColor clearColor]);
+        button.contentEdgeInsets = UIEdgeInsetsMake(0, 4, 0, 4);
         [button setTitle:titles[i] forState:UIControlStateNormal];
         button.titleLabel.font = [UIFont systemFontOfSize:11.0 weight:UIFontWeightMedium];
         [button setImage:LCNPSBSymbol(symbols[i], 20.0, nil)
@@ -13951,7 +14001,8 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
             BOOL selected = i == _page;
             // 选中蓝底白字/白图标，未选中原样（透明底次级色）。
             button.backgroundColor = selected
-                ? [UIColor systemBlueColor] : [UIColor clearColor];
+                ? [[UIColor systemBlueColor] colorWithAlphaComponent:0.88]
+                : [UIColor clearColor];
             UIColor *color = selected ? [UIColor whiteColor]
                                       : [UIColor secondaryLabelColor];
             [button setTitleColor:color forState:UIControlStateNormal];
@@ -13977,7 +14028,7 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
     NSInteger badge = [_store badgeUpdateCount];
     [_dockView bringSubviewToFront:_dockBadge];
     _dockBadge.hidden = badge <= 0;
-    _dockBadge.text = badge > 99 ? @"99" : [NSString stringWithFormat:@"%ld", (long)badge];
+    _dockBadge.text = badge > 99 ? @"99+" : [NSString stringWithFormat:@"%ld", (long)badge];
 }
 
 - (void)dockTapped:(UIButton *)sender {
@@ -14006,16 +14057,12 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
 
 - (void)buildBatchBar {
     _batchBar = [[UIView alloc] initWithFrame:CGRectZero];
-    BOOL dark = self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark;
-    _batchBar.backgroundColor = dark
-        ? [UIColor colorWithWhite:0.16 alpha:0.92]
-        : [UIColor colorWithWhite:1.0 alpha:0.92];
-    _batchBar.layer.cornerRadius = 26.0;
-    _batchBar.layer.cornerCurve = kCACornerCurveContinuous;
-    _batchBar.layer.borderWidth = 0.5;
-    _batchBar.layer.borderColor = [UIColor separatorColor].CGColor;
+    LCNPSBApplyLiquidGlass(_batchBar, 26.0,
+        [[UIColor secondarySystemGroupedBackgroundColor]
+            colorWithAlphaComponent:0.62]);
     _batchBar.hidden = YES;
     UIButton *all = [UIButton buttonWithType:UIButtonTypeCustom];
+    LCNPSBStyleNeutralGlassButton(all, 20.0);
     [all setTitle:@"全选" forState:UIControlStateNormal];
     [all setTitleColor:[UIColor systemBlueColor] forState:UIControlStateNormal];
     all.titleLabel.font = [UIFont systemFontOfSize:15.0 weight:UIFontWeightSemibold];
@@ -14078,7 +14125,13 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
     UIButton *clearButton = [_pageViews[3] viewWithTag:9008];
     // 一行两个自适应宽度：均分可用宽度，文字完整显示；
     // 有已完成时右侧留清除按钮，两蓝按钮均分剩余宽度。
-    CGFloat clearWidth = clearButton.hidden ? 0 : 118.0;
+    // 清除按钮按标题实宽（带数量时更长），不截断文字；
+    // 两个蓝按钮均分剩余宽度，窄屏靠自动缩字完整显示。
+    CGFloat clearTitleWidth = [[clearButton titleForState:UIControlStateNormal]
+        sizeWithAttributes:@{NSFontAttributeName:
+            clearButton.titleLabel.font ?: [UIFont systemFontOfSize:14.0]}].width;
+    CGFloat clearWidth = clearButton.hidden ? 0
+        : MIN(width - 180.0, MAX(118.0, ceil(clearTitleWidth) + 28.0));
     CGFloat gap = 12.0;
     CGFloat pairWidth = width - 32.0 - clearWidth -
         (clearButton.hidden ? gap : gap * 2.0);
@@ -14086,7 +14139,7 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
     importButton.frame = CGRectMake(16.0, 152.0, eachWidth, 38.0);
     linkButton.frame = CGRectMake(16.0 + eachWidth + gap, 152.0,
                                   pairWidth - eachWidth, 38.0);
-    clearButton.frame = CGRectMake(width - 16.0 - 118.0, 152.0, 118.0, 38.0);
+    clearButton.frame = CGRectMake(width - 16.0 - clearWidth, 152.0, clearWidth, 38.0);
     UIButton *batchInstall = objc_getAssociatedObject(_batchBar, @"installButton");
     batchInstall.frame = CGRectMake(_batchBar.bounds.size.width - 112.0, 7.0, 104.0, 38.0);
     _batchLabel.frame = CGRectMake(70.0, 6.0,
@@ -14693,14 +14746,16 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
             weight:selected ? UIFontWeightBold : UIFontWeightMedium];
         [button setTitleColor:selected ? [UIColor whiteColor] : [UIColor labelColor]
                      forState:UIControlStateNormal];
-        button.backgroundColor = selected
-            ? [UIColor systemBlueColor]
-            : [UIColor secondarySystemGroupedBackgroundColor];
-        button.layer.cornerRadius = 21.0;
-        button.layer.cornerCurve = kCACornerCurveContinuous;
+        if (selected) {
+            LCNPSBApplyLiquidGlass(button, 21.0, [UIColor systemBlueColor]);
+        } else {
+            LCNPSBStyleNeutralGlassButton(button, 21.0);
+        }
+        button.contentEdgeInsets = UIEdgeInsetsMake(0, 15, 0, 15);
         CGSize size = [chip[@"name"] sizeWithAttributes:
             @{NSFontAttributeName: button.titleLabel.font}];
-        CGFloat chipWidth = MIN(220.0, size.width + 30.0);
+        // 源名多长 chip 多宽（横向滚动），不封顶截断。
+        CGFloat chipWidth = ceil(size.width) + 32.0;
         button.frame = CGRectMake(x, 0, chipWidth, 42.0);
         objc_setAssociatedObject(button, @"chipID", chip[@"id"],
                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -15213,9 +15268,8 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
     }
     if ([kind isEqualToString:@"allUpdate"]) {
         UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom];
-        button.backgroundColor = [UIColor systemBlueColor];
-        button.layer.cornerRadius = 18.0;
-        button.layer.cornerCurve = kCACornerCurveContinuous;
+        LCNPSBApplyLiquidGlass(button, 18.0, [UIColor systemBlueColor]);
+        button.contentEdgeInsets = UIEdgeInsetsMake(0, 16, 0, 16);
         [button setTitle:[NSString stringWithFormat:@"全部更新（%@）", row[@"count"]]
                 forState:UIControlStateNormal];
         [button setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
@@ -15241,6 +15295,7 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
        forControlEvents:UIControlEventTouchUpInside];
         [card addSubview:view];
         UIButton *dismiss = [UIButton buttonWithType:UIButtonTypeCustom];
+        LCNPSBStyleNeutralGlassButton(dismiss, 17.0);
         [dismiss setImage:LCNPSBSymbol(@"xmark", 12.0, [UIColor secondaryLabelColor])
                  forState:UIControlStateNormal];
         dismiss.frame = CGRectMake(width - 32.0 - 40.0, (height - 8.0 - 34.0) / 2.0,
@@ -15637,6 +15692,7 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
             [card addSubview:pill];
             if (isUpdate) {
                 UIButton *ellipsis = [UIButton buttonWithType:UIButtonTypeCustom];
+                LCNPSBStyleNeutralGlassButton(ellipsis, 13.0);
                 [ellipsis setImage:LCNPSBSymbol(@"ellipsis", 15.0,
                     [UIColor secondaryLabelColor]) forState:UIControlStateNormal];
                 ellipsis.frame = CGRectMake(width - 116.0, 4.0, 104.0, 24.0);
@@ -15709,6 +15765,7 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
             [card addSubview:pill];
             if (isUpdate) {
                 UIButton *ellipsis = [UIButton buttonWithType:UIButtonTypeCustom];
+                LCNPSBStyleNeutralGlassButton(ellipsis, 13.0);
                 [ellipsis setImage:LCNPSBSymbol(@"ellipsis", 14.0,
                     [UIColor secondaryLabelColor]) forState:UIControlStateNormal];
                 ellipsis.frame = CGRectMake(width - 42.0, 2.0, 36.0, 26.0);
@@ -15827,7 +15884,8 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
     [restore setTitle:@"恢复" forState:UIControlStateNormal];
     [restore setTitleColor:[UIColor systemBlueColor] forState:UIControlStateNormal];
     restore.titleLabel.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightSemibold];
-    restore.backgroundColor = [UIColor tertiarySystemFillColor];
+    LCNPSBStyleNeutralGlassButton(restore, 15.0);
+    restore.contentEdgeInsets = UIEdgeInsetsMake(0, 12, 0, 12);
     if (compact) {
         CGFloat buttonWidth = (width - 28.0) / 2.0;
         pill.frame = CGRectMake(10.0, height - 35.0, buttonWidth, 26.0);
@@ -15910,7 +15968,7 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
     UIButton *action = LCNPSBBlueCapsule(app != nil ? @"打开" : @"已更新",
                                          nil);
     if (app == nil) {
-        action.backgroundColor = [UIColor tertiarySystemFillColor];
+        action.backgroundColor = [[UIColor tertiarySystemFillColor] colorWithAlphaComponent:0.88];
         [action setTitleColor:[UIColor secondaryLabelColor]
                      forState:UIControlStateNormal];
     }
@@ -16134,6 +16192,7 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
                 [buttons addObject:send];
             }
             UIButton *share = [UIButton buttonWithType:UIButtonTypeCustom];
+            LCNPSBStyleNeutralGlassButton(share, 14.0);
             [share setImage:LCNPSBSymbol(@"square.and.arrow.up", 16.0,
                 [UIColor systemBlueColor]) forState:UIControlStateNormal];
             [share addAction:[UIAction actionWithHandler:
@@ -16142,6 +16201,7 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
             [buttons addObject:share];
         }
         UIButton *delete = [UIButton buttonWithType:UIButtonTypeCustom];
+        LCNPSBStyleNeutralGlassButton(delete, 14.0);
         [delete setImage:LCNPSBSymbol(@"trash", 15.0, [UIColor systemRedColor])
                 forState:UIControlStateNormal];
         [delete addAction:[UIAction actionWithHandler:
@@ -16184,7 +16244,7 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
                                                 : iconButtonWidth;
             if (isTitleButton) {
                 button.titleLabel.adjustsFontSizeToFitWidth = YES;
-                button.titleLabel.minimumScaleFactor = 0.85;
+                button.titleLabel.minimumScaleFactor = 0.70;
                 if (compact) {
                     button.titleLabel.font =
                         [UIFont systemFontOfSize:13.0
@@ -16781,9 +16841,8 @@ didOutputMetadataObjects:(NSArray<__kindof AVMetadataObject *> *)metadataObjects
         [button setImage:LCNPSBSymbol(symbols[i], 15.0, [UIColor systemBlueColor])
                 forState:UIControlStateNormal];
         button.titleLabel.font = [UIFont systemFontOfSize:15.0 weight:UIFontWeightMedium];
-        button.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
-        button.layer.cornerRadius = 14.0;
-        button.layer.cornerCurve = kCACornerCurveContinuous;
+        LCNPSBStyleNeutralGlassButton(button, 16.0);
+        button.contentEdgeInsets = UIEdgeInsetsMake(0, 16, 0, 16);
         button.frame = CGRectMake(16.0, 320.0 + i * 56.0, width - 32.0, 48.0);
         button.autoresizingMask = UIViewAutoresizingFlexibleWidth;
         button.tag = i;
@@ -16996,6 +17055,8 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     _codeField = [self field:@"解锁码" y:298.0];
     _codeField.text = _record[@"unlockCode"];
     UIButton *paste = [UIButton buttonWithType:UIButtonTypeCustom];
+    LCNPSBStyleNeutralGlassButton(paste, 16.0);
+    paste.contentEdgeInsets = UIEdgeInsetsMake(0, 16, 0, 16);
     [paste setTitle:@"粘贴剪贴板到 UDID" forState:UIControlStateNormal];
     [paste setTitleColor:[UIColor systemBlueColor] forState:UIControlStateNormal];
     paste.titleLabel.font = [UIFont systemFontOfSize:15.0 weight:UIFontWeightMedium];
@@ -17017,6 +17078,8 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     }
     [self.view addSubview:bind];
     UIButton *saveOnly = [UIButton buttonWithType:UIButtonTypeCustom];
+    LCNPSBStyleNeutralGlassButton(saveOnly, 16.0);
+    saveOnly.contentEdgeInsets = UIEdgeInsetsMake(0, 16, 0, 16);
     [saveOnly setTitle:@"只保存 UDID 并刷新" forState:UIControlStateNormal];
     [saveOnly setTitleColor:[UIColor systemBlueColor] forState:UIControlStateNormal];
     saveOnly.titleLabel.font = [UIFont systemFontOfSize:15.0 weight:UIFontWeightMedium];
@@ -17030,6 +17093,8 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
                        LCNPSBString(payload[@"website"]);
     if (payURL.length > 0) {
         UIButton *pay = [UIButton buttonWithType:UIButtonTypeCustom];
+        LCNPSBStyleNeutralGlassButton(pay, 16.0);
+        pay.contentEdgeInsets = UIEdgeInsetsMake(0, 16, 0, 16);
         [pay setTitle:@"去源站购买/获取解锁码" forState:UIControlStateNormal];
         [pay setTitleColor:[UIColor systemBlueColor] forState:UIControlStateNormal];
         pay.titleLabel.font = [UIFont systemFontOfSize:15.0 weight:UIFontWeightMedium];
@@ -17206,6 +17271,8 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     _textView.text = _initialText;
     [self.view addSubview:_textView];
     UIButton *paste = [UIButton buttonWithType:UIButtonTypeCustom];
+    LCNPSBStyleNeutralGlassButton(paste, 16.0);
+    paste.contentEdgeInsets = UIEdgeInsetsMake(0, 16, 0, 16);
     [paste setTitle:@"粘贴剪贴板" forState:UIControlStateNormal];
     [paste setTitleColor:[UIColor systemBlueColor] forState:UIControlStateNormal];
     paste.titleLabel.font = [UIFont systemFontOfSize:15.0 weight:UIFontWeightMedium];
@@ -17346,8 +17413,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
                                    UIViewAutoresizingFlexibleHeight;
     [self.view addSubview:_scrollView];
     UIButton *back = [UIButton buttonWithType:UIButtonTypeCustom];
-    back.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
-    back.layer.cornerRadius = 19.0;
+    LCNPSBStyleNeutralGlassButton(back, 19.0);
     [back setImage:LCNPSBSymbol(@"chevron.left", 16.0, [UIColor labelColor])
           forState:UIControlStateNormal];
     back.frame = CGRectMake(16.0, 54.0, 38.0, 38.0);
@@ -17540,8 +17606,8 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     if (failure.length > 0) {
         UIView *banner = [[UIView alloc]
             initWithFrame:CGRectMake(16.0, y, width - 32.0, 48.0)];
-        banner.backgroundColor = [[UIColor systemRedColor] colorWithAlphaComponent:0.14];
-        banner.layer.cornerRadius = 16.0;
+        LCNPSBApplyLiquidGlass(banner, 16.0,
+            [[UIColor systemRedColor] colorWithAlphaComponent:0.14]);
         UILabel *label = LCNPSBLabel(failure, 14.0, UIFontWeightMedium,
                                      [UIColor systemRedColor]);
         label.numberOfLines = 2;
@@ -17553,8 +17619,8 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     if ([state[@"kind"] isEqualToString:@"locked"]) {
         UIView *banner = [[UIView alloc]
             initWithFrame:CGRectMake(16.0, y, width - 32.0, 48.0)];
-        banner.backgroundColor = [[UIColor systemOrangeColor] colorWithAlphaComponent:0.16];
-        banner.layer.cornerRadius = 16.0;
+        LCNPSBApplyLiquidGlass(banner, 16.0,
+            [[UIColor systemOrangeColor] colorWithAlphaComponent:0.16]);
         UILabel *label = LCNPSBLabel(@"这个应用需要解锁后才能下载", 14.0,
                                      UIFontWeightMedium, [UIColor systemOrangeColor]);
         label.frame = CGRectMake(14.0, 4.0, width - 140.0, 40.0);
@@ -17582,9 +17648,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
                 [_store latestVersionForApp:memberApp];
             BOOL locked = LCNPSBBool(memberLatest[@"locked"], NO);
             UIButton *row = [UIButton buttonWithType:UIButtonTypeCustom];
-            row.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
-            row.layer.cornerRadius = 16.0;
-            row.layer.cornerCurve = kCACornerCurveContinuous;
+            LCNPSBStyleNeutralGlassButton(row, 16.0);
             row.frame = CGRectMake(16.0, y, width - 32.0, 52.0);
             UIImageView *radio = [[UIImageView alloc] initWithImage:
                 LCNPSBSymbol(selected ? @"largecircle.fill.circle" : @"circle",
@@ -17597,6 +17661,8 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
                 locked ? @" · 需解锁" : @""],
                 15.0, UIFontWeightMedium, [UIColor labelColor]);
             label.frame = CGRectMake(46.0, 0, width - 110.0, 52.0);
+            label.adjustsFontSizeToFitWidth = YES;
+            label.minimumScaleFactor = 0.75;
             [row addSubview:label];
             objc_setAssociatedObject(row, @"sourceID", member[@"sourceID"],
                                      OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -17644,9 +17710,9 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
         for (NSDictionary *versionInfo in versions) {
             UIView *row = [[UIView alloc]
                 initWithFrame:CGRectMake(16.0, y, width - 32.0, 56.0)];
-            row.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
-            row.layer.cornerRadius = 16.0;
-            row.layer.cornerCurve = kCACornerCurveContinuous;
+            LCNPSBApplyLiquidGlass(row, 16.0,
+                [[UIColor secondarySystemGroupedBackgroundColor]
+                    colorWithAlphaComponent:0.62]);
             UILabel *label = LCNPSBLabel([NSString stringWithFormat:@"%@ · %@%@",
                 versionInfo[@"version"] ?: @"?",
                 LCNPSBBytes([versionInfo[@"size"] longLongValue]),
@@ -17659,7 +17725,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
             [row addSubview:label];
             BOOL locked = LCNPSBBool(versionInfo[@"locked"], NO);
             UIButton *download = LCNPSBBlueCapsule(locked ? @"需解锁" : @"下载", nil);
-            if (locked) download.backgroundColor = [UIColor systemOrangeColor];
+            if (locked) download.backgroundColor = [[UIColor systemOrangeColor] colorWithAlphaComponent:0.88];
             download.frame = CGRectMake(width - 32.0 - 88.0, 11.0, 76.0, 34.0);
             objc_setAssociatedObject(download, @"version", versionInfo,
                                      OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -17762,8 +17828,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     _revealLimit = 120;
     CGFloat width = self.view.bounds.size.width;
     UIButton *back = [UIButton buttonWithType:UIButtonTypeCustom];
-    back.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
-    back.layer.cornerRadius = 19.0;
+    LCNPSBStyleNeutralGlassButton(back, 19.0);
     [back setImage:LCNPSBSymbol(@"chevron.left", 16.0, [UIColor labelColor])
           forState:UIControlStateNormal];
     back.frame = CGRectMake(16.0, 54.0, 38.0, 38.0);
@@ -17771,8 +17836,8 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
    forControlEvents:UIControlEventTouchUpInside];
     [self.view addSubview:back];
     UIButton *sort = [UIButton buttonWithType:UIButtonTypeCustom];
-    sort.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
-    sort.layer.cornerRadius = 19.0;
+    LCNPSBStyleNeutralGlassButton(sort, 19.0);
+    sort.contentEdgeInsets = UIEdgeInsetsMake(0, 10, 0, 10);
     [sort setTitle:[_store sortTitle] forState:UIControlStateNormal];
     _sortButton = sort;
     [sort setTitleColor:[UIColor labelColor] forState:UIControlStateNormal];
@@ -17783,8 +17848,7 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     sort.menu = [_store sortMenu];
     [self.view addSubview:sort];
     UIButton *layout = [UIButton buttonWithType:UIButtonTypeCustom];
-    layout.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
-    layout.layer.cornerRadius = 19.0;
+    LCNPSBStyleNeutralGlassButton(layout, 19.0);
     [layout setImage:LCNPSBSymbol([_store layoutModeForPage:4] == 1
         ? @"rectangle.grid.1x2" : @"square.grid.2x2", 16.0, [UIColor labelColor])
             forState:UIControlStateNormal];
@@ -17796,6 +17860,8 @@ didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     UILabel *title = LCNPSBLabel([_store sourceNameForRecord:_record], 32.0,
                                  UIFontWeightBold, [UIColor labelColor]);
     title.frame = CGRectMake(20.0, 100.0, width - 40.0, 42.0);
+    title.adjustsFontSizeToFitWidth = YES;
+    title.minimumScaleFactor = 0.60;
     title.autoresizingMask = UIViewAutoresizingFlexibleWidth;
     [self.view addSubview:title];
     _table = [[UITableView alloc]
@@ -17963,9 +18029,9 @@ heightForRowAtIndexPath:(NSIndexPath *)indexPath {
     }
     UIView *banner = [[UIView alloc]
         initWithFrame:CGRectMake(16.0, 4.0, width - 32.0, height - 8.0)];
-    banner.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
-    banner.layer.cornerRadius = 16.0;
-    banner.layer.cornerCurve = kCACornerCurveContinuous;
+    LCNPSBApplyLiquidGlass(banner, 16.0,
+        [[UIColor secondarySystemGroupedBackgroundColor]
+            colorWithAlphaComponent:0.62]);
     [cell.contentView addSubview:banner];
     if ([kind isEqualToString:@"empty"]) {
         UILabel *label = LCNPSBLabel(@"这个源里暂时没有应用", 16.0,
@@ -17984,6 +18050,9 @@ heightForRowAtIndexPath:(NSIndexPath *)indexPath {
     if ([kind isEqualToString:@"cooldown"]) {
         label.textColor = [UIColor systemRedColor];
         UIButton *clear = [UIButton buttonWithType:UIButtonTypeCustom];
+        LCNPSBStyleNeutralGlassButton(clear, 16.0);
+        clear.titleLabel.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightSemibold];
+        clear.contentEdgeInsets = UIEdgeInsetsMake(0, 8, 0, 8);
         [clear setTitle:@"解除冷却" forState:UIControlStateNormal];
         [clear setTitleColor:[UIColor systemBlueColor]
                     forState:UIControlStateNormal];
@@ -17997,6 +18066,9 @@ heightForRowAtIndexPath:(NSIndexPath *)indexPath {
         [banner addSubview:clear];
     } else if ([kind isEqualToString:@"error"]) {
         UIButton *detail = [UIButton buttonWithType:UIButtonTypeCustom];
+        LCNPSBStyleNeutralGlassButton(detail, 16.0);
+        detail.titleLabel.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightSemibold];
+        detail.contentEdgeInsets = UIEdgeInsetsMake(0, 6, 0, 6);
         [detail setTitle:@"详情" forState:UIControlStateNormal];
         [detail setTitleColor:[UIColor systemBlueColor] forState:UIControlStateNormal];
         detail.frame = CGRectMake(width - 32.0 - 104.0, 8.0, 48.0, 32.0);
@@ -18006,6 +18078,9 @@ heightForRowAtIndexPath:(NSIndexPath *)indexPath {
             }] forControlEvents:UIControlEventTouchUpInside];
         [banner addSubview:detail];
         UIButton *retry = [UIButton buttonWithType:UIButtonTypeCustom];
+        LCNPSBStyleNeutralGlassButton(retry, 16.0);
+        retry.titleLabel.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightSemibold];
+        retry.contentEdgeInsets = UIEdgeInsetsMake(0, 6, 0, 6);
         [retry setTitle:@"重试" forState:UIControlStateNormal];
         [retry setTitleColor:[UIColor systemBlueColor] forState:UIControlStateNormal];
         retry.frame = CGRectMake(width - 32.0 - 56.0, 8.0, 48.0, 32.0);

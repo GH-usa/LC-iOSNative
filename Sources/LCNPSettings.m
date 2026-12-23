@@ -1325,7 +1325,6 @@ titleForFooterInSection:(NSInteger)section {
             } else if ([self.latestUpdateInfo[@"isNewer"] boolValue]) {
                 detail = [NSString stringWithFormat:@"发现新版本 v%@，点按查看",
                     self.latestUpdateInfo[@"version"] ?: @""];
-            }
             LCNPConfigureNativeCell(cell,
                 LCNPSymbolSquareImage(@"arrow.down.circle.fill",
                     [UIColor systemGreenColor]),
