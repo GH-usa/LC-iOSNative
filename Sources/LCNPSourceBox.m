@@ -11870,6 +11870,7 @@ didCompleteWithError:(NSError *)error {
         @"dispatchManualPromptReturnedToDesktop": @NO,
         @"dispatchManualPromptSeenAt": @0,
         @"dispatchManualPromptGoneAt": @0,
+        @"dispatchManualPromptRelocatingAt": @0,
         // 手动导入清掉旧覆盖目标（防对账按旧目标判第二份），
         // 目标文件夹记同包最高版那份作覆盖落位参照；多份时
         // 用户覆盖别份靠新鲜 installationDate 认成功。
@@ -12170,8 +12171,6 @@ didCompleteWithError:(NSError *)error {
     // 源/商店/链接静默覆盖 autoReplace=YES；手动导入本地包
     // autoReplace=NO，同包已装时宿主弹新装/覆盖/取消选项。
     BOOL manualImport = LCNPSBBool(job[@"isLocalFile"], NO);
-    BOOL manualPrompt = manualImport &&
-        LCNPSBBool(job[@"dispatchManualPrompt"], NO);
     BOOL autoReplace = !manualImport;
     NSMutableDictionary *payload = [@{
         @"url": installURL,
@@ -12201,18 +12200,16 @@ didCompleteWithError:(NSError *)error {
     // payload 留一份给看门狗：原地派发若完全没被宿主接住（无任何
     // 宿主活动），超时在当前页重发同一份，不让安装无声丢掉。
     if (job[@"id"] != nil) _dispatchPayloads[job[@"id"]] = [payload copy];
-    // 不藏桌面/不跳 LC 原生界面：手动导入同包冲突也留在
-    // 当前下载页，宿主选项框从插件 key 窗口当前页弹出选
-    // 新装/覆盖/取消；派发前夺回 key window，防文件选择器
-    // 收起后 key 落在 LC 原生窗口、选项弹到原生界面去。
-    // 选新装/覆盖后宿主开始落位，对账认到活动即回桌面
-    // 看图标安装进度；选取消无落位活动，留在下载页。
-    if (manualPrompt) {
+    // 不藏桌面/不跳 LC 原生界面：软件源下载页导入安装留在
+    // 当前页，宿主选项框必须在当前页弹选新装/覆盖/终止，
+    // 不能跳去原版 LC 弹窗。派发前夺回 key window 并盯守：
+    // 宿主弹窗若挂到原生窗口，盯守把它搬回当前插件页重弹
+    // （见 manualPromptWatcherTick）；选完立刻回桌面。
+    // 同包预判没认出时也盯，防弹窗无人搬走跳原版。
+    if (manualImport) {
         [[LCNPDesktopManager sharedManager] reclaimKeyWindow];
-        // 派发前就盯住宿主选项框：弹窗一出现立刻认领终止
-        // 按钮，点终止当场结束等待，不靠 2 秒轮询猜消失。
         [self startManualPromptWatcherIfNeeded];
-    } else if (!manualImport) {
+    } else {
         // 商店/源更新静默覆盖：宿主 3.8.0 不认 autoReplace，
         // 同包已装仍弹新装/覆盖选择并把界面带回 LC 原版。
         // 派发前夺回插件 key 窗口保住商店页，并启动同一套
@@ -12473,7 +12470,6 @@ didCompleteWithError:(NSError *)error {
         [dispatch isEqualToString:@"pausedDispatch"] &&
         LCNPSBBool(job[@"dispatchWasWaiting"], NO);
     if (!LCNPSBBool(job[@"isLocalFile"], NO) ||
-        !LCNPSBBool(job[@"dispatchManualPrompt"], NO) ||
         (![dispatch isEqualToString:@"waitingResult"] &&
          !pausedWaiting)) {
         return;
@@ -12625,8 +12621,15 @@ didCompleteWithError:(NSError *)error {
         BOOL pausedWaiting =
             [dispatch isEqualToString:@"pausedDispatch"] &&
             LCNPSBBool(job[@"dispatchWasWaiting"], NO);
+        // 只盯真会弹同包选项的导入：预判标记或派发基线里
+        // 有同包拷贝。新装无冲突不盯，不误认宿主原生弹窗。
+        NSDictionary *baselineMtimes =
+            [job[@"dispatchBaselineFolderMtimes"]
+                isKindOfClass:[NSDictionary class]]
+                ? job[@"dispatchBaselineFolderMtimes"] : @{};
         if (!LCNPSBBool(job[@"isLocalFile"], NO) ||
-            !LCNPSBBool(job[@"dispatchManualPrompt"], NO) ||
+            (!LCNPSBBool(job[@"dispatchManualPrompt"], NO) &&
+             baselineMtimes.count == 0) ||
             LCNPSBBool(job[@"dispatchRewriting"], NO) ||
             (![dispatch isEqualToString:@"waitingResult"] &&
              !pausedWaiting)) {
@@ -12677,6 +12680,11 @@ didCompleteWithError:(NSError *)error {
     UIAlertController *alert = [self manualPromptAlertController];
     BOOL matches = [self alert:alert matchesManualPromptJob:selected];
     if (alert == nil || !matches) {
+        // 弹窗正从宿主窗口搬回当前页的间隙不算消失：
+        // 不记 goneAt、不停盯守，防误判用户终止。
+        NSTimeInterval relocatingAt =
+            [selected[@"dispatchManualPromptRelocatingAt"] doubleValue];
+        if (relocatingAt > 0 && now - relocatingAt < 10.0) return;
         if (seenAt > 0 && goneAt <= 0) {
             [engine updateJob:selected values:@{
                 @"dispatchManualPromptGoneAt": @(now),
@@ -12699,35 +12707,137 @@ didCompleteWithError:(NSError *)error {
     if (objc_getAssociatedObject(alert, LCNPManualPromptWrappedKey) != nil) {
         return;
     }
-    for (UIAlertAction *action in alert.actions) {
-        NSString *title = action.title ?: @"";
-        BOOL terminate =
-            [title containsString:@"终止安装"] ||
-            [title.lowercaseString containsString:@"abort installation"];
-        if (!terminate) continue;
-        @try {
-            id originalHandler = [action valueForKey:@"handler"];
-            if (originalHandler == nil) return;
+    // 认领全部选项：先走宿主原 handler（新装/覆盖落位或
+    // 终止中止），选完立刻回插件桌面，不停原版 LC/源页。
+    // 任一 handler 取不到就整框不碰、回退原弹窗，绝不
+    // 半包装把选择弄丢。
+    NSMutableArray<NSDictionary *> *captured = [NSMutableArray array];
+    @try {
+        for (UIAlertAction *action in alert.actions) {
+            id handler = [action valueForKey:@"handler"];
+            if (handler == nil) return;
+            NSString *title = action.title ?: @"";
+            BOOL terminate =
+                [title containsString:@"终止安装"] ||
+                [title.lowercaseString
+                    containsString:@"abort installation"];
+            [captured addObject:@{
+                @"action": action,
+                @"handler": handler,
+                @"title": title,
+                @"style": @(action.style),
+                @"terminate": @(terminate),
+            }];
+        }
+    } @catch (NSException *exception) {
+        return;
+    }
+    if (captured.count == 0) return;
+    __weak typeof(self) weakSelf = self;
+    void (^makeWrapped)(NSDictionary *,
+                        void (^)(void (^)(UIAlertAction *))) =
+        ^(NSDictionary *item,
+          void (^setHandler)(void (^)(UIAlertAction *))) {
             void (^original)(UIAlertAction *) =
-                (void (^)(UIAlertAction *))originalHandler;
-            __weak typeof(self) weakSelf = self;
+                (void (^)(UIAlertAction *))item[@"handler"];
+            BOOL terminate = [item[@"terminate"] boolValue];
             void (^wrapped)(UIAlertAction *) =
                 ^(UIAlertAction *tappedAction) {
-                    // 先走宿主原中止（抛 InstallUserAbort、
-                    // 清 Payload、不落位），再收尾插件任务；
-                    // 不重复派发、不静默覆盖。
                     original(tappedAction);
-                    [weakSelf noteManualPromptTerminatedForJobID:jobID];
+                    if (terminate) {
+                        [weakSelf
+                            noteManualPromptTerminatedForJobID:jobID];
+                    }
+                    NSDictionary *job =
+                        [[LCNPSBDownloadEngine sharedEngine]
+                            jobWithID:jobID];
+                    if (job != nil) {
+                        [[LCNPSBDownloadEngine sharedEngine]
+                            updateJob:job values:@{
+                                @"dispatchManualPromptReturnedToDesktop":
+                                    @YES,
+                            }];
+                    }
+                    [[LCNPDesktopManager sharedManager]
+                        showDesktopForManualImportInstallProgress];
                 };
-            [action setValue:wrapped forKey:@"handler"];
-            if ([action valueForKey:@"handler"] == nil) return;
-            objc_setAssociatedObject(alert, LCNPManualPromptWrappedKey,
-                                     jobID,
-                                     OBJC_ASSOCIATION_COPY_NONATOMIC);
+            setHandler(wrapped);
+        };
+    UIViewController *presenter = [[LCNPDesktopManager sharedManager]
+        installPromptPresentingViewController];
+    BOOL onPluginPage = presenter != nil &&
+        alert.view.window != nil &&
+        alert.view.window == presenter.view.window;
+    if (presenter == nil || onPluginPage) {
+        // 已在当前插件页（或拿不到当前页回退原框）：原地
+        // 包装全部选项，选完回桌面。
+        @try {
+            for (NSDictionary *item in captured) {
+                UIAlertAction *action = item[@"action"];
+                makeWrapped(item,
+                    ^(void (^wrapped)(UIAlertAction *)) {
+                        [action setValue:wrapped forKey:@"handler"];
+                    });
+                if ([action valueForKey:@"handler"] == nil) return;
+            }
         } @catch (NSException *exception) {
-            // 包装失败不影响宿主弹窗与终止本身，对账兜底。
+            return;
         }
+        objc_setAssociatedObject(alert, LCNPManualPromptWrappedKey,
+                                 jobID,
+                                 OBJC_ASSOCIATION_COPY_NONATOMIC);
         return;
+    }
+    // 宿主弹窗挂在原版 LC 窗口：克隆一份同文案同选项，
+    // 关掉宿主框后在当前插件页重弹。原 handler 逐个保留，
+    // 选择语义不变，只改弹窗位置和选后落点。
+    UIAlertController *clone = [UIAlertController
+        alertControllerWithTitle:alert.title
+                         message:alert.message
+                  preferredStyle:alert.preferredStyle];
+    for (NSDictionary *item in captured) {
+        __block UIAlertAction *cloneAction = nil;
+        makeWrapped(item, ^(void (^wrapped)(UIAlertAction *)) {
+            cloneAction = [UIAlertAction
+                actionWithTitle:item[@"title"]
+                          style:[item[@"style"] integerValue]
+                        handler:wrapped];
+        });
+        if (cloneAction == nil) return;
+        [clone addAction:cloneAction];
+    }
+    if (alert.preferredAction != nil) {
+        NSUInteger preferredIndex =
+            [alert.actions indexOfObject:alert.preferredAction];
+        if (preferredIndex != NSNotFound &&
+            preferredIndex < clone.actions.count) {
+            clone.preferredAction = clone.actions[preferredIndex];
+        }
+    }
+    objc_setAssociatedObject(alert, LCNPManualPromptWrappedKey,
+                             jobID,
+                             OBJC_ASSOCIATION_COPY_NONATOMIC);
+    objc_setAssociatedObject(clone, LCNPManualPromptWrappedKey,
+                             jobID,
+                             OBJC_ASSOCIATION_COPY_NONATOMIC);
+    [engine updateJob:selected values:@{
+        @"dispatchManualPromptRelocatingAt": @(now),
+        @"dispatchManualPromptSeenAt": @(now),
+        @"dispatchManualPromptGoneAt": @0,
+    }];
+    alert.view.hidden = YES;
+    void (^presentClone)(void) = ^{
+        UIViewController *top = [[LCNPDesktopManager sharedManager]
+            installPromptPresentingViewController] ?: presenter;
+        if (top.presentedViewController == nil) {
+            [top presentViewController:clone animated:YES
+                            completion:nil];
+        }
+    };
+    if (alert.presentingViewController != nil) {
+        [alert dismissViewControllerAnimated:NO completion:presentClone];
+    } else {
+        presentClone();
     }
 }
 
@@ -12880,7 +12990,9 @@ didCompleteWithError:(NSError *)error {
                     @"dispatchManualPromptGoneAt": @0,
                 }];
             } else if (manualPromptVisible == 0 && seenAt > 0 &&
-                       goneAt <= 0) {
+                       goneAt <= 0 &&
+                       now - [job[@"dispatchManualPromptRelocatingAt"]
+                                  doubleValue] >= 10.0) {
                 [engine updateJob:job values:@{
                     @"dispatchManualPromptGoneAt": @(now),
                 }];

@@ -9214,6 +9214,29 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
     });
 }
 
+- (UIViewController *)installPromptPresentingViewController {
+    @try {
+        if (self.desktopWindow == nil ||
+            self.mode != LCNPDesktopModeVisible ||
+            self.desktopWindow.hidden) {
+            return nil;
+        }
+        [self.desktopWindow makeKeyWindow];
+        UIViewController *top = self.desktopWindow.rootViewController;
+        while (top.presentedViewController != nil &&
+               ![top.presentedViewController
+                   isKindOfClass:[UIAlertController class]]) {
+            top = top.presentedViewController;
+        }
+        if (top == nil || top.view.window != self.desktopWindow) {
+            return nil;
+        }
+        return top;
+    } @catch (NSException *exception) {
+        return nil;
+    }
+}
+
 - (void)showDesktopFromEscape {
     [self clearLaunchVisuals];
     self.homeDesktopPinned = YES;

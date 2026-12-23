@@ -27,6 +27,10 @@ NS_ASSUME_NONNULL_BEGIN
 /// 手动导入同包已在宿主选项里选新装/覆盖：回插件桌面，
 /// 让安装进度直接显示在桌面图标上。客体在前台时不抢回。
 - (void)showDesktopForManualImportInstallProgress;
+/// 当前插件页顶层 VC（源下载页等当前页）：宿主安装选项框
+/// 搬到当前页弹时从它呈现，不跳 LC 原生界面。桌面隐藏
+/// 逃生/客体前台时返回 nil，调用方回退原弹窗不抢回。
+- (nullable UIViewController *)installPromptPresentingViewController;
 
 /// 客体可见性变化（客体模块轮询回调）：可见时自动藏桌面，全关后恢复。
 /// 逃生到原生界面期间只同步浮动按钮显隐，不抢回桌面。
