@@ -9054,6 +9054,23 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
     });
 }
 
+- (void)showDesktopForManualImportInstallProgress {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @try {
+            if (self.desktopWindow == nil) return;
+            // 用户若已进客体，不为安装进度把人从应用里拽回桌面；
+            // 下载页/原生界面两种落点都回插件桌面看图标进度。
+            if (self.mode == LCNPDesktopModeAutoHiddenByGuest ||
+                self.mode == LCNPDesktopModeUnderGuest) {
+                return;
+            }
+            [self forceShowDesktopSelectingTab:0];
+            [self.desktopViewController refreshDesktopInstallStates];
+        } @catch (NSException *exception) {
+        }
+    });
+}
+
 - (void)showDesktopFromEscape {
     [self clearLaunchVisuals];
     self.homeDesktopPinned = YES;

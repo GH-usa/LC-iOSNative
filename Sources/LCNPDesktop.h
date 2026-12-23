@@ -24,6 +24,9 @@ NS_ASSUME_NONNULL_BEGIN
 /// 商店/源内更新交 LC 安装完成：回插件商店页（最近更新），
 /// 不把人留在 LC 原生界面靠逃生按钮自己找回。
 - (void)showAppUpdatesPageAfterInstall;
+/// 手动导入同包已在宿主选项里选新装/覆盖：回插件桌面，
+/// 让安装进度直接显示在桌面图标上。客体在前台时不抢回。
+- (void)showDesktopForManualImportInstallProgress;
 
 /// 客体可见性变化（客体模块轮询回调）：可见时自动藏桌面，全关后恢复。
 /// 逃生到原生界面期间只同步浮动按钮显隐，不抢回桌面。

@@ -11285,7 +11285,9 @@ didCompleteWithError:(NSError *)error {
         BOOL scoped = [fileURL startAccessingSecurityScopedResource];
         @try {
             NSString *extension = fileURL.pathExtension.lowercaseString;
-            BOOL isAPK = [extension isEqualToString:@"apk"];
+            // 选择器已只放行 .ipa，这里再兜底拦截：非 .ipa
+            // 一律不拷贝、不入队（APK、zip 等都不收）。
+            if (![extension isEqualToString:@"ipa"]) continue;
             NSString *jobID = [NSUUID UUID].UUIDString;
             NSURL *directory = [LCNPSBSubdirectory(@"Downloads")
                 URLByAppendingPathComponent:jobID isDirectory:YES];
@@ -11293,7 +11295,7 @@ didCompleteWithError:(NSError *)error {
                                      withIntermediateDirectories:YES
                                                       attributes:nil error:NULL];
             NSString *fileName = fileURL.lastPathComponent.length > 0
-                ? fileURL.lastPathComponent : (isAPK ? @"app.apk" : @"app.ipa");
+                ? fileURL.lastPathComponent : @"app.ipa";
             NSURL *destination = [directory URLByAppendingPathComponent:fileName];
             NSError *error = nil;
             if (![[NSFileManager defaultManager] copyItemAtURL:fileURL
@@ -11311,7 +11313,7 @@ didCompleteWithError:(NSError *)error {
                 @"urlString": @"",
                 @"totalBytes": size ?: @0,
                 @"fileName": fileName,
-                @"isAPK": @(isAPK),
+                @"isAPK": @NO,
                 @"sourceName": @"本地文件",
                 @"isLocalFile": @YES,
                 @"state": @"completed",
@@ -11321,20 +11323,18 @@ didCompleteWithError:(NSError *)error {
                 @"segments": @[],
             } mutableCopy];
             if (batchID.length > 0) job[@"batchID"] = batchID;
-            if (!isAPK) {
-                NSDictionary *info = LCNPSBInspectIPAFile(destination);
-                if (info[@"bundleIdentifier"] != nil) {
-                    job[@"bundleIdentifier"] = info[@"bundleIdentifier"];
-                    job[@"realBundleIdentifier"] = info[@"bundleIdentifier"];
-                }
-                if (info[@"name"] != nil) job[@"appName"] = info[@"name"];
-                if (info[@"version"] != nil) job[@"version"] = info[@"version"];
-                if (info[@"build"] != nil) job[@"build"] = info[@"build"];
-                if (info[@"iconData"] != nil) {
-                    NSURL *iconURL = [directory URLByAppendingPathComponent:@"icon.png"];
-                    [info[@"iconData"] writeToURL:iconURL atomically:YES];
-                    job[@"localIconPath"] = iconURL.path;
-                }
+            NSDictionary *info = LCNPSBInspectIPAFile(destination);
+            if (info[@"bundleIdentifier"] != nil) {
+                job[@"bundleIdentifier"] = info[@"bundleIdentifier"];
+                job[@"realBundleIdentifier"] = info[@"bundleIdentifier"];
+            }
+            if (info[@"name"] != nil) job[@"appName"] = info[@"name"];
+            if (info[@"version"] != nil) job[@"version"] = info[@"version"];
+            if (info[@"build"] != nil) job[@"build"] = info[@"build"];
+            if (info[@"iconData"] != nil) {
+                NSURL *iconURL = [directory URLByAppendingPathComponent:@"icon.png"];
+                [info[@"iconData"] writeToURL:iconURL atomically:YES];
+                job[@"localIconPath"] = iconURL.path;
             }
             NSDictionary *enqueued =
                 [[LCNPSBDownloadEngine sharedEngine] enqueueJob:job];
@@ -11421,14 +11421,18 @@ didCompleteWithError:(NSError *)error {
     NSString *dispatch = current[@"dispatchState"];
     // 已交宿主等待确认的不能打回 deferred 重发：宿主可能
     // 正在装，重发会重复派发/装成第二份。已装完成功的
-    // 也不重发（resume 已完成任务的回调会走到这里）。
+    // 自动回调也不重发（resume 已完成任务的回调会走到
+    // 这里）；唯一例外是下载页导入包的「安装」按钮手动
+    // 点按（manual 且本地文件）：用保留的原包再装一次，
+    // 不用重新导入，仍走手动导入弹新装/覆盖/取消口径。
     if ([dispatch isEqualToString:@"waitingResult"]) {
         // 已交宿主不重发，但看门狗定时器可能已停（改包阶段/
         // 重启残留）：立刻对账一次并确保定时器在跑，不干等。
         [self checkPendingDispatches];
         return;
     }
-    if ([dispatch isEqualToString:@"succeeded"]) {
+    if ([dispatch isEqualToString:@"succeeded"] &&
+        !(manual && LCNPSBBool(current[@"isLocalFile"], NO))) {
         return;
     }
     if ([dispatch isEqualToString:@"pausedDispatch"] && !manual &&
@@ -11762,6 +11766,11 @@ didCompleteWithError:(NSError *)error {
     // 包名对上目标=替换完成（文件夹变了也算成功，不卡 92%），
     // 包名对不上=装成第二份立刻判失败。
     NSMutableArray<NSString *> *baselineFolders = [NSMutableArray array];
+    // 手动导入多份同包时用户可覆盖任意一份：逐份记派发前
+    // 文件时刻，选后哪份被宿主落位都能认出已选安装（只记
+    // 最高版那份会漏掉覆盖别份，回桌面看进度就晚了）。
+    NSMutableDictionary<NSString *, NSNumber *> *baselineFolderMtimes =
+        [NSMutableDictionary dictionary];
     NSString *baselineVersion = existing.versionString ?: @"";
     for (LCNPAppModel *copy in [self installedCopiesUnsorted]) {
         BOOL sameBundle =
@@ -11787,6 +11796,27 @@ didCompleteWithError:(NSError *)error {
                 baselineVersion = copy.versionString;
             }
         }
+        if (manualImport && sameBundle && copy.folderName.length > 0 &&
+            copy.appURL.path.length > 0 &&
+            baselineFolderMtimes[copy.folderName] == nil) {
+            NSTimeInterval copyMtime = 0;
+            NSFileManager *fm = [NSFileManager defaultManager];
+            for (NSString *path in @[
+                     copy.appURL.path,
+                     [copy.appURL.path
+                         stringByAppendingPathComponent:@"LCAppInfo.plist"],
+                     [copy.appURL.path
+                         stringByAppendingPathComponent:@"Info.plist"]]) {
+                NSDate *modified = [fm attributesOfItemAtPath:path
+                                                        error:NULL]
+                    [NSFileModificationDate];
+                if (modified != nil) {
+                    copyMtime = MAX(copyMtime,
+                                    modified.timeIntervalSince1970);
+                }
+            }
+            baselineFolderMtimes[copy.folderName] = @(copyMtime);
+        }
     }
     // 原地覆盖文件证据基线：目标目录/LCAppInfo 修改时刻与
     // installationDate，装完同版本靠它们变化+静默期判成功。
@@ -11810,6 +11840,7 @@ didCompleteWithError:(NSError *)error {
     }
     [engine updateJob:job values:@{
         @"dispatchBaselineFolders": baselineFolders,
+        @"dispatchBaselineFolderMtimes": baselineFolderMtimes,
         @"dispatchState": @"waitingResult",
         @"dispatchStartedAt": @([NSDate date].timeIntervalSince1970),
         @"dispatchMessage": [NSNull null],
@@ -11822,6 +11853,7 @@ didCompleteWithError:(NSError *)error {
                                    targetBundleID.length > 0 ||
                                    baselineFolders.count > 0)),
         @"dispatchManualPrompt": @NO,
+        @"dispatchManualPromptReturnedToDesktop": @NO,
         // 手动导入清掉旧覆盖目标（防对账按旧目标判第二份），
         // 目标文件夹记同包最高版那份作覆盖落位参照；多份时
         // 用户覆盖别份靠新鲜 installationDate 认成功。
@@ -12106,6 +12138,7 @@ didCompleteWithError:(NSError *)error {
         @"dispatchLastResentAt": @0,
         @"dispatchHostActive": @NO,
         @"dispatchLastHostActivityAt": @0,
+        @"dispatchManualPromptReturnedToDesktop": @NO,
     }];
     // 源/商店/链接静默覆盖 autoReplace=YES；手动导入本地包
     // autoReplace=NO，同包已装时宿主弹新装/覆盖/取消选项。
@@ -12139,6 +12172,8 @@ didCompleteWithError:(NSError *)error {
     // 当前下载页，宿主选项框从插件 key 窗口当前页弹出选
     // 新装/覆盖/取消；派发前夺回 key window，防文件选择器
     // 收起后 key 落在 LC 原生窗口、选项弹到原生界面去。
+    // 选新装/覆盖后宿主开始落位，对账认到活动即回桌面
+    // 看图标安装进度；选取消无落位活动，留在下载页。
     if (manualPrompt) {
         [[LCNPDesktopManager sharedManager] reclaimKeyWindow];
     }
@@ -12218,6 +12253,54 @@ didCompleteWithError:(NSError *)error {
         if (modified != nil &&
             modified.timeIntervalSince1970 > baselineMtime + 1.0) {
             latest = MAX(latest, modified.timeIntervalSince1970);
+        }
+    }
+    // 手动导入选覆盖任意一份同包拷贝都算宿主已开始安装：
+    // 基线内每份按各自派发前时刻比，选前没动过的旧拷贝
+    // 不误报，选取消也不会有落位变化。选新装走上面的
+    // 基线外新拷贝。认到活动后对账回桌面看安装进度。
+    BOOL manualPrompt = LCNPSBBool(job[@"isLocalFile"], NO) &&
+        LCNPSBBool(job[@"dispatchManualPrompt"], NO);
+    NSDictionary *baselineFolderMtimes =
+        [job[@"dispatchBaselineFolderMtimes"]
+            isKindOfClass:[NSDictionary class]]
+            ? job[@"dispatchBaselineFolderMtimes"] : @{};
+    if (manualPrompt && baselineFolderMtimes.count > 0) {
+        NSString *sourceBundleID =
+            LCNPSBString(job[@"bundleIdentifier"]);
+        for (LCNPAppModel *copy in [self installedCopiesUnsorted]) {
+            NSNumber *folderBaseline =
+                baselineFolderMtimes[copy.folderName ?: @""];
+            if (![folderBaseline isKindOfClass:[NSNumber class]] ||
+                copy.appURL.path.length == 0) {
+                continue;
+            }
+            BOOL sameBundle =
+                (realBundleID.length > 0 &&
+                 ([copy.bundleId isEqualToString:realBundleID] ||
+                  [copy.originalBundleId
+                      isEqualToString:realBundleID])) ||
+                (sourceBundleID.length > 0 &&
+                 ([copy.bundleId isEqualToString:sourceBundleID] ||
+                  [copy.originalBundleId
+                      isEqualToString:sourceBundleID]));
+            if (!sameBundle) continue;
+            for (NSString *path in @[
+                     copy.appURL.path,
+                     [copy.appURL.path
+                         stringByAppendingPathComponent:@"LCAppInfo.plist"],
+                     [copy.appURL.path
+                         stringByAppendingPathComponent:@"Info.plist"]]) {
+                NSDate *modified = [fm attributesOfItemAtPath:path
+                                                        error:NULL]
+                    [NSFileModificationDate];
+                if (modified != nil &&
+                    modified.timeIntervalSince1970 >
+                        folderBaseline.doubleValue + 1.0) {
+                    latest = MAX(latest,
+                                 modified.timeIntervalSince1970);
+                }
+            }
         }
     }
     return latest;
@@ -12308,6 +12391,18 @@ didCompleteWithError:(NSError *)error {
                 @"dispatchHostActive": @YES,
                 @"dispatchLastHostActivityAt": @(lastActivity),
             }];
+        }
+        // 手动导入弹窗选新装/覆盖后宿主才开始落位：认到
+        // 宿主活动就回桌面看图标安装进度，只跳一次。选
+        // 取消无落位活动，不跳走；还没选时也不提前回桌面。
+        if (manualPrompt && !pausedWaiting && hostActive &&
+            !LCNPSBBool(
+                job[@"dispatchManualPromptReturnedToDesktop"], NO)) {
+            [engine updateJob:job values:@{
+                @"dispatchManualPromptReturnedToDesktop": @YES,
+            }];
+            [[LCNPDesktopManager sharedManager]
+                showDesktopForManualImportInstallProgress];
         }
         NSArray *baseline = [job[@"dispatchBaselineFolders"]
             isKindOfClass:[NSArray class]]
@@ -12548,6 +12643,17 @@ didCompleteWithError:(NSError *)error {
             }
         }
         if (installed != nil && extraCopy == nil) {
+            // 兜底：安装太快、活动轮询没赶上时，成功落位
+            // 本身也是已选新装/覆盖的证据，仍回桌面。
+            if (manualPrompt &&
+                !LCNPSBBool(
+                    job[@"dispatchManualPromptReturnedToDesktop"], NO)) {
+                [engine updateJob:job values:@{
+                    @"dispatchManualPromptReturnedToDesktop": @YES,
+                }];
+                [[LCNPDesktopManager sharedManager]
+                    showDesktopForManualImportInstallProgress];
+            }
             // 终局才删改包、放行下一包。实际更新（含无 target
             // 但基线已有同名/同包）记最近更新，日期成功时刻
             // 由 Common 记 now。
@@ -16353,6 +16459,28 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
                         }
                     }] forControlEvents:UIControlEventTouchUpInside];
                 [buttons addObject:send];
+            } else if ([dispatch isEqualToString:@"succeeded"] &&
+                       LCNPSBBool(job[@"isLocalFile"], NO) &&
+                       !LCNPSBBool(job[@"isAPK"], NO)) {
+                // 导入过的包装完保留「安装」按钮：原包还在
+                // 任务目录里，点按直接再装（同包仍在当前页
+                // 弹新装/覆盖/取消），不用重新手动导一次。
+                // 源/商店下载装完不加，避免误触重装覆盖。
+                UIButton *install = LCNPSBBlueCapsule(@"安装", nil);
+                [install addAction:[UIAction actionWithHandler:
+                    ^(__kindof UIAction *action) {
+                        NSURL *fileURL = [[LCNPSBDownloadEngine
+                            sharedEngine] finalFileURLForJob:job];
+                        if (![[NSFileManager defaultManager]
+                                fileExistsAtPath:fileURL.path]) {
+                            [weakSelf showToast:
+                                @"安装包文件不见了，请重新导入"];
+                            return;
+                        }
+                        [weakSelf.store queueDispatchForJob:job
+                                                     manual:YES];
+                    }] forControlEvents:UIControlEventTouchUpInside];
+                [buttons addObject:install];
             }
             UIButton *share = [UIButton buttonWithType:UIButtonTypeCustom];
             LCNPSBStyleNeutralButton(share, 14.0);
@@ -16678,14 +16806,13 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
 }
 
 - (void)importLocalFiles {
-    NSMutableArray<UTType *> *types = [NSMutableArray array];
-    UTType *ipa = [UTType typeWithFilenameExtension:@"ipa"];
-    UTType *apk = [UTType typeWithFilenameExtension:@"apk"];
-    if (ipa != nil) [types addObject:ipa];
-    if (apk != nil) [types addObject:apk];
-    [types addObject:UTTypeData];
+    // 「导入安装」只允许选 .ipa：不放行 APK，也不加
+    // UTTypeData（加了所有文件都能选）。按扩展名声明类型，
+    // 避免系统未登记 IPA 类型时把 .ipa 也置灰。
+    UTType *ipa = [UTType typeWithFilenameExtension:@"ipa"
+                                   conformingToType:UTTypeData];
     UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc]
-        initForOpeningContentTypes:types asCopy:YES];
+        initForOpeningContentTypes:@[ipa] asCopy:YES];
     picker.allowsMultipleSelection = YES;
     picker.delegate = self;
     objc_setAssociatedObject(picker, @"purpose", @"import",
