@@ -1410,6 +1410,64 @@ static void LCNPApplyNativeTableStyle(UITableViewController *controller,
 
 #pragma mark - 插件更新下载（进度）
 
+/// 更新进度内容：文字与转圈同排，转圈紧跟在百分比后面，
+/// 不再把转圈叠在弹窗底部压住进度文字。
+@interface LCNPUpdateProgressViewController : UIViewController
+@property (nonatomic, copy) NSString *text;
+@property (nonatomic, strong) UILabel *label;
+- (instancetype)initWithText:(NSString *)text;
+@end
+
+@implementation LCNPUpdateProgressViewController
+- (instancetype)initWithText:(NSString *)text {
+    self = [super initWithNibName:nil bundle:nil];
+    if (self) {
+        _text = [text copy];
+        self.preferredContentSize = CGSizeMake(260.0, 48.0);
+    }
+    return self;
+}
+- (void)setText:(NSString *)text {
+    _text = [text copy];
+    self.label.text = text;
+}
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = [UIColor clearColor];
+    UILabel *label = [[UILabel alloc] init];
+    label.text = self.text;
+    label.font = [UIFont systemFontOfSize:15.0];
+    label.textColor = [UIColor secondaryLabelColor];
+    label.numberOfLines = 0;
+    label.translatesAutoresizingMaskIntoConstraints = NO;
+    [label setContentHuggingPriority:UILayoutPriorityRequired
+                             forAxis:UILayoutConstraintAxisHorizontal];
+    [label setContentCompressionResistancePriority:UILayoutPriorityDefaultLow
+                                          forAxis:UILayoutConstraintAxisHorizontal];
+    UIActivityIndicatorView *spinner = [[UIActivityIndicatorView alloc]
+        initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
+    spinner.translatesAutoresizingMaskIntoConstraints = NO;
+    [spinner setContentHuggingPriority:UILayoutPriorityRequired
+                               forAxis:UILayoutConstraintAxisHorizontal];
+    [spinner startAnimating];
+    [self.view addSubview:label];
+    [self.view addSubview:spinner];
+    [NSLayoutConstraint activateConstraints:@[
+        [label.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [label.topAnchor constraintEqualToAnchor:self.view.topAnchor
+                                        constant:4.0],
+        [label.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor
+                                           constant:-4.0],
+        [spinner.leadingAnchor constraintEqualToAnchor:label.trailingAnchor
+                                              constant:8.0],
+        [spinner.trailingAnchor
+            constraintLessThanOrEqualToAnchor:self.view.trailingAnchor],
+        [spinner.centerYAnchor constraintEqualToAnchor:label.centerYAnchor],
+    ]];
+    self.label = label;
+}
+@end
+
 @interface LCNPUpdateDownloadDelegate : NSObject <NSURLSessionDownloadDelegate>
 @property (nonatomic, copy) void (^progress)(int64_t received, int64_t expected);
 @property (nonatomic, copy) void (^completion)(NSData *_Nullable data,
@@ -2437,13 +2495,17 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     }];
 }
 
-- (NSString *)updateNotesExcerpt:(NSString *)notes {
+// 在线更新说明照默认弹窗简介排版：每条「• 」圆点、句末句号。
+// limit 为 0 时不限条数（查看完整说明用），弹窗摘录仍只取前 3 条。
+- (NSString *)formattedUpdateNotes:(NSString *)notes
+                             limit:(NSUInteger)limit {
     NSMutableArray<NSString *> *lines = [NSMutableArray array];
     for (NSString *raw in [notes componentsSeparatedByString:@"\n"]) {
         NSString *line = [raw stringByTrimmingCharactersInSet:
             [NSCharacterSet whitespaceCharacterSet]];
         while ([line hasPrefix:@"#"] || [line hasPrefix:@"-"] ||
-               [line hasPrefix:@"*"] || [line hasPrefix:@">"]) {
+               [line hasPrefix:@"*"] || [line hasPrefix:@">"] ||
+               [line hasPrefix:@"•"]) {
             line = [[line substringFromIndex:1]
                 stringByTrimmingCharactersInSet:
                     [NSCharacterSet whitespaceCharacterSet]];
@@ -2452,21 +2514,114 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
                                                withString:@""];
         line = [line stringByReplacingOccurrencesOfString:@"`"
                                                withString:@""];
-        if (line.length > 0) [lines addObject:line];
-        if (lines.count >= 3) break;
+        if (line.length == 0 || [line isEqualToString:@"更新内容"] ||
+            [line isEqualToString:@"更新内容："]) continue;
+        if (![line hasSuffix:@"。"] && ![line hasSuffix:@"."] &&
+            ![line hasSuffix:@"！"] && ![line hasSuffix:@"!"] &&
+            ![line hasSuffix:@"？"] && ![line hasSuffix:@"?"]) {
+            line = [line stringByAppendingString:@"。"];
+        }
+        [lines addObject:[@"• " stringByAppendingString:line]];
+        if (limit > 0 && lines.count >= limit) break;
     }
     return [lines componentsJoinedByString:@"\n"];
+}
+
+- (NSString *)updateNotesExcerpt:(NSString *)notes {
+    return [self formattedUpdateNotes:notes limit:3];
+}
+
+// 在线更新弹窗与默认弹窗同一套格式：标题蓝色居中加粗，
+// 「更新内容：」小标题加正文整段红色，左对齐、圆点悬挂缩进。
+// UIAlertController 无公开富文本接口，走 KVC 并兜底，
+// 失败时保留纯文本标题/正文（圆点与句号已在正文里）照常弹出。
+- (void)applyUpdateAlertStyle:(UIAlertController *)alert
+                        title:(NSString *)title
+                      message:(NSString *)message {
+    @try {
+        NSMutableParagraphStyle *titleStyle =
+            [[NSMutableParagraphStyle alloc] init];
+        titleStyle.alignment = NSTextAlignmentCenter;
+        titleStyle.lineSpacing = 2.0;
+        NSMutableParagraphStyle *versionStyle =
+            [[NSMutableParagraphStyle alloc] init];
+        versionStyle.alignment = NSTextAlignmentLeft;
+        versionStyle.paragraphSpacing = 6.0;
+        NSMutableParagraphStyle *headingStyle =
+            [[NSMutableParagraphStyle alloc] init];
+        headingStyle.alignment = NSTextAlignmentLeft;
+        headingStyle.paragraphSpacing = 6.0;
+        headingStyle.paragraphSpacingBefore = 2.0;
+        NSMutableParagraphStyle *bodyStyle =
+            [[NSMutableParagraphStyle alloc] init];
+        bodyStyle.alignment = NSTextAlignmentLeft;
+        bodyStyle.lineSpacing = 4.0;
+        bodyStyle.paragraphSpacing = 3.0;
+        bodyStyle.firstLineHeadIndent = 0.0;
+        bodyStyle.headIndent = 13.0;
+        UIFont *titleFont = [UIFont systemFontOfSize:18.0
+                                              weight:UIFontWeightSemibold];
+        UIFont *headingFont = [UIFont systemFontOfSize:15.0
+                                                weight:UIFontWeightSemibold];
+        UIFont *bodyFont = [UIFont systemFontOfSize:13.5
+                                             weight:UIFontWeightRegular];
+        NSAttributedString *attributedTitle =
+            [[NSAttributedString alloc] initWithString:title attributes:@{
+                NSFontAttributeName: titleFont,
+                NSForegroundColorAttributeName: [UIColor systemBlueColor],
+                NSParagraphStyleAttributeName: titleStyle,
+                NSKernAttributeName: @0.2,
+            }];
+        NSMutableAttributedString *attributedMessage =
+            [[NSMutableAttributedString alloc] initWithString:message
+                attributes:@{
+                    NSFontAttributeName: bodyFont,
+                    NSForegroundColorAttributeName:
+                        [UIColor secondaryLabelColor],
+                    NSParagraphStyleAttributeName: versionStyle,
+                }];
+        NSRange headingRange = [message rangeOfString:@"更新内容："];
+        if (headingRange.location != NSNotFound) {
+            // 小标题与更新正文整段红字；版本行在小标题之前保持灰色。
+            NSRange updateRange = NSMakeRange(headingRange.location,
+                message.length - headingRange.location);
+            [attributedMessage addAttributes:@{
+                NSForegroundColorAttributeName: [UIColor systemRedColor],
+                NSParagraphStyleAttributeName: bodyStyle,
+            } range:updateRange];
+            [attributedMessage addAttributes:@{
+                NSFontAttributeName: headingFont,
+                NSForegroundColorAttributeName: [UIColor systemRedColor],
+                NSParagraphStyleAttributeName: headingStyle,
+                NSKernAttributeName: @0.3,
+            } range:headingRange];
+        } else if (message.length > 0) {
+            // 无「更新内容：」小标题的弹窗（如需要重启）：
+            // 简介整段红字、左对齐，不套圆点悬挂缩进。
+            [attributedMessage addAttributes:@{
+                NSForegroundColorAttributeName: [UIColor systemRedColor],
+                NSParagraphStyleAttributeName: versionStyle,
+            } range:NSMakeRange(0, message.length)];
+        }
+        [alert setValue:attributedTitle forKey:@"attributedTitle"];
+        [alert setValue:attributedMessage forKey:@"attributedMessage"];
+    } @catch (NSException *exception) {
+    }
 }
 
 - (void)presentFullUpdateNotes {
     NSDictionary *info = self.latestUpdateInfo;
     if (info == nil) return;
-    NSString *notes = [info[@"notes"] length] > 0 ? info[@"notes"]
-        : @"该版本没有提供更新说明。";
+    NSString *body = [self formattedUpdateNotes:info[@"notes"] ?: @""
+                                          limit:0];
+    if (body.length == 0) body = @"• 该版本没有提供更新说明。";
+    NSString *title = [NSString stringWithFormat:
+        @"更新说明 · v%@", info[@"version"] ?: @""];
+    NSString *message = [@"更新内容：\n" stringByAppendingString:body];
     UIAlertController *alert = [UIAlertController
-        alertControllerWithTitle:[NSString stringWithFormat:
-            @"更新说明 · v%@", info[@"version"] ?: @""]
-            message:notes preferredStyle:UIAlertControllerStyleAlert];
+        alertControllerWithTitle:title
+            message:message preferredStyle:UIAlertControllerStyleAlert];
+    [self applyUpdateAlertStyle:alert title:title message:message];
     [alert addAction:[UIAlertAction actionWithTitle:@"好"
         style:UIAlertActionStyleDefault handler:nil]];
     [self presentViewController:alert animated:YES completion:nil];
@@ -2480,11 +2635,14 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     NSString *message = [NSString stringWithFormat:@"v%@  →  v%@",
         LCNPVersion, info[@"version"] ?: @"?"];
     if (excerpt.length > 0) {
-        message = [message stringByAppendingFormat:@"\n\n%@", excerpt];
+        message = [message stringByAppendingFormat:
+            @"\n\n更新内容：\n%@", excerpt];
     }
     UIAlertController *alert = [UIAlertController
         alertControllerWithTitle:@"发现插件更新" message:message
             preferredStyle:UIAlertControllerStyleAlert];
+    [self applyUpdateAlertStyle:alert
+                          title:@"发现插件更新" message:message];
     [alert addAction:[UIAlertAction actionWithTitle:@"稍后"
         style:UIAlertActionStyleCancel handler:nil]];
     __weak typeof(self) weakSelf = self;
@@ -2726,10 +2884,13 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     UIAlertController *alert = [UIAlertController
         alertControllerWithTitle:@"需要重启" message:message
             preferredStyle:UIAlertControllerStyleAlert];
+    // 与在线更新/默认弹窗同一套：标题蓝字、简介红字；
+    // 「立即重启」设为首选按钮，系统给蓝色底白字（同「立即更新」）。
+    [self applyUpdateAlertStyle:alert title:@"需要重启" message:message];
     [alert addAction:[UIAlertAction actionWithTitle:@"稍后"
         style:UIAlertActionStyleCancel handler:nil]];
     __weak typeof(self) weakSelf = self;
-    [alert addAction:[UIAlertAction actionWithTitle:@"立即重启"
+    UIAlertAction *restart = [UIAlertAction actionWithTitle:@"立即重启"
         style:UIAlertActionStyleDefault
         handler:^(UIAlertAction *action) {
             Class shared = NSClassFromString(@"LCSharedUtils");
@@ -2756,7 +2917,9 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
                 LCNPShowAlert(weakSelf, @"未能自动重启",
                     @"请从多任务中划掉 LiveContainer 后再打开。");
             }
-        }]];
+        }];
+    [alert addAction:restart];
+    alert.preferredAction = restart;
     [self presentViewController:alert animated:YES completion:nil];
 }
 
@@ -2788,27 +2951,52 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
         return;
     }
     self.installingUpdate = YES;
+    NSString *initialProgressText =
+        @"正在下载、校验并重新签名 LC-iOSNative 插件…";
     UIAlertController *wait = [UIAlertController
         alertControllerWithTitle:restoring
             ? [NSString stringWithFormat:@"正在恢复上一版本(v%@)",
                 info[@"version"] ?: @""]
             : @"正在更新 LC-iOSNative"
-            message:@"正在下载、校验并重新签名 LC-iOSNative 插件…\n\n"
+            message:nil
             preferredStyle:UIAlertControllerStyleAlert];
-    UIActivityIndicatorView *spinner = [[UIActivityIndicatorView alloc]
-        initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
-    spinner.translatesAutoresizingMaskIntoConstraints = NO;
-    [spinner startAnimating];
-    [wait.view addSubview:spinner];
-    [NSLayoutConstraint activateConstraints:@[
-        [spinner.centerXAnchor
-            constraintEqualToAnchor:wait.view.centerXAnchor],
-        [spinner.bottomAnchor
-            constraintEqualToAnchor:wait.view.bottomAnchor constant:-18.0],
-    ]];
+    // 进度文字与转圈同排、转圈在百分比后面（见进度内容控制器）；
+    // 系统不认 contentViewController 时兜底回 message + 底部转圈，
+    // 且每条进度都保留末尾空行给转圈留位，不再压字。
+    LCNPUpdateProgressViewController *progressContent =
+        [[LCNPUpdateProgressViewController alloc]
+            initWithText:initialProgressText];
+    __block BOOL useProgressContent = NO;
+    void (^installFallbackSpinner)(void) = ^{
+        wait.message = [progressContent.text
+            stringByAppendingString:@"\n\n"];
+        UIActivityIndicatorView *spinner = [[UIActivityIndicatorView alloc]
+            initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
+        spinner.translatesAutoresizingMaskIntoConstraints = NO;
+        [spinner startAnimating];
+        [wait.view addSubview:spinner];
+        [NSLayoutConstraint activateConstraints:@[
+            [spinner.centerXAnchor
+                constraintEqualToAnchor:wait.view.centerXAnchor],
+            [spinner.bottomAnchor
+                constraintEqualToAnchor:wait.view.bottomAnchor constant:-18.0],
+        ]];
+    };
+    @try {
+        [wait setValue:progressContent forKey:@"contentViewController"];
+        useProgressContent = YES;
+    } @catch (__unused NSException *exception) {
+        installFallbackSpinner();
+    }
     __weak typeof(self) weakSelf = self;
     __weak UIAlertController *weakWait = wait;
     [self presentViewController:wait animated:YES completion:^{
+        if (useProgressContent &&
+            progressContent.view.superview == nil) {
+            // KVC 没被系统采纳（内容没挂上）：切兜底，别让进度空白。
+            useProgressContent = NO;
+            installFallbackSpinner();
+        }
         NSURLRequest *request = [weakSelf updateRequestForURL:
             [NSURL URLWithString:downloadURL]
             accept:[info[@"apiURL"] length] > 0
@@ -2818,18 +3006,26 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
         delegate.progress = ^(int64_t received, int64_t expected) {
             UIAlertController *alert = weakWait;
             if (alert == nil) return;
+            NSString *progressText = nil;
             if (expected > 0 && received < expected) {
-                alert.message = [NSString stringWithFormat:
+                progressText = [NSString stringWithFormat:
                     @"正在下载 LC-iOSNative 插件… %.0f%%",
                     (double)received / (double)expected * 100.0];
             } else if (expected > 0) {
-                alert.message = @"正在校验并签名…";
+                progressText = @"正在校验并签名…";
             } else {
-                alert.message = [NSString stringWithFormat:
+                progressText = [NSString stringWithFormat:
                     @"正在下载 LC-iOSNative 插件… %@",
                     [NSByteCountFormatter
                         stringFromByteCount:received
                         countStyle:NSByteCountFormatterCountStyleFile]];
+            }
+            if (useProgressContent) {
+                // 转圈紧跟百分比后面同排显示，不挡字。
+                progressContent.text = progressText;
+            } else {
+                alert.message = [progressText
+                    stringByAppendingString:@"\n\n"];
             }
         };
         __block BOOL downloadDelivered = NO;
