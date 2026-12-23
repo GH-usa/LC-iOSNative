@@ -600,59 +600,6 @@ static void LCNPDrawBirds(CGContextRef ctx, CGFloat w, CGFloat h,
     }
 }
 
-/// 城市天际线剪影 + 确定性亮窗；neon 为真时加粉/青霓虹竖条。
-static void LCNPDrawSkyline(CGContextRef ctx, CGFloat w, CGFloat h,
-                            CGFloat baseY, CGFloat maxH, uint32_t seed,
-                            UIColor *color, BOOL neon) {
-    uint32_t state = seed;
-    CGFloat x = -w * 0.02;
-    NSInteger index = 0;
-    while (x < w * 1.02) {
-        state = state * 1664525u + 1013904223u;
-        CGFloat bw = w * (0.07 + (state >> 8) % 60 / 1000.0);
-        state = state * 1664525u + 1013904223u;
-        CGFloat bh = h * maxH * (0.45 + (state >> 8) % 55 / 100.0);
-        CGFloat top = baseY * h - bh;
-        CGContextSetFillColorWithColor(ctx, color.CGColor);
-        CGContextFillRect(ctx, CGRectMake(x, top, bw, bh));
-        if (index % 3 == 1) { // 楼顶天线 + 红点
-            CGContextFillRect(ctx, CGRectMake(x + bw * 0.47, top - h * 0.035,
-                                              MAX(1.2, w * 0.004), h * 0.035));
-            LCNPDrawDisc(ctx, CGPointMake(x + bw * 0.49, top - h * 0.038),
-                         MAX(1.4, w * 0.005),
-                         [LCNPThemeColor(255, 70, 80)
-                             colorWithAlphaComponent:0.9]);
-        }
-        // 亮窗网格：确定性伪随机点亮，暖黄为主、少量青白。
-        CGFloat stepX = MAX(5.0, w * 0.022), stepY = MAX(7.0, h * 0.020);
-        for (CGFloat wy = top + stepY * 0.8; wy < baseY * h - stepY * 0.6;
-             wy += stepY) {
-            for (CGFloat wx = x + stepX * 0.6; wx < x + bw - stepX * 0.5;
-                 wx += stepX) {
-                state = state * 1664525u + 1013904223u;
-                if ((state >> 8) % 100 >= 42) continue;
-                UIColor *win = ((state >> 16) % 5 == 0)
-                    ? LCNPThemeColor(150, 230, 255)
-                    : LCNPThemeColor(255, 214, 140);
-                CGContextSetFillColorWithColor(ctx,
-                    [win colorWithAlphaComponent:0.85].CGColor);
-                CGContextFillRect(ctx, CGRectMake(wx, wy, stepX * 0.42,
-                                                  stepY * 0.45));
-            }
-        }
-        if (neon && index % 4 == 2) {
-            UIColor *sign = (index % 8 == 2) ? LCNPThemeColor(255, 90, 190)
-                                             : LCNPThemeColor(70, 225, 255);
-            CGContextSetFillColorWithColor(ctx,
-                [sign colorWithAlphaComponent:0.9].CGColor);
-            CGContextFillRect(ctx, CGRectMake(x + bw * 0.72, top + bh * 0.18,
-                                              MAX(2.0, w * 0.008), bh * 0.42));
-        }
-        x += bw + w * 0.008;
-        index++;
-    }
-}
-
 static void LCNPDrawScenery(CGContextRef ctx, NSString *themeID,
                             NSArray<UIColor *> *sky, CGSize size) {
     CGFloat w = size.width, h = size.height;

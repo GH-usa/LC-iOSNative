@@ -4249,7 +4249,7 @@ static NSDictionary *LCNPSBParseDownloadLink(NSString *raw, NSString **errorMess
                 }
                 // 暂停不打失败：记 pausedDispatch，待发送移出
                 // 队列、等待确认停占用放行后面更新；点按可催
-                // 派发/恢复等待，再点取消。宿主已接住的安装
+                // 派发/恢复等待。宿主已接住的安装
                 // 停不了，这里停的只是等待与后续派发。
                 [mainSelf pauseDispatchForJob:current];
                 pausedDispatch++;
@@ -10679,7 +10679,7 @@ didCompleteWithError:(NSError *)error {
             LCNPSBString(job[@"dispatchState"]) ?: @"";
         // 只取消还没交安装的：排队/准备/下载/暂停/待发送/
         // 已暂停派发。等待确认已交宿主，强停会留残包/第二份，
-        // 不动（先点按暂停等待，再点取消）。
+        // 不动（先点按暂停等待，再长按取消）。
         BOOL cancellable = [state isEqualToString:@"queued"] ||
             [state isEqualToString:@"preparing"] ||
             [state isEqualToString:@"downloading"] ||
@@ -10729,8 +10729,8 @@ didCompleteWithError:(NSError *)error {
 
 /// 暂停派发/等待，不打失败：待发送移出派发队列；等待确认
 /// 停占用放行后面更新（宿主可能还在装，对账仍会认成功记
-/// 最近更新）。状态 pausedDispatch，点按催派发/恢复等待，
-/// 桌面再点取消。改包文件终局前不删，恢复时还能用。
+/// 最近更新）。状态 pausedDispatch，桌面点按继续派发/等待，
+/// 长按取消。改包文件终局前不删，恢复时还能用。
 - (void)pauseDispatchForJob:(NSDictionary *)job {
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -10746,6 +10746,7 @@ didCompleteWithError:(NSError *)error {
         LCNPSBString(current[@"dispatchState"]) ?: @"";
     if (![current[@"state"] isEqualToString:@"completed"] ||
         (![dispatch isEqualToString:@"deferred"] &&
+         ![dispatch isEqualToString:@"dispatching"] &&
          ![dispatch isEqualToString:@"waitingResult"])) {
         return;
     }
@@ -10755,7 +10756,8 @@ didCompleteWithError:(NSError *)error {
     [self invalidateDispatchGenerationForJobID:jobID];
     // 改包/核包阶段还没交宿主：暂停后恢复要重新走派发准备，
     // 不能当已交宿主恢复等待（会拿未改包重发装成第二份）。
-    BOOL wasWaiting = [dispatch isEqualToString:@"waitingResult"] &&
+    BOOL wasWaiting = ([dispatch isEqualToString:@"waitingResult"] ||
+                       [dispatch isEqualToString:@"dispatching"]) &&
         !LCNPSBBool(current[@"dispatchRewriting"], NO);
     [[LCNPSBDownloadEngine sharedEngine] updateJob:current values:@{
         @"dispatchState": @"pausedDispatch",
@@ -10808,6 +10810,10 @@ didCompleteWithError:(NSError *)error {
                     : @([NSDate date].timeIntervalSince1970),
             @"dispatchRevealed": @NO,
             @"dispatchMessage": [NSNull null],
+            // 暂停前记的选项框出现/消失时刻作废，恢复后
+            // 重新认，防旧消失时刻立刻误判已终止。
+            @"dispatchManualPromptSeenAt": @0,
+            @"dispatchManualPromptGoneAt": @0,
         }];
         if (!_dispatching) {
             _dispatching = YES;
@@ -10835,9 +10841,9 @@ didCompleteWithError:(NSError *)error {
 }
 
 /// 桌面点按统一按 jobID 直达，不经条目查找（条目认不到时
-/// 点按像没反应）：下载类点按暂停、已暂停再点取消更新；
-/// 待发送/等待确认点按暂停派发（不打失败），已暂停派发
-/// 再点取消更新。
+/// 点按像没反应）：下载类点按暂停、已暂停再点继续续传；
+/// 待发送/派发中/等待确认点按暂停派发（不打失败），
+/// 已暂停派发再点继续。取消走长按菜单，不靠再点进度。
 - (void)toggleUpdateJobID:(NSString *)jobID {
     if (jobID.length == 0) return;
     LCNPSBDownloadEngine *engine = [LCNPSBDownloadEngine sharedEngine];
@@ -10850,16 +10856,18 @@ didCompleteWithError:(NSError *)error {
             [state isEqualToString:@"downloading"]) {
             [engine pauseJob:job];
         } else if ([state isEqualToString:@"paused"]) {
-            // 大哥口径：桌面点按暂停，再点取消更新。
-            [self cancelUpdateJobID:jobID];
+            // 已暂停显播放图标，再点继续续传（与商店/源页一致）；
+            // 取消更新走桌面长按菜单。
+            [engine resumeJob:job];
         } else if ([state isEqualToString:@"completed"] &&
                    ([dispatch isEqualToString:@"deferred"] ||
+                    [dispatch isEqualToString:@"dispatching"] ||
                     [dispatch isEqualToString:@"waitingResult"])) {
             [self pauseDispatchForJob:job];
         } else if ([state isEqualToString:@"completed"] &&
                    [dispatch isEqualToString:@"pausedDispatch"]) {
-            // 大哥口径：点按暂停，再点取消更新。
-            [self cancelUpdateJobID:jobID];
+            // 已暂停派发显播放图标+「暂停」，再点继续派发/等待。
+            [self resumeDispatchForJob:job];
         }
         return;
     }
@@ -11854,6 +11862,8 @@ didCompleteWithError:(NSError *)error {
                                    baselineFolders.count > 0)),
         @"dispatchManualPrompt": @NO,
         @"dispatchManualPromptReturnedToDesktop": @NO,
+        @"dispatchManualPromptSeenAt": @0,
+        @"dispatchManualPromptGoneAt": @0,
         // 手动导入清掉旧覆盖目标（防对账按旧目标判第二份），
         // 目标文件夹记同包最高版那份作覆盖落位参照；多份时
         // 用户覆盖别份靠新鲜 installationDate 认成功。
@@ -12317,6 +12327,54 @@ didCompleteWithError:(NSError *)error {
     }
 }
 
+/// 宿主同包选项框是否正显示：遍历各窗口呈现链/子 VC 找
+/// 带「终止安装/安装为新」动作或相同包名文案的
+/// UIAlertController。手动导入选终止后宿主不落位、也不
+/// 回报，插件只能靠选项框出现又消失认取消（见对账）。
+- (BOOL)manualPromptAlertVisible {
+    NSMutableArray<UIViewController *> *stack = [NSMutableArray array];
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        for (UIWindow *window in ((UIWindowScene *)scene).windows) {
+            if (window.rootViewController != nil) {
+                [stack addObject:window.rootViewController];
+            }
+        }
+    }
+    NSMutableSet<UIViewController *> *visited = [NSMutableSet set];
+    while (stack.count > 0) {
+        UIViewController *vc = stack.lastObject;
+        [stack removeLastObject];
+        if (vc == nil || [visited containsObject:vc]) continue;
+        [visited addObject:vc];
+        if ([vc isKindOfClass:[UIAlertController class]]) {
+            UIAlertController *alert = (UIAlertController *)vc;
+            NSString *message = alert.message ?: @"";
+            if ([message containsString:@"相同包名"] ||
+                [message.lowercaseString
+                    containsString:@"same bundle"]) {
+                return YES;
+            }
+            for (UIAlertAction *action in alert.actions) {
+                NSString *title = action.title ?: @"";
+                if ([title containsString:@"终止安装"] ||
+                    [title containsString:@"安装为新"] ||
+                    [title.lowercaseString
+                        containsString:@"abort installation"] ||
+                    [title.lowercaseString
+                        containsString:@"install as new"]) {
+                    return YES;
+                }
+            }
+        }
+        if (vc.presentedViewController != nil) {
+            [stack addObject:vc.presentedViewController];
+        }
+        [stack addObjectsFromArray:vc.childViewControllers];
+    }
+    return NO;
+}
+
 - (void)checkPendingDispatches {
     if (![NSThread isMainThread]) {
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -12343,6 +12401,8 @@ didCompleteWithError:(NSError *)error {
         }
     }
     BOOL anyWaiting = NO;
+    // 宿主选项框可见性一轮只扫一次，多任务共用。
+    NSInteger manualPromptVisible = -1;
     NSTimeInterval now = [NSDate date].timeIntervalSince1970;
     NSArray<NSDictionary *> *jobsSnapshot = [engine jobsSnapshot];
     for (NSDictionary *job in jobsSnapshot) {
@@ -12403,6 +12463,34 @@ didCompleteWithError:(NSError *)error {
             }];
             [[LCNPDesktopManager sharedManager]
                 showDesktopForManualImportInstallProgress];
+        }
+        // 记宿主选项框出现/消失时刻：选终止后无落位活动，
+        // 靠消失时刻判取消，不再干等 5 分钟还显示安装中。
+        // 框没被认出（宿主换呈现方式）时不记，仍走 5 分钟
+        // 兜底。暂停等待不记，恢复后重新认。
+        if (manualPrompt && !pausedWaiting && !rewriting) {
+            if (manualPromptVisible < 0) {
+                manualPromptVisible =
+                    [self manualPromptAlertVisible] ? 1 : 0;
+            }
+            NSTimeInterval seenAt =
+                [job[@"dispatchManualPromptSeenAt"] doubleValue];
+            NSTimeInterval goneAt =
+                [job[@"dispatchManualPromptGoneAt"] doubleValue];
+            if (manualPromptVisible == 1 && (seenAt <= 0 || goneAt > 0)) {
+                [engine updateJob:job values:@{
+                    @"dispatchManualPromptSeenAt": @(now),
+                    @"dispatchManualPromptGoneAt": @0,
+                }];
+            } else if (manualPromptVisible == 0 && seenAt > 0 &&
+                       goneAt <= 0) {
+                [engine updateJob:job values:@{
+                    @"dispatchManualPromptGoneAt": @(now),
+                }];
+                // 选新装/覆盖的新文件夹要重扫才进索引：立刻
+                // 扫一轮，宽限内认到落位活动就不判取消。
+                [self refreshInstalled];
+            }
         }
         NSArray *baseline = [job[@"dispatchBaselineFolders"]
             isKindOfClass:[NSArray class]]
@@ -12897,12 +12985,21 @@ didCompleteWithError:(NSError *)error {
         }
         if (manualPrompt && !rewriting) {
             // 等用户选新装/覆盖/取消：90 秒短超时不适用，
-            // 给满 5 分钟；用户在宿主点了取消则无落位证据，
-            // 到时判失败放行队列（也可先在下载页取消本任务）。
-            shouldFail = elapsed > 300.0;
+            // 给满 5 分钟。选项框出现又消失、宽限内仍无
+            // 落位活动（没选新装/覆盖）即用户选了终止：
+            // 立刻判已终止放行队列，下载页/桌面不再一直
+            // 显示安装中。宽限给选后落位+重扫认活动留
+            // 时间，框重现（下一份排队选项）会清消失标记。
+            NSTimeInterval goneAt =
+                [job[@"dispatchManualPromptGoneAt"] doubleValue];
+            BOOL promptCancelled = goneAt > 0 &&
+                now - goneAt >= 15.0 && !hostActive &&
+                manualPromptVisible == 0;
+            shouldFail = promptCancelled || elapsed > 300.0;
             if (shouldFail) {
-                failMessage =
-                    @"等待选择安装方式超时（或已取消），已停止等待不堵后面的安装，点重试可重新发送";
+                failMessage = promptCancelled
+                    ? @"已终止安装，点安装可重新发送"
+                    : @"等待选择安装方式超时（或已取消），已停止等待不堵后面的安装，点重试可重新发送";
             }
         }
         if (shouldFail) {

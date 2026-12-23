@@ -689,6 +689,163 @@ static void LCNPStoreIconForKey(UIImage *image, NSString *key) {
     }
 }
 
+// 磁盘图标缓存：强内存缓存只救切回前台，LC 进程被杀/重启后冷启动
+// 仍是空的，桌面首帧全是紫色占位图再逐批填（真机视频实证约 1.7 秒）。
+// 生成过的真图标落一份 PNG 到应用组 LC-iOSNative/IconCache（取不到
+// 应用组退回 Documents，与自定义图标同一口径），冷启动首帧前同步
+// 解码小图进内存缓存，首帧就是真图标；应用更新后键随版本/安装时间
+// 变，旧文件成孤儿由写入时顺带修剪。
+static NSURL *LCNPDiskIconCacheDirectoryURL(BOOL creating) {
+    static NSURL *cachedDirectory = nil;
+    @synchronized ([LCNPAppModel class]) {
+        if (cachedDirectory != nil) {
+            if (creating) {
+                [[NSFileManager defaultManager]
+                    createDirectoryAtURL:cachedDirectory
+                    withIntermediateDirectories:YES
+                                     attributes:nil
+                                          error:NULL];
+            }
+            return cachedDirectory;
+        }
+    }
+    NSURL *directory = nil;
+    @try {
+        NSString *groupID = LCNPStringFromObject(
+            LCNPCallObjectClassMethod(@"LCSharedUtils", @"appGroupID"));
+        NSURL *base = nil;
+        if (groupID.length > 0) {
+            base = [[NSFileManager defaultManager]
+                containerURLForSecurityApplicationGroupIdentifier:groupID];
+        }
+        if (base == nil) {
+            base = [[[NSFileManager defaultManager]
+                URLsForDirectory:NSDocumentDirectory
+                       inDomains:NSUserDomainMask] firstObject];
+        }
+        if (base != nil) {
+            directory = [[base URLByAppendingPathComponent:@"LC-iOSNative"
+                                                isDirectory:YES]
+                URLByAppendingPathComponent:@"IconCache" isDirectory:YES];
+        }
+    } @catch (NSException *exception) {
+        directory = nil;
+    }
+    if (directory != nil) {
+        @synchronized ([LCNPAppModel class]) {
+            if (cachedDirectory == nil) cachedDirectory = directory;
+            directory = cachedDirectory;
+        }
+        if (creating) {
+            [[NSFileManager defaultManager]
+                createDirectoryAtURL:directory
+                withIntermediateDirectories:YES
+                                 attributes:nil
+                                      error:NULL];
+        }
+    }
+    return directory;
+}
+
+static NSString *LCNPSHA256HexString(NSString *string) {
+    NSData *data = [string dataUsingEncoding:NSUTF8StringEncoding];
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(data.bytes, (CC_LONG)data.length, digest);
+    NSMutableString *hex = [NSMutableString
+        stringWithCapacity:CC_SHA256_DIGEST_LENGTH * 2];
+    for (NSInteger i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
+        [hex appendFormat:@"%02x", digest[i]];
+    }
+    return hex;
+}
+
+/// 后台串行写磁盘缓存：PNG 编码与写文件不占主线程；顺带修剪
+/// 超过 320 份的旧文件（删应用/更新留下的孤儿），防无限涨。
+static void LCNPWriteIconToDiskCache(UIImage *image, NSURL *fileURL) {
+    if (image == nil || fileURL == nil) return;
+    static dispatch_queue_t writeQueue = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        writeQueue = dispatch_queue_create(
+            "com.lcnp.icon-disk-cache", DISPATCH_QUEUE_SERIAL);
+    });
+    dispatch_async(writeQueue, ^{
+        @try {
+            NSData *data = UIImagePNGRepresentation(image);
+            if (data.length == 0 || data.length > 2 * 1024 * 1024) return;
+            NSURL *directory = [fileURL URLByDeletingLastPathComponent];
+            [[NSFileManager defaultManager]
+                createDirectoryAtURL:directory
+                withIntermediateDirectories:YES
+                                 attributes:nil
+                                      error:NULL];
+            [data writeToURL:fileURL options:NSDataWritingAtomic error:NULL];
+            NSArray<NSURL *> *files = [[NSFileManager defaultManager]
+                contentsOfDirectoryAtURL:directory
+              includingPropertiesForKeys:@[NSURLContentModificationDateKey]
+                                 options:0
+                                   error:NULL];
+            if (files.count > 320) {
+                NSArray<NSURL *> *sorted = [files
+                    sortedArrayUsingComparator:^NSComparisonResult(
+                        NSURL *left, NSURL *right) {
+                        NSDate *leftDate = nil;
+                        NSDate *rightDate = nil;
+                        [left getResourceValue:&leftDate
+                                        forKey:NSURLContentModificationDateKey
+                                         error:NULL];
+                        [right getResourceValue:&rightDate
+                                         forKey:NSURLContentModificationDateKey
+                                          error:NULL];
+                        return [leftDate ?: [NSDate distantPast]
+                            compare:rightDate ?: [NSDate distantPast]];
+                    }];
+                NSUInteger excess = files.count - 320;
+                for (NSUInteger i = 0; i < excess; i++) {
+                    [[NSFileManager defaultManager]
+                        removeItemAtURL:sorted[i] error:NULL];
+                }
+            }
+        } @catch (NSException *exception) {
+            // 写不进磁盘只影响下次冷启动首帧，不挡本次显示。
+        }
+    });
+}
+
+/// 主线程同步解码磁盘缓存小图：缩略图封顶 216px 并当场解码，
+/// 首帧渲染不再二次解码；文件坏/过大返回 nil 落回同步生成。
+static UIImage *LCNPReadIconFromDiskCache(NSURL *fileURL) {
+    if (fileURL == nil) return nil;
+    @try {
+        NSDictionary *attrs = [[NSFileManager defaultManager]
+            attributesOfItemAtPath:fileURL.path error:NULL];
+        if (attrs == nil || [attrs fileSize] == 0 ||
+            [attrs fileSize] > 2 * 1024 * 1024) {
+            return nil;
+        }
+        CGImageSourceRef source = CGImageSourceCreateWithURL(
+            (__bridge CFURLRef)fileURL, NULL);
+        if (source == NULL) return nil;
+        NSDictionary *options = @{
+            (id)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+            (id)kCGImageSourceThumbnailMaxPixelSize: @216,
+            (id)kCGImageSourceCreateThumbnailWithTransform: @YES,
+            (id)kCGImageSourceShouldCacheImmediately: @YES,
+        };
+        CGImageRef thumb = CGImageSourceCreateThumbnailAtIndex(
+            source, 0, (__bridge CFDictionaryRef)options);
+        CFRelease(source);
+        if (thumb == NULL) return nil;
+        UIImage *image = [UIImage imageWithCGImage:thumb
+                                             scale:UIScreen.mainScreen.scale
+                                       orientation:UIImageOrientationUp];
+        CGImageRelease(thumb);
+        return image.size.width > 0 && image.size.height > 0 ? image : nil;
+    } @catch (NSException *exception) {
+        return nil;
+    }
+}
+
 static NSInteger LCNPPreferredIconStyle(void) {
     // style 0 浅色、1 深色。桌面壁纸偏深，深色模式下用深色图标，其余浅色。
     // UIScreen/traitCollection 是 UIKit，只在主线程读并缓存；后台只用上次主线程取好的值，
@@ -715,6 +872,7 @@ static NSInteger LCNPPreferredIconStyle(void) {
 
 @interface LCNPAppModel ()
 - (NSString *)iconCacheKey;
+- (nullable NSURL *)diskIconCacheFileURL;
 - (nullable UIImage *)loadIconImage;
 - (nullable UIImage *)iconImageFromBundleFiles;
 - (nullable UIImage *)generatePlaceholderIconImage;
@@ -769,6 +927,35 @@ return self.isPluginSettings || self.isPluginAppStore ||
     return LCNPCachedIconForKey([self iconCacheKey]);
 }
 
+/// 磁盘缓存文件：键含包路径+明暗样式+版本/build+安装时间，
+/// 应用更新/重装后自动换新文件，不串旧图标；多开各份路径不同各一份。
+- (NSURL *)diskIconCacheFileURL {
+    if (self.appURL.path.length == 0 || self.isPluginPseudoApp) {
+        return nil;
+    }
+    NSURL *directory = LCNPDiskIconCacheDirectoryURL(NO);
+    if (directory == nil) return nil;
+    NSString *material = [NSString stringWithFormat:@"%@|%@|%@|%.0f",
+        [self iconCacheKey], self.versionString ?: @"",
+        self.buildVersion ?: @"",
+        [self.installationDate timeIntervalSince1970]];
+    return [directory URLByAppendingPathComponent:
+        [LCNPSHA256HexString(material)
+            stringByAppendingPathExtension:@"png"]];
+}
+
+- (BOOL)preloadIconFromDiskCache {
+    if ([self cachedIconImage] != nil) return YES;
+    if (![NSThread isMainThread] || self.hasUserCustomIcon) {
+        return NO;
+    }
+    UIImage *image = LCNPReadIconFromDiskCache(
+        [self diskIconCacheFileURL]);
+    if (image == nil) return NO;
+    LCNPStoreIconForKey(image, [self iconCacheKey]);
+    return YES;
+}
+
 - (UIImage *)iconImage {
     UIImage *cached = [self cachedIconImage];
     if (cached != nil) {
@@ -780,6 +967,8 @@ return self.isPluginSettings || self.isPluginAppStore ||
     UIImage *image = [self loadIconImage];
     if (image != nil) {
         LCNPStoreIconForKey(image, [self iconCacheKey]);
+        // 回写磁盘：下次冷启动首帧直接命中，不再逐批填占位。
+        LCNPWriteIconToDiskCache(image, [self diskIconCacheFileURL]);
         return image;
     }
     return [self placeholderIconImage];
@@ -2622,7 +2811,8 @@ void LCNPMarkAppOpenedForUpdates(LCNPAppModel *app) {
         return [(left.folderName ?: @"") compare:right.folderName ?: @""];
     }];
 
-    // 不在后台预热图标：图标生成涉及 UIKit 与私有方法，回主线程分片加载（见桌面刷新）。
+    // 不在后台预热图标：图标生成涉及 UIKit 与私有方法，回主线程
+    // 首帧前同步预载可见区（先命中磁盘缓存）、其余分片加载。
     return [apps copy];
 }
 

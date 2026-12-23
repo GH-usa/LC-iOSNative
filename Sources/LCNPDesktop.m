@@ -29,6 +29,20 @@
 /// 进应用窗口克隆标记：属性被覆盖/动画被打断时也能按标记扫净残留。
 static const NSInteger LCNPLaunchCloneTag = 9102;
 
+/// 默认弹窗标题居中：系统标题标签不跟随富文本段落的居中
+/// （有正文时靠左），在弹窗视图树里找到标题标签强制居中，
+/// 正文左对齐不变。找不到就什么都不做，照常弹出。
+static void LCNPCenterAlertTitleLabel(UIView *view, NSString *title) {
+    if (view == nil || title.length == 0) return;
+    if ([view isKindOfClass:[UILabel class]] &&
+        [((UILabel *)view).text isEqualToString:title]) {
+        ((UILabel *)view).textAlignment = NSTextAlignmentCenter;
+    }
+    for (UIView *subview in view.subviews) {
+        LCNPCenterAlertTitleLabel(subview, title);
+    }
+}
+
 /// 启动克隆圆角连续过渡：UIView 弹簧块不保证插值 layer.cornerRadius，
 /// 单独挂同周期/同阻尼的 CASpringAnimation 与 frame 展开同步；
 /// 从 presentationLayer 当前值起步，中途反向缩回也不跳变。
@@ -878,7 +892,11 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     }
     NSString *kind = state[@"kind"] ?: @"";
     double progress = MIN(1.0, MAX(0.0, [state[@"progress"] doubleValue]));
-    BOOL paused = [kind isEqualToString:@"paused"];
+    // 已暂停派发 kind 仍是 installing，只认 kind 会继续显
+    // 暂停图标+百分比，点按暂停了也看不出来（像没反应）。
+    BOOL pausedDispatch =
+        [state[@"dispatchState"] isEqualToString:@"pausedDispatch"];
+    BOOL paused = [kind isEqualToString:@"paused"] || pausedDispatch;
     self.installOverlayView.hidden = NO;
     self.installOverlayView.backgroundColor = [UIColor
         colorWithWhite:0.0 alpha:paused ? 0.55 : 0.45];
@@ -893,12 +911,14 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     self.installRingLayer.strokeEnd = progress;
     [CATransaction commit];
     self.installProgressLabel.text =
-        [kind isEqualToString:@"queued"]
+        pausedDispatch ? @"暂停"
+        : [kind isEqualToString:@"queued"]
             ? @"等待"
             : [NSString stringWithFormat:@"%ld%%",
                   (long)llround(progress * 100.0)];
     self.installProgressLabel.font = [UIFont
-        systemFontOfSize:[kind isEqualToString:@"queued"] ? 11.0 : 12.0
+        systemFontOfSize:(pausedDispatch ||
+                          [kind isEqualToString:@"queued"]) ? 11.0 : 12.0
                   weight:UIFontWeightSemibold];
     UIImageSymbolConfiguration *configuration =
         [UIImageSymbolConfiguration configurationWithPointSize:13.0
@@ -912,7 +932,8 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     [self setupIfNeeded];
     self.app = app;
     self.showsLabel = showsLabel;
-    // 只查缓存：没加载完先占位，真图标由主线程分片加载后 refreshIconFromCache 换上，
+    // 只查缓存：可见区由 scheduleIconLoading 首帧前同步预载刷上，
+    // 其余页没加载完先占位，分片加载后 refreshIconFromCache 换上，
     // 避免批量建格时逐个同步生成图标卡住桌面刷新。
     BOOL isFolder = self.folderDisplayName != nil;
     // 伪应用一律用自绘图标，桌面/Dock/文件夹迷你格同一份，
@@ -1827,7 +1848,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
             @"更新内容：\n"
             @"• 软件源下载页优化导入安装。\n\n";
         NSString *floatingText =
-            @"悬浮按钮使用说明：\n"
+            @"按钮说明：\n"
             @"• 单击：展开竖列。\n"
             @"• 双击：应用切换卡。\n"
             @"• 长按：关闭全部应用。\n"
@@ -1840,7 +1861,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
             alertControllerWithTitle:title
                              message:message
                       preferredStyle:UIAlertControllerStyleAlert];
-        // 标题蓝色、更新内容小标题红色+正文自适应深色、悬浮按钮说明（标题+正文）红色。
+        // 标题蓝色、更新内容小标题红色+正文自适应深色、按钮说明（标题+正文）红色。
         // UIAlertController 无公开富文本接口，走 KVC 并兜底，
         // 失败时保留上面的纯文本标题/正文照常弹出。
         @try {
@@ -1894,7 +1915,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
                             [UIColor systemRedColor],
                         NSParagraphStyleAttributeName: bodyStyle,
                     }]];
-            // 两段小标题加粗红色；更新内容正文自适应深色，悬浮说明正文红色。
+            // 两段小标题加粗红色；更新内容正文自适应深色，按钮说明正文红色。
             NSDictionary *headingAttributes = @{
                 NSFontAttributeName: headingFont,
                 NSForegroundColorAttributeName: [UIColor systemRedColor],
@@ -1905,7 +1926,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
                 range:NSMakeRange(0, @"更新内容：".length)];
             [attributedMessage addAttributes:headingAttributes
                 range:NSMakeRange(updateText.length,
-                                  @"悬浮按钮使用说明：".length)];
+                                  @"按钮说明：".length)];
             [alert setValue:attributedTitle forKey:@"attributedTitle"];
             [alert setValue:attributedMessage forKey:@"attributedMessage"];
         } @catch (NSException *exception) {
@@ -1917,7 +1938,19 @@ oppositeMultitask:(BOOL)currentlyMultitask;
             [defaults synchronize];
             strongSelf.versionNoticePresented = NO;
         }]];
-        [strongSelf presentViewController:alert animated:YES completion:nil];
+        // 系统标题标签不跟随富文本段落的居中（有正文时靠左），
+        // 呈现前后找到标题标签强制居中，正文左对齐不变。
+        void (^centerAlertTitle)(void) = ^{
+            @try {
+                [alert.view layoutIfNeeded];
+                LCNPCenterAlertTitleLabel(alert.view, title);
+            } @catch (NSException *exception) {
+            }
+        };
+        centerAlertTitle();
+        [strongSelf presentViewController:alert animated:YES
+            completion:centerAlertTitle];
+        dispatch_async(dispatch_get_main_queue(), centerAlertTitle);
     });
 }
 
@@ -4658,11 +4691,13 @@ oppositeMultitask:(BOOL)currentlyMultitask;
 
 #pragma mark 图标分片加载（主线程时间预算）
 
-/// 图标分片加载：Dock 与当前页优先，其余随后；桌面先用占位图显示，
-/// 图标到了只刷新本批涉及的格子。私有 generateIconForBundleURL 没有
-/// 可后台调用的证据，iconImage 也明确只在主线程真正加载，所以生成仍留
-/// 主线程，但每批按约 8ms 时间预算截断、批间隔 0.05 秒让出 runloop，
-/// 滚动/拖动中整批推迟，不跟触摸抢主线程；应用再多桌面也能点、能滑。
+/// 图标加载：Dock、当前页（含文件夹迷你格成员）与已打开文件夹面板
+/// 是首帧可见区，重建同一轮 runloop 内同步预载完再上屏——先命中
+/// 磁盘图标缓存（冷启动也直接真图标），没有才同步生成并回写磁盘，
+/// 首帧不再全屏紫色占位逐个填。其余页随后分片加载：私有
+/// generateIconForBundleURL 没有可后台调用的证据，生成仍留主线程，
+/// 每批约 12ms 预算、批间隔约一帧让出 runloop，滚动/拖动中整批
+/// 推迟，不跟触摸抢主线程。
 - (void)scheduleIconLoading {
     self.iconLoadToken += 1;
     NSUInteger token = self.iconLoadToken;
@@ -4704,13 +4739,15 @@ oppositeMultitask:(BOOL)currentlyMultitask;
             NSInteger end = MIN(start + perPage, (NSInteger)self.apps.count);
             for (NSInteger index = start; index < end; index++) {
                 enqueue(self.apps[index]);
+                // 当前页文件夹的迷你格也是首帧可见区，成员一并优先。
+                NSArray<LCNPAppModel *> *members =
+                    [self folderMembersForApp:self.apps[index]];
+                NSInteger limit = MIN((NSInteger)members.count, 9);
+                for (NSInteger memberIndex = 0;
+                     memberIndex < limit; memberIndex++) {
+                    enqueue(members[memberIndex]);
+                }
             }
-        }
-    }
-    for (LCNPAppModel *app in self.apps) {
-        enqueue(app);
-        for (LCNPAppModel *member in [self folderMembersForApp:app]) {
-            enqueue(member);
         }
     }
     if (self.folderOverlayView != nil) {
@@ -4723,6 +4760,14 @@ oppositeMultitask:(BOOL)currentlyMultitask;
                     }
                 }
             }
+        }
+    }
+    // 首帧可见区到此为止：队列前段同步预载，其余分片。
+    NSUInteger priorityCount = queue.count;
+    for (LCNPAppModel *app in self.apps) {
+        enqueue(app);
+        for (LCNPAppModel *member in [self folderMembersForApp:app]) {
+            enqueue(member);
         }
     }
 
@@ -4785,12 +4830,47 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     NSDictionary<NSString *, NSArray<LCNPAppIconView *> *> *viewsByKey =
         [mutableViewsByKey copy];
 
-    // 首批也等 0.05 秒：重建刚结束，先让首帧上屏、触摸能进来，
-    // 不紧接着再占一截主线程生成图标。
+    // 首帧同步预载可见区：本方法在重建同一轮 runloop 里调用，
+    // 还没渲染，先把 Dock/当前页/文件夹面板图标备齐并刷上格子，
+    // 首帧就是真图标。磁盘命中只是解码小图；磁盘没有才同步生成
+    // （生成后回写磁盘，下次冷启动直接命中）。总预算 0.6 秒封顶，
+    // 超出的留给分片加载，防应用极多时桌面迟迟不上屏。
+    if (priorityCount > 0) {
+        NSTimeInterval preloadStart = CACurrentMediaTime();
+        NSMutableSet<NSString *> *loadedKeys = [NSMutableSet set];
+        NSMutableIndexSet *doneIndexes = [NSMutableIndexSet indexSet];
+        NSUInteger limit = MIN(priorityCount, queue.count);
+        for (NSUInteger index = 0; index < limit; index++) {
+            if (index > 0 &&
+                CACurrentMediaTime() - preloadStart >= 0.6) {
+                break;
+            }
+            LCNPAppModel *app = queue[index];
+            @try {
+                if (![app preloadIconFromDiskCache]) {
+                    (void)[app iconImage];
+                }
+            } @catch (NSException *exception) {
+                // 单个图标失败不挡其余图标，占位图继续显示。
+            }
+            [doneIndexes addIndex:index];
+            NSString *key = [self iconLoadKeyForApp:app];
+            if (key.length > 0) [loadedKeys addObject:key];
+        }
+        if (doneIndexes.count > 0) {
+            [queue removeObjectsAtIndexes:doneIndexes];
+        }
+        if (loadedKeys.count > 0) {
+            [self refreshIconViewsForLoadedKeys:loadedKeys
+                                     viewsByKey:viewsByKey];
+        }
+    }
+    if (queue.count == 0) {
+        return;
+    }
+
     __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                 (int64_t)(0.05 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
+    dispatch_async(dispatch_get_main_queue(), ^{
         [weakSelf loadNextIconBatchWithToken:token
                                        queue:queue
                                   viewsByKey:viewsByKey];
@@ -4821,7 +4901,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     __weak typeof(self) weakSelf = self;
     void (^scheduleNextBatch)(void) = ^{
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                     (int64_t)(0.05 * NSEC_PER_SEC)),
+                                     (int64_t)(0.016 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             [weakSelf loadNextIconBatchWithToken:token
                                            queue:queue
@@ -4835,16 +4915,17 @@ oppositeMultitask:(BOOL)currentlyMultitask;
         if (queue.count > 0) scheduleNextBatch();
         return;
     }
-    // 时间预算截断：每批主线程生成约 ≤8ms（单个图标生成不可打断，
-    // 至少生成一个保证队列推进，超时在下一个之前让出）；另设每批
-    // 至多 8 个键的硬上限，图标生成很快时也不连刷一大片格子。
+    // 时间预算截断：每批主线程约 ≤12ms（单个图标生成不可打断，
+    // 至少处理一个保证队列推进，超时在下一个之前让出）；另设每批
+    // 至多 12 个键的硬上限。旧口径 8ms 预算加 50ms 空等，冷启动
+    // 20 个图标要逐个填约 1.7 秒，现可见区已同步预载、其余也提速。
     NSTimeInterval batchStart = CACurrentMediaTime();
     NSInteger generated = 0;
     NSInteger scanned = 0;
     NSMutableSet<NSString *> *loadedKeys = [NSMutableSet set];
-    while (queue.count > 0 && loadedKeys.count < 8) {
+    while (queue.count > 0 && loadedKeys.count < 12) {
         if ((generated > 0 || scanned >= 16) &&
-            CACurrentMediaTime() - batchStart >= 0.008) {
+            CACurrentMediaTime() - batchStart >= 0.012) {
             break;
         }
         LCNPAppModel *app = queue.firstObject;
@@ -4858,7 +4939,10 @@ oppositeMultitask:(BOOL)currentlyMultitask;
             continue;
         }
         @try {
-            (void)[app iconImage];
+            // 其余页也先命中磁盘缓存，解码小图比重新生成快。
+            if (![app preloadIconFromDiskCache]) {
+                (void)[app iconImage];
+            }
         } @catch (NSException *exception) {
             // 单个图标失败不挡其余图标，占位图继续显示。
         }
@@ -7612,8 +7696,9 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
 
 /// 桌面更新中点按统一按 jobID 直达任务（不经包名/版本/文件夹
 /// 反查条目，同包名多份不串任务）：下载/排队/准备点按暂停、
-/// 已暂停再点取消更新；待发送/等待确认点按暂停派发等待
-/// （不打失败），已暂停派发再点取消。取消更新也可走长按菜单。
+/// 已暂停再点继续；待发送/等待确认点按暂停派发等待
+/// （不打失败，图标变播放+「暂停」），已暂停派发再点继续。
+/// 取消更新走长按菜单，不靠再点一次进度（与播放图标一致）。
 - (void)handleInstallStateTap:(NSDictionary *)state {
     NSString *kind = state[@"kind"] ?: @"";
     if (![kind isEqualToString:@"downloading"] &&

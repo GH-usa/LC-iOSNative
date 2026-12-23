@@ -119,6 +119,10 @@ BOOL LCNPInstanceMethodSignatureMatches(Class _Nullable cls,
 - (nullable UIImage *)iconImage;
 /// 仅查缓存的图标，没有返回 nil（不触发加载）。
 - (nullable UIImage *)cachedIconImage;
+/// 从磁盘图标缓存预载真图标进内存缓存（主线程同步解码小图）。
+/// 桌面首帧前调用：冷启动内存缓存为空时直接命中磁盘，不闪占位图；
+/// 磁盘也没有返回 NO，调用方再同步生成一次并回写磁盘。
+- (BOOL)preloadIconFromDiskCache;
 /// 共享占位图标（主线程生成并缓存），图标未加载完时先显示它。
 - (nullable UIImage *)placeholderIconImage;
 
