@@ -11876,9 +11876,16 @@ didCompleteWithError:(NSError *)error {
         @"targetBundleIdentifier": manualImport
             ? (id)[NSNull null]
             : (id)(targetBundleID ?: [NSNull null]),
+        // 非手动也写认准的那份文件夹：商店更新静默覆盖时
+        // 按它精确匹配宿主弹窗的覆盖动作，同包多份不认错。
         @"targetFolderName": manualImport
             ? (id)(existing.folderName ?: [NSNull null])
-            : (id)(targetFolderName ?: [NSNull null]),
+            : (id)(existing.folderName ?: targetFolderName
+                       ?: [NSNull null]),
+        @"dispatchSilentPromptSeenAt": @0,
+        @"dispatchSilentPromptGoneAt": @0,
+        @"dispatchSilentPromptHandledAt": @0,
+        @"dispatchSilentPromptMismatchAt": @0,
         @"dispatchFromVersion": baselineVersion,
         @"dispatchFromBuild": existing.buildVersion ?: @"",
         @"dispatchBaselineTargetMtime": @(targetMtime),
@@ -12155,6 +12162,10 @@ didCompleteWithError:(NSError *)error {
         @"dispatchHostActive": @NO,
         @"dispatchLastHostActivityAt": @0,
         @"dispatchManualPromptReturnedToDesktop": @NO,
+        @"dispatchSilentPromptSeenAt": @0,
+        @"dispatchSilentPromptGoneAt": @0,
+        @"dispatchSilentPromptHandledAt": @0,
+        @"dispatchSilentPromptMismatchAt": @0,
     }];
     // 源/商店/链接静默覆盖 autoReplace=YES；手动导入本地包
     // autoReplace=NO，同包已装时宿主弹新装/覆盖/取消选项。
@@ -12178,6 +12189,12 @@ didCompleteWithError:(NSError *)error {
     if (LCNPSBString(job[@"version"]).length > 0) {
         payload[@"version"] = job[@"version"];
     }
+    // 覆盖目标文件夹一并带上：宿主 3.8.0 只读 url 不认它，
+    // 但插件自己的弹窗盯守/看门狗重发靠它精确认覆盖动作，
+    // 宿主以后支持时也能直接静默覆盖。
+    if (LCNPSBString(job[@"targetFolderName"]).length > 0) {
+        payload[@"targetFolderName"] = job[@"targetFolderName"];
+    }
     NSURL *iconURL = [NSURL URLWithString:
         LCNPSBString(job[@"iconURL"]) ?: @""];
     if (iconURL.host.length > 0) payload[@"iconURL"] = iconURL;
@@ -12194,6 +12211,14 @@ didCompleteWithError:(NSError *)error {
         [[LCNPDesktopManager sharedManager] reclaimKeyWindow];
         // 派发前就盯住宿主选项框：弹窗一出现立刻认领终止
         // 按钮，点终止当场结束等待，不靠 2 秒轮询猜消失。
+        [self startManualPromptWatcherIfNeeded];
+    } else if (!manualImport) {
+        // 商店/源更新静默覆盖：宿主 3.8.0 不认 autoReplace，
+        // 同包已装仍弹新装/覆盖选择并把界面带回 LC 原版。
+        // 派发前夺回插件 key 窗口保住商店页，并启动同一套
+        // 弹窗盯守：认到同包弹窗后按 targetFolderName 精确
+        // 触发覆盖动作，不让用户选、不跳原版界面。
+        [[LCNPDesktopManager sharedManager] reclaimKeyWindow];
         [self startManualPromptWatcherIfNeeded];
     }
     [[NSNotificationCenter defaultCenter]
@@ -12413,12 +12438,12 @@ didCompleteWithError:(NSError *)error {
     }
     if (_manualPromptWatcherTimer != nil) return;
     _manualPromptWatcherTimer =
-        [NSTimer timerWithTimeInterval:0.25
+        [NSTimer timerWithTimeInterval:0.1
                                 target:self
                               selector:@selector(manualPromptWatcherTick)
                               userInfo:nil
                                repeats:YES];
-    _manualPromptWatcherTimer.tolerance = 0.05;
+    _manualPromptWatcherTimer.tolerance = 0.02;
     [[NSRunLoop mainRunLoop] addTimer:_manualPromptWatcherTimer
                               forMode:NSRunLoopCommonModes];
 }
@@ -12471,10 +12496,127 @@ didCompleteWithError:(NSError *)error {
     [self pumpDispatchQueue];
 }
 
-/// 轻量盯守宿主选项框（0.25 秒，只在手动导入等待选项时跑）：
-/// 弹窗一出现就记录并包装「终止安装」动作，点终止先走宿主
-/// 原中止逻辑、再立刻收尾本任务。包装失败（宿主换实现）时
-/// 仍记录出现/消失时刻，交给对账 15 秒宽限兜底判终止。
+/// 商店/源更新静默覆盖：认宿主同包弹窗并自动触发覆盖。
+/// 精确口径：覆盖动作标题就是已装拷贝文件夹名，必须与
+/// targetFolderName 一字不差；无 targetFolderName 时只认
+/// 「目标包名.app」这一份。匹配不上/取不到 handler 时
+/// 记 mismatch 并停盯守，弹窗原样留给用户选（回退），
+/// 绝不默认选第一份、绝不卡死。隐藏应用同走此口径，
+/// 不绕过任何验证：认不准就回退弹窗。
+- (void)handleSilentPromptForJob:(NSDictionary *)job {
+    LCNPSBDownloadEngine *engine = [LCNPSBDownloadEngine sharedEngine];
+    NSTimeInterval now = [NSDate date].timeIntervalSince1970;
+    UIAlertController *alert = [self manualPromptAlertController];
+    if (alert == nil) {
+        if ([job[@"dispatchSilentPromptSeenAt"] doubleValue] > 0 &&
+            [job[@"dispatchSilentPromptGoneAt"] doubleValue] <= 0) {
+            [engine updateJob:job values:@{
+                @"dispatchSilentPromptGoneAt": @(now),
+            }];
+            [self refreshInstalled];
+        }
+        return;
+    }
+    static const void *LCNPSilentPromptHandledKey =
+        &LCNPSilentPromptHandledKey;
+    if (objc_getAssociatedObject(alert, LCNPSilentPromptHandledKey) != nil) {
+        return;
+    }
+    NSString *targetFolderName =
+        LCNPSBString(job[@"targetFolderName"]) ?: @"";
+    NSString *bundleID =
+        LCNPSBString(job[@"targetBundleIdentifier"]) ?:
+        (LCNPSBString(job[@"realBundleIdentifier"]) ?:
+         LCNPSBString(job[@"bundleIdentifier"])) ?: @"";
+    NSArray *baseline = [job[@"dispatchBaselineFolders"]
+        isKindOfClass:[NSArray class]]
+        ? job[@"dispatchBaselineFolders"] : @[];
+    UIAlertAction *match = nil;
+    BOOL plausible = NO;
+    for (UIAlertAction *action in alert.actions) {
+        NSString *title = action.title ?: @"";
+        BOOL terminateOrNew =
+            [title containsString:@"终止安装"] ||
+            [title containsString:@"安装为新"] ||
+            [title.lowercaseString containsString:@"abort installation"] ||
+            [title.lowercaseString containsString:@"install as new"];
+        if (terminateOrNew) continue;
+        // 其余动作标题即同包拷贝文件夹名（覆盖选项）。
+        if ([baseline containsObject:title] ||
+            (bundleID.length > 0 &&
+             [title hasPrefix:bundleID])) {
+            plausible = YES;
+        }
+        if (targetFolderName.length > 0) {
+            if ([title isEqualToString:targetFolderName]) match = action;
+        } else if (bundleID.length > 0 &&
+                   [title isEqualToString:
+                       [bundleID stringByAppendingString:@".app"]]) {
+            match = action;
+        }
+    }
+    if (!plausible && match == nil) {
+        // 不是本任务的弹窗（宿主原生导入等）：不碰、不记。
+        return;
+    }
+    if ([job[@"dispatchSilentPromptSeenAt"] doubleValue] <= 0) {
+        [engine updateJob:job values:@{
+            @"dispatchSilentPromptSeenAt": @(now),
+            @"dispatchSilentPromptGoneAt": @0,
+        }];
+    }
+    id handler = nil;
+    if (match != nil) {
+        @try {
+            handler = [match valueForKey:@"handler"];
+        } @catch (NSException *exception) {
+            handler = nil;
+        }
+    }
+    if (match == nil || handler == nil) {
+        // 认不准覆盖哪一份/取不到 handler：回退弹窗给
+        // 用户选，停盯守防反复尝试；看门狗据 mismatch
+        // 不盲重发、给满等待时间（见 checkPendingDispatches）。
+        [engine updateJob:job values:@{
+            @"dispatchSilentPromptMismatchAt": @(now),
+        }];
+        [self stopManualPromptWatcher];
+        return;
+    }
+    objc_setAssociatedObject(alert, LCNPSilentPromptHandledKey,
+                             LCNPSBString(job[@"id"]) ?: @"",
+                             OBJC_ASSOCIATION_COPY_NONATOMIC);
+    [engine updateJob:job values:@{
+        @"dispatchSilentPromptHandledAt": @(now),
+        @"dispatchHostActive": @YES,
+    }];
+    // 先藏弹窗再无动画关闭，最后触发宿主覆盖 handler：
+    // 尽量不闪现、不跳 LC 原版界面，进度留在商店页。
+    // 不 swizzle 呈现：全局拦截风险大，盯守+隐藏已够稳。
+    alert.view.hidden = YES;
+    void (^overwrite)(UIAlertAction *) =
+        (void (^)(UIAlertAction *))handler;
+    __weak typeof(self) weakSelf = self;
+    void (^fire)(void) = ^{
+        @try {
+            overwrite(match);
+        } @catch (NSException *exception) {
+            // handler 异常不吞任务：对账/看门狗仍按宿主
+            // 活动与超时收尾，不假成功。
+        }
+        [[LCNPDesktopManager sharedManager] reclaimKeyWindow];
+        [weakSelf refreshInstalled];
+    };
+    if (alert.presentingViewController != nil) {
+        [alert dismissViewControllerAnimated:NO completion:fire];
+    } else {
+        fire();
+    }
+    [self stopManualPromptWatcher];
+}
+
+/// 轻量盯守宿主选项框（0.1 秒）：手动导入等待选项时包装
+/// 「终止安装」动作；无手动任务时处理商店/源更新静默覆盖。
 - (void)manualPromptWatcherTick {
     LCNPSBDownloadEngine *engine = [LCNPSBDownloadEngine sharedEngine];
     NSDictionary *selected = nil;
@@ -12498,7 +12640,32 @@ didCompleteWithError:(NSError *)error {
         if (selected == nil) selected = job;
     }
     if (selected == nil) {
-        [self stopManualPromptWatcher];
+        // 无手动导入等待选项时，同一盯守处理商店/源更新的
+        // 静默覆盖：宿主同包弹窗一出现就按目标文件夹精确
+        // 触发覆盖，不弹给用户选。已处理/已判不匹配回退
+        // 弹窗的任务不再盯。
+        NSDictionary *silent = nil;
+        for (NSDictionary *job in [engine jobsSnapshot]) {
+            if (LCNPSBBool(job[@"isLocalFile"], NO) ||
+                LCNPSBBool(job[@"dispatchRewriting"], NO) ||
+                ![LCNPSBString(job[@"dispatchState"])
+                    isEqualToString:@"waitingResult"] ||
+                [job[@"dispatchSilentPromptHandledAt"] doubleValue] > 0 ||
+                [job[@"dispatchSilentPromptMismatchAt"] doubleValue] > 0) {
+                continue;
+            }
+            if ([LCNPSBString(job[@"id"]) isEqualToString:
+                    _dispatchingJobID ?: @""]) {
+                silent = job;
+                break;
+            }
+            if (silent == nil) silent = job;
+        }
+        if (silent == nil) {
+            [self stopManualPromptWatcher];
+            return;
+        }
+        [self handleSilentPromptForJob:silent];
         return;
     }
     NSString *jobID = LCNPSBString(selected[@"id"]) ?: @"";
@@ -12661,6 +12828,34 @@ didCompleteWithError:(NSError *)error {
         // （宿主换呈现方式）时不记，仍走 5 分钟兜底。
         // 暂停等待不记，恢复后重新认。
         NSInteger manualPromptVisible = -1;
+        // 商店/源更新静默覆盖：弹窗待处理/已回退弹窗时
+        // 看门狗不盲重发（见 shouldResend），重启残留的
+        // 等待任务也重新盯住弹窗自动覆盖。
+        BOOL silentPrompt = !manualImport && !rewriting &&
+            [job[@"dispatchSilentPromptHandledAt"] doubleValue] <= 0;
+        NSInteger silentPromptVisible = -1;
+        if (silentPrompt &&
+            [job[@"dispatchSilentPromptMismatchAt"] doubleValue] <= 0) {
+            [self startManualPromptWatcherIfNeeded];
+        }
+        if (silentPrompt && !pausedWaiting) {
+            if (!manualPromptAlertScanned) {
+                manualPromptAlert = [self manualPromptAlertController];
+                manualPromptAlertScanned = YES;
+            }
+            silentPromptVisible = manualPromptAlert != nil ? 1 : 0;
+            // 回退弹窗后盯守已停：消失时刻在这里记，供
+            // 用户终止判定（见下方 mismatch 超时口径）。
+            if (silentPromptVisible == 0 &&
+                [job[@"dispatchSilentPromptSeenAt"] doubleValue] > 0 &&
+                [job[@"dispatchSilentPromptGoneAt"] doubleValue] <= 0 &&
+                [job[@"dispatchSilentPromptMismatchAt"] doubleValue] > 0) {
+                [engine updateJob:job values:@{
+                    @"dispatchSilentPromptGoneAt": @(now),
+                }];
+                [self refreshInstalled];
+            }
+        }
         if (manualPrompt && !rewriting &&
             [job[@"dispatchManualPromptGoneAt"] doubleValue] <= 0) {
             // 重启残留/暂停恢复的等待任务也重新盯住选项框；
@@ -13100,6 +13295,10 @@ didCompleteWithError:(NSError *)error {
             // 继续等对账/超时，也不盲重发。活动证据本身已在
             // hostActive 排除（共享 Payload 残留不算，见上）。
             BOOL hostQueueEvidence =
+                [job[@"dispatchSilentPromptSeenAt"] doubleValue] > 0 ||
+                [job[@"dispatchSilentPromptHandledAt"] doubleValue] > 0 ||
+                [job[@"dispatchSilentPromptMismatchAt"] doubleValue] > 0 ||
+                silentPromptVisible == 1 ||
                 [job[@"dispatchNewFolderSeenAt"] doubleValue] > 0 ||
                 [job[@"dispatchDuplicateSeenAt"] doubleValue] > 0 ||
                 _installedScanning ||
@@ -13158,11 +13357,21 @@ didCompleteWithError:(NSError *)error {
                         if (targetVersion.length > 0) {
                             rebuilt[@"version"] = targetVersion;
                         }
+                        if (targetFolderName.length > 0) {
+                            rebuilt[@"targetFolderName"] =
+                                targetFolderName;
+                        }
                         payload = rebuilt;
                         _dispatchPayloads[jobID] = [payload copy];
                     }
                 }
                 if (payload != nil) {
+                    // 重发同口径：保商店窗口+盯守弹窗静默覆盖。
+                    if (!manualImport) {
+                        [[LCNPDesktopManager sharedManager]
+                            reclaimKeyWindow];
+                        [self startManualPromptWatcherIfNeeded];
+                    }
                     [[NSNotificationCenter defaultCenter]
                         postNotificationName:@"InstallAppNotification"
                                       object:payload];
@@ -13184,6 +13393,23 @@ didCompleteWithError:(NSError *)error {
             shouldFail = YES;
             failMessage =
                 @"等待 LC 安装确认超时，已停止等待不堵后面的安装，点重试可重新发送";
+        }
+        if (!manualImport && !rewriting &&
+            [job[@"dispatchSilentPromptMismatchAt"] doubleValue] > 0) {
+            // 静默覆盖认不准已回退弹窗：等用户选覆盖/新装/
+            // 终止，90 秒短超时不适用。弹窗消失且宽限内无
+            // 落位活动即用户终止，判失败放行队列不卡死。
+            NSTimeInterval silentGoneAt =
+                [job[@"dispatchSilentPromptGoneAt"] doubleValue];
+            BOOL silentCancelled = silentGoneAt > 0 &&
+                now - silentGoneAt >= 15.0 && !hostActive &&
+                silentPromptVisible == 0;
+            shouldFail = silentCancelled || elapsed > 300.0;
+            if (shouldFail) {
+                failMessage = silentCancelled
+                    ? @"已终止安装，点安装可重新发送"
+                    : @"等待选择安装方式超时（或已取消），已停止等待不堵后面的安装，点重试可重新发送";
+            }
         }
         if (manualPrompt && !rewriting) {
             // 等用户选新装/覆盖/取消：90 秒短超时不适用，
