@@ -44,9 +44,9 @@ typedef NS_ENUM(NSInteger, LCNPDesktopLayoutMode) {
 
 + (void)setLaunchAnimationEnabled:(BOOL)enabled;
 + (void)setFloatingBallEnabled:(BOOL)enabled;
-/// 原悬浮球外观/闲置设置（旧键名，尊重旧存值）：大小默认 44（36–72，竖列图标跟随同大）、
-/// 不透明度默认 54%（54%–100%，未选过默认 54%，已选尊重存值）、贴边露半默认开（等待 3 秒）、
-/// 闲置隐藏默认开（等待 5 秒直接隐藏，摸屏恢复）、红点闪烁默认开；等待秒数已选过尊重存值。
+/// 原悬浮球外观/闲置设置（旧键名，尊重旧存值）：大小默认 60（36–72，竖列图标跟随同大）、
+/// 不透明度默认 72%（54%–100%，未选过默认 72%，已选尊重存值）、贴边露半默认开（等待 5 秒）、
+/// 闲置隐藏默认开（等待 10 秒直接隐藏，摸屏恢复）、红点闪烁默认开；等待秒数已选过尊重存值。
 + (CGFloat)floatingBallDiameter;
 + (CGFloat)floatingBallOpacity;
 + (BOOL)floatingBallIdleHideEnabled;

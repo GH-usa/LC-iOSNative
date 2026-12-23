@@ -1,7 +1,7 @@
 // LCNPFloatingBall.m
 // LC原生插件（LC-iOSNative）v1.1
 // 悬浮球：原液态玻璃白环红点外观（照三合一原球：内圈白环+中心红点，
-// 默认 44pt，竖列图标跟随设置大小与球同大，大小/不透明度/贴边露半/
+// 默认 60pt，竖列图标跟随设置大小与球同大，大小/不透明度/贴边露半/
 // 闲置隐藏/红点闪烁设置恢复，旧键名尊重旧存值）+ 新功能：
 // - 单击展开/收起竖列（圆图标与球同大、同轴居中，默认排在球上方），
 //   点当前软件留在该软件、点其他切换、首页回桌面，点后收起；
@@ -485,7 +485,7 @@ static void LCNPInstallScreenTouchHook(BOOL observeGuestTouch) {
         self.dockExpanded ||
         ![LCNPSettings floatingBallIdleHideEnabled]) return;
     // 闲置时间线：贴边露半（贴边开关开时，设置秒）→ 直接完全隐藏
-    // （设置秒，默认露半 3 秒、隐藏 5 秒），无淡化阶段。隐藏等待比
+    // （设置秒，默认露半 5 秒、隐藏 10 秒），无淡化阶段。隐藏等待比
     // 贴边短时至少排在贴边后 1 秒，不跳过露半；贴边关时按设置秒。
     NSTimeInterval edgeDelay = [LCNPSettings floatingBallEdgeSnapEnabled]
         ? [LCNPSettings floatingBallEdgeSnapDelay]

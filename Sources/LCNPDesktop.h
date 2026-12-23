@@ -69,8 +69,12 @@ NS_ASSUME_NONNULL_BEGIN
 /// （含文件夹代表本身，不含伪应用）。绝不作为切换器卡片数据源，
 /// 未打开的应用不会因此进卡片。
 - (NSArray<LCNPAppModel *> *)installedAppsForSwitcherIconLookup;
-/// 切换器点应用：切换/启动该应用（保活恢复不重启）。
+/// 软件源打开已装应用：切换/启动该应用（保活恢复不重启，
+/// 打开动画照常）。
 - (void)launchAppFromFloatingDock:(LCNPAppModel *)app;
+/// 切换卡/竖列点应用：直接进入，不播卡片放大、快照展开或
+/// 冷启动克隆打开动画（保活恢复不重启，冷启动也不做克隆）。
+- (void)launchAppDirectlyFromSwitcherOrDock:(LCNPAppModel *)app;
 /// 软件源管理长按卸载：真删应用与数据（同桌面减号删除口径）。
 - (void)deleteInstalledAppFromSourceManager:(LCNPAppModel *)app;
 

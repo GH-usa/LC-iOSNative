@@ -43,6 +43,11 @@ NS_ASSUME_NONNULL_BEGIN
 /// 恢复已保活客体：minimize 收起、降级隐藏或视图已隐藏的原客体直接
 /// 放大恢复，不走 launch URL、不重启。没有这类客体返回 NO。
 - (BOOL)restoreHiddenGuestForApp:(LCNPAppModel *)app iconFrame:(CGRect)iconFrame;
+/// 同上；directly=YES 时不播快照展开打开动画，客体直接露全屏
+/// （切换卡/竖列点进应用用），恢复失败的兜底启动也保持直接进。
+- (BOOL)restoreHiddenGuestForApp:(LCNPAppModel *)app
+                       iconFrame:(CGRect)iconFrame
+                        directly:(BOOL)directly;
 /// 已在前台运行的原客体直接带回前台（不重复 launch）。命中返回 YES。
 - (BOOL)activateRunningGuestForApp:(LCNPAppModel *)app;
 /// 切换到某应用前，把其他前台客体 minimize 保活（不关闭）。
@@ -73,7 +78,7 @@ NS_ASSUME_NONNULL_BEGIN
 /// 对应的应用模型，按最近使用顺序、去重。未打开应用不进列。
 - (NSArray<LCNPAppModel *> *)floatingDockRunningApps;
 /// 点悬浮竖列图标进应用：点当前前台软件留在该软件（只收竖列），
-/// 点其他软件切换（保活恢复不重启），首页才回桌面。
+/// 点其他软件直接切换进入（保活恢复不重启、不播打开动画），首页才回桌面。
 - (void)activateFloatingDockApp:(LCNPAppModel *)app;
 /// 红叉/长按悬浮竖列图标真关闭该应用。竖列模型可能是按标题兜底
 /// 配出的（强标识与客体对不上），不能再走 closeGuestForApp 的强

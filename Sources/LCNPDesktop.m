@@ -1337,6 +1337,11 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 - (void)prepareForForegroundReturn;
 - (void)selectTab:(NSInteger)tab;
 - (void)launchApp:(LCNPAppModel *)app fromRect:(CGRect)iconFrame;
+/// directly=YES：切换卡/竖列点进，直接进不播打开动画
+/// （保活恢复不做快照展开，冷启动不做克隆展开）。
+- (void)launchApp:(LCNPAppModel *)app
+         fromRect:(CGRect)iconFrame
+         directly:(BOOL)directly;
 /// 客体已可见但展开动画未完：等动画走完再淡出克隆交接，
 /// 返回 YES 表示已接管交接，调用方不要立刻藏桌面硬切。
 - (BOOL)deferLaunchRevealWithCompletion:(void (^)(void))completion;
@@ -7386,6 +7391,12 @@ oppositeMultitask:(BOOL)currentlyMultitask {
 }
 
 - (void)launchApp:(LCNPAppModel *)app fromRect:(CGRect)iconFrame {
+    [self launchApp:app fromRect:iconFrame directly:NO];
+}
+
+- (void)launchApp:(LCNPAppModel *)app
+         fromRect:(CGRect)iconFrame
+         directly:(BOOL)directly {
     if (app == nil || self.launching) {
         return;
     }
@@ -7401,10 +7412,11 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     if (self.editingDesktop) {
         [self exitEditMode];
     }
-    if (CGRectIsEmpty(iconFrame)) {
+    // 直接进不用图标位置做展开起点，不必反查图标帧。
+    if (!directly && CGRectIsEmpty(iconFrame)) {
         iconFrame = [self iconFrameForApp:app];
     }
-    if (CGRectIsEmpty(iconFrame)) {
+    if (!directly && CGRectIsEmpty(iconFrame)) {
         CGRect dockFrame = [self dockFrameInWindow];
         CGFloat fallbackSide = 60.0;
         iconFrame = CGRectMake(CGRectGetMidX(dockFrame) - fallbackSide / 2.0,
@@ -7416,7 +7428,7 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     // 轮询随后按真实前台客体藏桌面。
     [[LCNPDesktopManager sharedManager] prepareForGuestLaunch:app];
     // 已在前台的原客体直接带回，不重复 launch；已最小化保活的原客体
-    // 直接放大恢复，不走 launch URL、不重启。
+    // 恢复原客体（直接进不播展开动画），不走 launch URL、不重启。
     if ([[LCNPGuestManager sharedManager] activateRunningGuestForApp:app]) {
         [[LCNPGuestManager sharedManager]
             minimizeVisibleGuestsExceptApp:app];
@@ -7426,7 +7438,8 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     }
     [[LCNPGuestManager sharedManager] minimizeVisibleGuestsExceptApp:app];
     if ([[LCNPGuestManager sharedManager] restoreHiddenGuestForApp:app
-                                                          iconFrame:iconFrame]) {
+                                                          iconFrame:iconFrame
+                                                           directly:directly]) {
         [[LCNPDesktopManager sharedManager] noteAppLaunched:app];
         [self saveCurrentPage];
         return;
@@ -7444,8 +7457,9 @@ oppositeMultitask:(BOOL)currentlyMultitask {
         return;
     }
 
-    if (![LCNPSettings launchAnimationEnabled]) {
-        // 进应用动画关掉：不做放大克隆，直接启动（仍先把 key 还给 LC 原生窗口）。
+    if (directly || ![LCNPSettings launchAnimationEnabled]) {
+        // 直接进（切换卡/竖列）或进应用动画关掉：不做放大克隆，
+        // 直接启动（仍先把 key 还给 LC 原生窗口）。
         [self saveCurrentPage];
         [[LCNPDesktopManager sharedManager] resignKeyToNativeWindow];
         __weak typeof(self) weakSelf = self;
@@ -8180,6 +8194,8 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
 - (BOOL)consumePendingHomeDesktopIfNeeded;
 - (void)forceShowDesktopSelectingTab:(NSInteger)tab;
 - (void)clearLaunchVisuals;
+- (void)launchAppFromFloatingDock:(LCNPAppModel *)app
+                         directly:(BOOL)directly;
 @end
 
 @implementation LCNPDesktopManager
@@ -8552,10 +8568,27 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
 }
 
 - (void)launchAppFromFloatingDock:(LCNPAppModel *)app {
+    [self launchAppFromFloatingDock:app directly:NO];
+}
+
+- (void)launchAppDirectlyFromSwitcherOrDock:(LCNPAppModel *)app {
+    [self launchAppFromFloatingDock:app directly:YES];
+}
+
+- (void)launchAppFromFloatingDock:(LCNPAppModel *)app
+                         directly:(BOOL)directly {
     [self prepareForGuestLaunch:app];
     dispatch_async(dispatch_get_main_queue(), ^{
         @try {
             if (app == nil || self.desktopViewController == nil) return;
+            if (directly) {
+                // 切换卡/竖列点进：不查图标帧、不播打开动画，
+                // 保活客体直接露全屏，冷启动直接拉起。
+                [self.desktopViewController launchApp:app
+                                             fromRect:CGRectZero
+                                             directly:YES];
+                return;
+            }
             // 不先藏桌面：保活客体快照在桌面之上放大恢复，
             // 其余前台客体在底下收起，全程不露 LC 原生列表。
             CGRect frame = [self.desktopViewController iconFrameForApp:app];

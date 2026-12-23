@@ -102,48 +102,73 @@ static NSString *const LCNPUpdateRepo = @"boshao1996/LC-iOSNative";
 }
 // 旧悬浮球设置键原样恢复，用户以前调过的大小/透明度等继续生效。
 + (CGFloat)floatingBallDiameter {
-    // 默认 44，单击展开的竖列图标跟随此大小与球同大；范围 36–72。
-    // 旧默认 72 的存值一次性迁到 44（之后手动调回 72 不再迁）。
+    // 默认 60，单击展开的竖列图标跟随此大小与球同大；范围 36–72。
+    // 旧默认 72/44 的存值一次性迁到 60（之后手动调回旧值不再迁）；
+    // 其他已手动调过的大小尊重存值。
     @try {
         NSUserDefaults *defaults = [LCNPEnv pluginDefaults];
         NSString *key = [LCNPDefaultsPrefix
             stringByAppendingString:@"floatingBall.diameter"];
         NSString *migratedKey = [LCNPDefaultsPrefix
-            stringByAppendingString:@"floatingBall.diameter44Migrated"];
-        id stored = [defaults objectForKey:key];
-        if ([stored isKindOfClass:[NSNumber class]] &&
-            fabs([stored doubleValue] - 72.0) < 0.5 &&
-            ![defaults boolForKey:migratedKey]) {
+            stringByAppendingString:@"floatingBall.diameter60Migrated"];
+        if (![defaults boolForKey:migratedKey]) {
             [defaults setBool:YES forKey:migratedKey];
-            [defaults setObject:@44.0 forKey:key];
+            id stored = [defaults objectForKey:key];
+            if ([stored isKindOfClass:[NSNumber class]] &&
+                (fabs([stored doubleValue] - 72.0) < 0.5 ||
+                 fabs([stored doubleValue] - 44.0) < 0.5)) {
+                [defaults setObject:@60.0 forKey:key];
+                [defaults synchronize];
+                return 60.0;
+            }
             [defaults synchronize];
-            return 44.0;
         }
     } @catch (NSException *exception) {
     }
     return [self doubleForKey:@"floatingBall.diameter"
-                 defaultValue:44.0 min:36.0 max:72.0];
+                 defaultValue:60.0 min:36.0 max:72.0];
 }
 + (CGFloat)floatingBallOpacity {
+    // 默认 72%，范围仍为 54%–100%；旧默认 54% 的存值一次性迁到 72%
+    // （之后手动调回 54% 不再迁），其他已手动调过的不透明度尊重存值。
+    @try {
+        NSUserDefaults *defaults = [LCNPEnv pluginDefaults];
+        NSString *key = [LCNPDefaultsPrefix
+            stringByAppendingString:@"floatingBall.opacity"];
+        NSString *migratedKey = [LCNPDefaultsPrefix
+            stringByAppendingString:@"floatingBall.opacity72Migrated"];
+        if (![defaults boolForKey:migratedKey]) {
+            [defaults setBool:YES forKey:migratedKey];
+            id stored = [defaults objectForKey:key];
+            if ([stored isKindOfClass:[NSNumber class]] &&
+                fabs([stored doubleValue] - 0.54) < 0.005) {
+                [defaults setObject:@0.72 forKey:key];
+                [defaults synchronize];
+                return 0.72;
+            }
+            [defaults synchronize];
+        }
+    } @catch (NSException *exception) {
+    }
     return [self doubleForKey:@"floatingBall.opacity"
-                 defaultValue:0.54 min:0.54 max:1.0];
+                 defaultValue:0.72 min:0.54 max:1.0];
 }
 + (BOOL)floatingBallIdleHideEnabled {
     // 沿用旧闲置淡化开关的存值：以前关过闲置的仍关，默认开。
     return [self boolForKey:@"floatingBall.idleFadeEnabled"];
 }
 + (NSTimeInterval)floatingBallIdleHideDelay {
-    // 沿用旧淡化等待秒数作直接隐藏等待：未选过默认 5 秒，已选过尊重存值。
+    // 沿用旧淡化等待秒数作直接隐藏等待：未选过默认 10 秒，已选过尊重存值。
     return [self doubleForKey:@"floatingBall.idleFadeDelay"
-                 defaultValue:5.0 min:1.0 max:10.0];
+                 defaultValue:10.0 min:1.0 max:10.0];
 }
 + (BOOL)floatingBallEdgeSnapEnabled {
     return [self boolForKey:@"floatingBall.edgeSnapEnabled"];
 }
 + (NSTimeInterval)floatingBallEdgeSnapDelay {
-    // 未选过默认停 3 秒贴边吸附；已选过尊重存值，不覆盖。
+    // 未选过默认停 5 秒贴边吸附；已选过尊重存值，不覆盖。
     return [self doubleForKey:@"floatingBall.edgeSnapDelay"
-                 defaultValue:3.0 min:1.0 max:15.0];
+                 defaultValue:5.0 min:1.0 max:15.0];
 }
 + (BOOL)floatingBallRedDotBlinkEnabled {
     return [self boolForKey:@"floatingBall.redDotBlinkEnabled"];
@@ -3598,7 +3623,7 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
             @[@"双击", @"打开应用切换卡，不展开竖列"],
             @[@"长按", @"按住 0.5 秒关闭全部应用并回桌面"],
             @[@"拖动", @"松手按速度吸附左/右/上/下四边"],
-            @[@"竖列", @"点当前软件留在该软件、点其他切换、首页回桌面，点后收起；图标右上角红叉或长按图标关闭该应用"],
+            @[@"竖列", @"竖列表点击切换，点首页回桌面。长按图标或红叉关闭该应用！"],
         ];
         title = rows[indexPath.row][0];
         detail = rows[indexPath.row][1];
