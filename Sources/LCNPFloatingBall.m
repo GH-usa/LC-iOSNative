@@ -1194,7 +1194,7 @@ static const CGFloat LCNPdockItemSpacing = 10.0;
     CGRect ballFrame = self.ball != nil ? self.ball.frame
                                         : [self ballRestFrame];
     // 竖列图标与悬浮球同轴：按球心定位，不再固定贴边，
-    // 图标与球同大（24–72），球大小或吸附边变化时中心都对齐。
+    // 图标与球同大（36–72），球大小或吸附边变化时中心都对齐。
     CGFloat ballCenterX = self.ball != nil ? self.ball.center.x
                                            : CGRectGetMidX(ballFrame);
     CGFloat x = ballCenterX - itemDiameter / 2.0 - dockPadding;

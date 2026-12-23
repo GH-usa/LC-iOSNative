@@ -112,7 +112,7 @@ static NSString *const LCNPUpdateRepo = @"boshao1996/LC-iOSNative";
 }
 // 旧悬浮球设置键原样恢复，用户以前调过的大小/透明度等继续生效。
 + (CGFloat)floatingBallDiameter {
-    // 默认 60，单击展开的竖列图标跟随此大小与球同大；范围 24–72。
+    // 默认 60，单击展开的竖列图标跟随此大小与球同大；范围 36–72。
     // 旧默认 72/44 的存值一次性迁到 60（之后手动调回旧值不再迁）；
     // 其他已手动调过的大小尊重存值。
     @try {
@@ -136,32 +136,34 @@ static NSString *const LCNPUpdateRepo = @"boshao1996/LC-iOSNative";
     } @catch (NSException *exception) {
     }
     return [self doubleForKey:@"floatingBall.diameter"
-                 defaultValue:60.0 min:24.0 max:72.0];
+                 defaultValue:60.0 min:36.0 max:72.0];
 }
 + (CGFloat)floatingBallOpacity {
-    // 默认 72%，选项 0%/30%/50%/80%/100%，范围 0%–100%；
-    // 旧默认 54% 的存值一次性迁到 72%，其他已选过的不透明度尊重存值。
+    // 默认 80%，选项 30%/50%/80%/100%，范围 30%–100%；
+    // 旧默认 54%/72% 的存值一次性迁到 80%（72% 已无此选项，
+    // 之后手动选其他档位不再迁），其他已选过的不透明度尊重存值。
     @try {
         NSUserDefaults *defaults = [LCNPEnv pluginDefaults];
         NSString *key = [LCNPDefaultsPrefix
             stringByAppendingString:@"floatingBall.opacity"];
         NSString *migratedKey = [LCNPDefaultsPrefix
-            stringByAppendingString:@"floatingBall.opacity72Migrated"];
+            stringByAppendingString:@"floatingBall.opacity80Migrated"];
         if (![defaults boolForKey:migratedKey]) {
             [defaults setBool:YES forKey:migratedKey];
             id stored = [defaults objectForKey:key];
             if ([stored isKindOfClass:[NSNumber class]] &&
-                fabs([stored doubleValue] - 0.54) < 0.005) {
-                [defaults setObject:@0.72 forKey:key];
+                (fabs([stored doubleValue] - 0.54) < 0.005 ||
+                 fabs([stored doubleValue] - 0.72) < 0.005)) {
+                [defaults setObject:@0.80 forKey:key];
                 [defaults synchronize];
-                return 0.72;
+                return 0.80;
             }
             [defaults synchronize];
         }
     } @catch (NSException *exception) {
     }
     return [self doubleForKey:@"floatingBall.opacity"
-                 defaultValue:0.72 min:0.0 max:1.0];
+                 defaultValue:0.80 min:0.30 max:1.0];
 }
 + (BOOL)floatingBallIdleHideEnabled {
     // 沿用旧闲置淡化开关的存值：以前关过闲置的仍关，默认开。
@@ -178,17 +180,17 @@ static NSString *const LCNPUpdateRepo = @"boshao1996/LC-iOSNative";
 + (NSTimeInterval)floatingBallEdgeSnapDelay {
     // 未选过默认停 5 秒贴边吸附；已选过尊重存值，不覆盖。
     return [self doubleForKey:@"floatingBall.edgeSnapDelay"
-                 defaultValue:5.0 min:1.0 max:15.0];
+                 defaultValue:5.0 min:1.0 max:10.0];
 }
 + (BOOL)floatingBallRedDotBlinkEnabled {
     return [self boolForKey:@"floatingBall.redDotBlinkEnabled"];
 }
 + (void)setFloatingBallDiameter:(CGFloat)diameter {
-    [self setDouble:LCNPClamp(diameter, 24.0, 72.0)
+    [self setDouble:LCNPClamp(diameter, 36.0, 72.0)
              forKey:@"floatingBall.diameter"];
 }
 + (void)setFloatingBallOpacity:(CGFloat)opacity {
-    [self setDouble:LCNPClamp(opacity, 0.0, 1.0)
+    [self setDouble:LCNPClamp(opacity, 0.30, 1.0)
              forKey:@"floatingBall.opacity"];
 }
 + (void)setFloatingBallIdleHideEnabled:(BOOL)enabled {
@@ -202,7 +204,7 @@ static NSString *const LCNPUpdateRepo = @"boshao1996/LC-iOSNative";
     [self setBool:enabled forKey:@"floatingBall.edgeSnapEnabled"];
 }
 + (void)setFloatingBallEdgeSnapDelay:(NSTimeInterval)delay {
-    [self setDouble:LCNPClamp(delay, 1.0, 15.0)
+    [self setDouble:LCNPClamp(delay, 1.0, 10.0)
              forKey:@"floatingBall.edgeSnapDelay"];
 }
 + (void)setFloatingBallRedDotBlinkEnabled:(BOOL)enabled {
@@ -4030,9 +4032,9 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
         : isOpacity ? @"不透明度"
         : isEdge ? @"吸附等待" : @"隐藏等待";
     NSArray<NSNumber *> *options = isSize
-        ? @[@24, @36, @48, @60, @72]
-        : isOpacity ? @[@0.0, @0.30, @0.50, @0.80, @1.0]
-        : isEdge ? @[@1, @3, @5, @10, @15]
+        ? @[@36, @48, @60, @72]
+        : isOpacity ? @[@0.30, @0.50, @0.80, @1.0]
+        : isEdge ? @[@1, @3, @5, @8, @10]
                  : @[@1, @3, @5, @8, @10];
     CGFloat current = isSize ? [LCNPSettings floatingBallDiameter]
         : isOpacity ? [LCNPSettings floatingBallOpacity]

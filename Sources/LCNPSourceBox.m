@@ -287,12 +287,6 @@ static double LCNPSBOverallInstallProgress(NSTimeInterval elapsed) {
 }
 static const double LCNPSBOverallWaitingProgress = 0.90;
 
-static NSString *LCNPSBElapsed(NSTimeInterval seconds) {
-    NSInteger total = MAX(0, (NSInteger)seconds);
-    if (total < 60) return [NSString stringWithFormat:@"%lds", (long)total];
-    return [NSString stringWithFormat:@"%ldm%02lds", (long)(total / 60), (long)(total % 60)];
-}
-
 static NSDate *LCNPSBParseDate(NSString *value) {
     if (value.length == 0) return nil;
     static NSISO8601DateFormatter *iso = nil;
@@ -1875,6 +1869,45 @@ static const void *LCNPSBEngineQueueKey = &LCNPSBEngineQueueKey;
     }
     NSString *bundleID = LCNPSBString(jobInfo[@"bundleIdentifier"]) ?: @"";
     NSString *version = LCNPSBString(jobInfo[@"version"]) ?: @"";
+    if (LCNPSBBool(jobInfo[@"isLocalFile"], NO) &&
+        bundleID.length > 0) {
+        // 手动导入重复包判重：同包同版（build 都带时也要同）的
+        // 旧本地导入记录已装完/失败/未派发时不再留一行，新导入
+        // 直接顶替旧记录派发，下载页只剩一行。还在等待确认/
+        // 排队派发的旧任务不删，走下方 active 合并，不重复派发。
+        // 查不到版本（APK/查包失败）时按文件名+大小判重。
+        NSString *build = LCNPSBString(jobInfo[@"build"]) ?: @"";
+        NSMutableArray *stale = [NSMutableArray array];
+        for (NSMutableDictionary *old in _jobs) {
+            if (!LCNPSBBool(old[@"isLocalFile"], NO)) continue;
+            if ([old[@"id"] isEqualToString:jobInfo[@"id"]]) continue;
+            if (![old[@"bundleIdentifier"] isEqualToString:bundleID]) {
+                continue;
+            }
+            if (version.length > 0) {
+                if (![old[@"version"] isEqualToString:version]) continue;
+                NSString *oldBuild = LCNPSBString(old[@"build"]) ?: @"";
+                if (build.length > 0 && oldBuild.length > 0 &&
+                    ![oldBuild isEqualToString:build]) {
+                    continue;
+                }
+            } else if (![old[@"fileName"]
+                           isEqualToString:jobInfo[@"fileName"]] ||
+                       [old[@"totalBytes"] longLongValue] !=
+                           [jobInfo[@"totalBytes"] longLongValue]) {
+                continue;
+            }
+            if (![self jobIsClearableFinished:old]) continue;
+            [stale addObject:old];
+        }
+        for (NSMutableDictionary *old in stale) {
+            [_jobs removeObject:old];
+            [[NSFileManager defaultManager]
+                removeItemAtURL:[self jobDirectory:old[@"id"]]
+                          error:NULL];
+        }
+        if (stale.count > 0) [self saveJobs];
+    }
     NSDictionary *active = [self activeJobForBundleID:bundleID version:version];
     // 同源包名+版本但覆盖目标不同（同包名多份不同文件夹）是
     // 两份更新，不能合并进同一任务，否则后一份 target 被吞、
@@ -11307,6 +11340,12 @@ didCompleteWithError:(NSError *)error {
                 [[LCNPSBDownloadEngine sharedEngine] enqueueJob:job];
             if ([enqueued[@"id"] isEqualToString:jobID] ||
                 [enqueued[@"state"] isEqualToString:@"completed"]) {
+                if (![enqueued[@"id"] isEqualToString:jobID]) {
+                    // 判重合并进还在等待/排队的旧任务：这次拷贝
+                    // 的目录没人用，清掉不留残包。
+                    [[NSFileManager defaultManager]
+                        removeItemAtURL:directory error:NULL];
+                }
                 [self queueDispatchForJob:enqueued];
                 queued++;
             } else {
@@ -11578,8 +11617,15 @@ didCompleteWithError:(NSError *)error {
     // 原包名优先：更新入队时带的目标包名 > IPA 真实包名 > 源包名
     // 别名 > 同名。源/IPA 包名带后缀与已装原包名对不上时，靠目标
     // 包名认回原应用直接覆盖，不弹新装/覆盖选择。
-    NSString *targetBundleID = LCNPSBString(job[@"targetBundleIdentifier"]);
-    NSString *targetFolderName = LCNPSBString(job[@"targetFolderName"]);
+    // 手动导入（下载页「导入安装」本地包）不静默覆盖：不认
+    // 旧任务残留的覆盖目标、不改包名，原包交 LC，autoReplace
+    // 关掉后同包已装由宿主弹「新装/覆盖/取消」选项（见派发处
+    // 露原生界面）。源/商店/链接下载仍静默覆盖，不受影响。
+    BOOL manualImport = LCNPSBBool(job[@"isLocalFile"], NO);
+    NSString *targetBundleID = manualImport ? nil
+        : LCNPSBString(job[@"targetBundleIdentifier"]);
+    NSString *targetFolderName = manualImport ? nil
+        : LCNPSBString(job[@"targetFolderName"]);
     // 身份确证：目标包名/IPA 真实包名/源包名别名同包精确匹配才算
     // 已装；同名匹配只许商店占位包名且同版本系（与更新候选同口径），
     // 同名不同包的应用绝不被当覆盖目标。
@@ -11664,7 +11710,8 @@ didCompleteWithError:(NSError *)error {
     // 更高（两边 build 都可比）才跳过报错。同版本/同 build
     // 按大哥口径真派发覆盖同包名直接更新，不假成功记最近
     // 更新。手动点「发送安装」是用户明确重装，不拦。
-    if (!LCNPSBBool(job[@"dispatchManual"], NO) && existing != nil &&
+    if (!manualImport &&
+        !LCNPSBBool(job[@"dispatchManual"], NO) && existing != nil &&
         LCNPSBString(job[@"version"]).length > 0 &&
         existing.versionString.length > 0) {
         NSComparisonResult byVersion = LCNPCompareVersions(
@@ -11693,22 +11740,22 @@ didCompleteWithError:(NSError *)error {
     // 覆盖目标：入队带的目标原包名优先（已装名单旧/没认出时也按
     // 它改包派发，不装出第二个）；其次确证/商店同名认出的已装包名；
     // 下载页重发旧 job 上次已判更新的按其包名。
-    NSString *overwriteBundleID = targetBundleID;
-    if (overwriteBundleID.length == 0 &&
+    NSString *overwriteBundleID = manualImport ? nil : targetBundleID;
+    if (!manualImport && overwriteBundleID.length == 0 &&
         existing.originalBundleId.length > 0) {
         overwriteBundleID = existing.originalBundleId;
     }
-    if (overwriteBundleID.length == 0 && existing.bundleId.length > 0) {
+    if (!manualImport && overwriteBundleID.length == 0 &&
+        existing.bundleId.length > 0) {
         overwriteBundleID = existing.bundleId;
     }
     // 无论有没有 overwrite 目标都后台核 IPA 真实包名：有目标
     // 改回原包名；无目标也核，真实包名对上已装拷贝就认那份
     // 覆盖，防无 target 任务装成第二份。解析不了报错不派发。
     BOOL needsRewrite = YES;
-    // 软件源/商店派发一律 autoReplace=YES（照三合一源页口径）：
-    // 已装同包直接静默覆盖，不弹同包选择框；没旧包时宿主正常新装。
-    // 旧口径身份没确证就 NO，宿主弹框等确认，商店卡 90% 多不动。
-    BOOL autoReplace = YES;
+    // 软件源/商店/链接派发 autoReplace=YES 静默覆盖；手动导入
+    // 例外 autoReplace=NO 弹宿主选项。实际 payload 在
+    // postDispatchForJob 按 isLocalFile 定，这里只留口径说明。
     (void)exactIdentity;
     // 派发前基线：同名/同包已装文件夹集合。宿主替换常先把新包
     // 解到新文件夹再删旧的，对账靠基线认「新出现的拷贝」：
@@ -11768,9 +11815,22 @@ didCompleteWithError:(NSError *)error {
         @"dispatchMessage": [NSNull null],
         // 无 target 但基线里已有同名/同包拷贝也是实际更新，
         // 装完要记最近更新。
-        @"dispatchWasUpdate": @(alreadyInstalled ||
-                                targetBundleID.length > 0 ||
-                                baselineFolders.count > 0),
+        // 手动导入选覆盖还是新装由用户在宿主选项里定，派发时
+        // 不预判更新；装完按落位文件夹是否基线内旧拷贝记账。
+        @"dispatchWasUpdate": @(manualImport ? NO
+                                : (alreadyInstalled ||
+                                   targetBundleID.length > 0 ||
+                                   baselineFolders.count > 0)),
+        @"dispatchManualPrompt": @NO,
+        // 手动导入清掉旧覆盖目标（防对账按旧目标判第二份），
+        // 目标文件夹记同包最高版那份作覆盖落位参照；多份时
+        // 用户覆盖别份靠新鲜 installationDate 认成功。
+        @"targetBundleIdentifier": manualImport
+            ? (id)[NSNull null]
+            : (id)(targetBundleID ?: [NSNull null]),
+        @"targetFolderName": manualImport
+            ? (id)(existing.folderName ?: [NSNull null])
+            : (id)(targetFolderName ?: [NSNull null]),
         @"dispatchFromVersion": baselineVersion,
         @"dispatchFromBuild": existing.buildVersion ?: @"",
         @"dispatchBaselineTargetMtime": @(targetMtime),
@@ -11819,8 +11879,19 @@ didCompleteWithError:(NSError *)error {
             // 无 target 旧任务认不准标记：同包名多份/同名多份
             // 时认不出覆盖哪一份，停派发不装第二份（见回调）。
             BOOL targetAmbiguous = NO;
+            // 手动导入同包已装才需宿主弹选项：核包后按真实
+            // 包名查已装索引（含原包名挂载），回调里记标记，
+            // 派发时据此露原生界面让选项看得见、点得到。
+            BOOL manualPrompt = manualImport &&
+                ipaBundleID.length > 0 &&
+                [byBundleSnapshot[ipaBundleID] count] > 0;
             if (ipaBundleID.length > 0) {
-                if (resolvedOverwrite.length == 0) {
+                if (manualImport) {
+                    // 原包原样交宿主：不改包名、不认同名覆盖，
+                    // 同包冲突由宿主选项决定新装/覆盖/取消。
+                    installURL = fileURL;
+                    resolvedOverwrite = ipaBundleID;
+                } else if (resolvedOverwrite.length == 0) {
                     // 无目标：真实包名已装拷贝优先，其次同名
                     // 已装（包名带后缀的改版包覆盖原应用）。
                     // 多份一律认不准：旧口径挑最高版那份覆盖，
@@ -11955,6 +12026,7 @@ didCompleteWithError:(NSError *)error {
                 NSMutableDictionary *values =
                     [NSMutableDictionary dictionary];
                 values[@"realBundleIdentifier"] = ipaBundleID;
+                values[@"dispatchManualPrompt"] = @(manualPrompt);
                 if (resolvedExisting != nil &&
                     LCNPSBString(current[@"targetBundleIdentifier"])
                         .length == 0) {
@@ -12035,9 +12107,12 @@ didCompleteWithError:(NSError *)error {
         @"dispatchHostActive": @NO,
         @"dispatchLastHostActivityAt": @0,
     }];
-    // autoReplace 只在身份确证/带目标原包名时带：同名误认不覆盖
-    // 错应用，真新装走宿主正常新装流程。
-    BOOL autoReplace = YES;
+    // 源/商店/链接静默覆盖 autoReplace=YES；手动导入本地包
+    // autoReplace=NO，同包已装时宿主弹新装/覆盖/取消选项。
+    BOOL manualImport = LCNPSBBool(job[@"isLocalFile"], NO);
+    BOOL manualPrompt = manualImport &&
+        LCNPSBBool(job[@"dispatchManualPrompt"], NO);
+    BOOL autoReplace = !manualImport;
     NSMutableDictionary *payload = [@{
         @"url": installURL,
         @"autoReplace": @(autoReplace),
@@ -12060,10 +12135,15 @@ didCompleteWithError:(NSError *)error {
     // payload 留一份给看门狗：原地派发若完全没被宿主接住（无任何
     // 宿主活动），超时露原生界面重发同一份，不让安装无声丢掉。
     if (job[@"id"] != nil) _dispatchPayloads[job[@"id"]] = [payload copy];
-    // 静默派发：绝不藏桌面/跳 LC 原生界面。旧口径按 LCDownloadStore
-    // 类猜宿主，猜不中就主动 hideDesktop 跳原生页等点替换，商店
-    // 进度卡 90% 多、后面更新全堵派发队列。三合一源页从不藏桌面，
-    // autoReplace=YES 同包直接覆盖，照此口径当前页装完变打开。
+    // 静默派发不藏桌面/不跳 LC 原生界面，当前页装完变打开。
+    // 唯一例外手动导入同包冲突：宿主选项框在 LC 原生界面，
+    // 先藏桌面露原生界面（带「桌面」浮动按钮可回），选项才
+    // 看得见点得到；装完成功收尾会自动回插件桌面。
+    if (manualPrompt) {
+        [engine updateJob:job values:@{@"dispatchRevealed": @YES}];
+        [[LCNPDesktopManager sharedManager]
+            hideDesktopToNativeInterface];
+    }
     [[NSNotificationCenter defaultCenter]
         postNotificationName:@"InstallAppNotification"
                       object:payload];
@@ -12212,6 +12292,12 @@ didCompleteWithError:(NSError *)error {
             continue;
         }
         NSTimeInterval elapsed = now - started;
+        BOOL manualImport = LCNPSBBool(job[@"isLocalFile"], NO);
+        // 手动导入同包冲突等用户在宿主选项里选新装/覆盖：
+        // 对账与看门狗都按「用户抉择」口径，不按静默更新口径
+        // 判第二份/盲重发/短超时。
+        BOOL manualPrompt = manualImport &&
+            LCNPSBBool(job[@"dispatchManualPrompt"], NO);
         BOOL rewriting = LCNPSBBool(job[@"dispatchRewriting"], NO);
         NSTimeInterval lastActivity =
             rewriting ? 0 : [self dispatchLastHostActivityForJob:job];
@@ -12291,8 +12377,17 @@ didCompleteWithError:(NSError *)error {
                 (isNewFolder && bundleMatchesTarget) ||
                 (targetBundleID.length == 0 && isNewFolder &&
                  sameLooseName);
+            if (manualPrompt) {
+                // 用户可选覆盖任一份同包拷贝（落位仍在基线内
+                // 旧文件夹）或新装（基线外新文件夹）：同包拷贝
+                // 都作候选，靠新鲜 installationDate/新文件夹
+                // 宽限区分真落位与没动过的旧拷贝。
+                accepted = bundleMatchesTarget;
+            }
             if (!accepted) continue;
-            BOOL versionOK = targetVersion.length == 0 ||
+            // 手动导入用户明选，降级覆盖也算成功，不拿版本拦。
+            BOOL versionOK = manualPrompt ||
+                targetVersion.length == 0 ||
                 LCNPCompareVersions(copy.versionString, targetVersion) !=
                     NSOrderedAscending;
             if (versionOK &&
@@ -12373,7 +12468,15 @@ didCompleteWithError:(NSError *)error {
                 }
             }
             BOOL success = NO;
-            if (freshInstall) {
+            if (manualPrompt) {
+                // 等用户选选项期间没动过的旧拷贝绝不算成功：
+                // 只认新鲜 installationDate（覆盖落位）或
+                // 基线外新文件夹宽限（新装落位），不走版本/
+                // build 变新与静默兜底，防还没选就假成功。
+                success = freshInstall ||
+                    (isNewFolder && bundleMatchesTarget &&
+                     grace >= 15.0 && idle >= 10.0);
+            } else if (freshInstall) {
                 success = YES;
             } else if ((versionNewer || buildNewer) &&
                        ((isNewFolder && grace >= 10.0 && idle >= 6.0) ||
@@ -12406,7 +12509,9 @@ didCompleteWithError:(NSError *)error {
         // 最近更新。基线内其它正常拷贝（抖多/果多共用包名）
         // 不算第二份，旧目标文件夹除外——它本应被替换掉。
         LCNPAppModel *extraCopy = nil;
-        if (installed != nil) {
+        // 手动导入选新装时旧拷贝还在是用户抉择，不是装成
+        // 第二份的事故，不判 extraCopy。
+        if (installed != nil && !manualPrompt) {
             for (LCNPAppModel *copy in [self installedCopiesUnsorted]) {
                 if (copy.folderName.length == 0 ||
                     [copy.folderName
@@ -12448,9 +12553,15 @@ didCompleteWithError:(NSError *)error {
             // 终局才删改包、放行下一包。实际更新（含无 target
             // 但基线已有同名/同包）记最近更新，日期成功时刻
             // 由 Common 记 now。
-            if (LCNPSBBool(job[@"dispatchWasUpdate"], NO) ||
-                fromVersion.length > 0 || baseline.count > 0 ||
-                targetBundleID.length > 0) {
+            // 手动导入只有落位在基线内旧文件夹（选了覆盖）
+            // 才记最近更新；选新装落新文件夹不记。
+            BOOL recordUpdate = manualImport
+                ? (installed.folderName.length > 0 &&
+                   [baseline containsObject:installed.folderName])
+                : (LCNPSBBool(job[@"dispatchWasUpdate"], NO) ||
+                   fromVersion.length > 0 || baseline.count > 0 ||
+                   targetBundleID.length > 0);
+            if (recordUpdate) {
                 LCNPRecordInstalledUpdate(installed, fromVersion,
                                           job[@"sourceName"]);
             }
@@ -12483,7 +12594,7 @@ didCompleteWithError:(NSError *)error {
         // target，先记首次见到，宽限内目标成功优先；宽限后
         // 仍只有第二份才判失败。终局前不删改包。
         LCNPAppModel *duplicate = extraCopy;
-        if (duplicate == nil &&
+        if (duplicate == nil && !manualPrompt &&
             targetBundleID.length > 0 && targetVersion.length > 0 &&
             !rewriting) {
             for (LCNPAppModel *copy in [self installedCopiesUnsorted]) {
@@ -12616,7 +12727,9 @@ didCompleteWithError:(NSError *)error {
             }
             // 第二次重发与上次至少隔 35 秒：证据门把首发重发
             // 拖晚后，不在下一轮立刻连发第二次。
-            BOOL shouldResend = !hostQueueEvidence &&
+            // 手动导入等用户选选项时绝不盲重发：重发会在宿主
+            // 队列里再排一份、弹第二个选项框。
+            BOOL shouldResend = !manualPrompt && !hostQueueEvidence &&
                 ((resent == 0 && elapsed > 20.0) ||
                  (resent == 1 && elapsed > 55.0 &&
                   now - lastResentAt >= 35.0));
@@ -12637,7 +12750,9 @@ didCompleteWithError:(NSError *)error {
                             fileExistsAtPath:fileURL.path]) {
                         NSMutableDictionary *rebuilt = [@{
                             @"url": fileURL,
-                            @"autoReplace": @YES,
+                            // 重建 payload 口径与首发一致：手动
+                            // 导入不静默覆盖，其余静默覆盖。
+                            @"autoReplace": @(!manualImport),
                         } mutableCopy];
                         if (LCNPSBString(job[@"appName"]).length > 0) {
                             rebuilt[@"name"] = job[@"appName"];
@@ -12675,6 +12790,16 @@ didCompleteWithError:(NSError *)error {
             shouldFail = YES;
             failMessage =
                 @"等待 LC 安装确认超时，已停止等待不堵后面的安装，点重试可重新发送";
+        }
+        if (manualPrompt && !rewriting) {
+            // 等用户选新装/覆盖/取消：90 秒短超时不适用，
+            // 给满 5 分钟；用户在宿主点了取消则无落位证据，
+            // 到时判失败放行队列（也可先在下载页取消本任务）。
+            shouldFail = elapsed > 300.0;
+            if (shouldFail) {
+                failMessage =
+                    @"等待选择安装方式超时（或已在 LC 里取消），已停止等待不堵后面的安装，点重试可重新发送";
+            }
         }
         if (shouldFail) {
             // 作废本轮：改包超时等判失败后用户点重试开新一轮，
@@ -16050,11 +16175,14 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
         return @"排队待发送";
     }
     if ([dispatch isEqualToString:@"waitingResult"]) {
+        // 不显示等待秒数，改显示全程进度百分比，与商店/
+        // 桌面「安装中 %」同口径：安装段 91% 起按派发时长
+        // 估算爬升、99% 封顶，装完变「已安装」。
         NSTimeInterval started = [job[@"dispatchStartedAt"] doubleValue];
         NSTimeInterval elapsed = started > 0
             ? [[NSDate date] timeIntervalSince1970] - started : 0;
-        return [NSString stringWithFormat:@"等待 LC 安装确认 %@",
-            LCNPSBElapsed(elapsed)];
+        return [NSString stringWithFormat:@"等待 LC 安装确认 %ld%%",
+            (long)llround(LCNPSBOverallInstallProgress(elapsed) * 100)];
     }
     if ([dispatch isEqualToString:@"pausedDispatch"]) {
         return @"已暂停安装 · 点发送安装继续";
