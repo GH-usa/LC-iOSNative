@@ -1856,7 +1856,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
             @"• 拖动：四边吸附。";
         NSString *message = [updateText stringByAppendingString:floatingText];
         NSString *title = [NSString stringWithFormat:
-            @"v%@ 更新内容", LCNPVersion];
+            @"LC-iOSNative_v%@ 更新内容", LCNPVersion];
         UIAlertController *alert = [UIAlertController
             alertControllerWithTitle:title
                              message:message

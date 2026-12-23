@@ -1756,7 +1756,7 @@ titleForFooterInSection:(NSInteger)section {
                 LCNPSymbolSquareImage(@"doc.text.fill",
                     [UIColor systemBlueColor]),
                 @"查看完整更新说明",
-                [NSString stringWithFormat:@"v%@ 更新内容",
+                [NSString stringWithFormat:@"LC-iOSNative_v%@ 更新内容",
                     self.latestUpdateInfo[@"version"] ?: @""]);
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         } else if ([kind isEqualToString:@"version"]) {
@@ -2563,7 +2563,7 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
                                           limit:0];
     if (body.length == 0) body = @"• 该版本没有提供更新说明。";
     NSString *title = [NSString stringWithFormat:
-        @"更新说明 · v%@", info[@"version"] ?: @""];
+        @"LC-iOSNative_v%@ 更新说明", info[@"version"] ?: @""];
     NSString *message = [@"更新内容：\n" stringByAppendingString:body];
     UIAlertController *alert = [UIAlertController
         alertControllerWithTitle:title
