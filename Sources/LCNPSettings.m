@@ -5995,6 +5995,42 @@ static dispatch_queue_t LCNPModuleSyncQueue(void) {
     return queue;
 }
 
+/// 本插件带版本与不带版本是同一模块：手动把
+/// LC-iOSNative_v1.1.dylib 改名成 LC-iOSNative.dylib 后，另一目录
+/// 的旧名副本不能再被同步认回来，导入也不能再添第二份。
+static NSString *LCNPModuleBaseName(NSString *name) {
+    return [name hasSuffix:@".disabled"]
+        ? [name substringToIndex:name.length - @".disabled".length]
+        : (name ?: @"");
+}
+
+static BOOL LCNPIsSelfModuleName(NSString *name) {
+    NSString *base = LCNPModuleBaseName(name);
+    NSString *lower = base.lowercaseString;
+    if ([lower isEqualToString:@"lc-iosnative.dylib"]) return YES;
+    if (![lower hasPrefix:@"lc-iosnative_v"] ||
+        ![lower hasSuffix:@".dylib"]) {
+        return NO;
+    }
+    NSUInteger start = @"lc-iosnative_v".length;
+    NSUInteger length = lower.length - start - @".dylib".length;
+    if (length == 0) return NO;
+    NSString *version = [lower substringWithRange:NSMakeRange(start, length)];
+    NSCharacterSet *allowed = [NSCharacterSet
+        characterSetWithCharactersInString:@"0123456789."];
+    return [version rangeOfCharacterFromSet:allowed.invertedSet].location ==
+               NSNotFound &&
+           [NSCharacterSet.decimalDigitCharacterSet
+               characterIsMember:[version characterAtIndex:0]] &&
+           [NSCharacterSet.decimalDigitCharacterSet
+               characterIsMember:[version characterAtIndex:version.length - 1]];
+}
+
+static NSString *LCNPModuleIdentityKey(NSString *name) {
+    return LCNPIsSelfModuleName(name) ? @"LC-iOSNative.dylib"
+                                      : LCNPModuleBaseName(name);
+}
+
 @interface LCNPModulesViewController () <UIDocumentPickerDelegate>
 @property (nonatomic, strong) NSArray<NSDictionary *> *modules;
 @property (nonatomic, assign) BOOL signingModules;
@@ -6015,6 +6051,8 @@ static dispatch_queue_t LCNPModuleSyncQueue(void) {
     (void (^)(NSArray<NSString *> *syncFailed))completion;
 - (void)startModuleSyncWithCompletions:(NSArray *)completions;
 - (NSArray<NSString *> *)performSyncModuleMirrors;
+- (BOOL)dedupeSelfModuleAliasesInDirectories:(NSArray<NSURL *> *)directories
+                               forcedEnabled:(NSNumber *)forcedEnabled;
 - (void)signModuleFiles:(NSArray<NSURL *> *)files
              completion:(void (^)(BOOL success, NSString * _Nullable errorMessage))completion;
 - (void)patchImportedModuleAtURL:(NSURL *)url;
@@ -6566,18 +6604,29 @@ static dispatch_queue_t LCNPModuleSyncQueue(void) {
         NSURL *destination =
             [directory URLByAppendingPathComponent:storedName];
         // 双目录都查重（含 .disabled）：应用组独有的同名陌生模块
-        // 也算已存在，绝不为了导入把它静默删掉。
+        // 也算已存在，绝不为了导入把它静默删掉。本插件带版本与
+        // 不带版本按同一模块查重，已有一份就不再导入第二份。
         BOOL nameTaken = NO;
         for (NSURL *dir in directories) {
-            NSURL *candidate =
-                [dir URLByAppendingPathComponent:storedName];
-            if ([fileManager fileExistsAtPath:candidate.path] ||
-                [fileManager fileExistsAtPath:
-                    [candidate.path
-                        stringByAppendingString:@".disabled"]]) {
-                nameTaken = YES;
-                break;
+            if (LCNPIsSelfModuleName(storedName)) {
+                NSArray<NSString *> *entries =
+                    [fileManager contentsOfDirectoryAtPath:dir.path
+                                                     error:NULL];
+                for (NSString *entry in entries) {
+                    if (LCNPIsSelfModuleName(entry)) {
+                        nameTaken = YES;
+                        break;
+                    }
+                }
+            } else {
+                NSURL *candidate =
+                    [dir URLByAppendingPathComponent:storedName];
+                nameTaken = [fileManager fileExistsAtPath:candidate.path] ||
+                    [fileManager fileExistsAtPath:
+                        [candidate.path
+                            stringByAppendingString:@".disabled"]];
             }
+            if (nameTaken) break;
         }
         if (nameTaken) {
             [failed addObject:[NSString stringWithFormat:@"%@（已存在）", name]];
@@ -7050,6 +7099,124 @@ static dispatch_queue_t LCNPModuleSyncQueue(void) {
     });
 }
 
+/// 本插件别名去重：LC-iOSNative.dylib 与
+/// LC-iOSNative_v<版本>.dylib 只留一份。手动改名去掉版本号时
+/// 保留不带版本名；内容取启用副本里最新的一份（全停用取最新），
+/// 任一副本启用则结果启用。先把保留份落到双目录并核实，再删
+/// 其他别名，失败时不删旧副本。forcedEnabled 非 nil 时开关
+/// 操作顺带把保留份落到目标启停状态。
+- (BOOL)dedupeSelfModuleAliasesInDirectories:(NSArray<NSURL *> *)directories
+                               forcedEnabled:(NSNumber *)forcedEnabled {
+    @try {
+        if (directories.count == 0) return NO;
+        NSFileManager *fileManager = [NSFileManager defaultManager];
+        NSMutableArray<NSDictionary *> *entries = [NSMutableArray array];
+        for (NSUInteger index = 0; index < directories.count; index++) {
+            NSURL *directory = directories[index];
+            [fileManager createDirectoryAtURL:directory
+                  withIntermediateDirectories:YES attributes:nil error:NULL];
+            NSArray<NSURL *> *contents = [fileManager
+                contentsOfDirectoryAtURL:directory
+              includingPropertiesForKeys:@[NSURLIsDirectoryKey,
+                                           NSURLContentModificationDateKey]
+                                 options:0 error:NULL];
+            for (NSURL *entry in contents) {
+                NSString *name = entry.lastPathComponent;
+                if (!LCNPIsSelfModuleName(name)) continue;
+                NSNumber *isDirectory = nil;
+                [entry getResourceValue:&isDirectory
+                                 forKey:NSURLIsDirectoryKey error:NULL];
+                if ([isDirectory boolValue]) continue;
+                NSDate *date = nil;
+                [entry getResourceValue:&date
+                                 forKey:NSURLContentModificationDateKey
+                                  error:NULL];
+                [entries addObject:@{
+                    @"url": entry,
+                    @"name": name,
+                    @"base": LCNPModuleBaseName(name),
+                    @"enabled": @(![name hasSuffix:@".disabled"]),
+                    @"date": date ?: [NSDate distantPast],
+                    @"directoryIndex": @(index),
+                }];
+            }
+        }
+        if (entries.count == 0) return forcedEnabled == nil;
+
+        BOOL anyEnabled = NO;
+        BOOL hasUnversioned = NO;
+        for (NSDictionary *entry in entries) {
+            anyEnabled = anyEnabled || [entry[@"enabled"] boolValue];
+            hasUnversioned = hasUnversioned ||
+                [entry[@"base"] isEqualToString:@"LC-iOSNative.dylib"];
+        }
+        NSMutableArray<NSDictionary *> *candidates = [NSMutableArray array];
+        for (NSDictionary *entry in entries) {
+            if (!anyEnabled || [entry[@"enabled"] boolValue]) {
+                [candidates addObject:entry];
+            }
+        }
+        [candidates sortUsingComparator:
+            ^NSComparisonResult(NSDictionary *left, NSDictionary *right) {
+            NSComparisonResult byDate =
+                [right[@"date"] compare:left[@"date"]];
+            if (byDate != NSOrderedSame) return byDate;
+            BOOL leftPlain = [left[@"base"]
+                isEqualToString:@"LC-iOSNative.dylib"];
+            BOOL rightPlain = [right[@"base"]
+                isEqualToString:@"LC-iOSNative.dylib"];
+            if (leftPlain != rightPlain) {
+                return leftPlain ? NSOrderedAscending : NSOrderedDescending;
+            }
+            return [left[@"directoryIndex"]
+                compare:right[@"directoryIndex"]];
+        }];
+        NSDictionary *keeper = candidates.firstObject;
+        NSURL *keeperURL = keeper[@"url"];
+        NSString *finalBase = hasUnversioned ? @"LC-iOSNative.dylib"
+                                              : keeper[@"base"];
+        BOOL finalEnabled = forcedEnabled != nil
+            ? forcedEnabled.boolValue : anyEnabled;
+        NSString *finalName = finalEnabled
+            ? finalBase
+            : [finalBase stringByAppendingString:@".disabled"];
+
+        // 双目录先都落保留份并核实内容，核实不过不删任何别名。
+        for (NSURL *directory in directories) {
+            NSURL *destination =
+                [directory URLByAppendingPathComponent:finalName];
+            if ([destination.path isEqualToString:keeperURL.path]) continue;
+            if (![fileManager fileExistsAtPath:destination.path] ||
+                ![self moduleContentEqualAtURL:keeperURL
+                                        andURL:destination]) {
+                if (![self replaceModuleMirrorFromURL:keeperURL
+                                          toDirectory:directory
+                                                 name:finalName
+                                              oldName:nil]) {
+                    return NO;
+                }
+            }
+            if (![fileManager fileExistsAtPath:destination.path] ||
+                ![self moduleContentEqualAtURL:keeperURL
+                                        andURL:destination]) {
+                return NO;
+            }
+        }
+        BOOL removed = YES;
+        for (NSDictionary *entry in entries) {
+            if ([entry[@"name"] isEqualToString:finalName]) continue;
+            NSURL *url = entry[@"url"];
+            if ([fileManager fileExistsAtPath:url.path] &&
+                ![fileManager removeItemAtURL:url error:NULL]) {
+                removed = NO;
+            }
+        }
+        return removed;
+    } @catch (NSException *exception) {
+        return NO;
+    }
+}
+
 /// 双目录镜像同步（顶层 .dylib/.framework，文件夹与 TweakLoader 不动）：
 /// 只单向以原生 Documents 为准同步到应用组：
 /// - 原生有、应用组缺失就补齐（原样复制保留签名，不改 Mach-O）；
@@ -7068,14 +7235,21 @@ static dispatch_queue_t LCNPModuleSyncQueue(void) {
     NSMutableArray<NSString *> *failed = [NSMutableArray array];
     @try {
         NSArray<NSURL *> *directories = [self tweakDirectoryURLs];
-        if (directories.count < 2) return failed;
-        NSURL *nativeDirectory = directories.firstObject;
-        NSURL *sharedDirectory = directories[1];
+        if (directories.count == 0) return failed;
         NSFileManager *fileManager = [NSFileManager defaultManager];
         for (NSURL *directory in directories) {
             [fileManager createDirectoryAtURL:directory
                   withIntermediateDirectories:YES attributes:nil error:NULL];
         }
+        // 先清本插件带版本/不带版本别名，再走普通镜像；否则手动
+        // 改名后另一目录旧名会被当陌生模块认回来，两份都启用。
+        if (![self dedupeSelfModuleAliasesInDirectories:directories
+                                          forcedEnabled:nil]) {
+            [failed addObject:@"LC-iOSNative.dylib"];
+        }
+        if (directories.count < 2) return failed;
+        NSURL *nativeDirectory = directories.firstObject;
+        NSURL *sharedDirectory = directories[1];
         // baseName -> 实际文件名（含 .disabled 后缀区分启停）；
         // 应用组同名启停两份都在时全记下，同步后只留原生那份状态。
         NSMutableDictionary<NSString *, NSString *> *nativeByBase =
@@ -7266,7 +7440,8 @@ static dispatch_queue_t LCNPModuleSyncQueue(void) {
                 }
                 NSNumber *size = nil;
                 [entry getResourceValue:&size forKey:NSURLFileSizeKey error:NULL];
-                NSMutableDictionary *existing = byName[baseName];
+                NSString *identityKey = LCNPModuleIdentityKey(baseName);
+                NSMutableDictionary *existing = byName[identityKey];
                 if (existing == nil) {
                     NSMutableDictionary *module = [@{
                         @"name": baseName,
@@ -7277,13 +7452,20 @@ static dispatch_queue_t LCNPModuleSyncQueue(void) {
                         @"signed": @(LCNPModuleSigned(entry.path ?: @"",
                                                        isFolder)),
                     } mutableCopy];
-                    byName[baseName] = module;
+                    byName[identityKey] = module;
                     [modules addObject:module];
                 } else {
                     BOOL wasEnabled = [existing[@"enabled"] boolValue];
                     existing[@"enabled"] = @(wasEnabled || !disabled);
-                    // 启用副本优先作代表（路径/大小/签名/文件夹判定跟它走）。
-                    if (!disabled && !wasEnabled) {
+                    // 启用副本优先作代表；同启停时本插件不带版本名
+                    // 优先（手动改名后的名字），路径/大小/签名跟它走。
+                    BOOL preferPlain = LCNPIsSelfModuleName(baseName) &&
+                        [baseName isEqualToString:@"LC-iOSNative.dylib"] &&
+                        ![existing[@"name"]
+                            isEqualToString:@"LC-iOSNative.dylib"] &&
+                        (!disabled == wasEnabled);
+                    if ((!disabled && !wasEnabled) || preferPlain) {
+                        existing[@"name"] = baseName;
                         existing[@"path"] = entry.path ?: @"";
                         existing[@"size"] = size ?: @0;
                         existing[@"isFolder"] = @(isFolder);
@@ -7490,6 +7672,21 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
         NSString *baseName = module[@"name"] ?: path.lastPathComponent;
         NSMutableArray<NSString *> *targets = [NSMutableArray array];
         for (NSURL *directory in [self tweakDirectoryURLs]) {
+            if (LCNPIsSelfModuleName(baseName)) {
+                // 本插件带版本/不带版本别名一起删，只删一份另一份
+                // 会被同步认回来。
+                NSArray<NSString *> *entries = [fileManager
+                    contentsOfDirectoryAtPath:directory.path error:NULL];
+                for (NSString *entry in entries) {
+                    if (!LCNPIsSelfModuleName(entry)) continue;
+                    NSString *candidatePath = [directory.path
+                        stringByAppendingPathComponent:entry];
+                    if (![targets containsObject:candidatePath]) {
+                        [targets addObject:candidatePath];
+                    }
+                }
+                continue;
+            }
             for (NSString *candidate in @[baseName,
                     [baseName stringByAppendingString:@".disabled"]]) {
                 NSString *candidatePath =
@@ -7538,6 +7735,25 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
         NSString *path = module[@"path"];
         if (path.length == 0) {
             sender.on = !wantEnabled;
+            [self reloadModules];
+            return;
+        }
+        if (LCNPIsSelfModuleName(module[@"name"])) {
+            // 带版本/不带版本别名一起收成一份再启停，只改代表
+            // 那份另一份还开着、同步又会认回来。
+            BOOL done = [self
+                dedupeSelfModuleAliasesInDirectories:
+                    [self tweakDirectoryURLs]
+                                       forcedEnabled:@(wantEnabled)];
+            if (!done) {
+                sender.on = !wantEnabled;
+                LCNPShowAlert(self, @"改不了",
+                              @"启用/停用没改成，请重试。");
+                [self reloadModules];
+                return;
+            }
+            [self syncModuleMirrorsAsyncWithCompletion:nil];
+            sender.on = wantEnabled;
             [self reloadModules];
             return;
         }
