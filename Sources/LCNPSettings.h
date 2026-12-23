@@ -30,7 +30,7 @@ typedef NS_ENUM(NSInteger, LCNPDesktopLayoutMode) {
 + (BOOL)searchEnabled;
 /// 后台保活（三合一同款设置）：LC 切到后台（回微信等）时播无声音频
 /// 防系统回收客体，回前台自动停播。功能开关默认开；保活时长
-/// 0–480 分钟、0 为无限（默认 0）；最小化省电保护默认开（宿主里
+/// 选项：无限（默认）/15/30 分钟/1/2/4/8 小时；最小化省电保护默认开（宿主里
 /// 任务关完自动停保活，客体进程里由该应用自己播、关掉即停）。
 + (BOOL)backgroundKeepAliveEnabled;
 + (CGFloat)backgroundKeepAliveMinutes;
@@ -84,6 +84,10 @@ typedef NS_ENUM(NSInteger, LCNPDesktopLayoutMode) {
 /// 当前主题代表色（渐变中间色）；未选主题返回 nil。
 + (nullable UIColor *)selectedWallpaperThemeAccentColor;
 + (void)setSelectedWallpaperThemeID:(nullable NSString *)themeID;
+/// 桌面背景不透明度：默认 100%，可调 20%–100%，已选过尊重存值。
+/// 自定义图片、主题与默认渐变统一生效；越低背景越透、越暗。
++ (CGFloat)wallpaperOpacity;
++ (void)setWallpaperOpacity:(CGFloat)opacity;
 /// 程序绘制的风景主题图（旧主题 id 自动映射）；未选/无效返回 nil。
 + (nullable UIImage *)wallpaperThemeImageForID:(nullable NSString *)themeID
                                            size:(CGSize)size;
@@ -112,7 +116,8 @@ typedef NS_ENUM(NSInteger, LCNPDesktopLayoutMode) {
 - (void)lcnp_refreshPage;
 @end
 
-/// 悬浮球设置页：开关与手势、大小与不透明度、贴边吸附、闲置隐藏、红点。
+/// 悬浮球设置页：开关与手势、大小与不透明度，贴边吸附/闲置隐藏/红点闪烁三开关一排，
+/// 大小/不透明度/吸附等待/隐藏等待点行弹出选项，不直接显示。
 @interface LCNPFloatingBallSettingsViewController : UITableViewController
 - (void)lcnp_refreshPage;
 @end

@@ -1472,6 +1472,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 @property (nonatomic, strong) UITapGestureRecognizer *editBlankTapGesture;
 - (void)selectTab:(NSInteger)tab;
 - (void)reloadCustomWallpaper;
+- (void)applyWallpaperOpacity;
 - (void)updateWallpaperDimAnimated:(BOOL)animated;
 - (void)refreshBlueDots;
 - (void)computeBlueDots;
@@ -1913,6 +1914,9 @@ oppositeMultitask:(BOOL)currentlyMultitask;
 
 - (void)setupWallpaper {
     self.wallpaperView = [[UIView alloc] initWithFrame:self.view.bounds];
+    self.wallpaperView.autoresizingMask =
+        UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    self.wallpaperView.clipsToBounds = YES;
     self.wallpaperView.userInteractionEnabled = NO;
     [self.view addSubview:self.wallpaperView];
 
@@ -1940,7 +1944,14 @@ oppositeMultitask:(BOOL)currentlyMultitask;
         [self.blobLayers addObject:blob];
     }
     self.wallpaperImageView = [[UIImageView alloc] initWithFrame:self.view.bounds];
+    // 自定义图/动态 GIF/主题图统一等比填充裁切：铺满屏幕、居中裁掉
+    // 超出部分，不拉伸、不留边；旋转与 iPad 改尺寸后 frame 跟 bounds
+    // 走，contentMode 自动重新适配。
+    self.wallpaperImageView.autoresizingMask =
+        UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     self.wallpaperImageView.contentMode = UIViewContentModeScaleAspectFill;
+    self.wallpaperImageView.layer.contentsGravity =
+        kCAGravityResizeAspectFill;
     self.wallpaperImageView.clipsToBounds = YES;
     self.wallpaperImageView.userInteractionEnabled = NO;
     [self.wallpaperView addSubview:self.wallpaperImageView];
@@ -1951,7 +1962,15 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     self.wallpaperDimView.userInteractionEnabled = NO;
     [self.view addSubview:self.wallpaperDimView];
     [self reloadCustomWallpaper];
+    [self applyWallpaperOpacity];
     [self updateWallpaperDimAnimated:NO];
+}
+
+/// 桌面背景不透明度（20%–100%，默认 100%）：整个背景层统一生效，
+/// 自定义图、主题、默认渐变都一样；图标与 Dock 不受影响。
+- (void)applyWallpaperOpacity {
+    if (self.wallpaperView == nil) return;
+    self.wallpaperView.alpha = [LCNPSettings wallpaperOpacity];
 }
 
 /// 深色实际生效时壁纸压暗（主题/相册图/默认渐变统一口径），
@@ -1967,6 +1986,21 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     } else {
         self.wallpaperDimView.alpha = target;
     }
+}
+
+- (void)viewWillTransitionToSize:(CGSize)size
+       withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator {
+    [super viewWillTransitionToSize:size
+          withTransitionCoordinator:coordinator];
+    __weak typeof(self) weakSelf = self;
+    [coordinator animateAlongsideTransition:nil
+        completion:^(id<UIViewControllerTransitionCoordinatorContext> context) {
+        // 旋转/改窗口尺寸完成后按新宽高比重新适配背景：自定义图走
+        // 缓存等比填充裁切，主题图按新尺寸重绘，不拉伸、不留边。
+        [weakSelf reloadCustomWallpaper];
+        [weakSelf applyWallpaperOpacity];
+        [weakSelf.view setNeedsLayout];
+    }];
 }
 
 - (void)traitCollectionDidChange:(UITraitCollection *)previous {
@@ -2451,6 +2485,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     // 每步隔离：壁纸/蓝点异常不能挡住布局重建（此前整段一个 @try，
     // 前面抛错后面重建就不跑，表现为选布局桌面无效）。
     @try { [self reloadCustomWallpaper]; } @catch (NSException *e) {}
+    @try { [self applyWallpaperOpacity]; } @catch (NSException *e) {}
     @try { [self updateWallpaperDimAnimated:YES]; } @catch (NSException *e) {}
     @try { [self refreshBlueDots]; } @catch (NSException *e) {}
     @try {
@@ -2500,7 +2535,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
             view.transform = CGAffineTransformIdentity;
         }
         self.contentView.alpha = 1.0;
-        self.wallpaperView.alpha = 1.0;
+        self.wallpaperView.alpha = [LCNPSettings wallpaperOpacity];
         self.scrollView.alpha = 1.0;
         self.dockView.alpha = 1.0;
         for (LCNPAppIconView *iconView in self.pageIconViews) {
@@ -7594,7 +7629,7 @@ oppositeMultitask:(BOOL)currentlyMultitask {
         weakSelf.contentView.transform = zoom;
         weakSelf.wallpaperView.transform = zoom;
         weakSelf.contentView.alpha = openParams.desktopAlpha;
-        weakSelf.wallpaperView.alpha = 1.0;
+        weakSelf.wallpaperView.alpha = [LCNPSettings wallpaperOpacity];
     };
     [UIView animateWithDuration:openParams.duration
                           delay:0.0
@@ -7673,7 +7708,7 @@ oppositeMultitask:(BOOL)currentlyMultitask {
         weakSelf.contentView.transform = CGAffineTransformIdentity;
         weakSelf.contentView.alpha = 1.0;
         weakSelf.wallpaperView.transform = CGAffineTransformIdentity;
-        weakSelf.wallpaperView.alpha = 1.0;
+        weakSelf.wallpaperView.alpha = [LCNPSettings wallpaperOpacity];
     } completion:^(BOOL finished) {
         __strong typeof(weakSelf) strongSelf = weakSelf;
         [clone removeFromSuperview];
@@ -7710,7 +7745,7 @@ oppositeMultitask:(BOOL)currentlyMultitask {
     self.contentView.alpha = 1.0;
     self.contentView.hidden = self.selectedTab != 0;
     self.wallpaperView.transform = CGAffineTransformIdentity;
-    self.wallpaperView.alpha = 1.0;
+    self.wallpaperView.alpha = [LCNPSettings wallpaperOpacity];
 }
 
 - (void)resetLaunchVisualsAnimated:(BOOL)animated {
@@ -7739,7 +7774,7 @@ oppositeMultitask:(BOOL)currentlyMultitask {
         weakSelf.contentView.transform = CGAffineTransformIdentity;
         weakSelf.contentView.alpha = 1.0;
         weakSelf.wallpaperView.transform = CGAffineTransformIdentity;
-        weakSelf.wallpaperView.alpha = 1.0;
+        weakSelf.wallpaperView.alpha = [LCNPSettings wallpaperOpacity];
     } completion:^(BOOL finished) {
         [clone removeFromSuperview];
     }];
@@ -8378,6 +8413,17 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
         }
     };
     // 主线程选布局就同步重建，不 async 拖到下一轮 runloop。
+    if ([NSThread isMainThread]) apply();
+    else dispatch_async(dispatch_get_main_queue(), apply);
+}
+
+- (void)applyWallpaperOpacity {
+    void (^apply)(void) = ^{
+        @try {
+            [self.desktopViewController applyWallpaperOpacity];
+        } @catch (NSException *exception) {
+        }
+    };
     if ([NSThread isMainThread]) apply();
     else dispatch_async(dispatch_get_main_queue(), apply);
 }

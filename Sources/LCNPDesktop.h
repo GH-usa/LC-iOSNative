@@ -63,6 +63,8 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)reclaimKeyWindow;
 /// 设置里改了功能开关后即时生效（Dock、搜索、悬浮球、布局/背景）。桌面默认常开、无开关。
 - (void)applyModuleSettings;
+/// 只刷新桌面背景不透明度（滑杆拖动时用，不重建桌面）。
+- (void)applyWallpaperOpacity;
 /// 悬浮球：显示插件桌面（客体已收起或无客体时）。
 - (void)showDesktopFromFloatingBall;
 /// 仅供切换器给已打开/运行客体匹配图标与名称：全部已安装真实应用

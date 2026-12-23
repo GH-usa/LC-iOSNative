@@ -69,7 +69,7 @@ static NSString *const LCNPUpdateRepo = @"boshao1996/LC-iOSNative";
 + (BOOL)backgroundKeepAliveEnabled {
     return [self boolForKey:@"module.backgroundKeepAlive" defaultValue:YES];
 }
-// 三合一同款：保活时长 0–480 分钟、0 为无限，默认 0；
+// 三合一同款判定，时长改选项：无限（默认）/15/30 分钟/1/2/4/8 小时；
 // 最小化省电保护默认开。已选过尊重存值。
 + (CGFloat)backgroundKeepAliveMinutes {
     return [self doubleForKey:@"module.backgroundKeepAliveMinutes"
@@ -222,6 +222,14 @@ static NSString *const LCNPUpdateRepo = @"boshao1996/LC-iOSNative";
 }
 + (void)setCardSmartTintEnabled:(BOOL)enabled {
     [self setBool:enabled forKey:@"appearance.cardSmartTint"];
+}
++ (CGFloat)wallpaperOpacity {
+    return [self doubleForKey:@"wallpaper.opacity"
+                 defaultValue:1.0 min:0.2 max:1.0];
+}
++ (void)setWallpaperOpacity:(CGFloat)opacity {
+    [self setDouble:LCNPClamp(opacity, 0.2, 1.0)
+             forKey:@"wallpaper.opacity"];
 }
 // 布局模式内存缓存：选完立即以缓存为准重建桌面，不等 defaults
 // 跨 suite 同步（宿主 appGroup 与 standard 可能读到旧值，表现为选了无效）。
@@ -3147,6 +3155,7 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
 @property (nonatomic, assign) BOOL photoLoading;
 @property (nonatomic, assign) BOOL photoProcessing;
 @property (nonatomic, assign) NSUInteger photoPickGeneration;
+@property (nonatomic, weak) UILabel *wallpaperOpacityValueLabel;
 - (void)showPhotoLoading:(NSString *)text;
 - (void)hidePhotoLoading;
 - (NSUInteger)beginPhotoProcessing;
@@ -3249,12 +3258,13 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
 }
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
-    return 2;
+    return 3;
 }
 
 - (NSString *)tableView:(UITableView *)tableView
 titleForHeaderInSection:(NSInteger)section {
-    return section == 0 ? @"主题" : @"自定义图片";
+    if (section == 0) return @"主题";
+    return section == 1 ? @"自定义图片" : @"背景透明度";
 }
 
 - (NSString *)tableView:(UITableView *)tableView
@@ -3263,12 +3273,18 @@ titleForFooterInSection:(NSInteger)section {
         return @"点主题立即换桌面背景并记住选择，同时清除相册图片；"
                @"从相册选图则取消主题。恢复默认回到原渐变。";
     }
+    if (section == 2) {
+        return @"不透明度 20%–100%，默认 100%。自定义图片与动态 GIF "
+               @"都会等比填充裁切、居中适配屏幕，不拉伸、不留边；"
+               @"横屏 / iPad 旋转后自动重新适配。";
+    }
     return nil;
 }
 
 - (NSInteger)tableView:(UITableView *)tableView
  numberOfRowsInSection:(NSInteger)section {
-    return section == 0 ? 1 : 3;
+    if (section == 0) return 1;
+    return section == 1 ? 3 : 1;
 }
 
 - (CGFloat)tableView:(UITableView *)tableView
@@ -3279,6 +3295,7 @@ heightForRowAtIndexPath:(NSIndexPath *)indexPath {
         return 16.0 + rows * (cellWidth * 1.3 + 22.0)
             + (rows - 1) * 12.0 + 8.0;
     }
+    if (indexPath.section == 2) return 76.0;
     return UITableViewAutomaticDimension;
 }
 
@@ -3359,6 +3376,63 @@ heightForRowAtIndexPath:(NSIndexPath *)indexPath {
         }
         return cell;
     }
+    if (indexPath.section == 2) {
+        UITableViewCell *cell = LCNPCell(tableView,
+            @"LCNPWallpaperOpacityCell", UITableViewCellStyleDefault);
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        cell.accessoryView = nil;
+        cell.accessoryType = UITableViewCellAccessoryNone;
+        cell.textLabel.text = nil;
+        cell.detailTextLabel.text = nil;
+        for (UIView *subview in [cell.contentView.subviews copy]) {
+            [subview removeFromSuperview];
+        }
+        UILabel *title = [[UILabel alloc] init];
+        title.translatesAutoresizingMaskIntoConstraints = NO;
+        title.text = @"不透明度";
+        title.font = [UIFont systemFontOfSize:17.0];
+        title.textColor = [UIColor labelColor];
+        UILabel *value = [[UILabel alloc] init];
+        value.translatesAutoresizingMaskIntoConstraints = NO;
+        value.text = [NSString stringWithFormat:@"%.0f%%",
+            [LCNPSettings wallpaperOpacity] * 100.0];
+        value.font = [UIFont systemFontOfSize:15.0];
+        value.textColor = [UIColor secondaryLabelColor];
+        value.textAlignment = NSTextAlignmentRight;
+        UISlider *slider = [[UISlider alloc] init];
+        slider.translatesAutoresizingMaskIntoConstraints = NO;
+        slider.minimumValue = 0.2;
+        slider.maximumValue = 1.0;
+        slider.value = [LCNPSettings wallpaperOpacity];
+        slider.continuous = YES;
+        [slider addTarget:self
+                   action:@selector(handleWallpaperOpacityChanged:)
+         forControlEvents:UIControlEventValueChanged];
+        [cell.contentView addSubview:title];
+        [cell.contentView addSubview:value];
+        [cell.contentView addSubview:slider];
+        [NSLayoutConstraint activateConstraints:@[
+            [title.leadingAnchor constraintEqualToAnchor:
+                cell.contentView.leadingAnchor constant:16.0],
+            [title.topAnchor constraintEqualToAnchor:
+                cell.contentView.topAnchor constant:10.0],
+            [value.trailingAnchor constraintEqualToAnchor:
+                cell.contentView.trailingAnchor constant:-16.0],
+            [value.centerYAnchor constraintEqualToAnchor:title.centerYAnchor],
+            [value.leadingAnchor constraintGreaterThanOrEqualToAnchor:
+                title.trailingAnchor constant:12.0],
+            [slider.leadingAnchor constraintEqualToAnchor:
+                cell.contentView.leadingAnchor constant:16.0],
+            [slider.trailingAnchor constraintEqualToAnchor:
+                cell.contentView.trailingAnchor constant:-16.0],
+            [slider.topAnchor constraintEqualToAnchor:
+                title.bottomAnchor constant:4.0],
+            [slider.bottomAnchor constraintLessThanOrEqualToAnchor:
+                cell.contentView.bottomAnchor constant:-8.0],
+        ]];
+        self.wallpaperOpacityValueLabel = value;
+        return cell;
+    }
     UITableViewCell *cell = LCNPCell(tableView, @"LCNPThemeActionCell",
                                      UITableViewCellStyleSubtitle);
     cell.accessoryView = nil;
@@ -3385,11 +3459,20 @@ heightForRowAtIndexPath:(NSIndexPath *)indexPath {
                 [UIColor systemGrayColor]),
             @"恢复默认背景", @"清除自定义图片与主题");
         if (![LCNPSettings hasCustomWallpaper] &&
-            [LCNPSettings selectedWallpaperThemeID].length == 0) {
+            [LCNPSettings selectedWallpaperThemeID].length == 0 &&
+            [LCNPSettings wallpaperOpacity] >= 0.999) {
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
         }
     }
     return cell;
+}
+
+- (void)handleWallpaperOpacityChanged:(UISlider *)sender {
+    CGFloat opacity = LCNPClamp(sender.value, 0.2, 1.0);
+    [LCNPSettings setWallpaperOpacity:opacity];
+    self.wallpaperOpacityValueLabel.text =
+        [NSString stringWithFormat:@"%.0f%%", opacity * 100.0];
+    [[LCNPDesktopManager sharedManager] applyWallpaperOpacity];
 }
 
 - (void)handleThemeTap:(UIButton *)sender {
@@ -3452,9 +3535,11 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
         return;
     }
     if (![LCNPSettings hasCustomWallpaper] &&
-        [LCNPSettings selectedWallpaperThemeID].length == 0) return;
+        [LCNPSettings selectedWallpaperThemeID].length == 0 &&
+        [LCNPSettings wallpaperOpacity] >= 0.999) return;
     if ([LCNPSettings setCustomWallpaperData:nil]) {
         [LCNPSettings setSelectedWallpaperThemeID:nil];
+        [LCNPSettings setWallpaperOpacity:1.0];
         [[LCNPDesktopManager sharedManager] applyModuleSettings];
         [self.tableView reloadData];
     } else {
@@ -3654,6 +3739,7 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
 
 @interface LCNPFloatingBallSettingsViewController ()
 - (void)applyBallSettings;
+- (void)configureBallTripleSwitchCell:(UITableViewCell *)cell;
 @end
 
 @implementation LCNPFloatingBallSettingsViewController
@@ -3675,12 +3761,16 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
     [[LCNPFloatingBallManager sharedManager] applyEnabledSetting];
 }
 
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 5; }
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 3; }
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
-    return @[@"开关与手势", @"大小与透明度", @"贴边吸附", @"闲置隐藏", @"红点"][section];
+    return @[@"开关与手势", @"大小与透明度", @"贴边、闲置与红点"][section];
+}
+- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    if (section != 2) return nil;
+    return @"闲置隐藏后摸屏幕恢复；红点闪烁为悬浮球中心红点呼吸闪烁。";
 }
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    return [@[@6, @2, @2, @2, @1][section] integerValue];
+    return [@[@6, @2, @3][section] integerValue];
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView
@@ -3690,10 +3780,10 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
     cell.accessoryView = nil;
     cell.accessoryType = UITableViewCellAccessoryNone;
     cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    [[cell.contentView viewWithTag:9101] removeFromSuperview];
     NSString *title = nil;
     NSString *detail = nil;
     UISwitch *toggle = nil;
-    UISlider *slider = nil;
     if (indexPath.section == 0) {
         NSArray *rows = @[
             @[@"显示悬浮球", @"桌面、多任务与经典模式都显示"],
@@ -3711,52 +3801,36 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
             toggle.on = [LCNPSettings floatingBallEnabled];
         }
     } else if (indexPath.section == 1) {
-        slider = [[UISlider alloc] initWithFrame:CGRectMake(0, 0, 150, 31)];
+        // 大小/不透明度不用滑杆、不直接显示选项：点行弹出选择。
         if (indexPath.row == 0) {
             title = @"大小";
             detail = [NSString stringWithFormat:@"%.0f",
                 [LCNPSettings floatingBallDiameter]];
-            slider.minimumValue = 36; slider.maximumValue = 72;
-            slider.value = [LCNPSettings floatingBallDiameter]; slider.tag = 200;
         } else {
             title = @"不透明度";
             detail = [NSString stringWithFormat:@"%.0f%%",
                 [LCNPSettings floatingBallOpacity] * 100.0];
-            slider.minimumValue = 0.54; slider.maximumValue = 1.0;
-            slider.value = [LCNPSettings floatingBallOpacity]; slider.tag = 201;
         }
-    } else if (indexPath.section == 2) {
-        if (indexPath.row == 0) {
-            title = @"贴边吸附"; detail = @"";
-            toggle = [[UISwitch alloc] init]; toggle.tag = 400;
-            toggle.on = [LCNPSettings floatingBallEdgeSnapEnabled];
-        } else {
-            title = @"等待时间";
+    } else if (indexPath.section == 2 && indexPath.row > 0) {
+        // 吸附/隐藏等待不用滑杆、不直接显示选项：点行弹出选择。
+        if (indexPath.row == 1) {
+            title = @"吸附等待";
             detail = [NSString stringWithFormat:@"%.0f 秒",
                 [LCNPSettings floatingBallEdgeSnapDelay]];
-            slider = [[UISlider alloc] initWithFrame:CGRectMake(0, 0, 150, 31)];
-            slider.minimumValue = 1; slider.maximumValue = 15;
-            slider.value = [LCNPSettings floatingBallEdgeSnapDelay];
-            slider.tag = 401;
-        }
-    } else if (indexPath.section == 3) {
-        if (indexPath.row == 0) {
-            title = @"闲置隐藏"; detail = @"闲置后直接隐藏，摸屏幕恢复";
-            toggle = [[UISwitch alloc] init]; toggle.tag = 300;
-            toggle.on = [LCNPSettings floatingBallIdleHideEnabled];
         } else {
-            title = @"等待时间";
+            title = @"隐藏等待";
             detail = [NSString stringWithFormat:@"%.0f 秒",
                 [LCNPSettings floatingBallIdleHideDelay]];
-            slider = [[UISlider alloc] initWithFrame:CGRectMake(0, 0, 150, 31)];
-            slider.minimumValue = 1; slider.maximumValue = 10;
-            slider.value = [LCNPSettings floatingBallIdleHideDelay];
-            slider.tag = 301;
         }
-    } else {
-        title = @"红点闪烁"; detail = @"悬浮球中心红点呼吸闪烁";
-        toggle = [[UISwitch alloc] init]; toggle.tag = 500;
-        toggle.on = [LCNPSettings floatingBallRedDotBlinkEnabled];
+    }
+    if (indexPath.section == 1 ||
+        (indexPath.section == 2 && indexPath.row > 0)) {
+        cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    }
+    if (indexPath.section == 2 && indexPath.row == 0) {
+        [self configureBallTripleSwitchCell:cell];
+        return cell;
     }
     LCNPConfigureNativeCell(cell,
         LCNPSymbolSquareImage(@"circle.circle.fill",
@@ -3765,10 +3839,6 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
         [toggle addTarget:self action:@selector(handleBallSwitch:)
             forControlEvents:UIControlEventValueChanged];
         cell.accessoryView = toggle;
-    } else if (slider != nil) {
-        [slider addTarget:self action:@selector(handleBallSlider:)
-            forControlEvents:UIControlEventValueChanged];
-        cell.accessoryView = slider;
     }
     return cell;
 }
@@ -3783,15 +3853,140 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
     [self applyBallSettings];
 }
 
-- (void)handleBallSlider:(UISlider *)sender {
-    switch (sender.tag) {
-        case 200: [LCNPSettings setFloatingBallDiameter:sender.value]; break;
-        case 201: [LCNPSettings setFloatingBallOpacity:sender.value]; break;
-        case 301: [LCNPSettings setFloatingBallIdleHideDelay:sender.value]; break;
-        default: [LCNPSettings setFloatingBallEdgeSnapDelay:sender.value]; break;
+- (void)configureBallTripleSwitchCell:(UITableViewCell *)cell {
+    cell.contentConfiguration = nil;
+    cell.textLabel.hidden = YES;
+    cell.detailTextLabel.hidden = YES;
+    cell.imageView.hidden = YES;
+    cell.backgroundColor = [UIColor colorWithDynamicProvider:
+        ^UIColor *(UITraitCollection *traits) {
+        return traits.userInterfaceStyle == UIUserInterfaceStyleDark
+            ? [UIColor colorWithWhite:1.0 alpha:0.14]
+            : [UIColor colorWithWhite:1.0 alpha:0.62];
+    }];
+
+    UIView *container = [[UIView alloc] init];
+    container.tag = 9101;
+    container.translatesAutoresizingMaskIntoConstraints = NO;
+    [cell.contentView addSubview:container];
+
+    // 贴边吸附 / 闲置隐藏 / 红点闪烁三开关一排、等宽三列：
+    // 每列上标题下开关居中，沿用原 tag、存值与处理。
+    NSArray<NSString *> *titles = @[@"贴边吸附", @"闲置隐藏", @"红点闪烁"];
+    NSArray<NSNumber *> *tags = @[@400, @300, @500];
+    NSArray<NSNumber *> *states = @[
+        @([LCNPSettings floatingBallEdgeSnapEnabled]),
+        @([LCNPSettings floatingBallIdleHideEnabled]),
+        @([LCNPSettings floatingBallRedDotBlinkEnabled]),
+    ];
+    NSMutableArray<UIView *> *columns = [NSMutableArray array];
+    for (NSInteger i = 0; i < (NSInteger)titles.count; i++) {
+        UILabel *label = [[UILabel alloc] init];
+        label.text = titles[i];
+        label.font = [UIFont systemFontOfSize:15.0];
+        label.textColor = [UIColor labelColor];
+        label.textAlignment = NSTextAlignmentCenter;
+        label.adjustsFontSizeToFitWidth = YES;
+        label.minimumScaleFactor = 0.8;
+        UISwitch *toggle = [[UISwitch alloc] init];
+        toggle.tag = tags[i].integerValue;
+        toggle.on = states[i].boolValue;
+        toggle.accessibilityLabel = titles[i];
+        [toggle addTarget:self action:@selector(handleBallSwitch:)
+            forControlEvents:UIControlEventValueChanged];
+        UIStackView *column = [[UIStackView alloc]
+            initWithArrangedSubviews:@[label, toggle]];
+        column.axis = UILayoutConstraintAxisVertical;
+        column.alignment = UIStackViewAlignmentCenter;
+        column.spacing = 6.0;
+        [columns addObject:column];
     }
-    [self applyBallSettings];
-    if (sender.tracking == NO) [self.tableView reloadData];
+    UIStackView *rowStack = [[UIStackView alloc]
+        initWithArrangedSubviews:columns];
+    rowStack.axis = UILayoutConstraintAxisHorizontal;
+    rowStack.alignment = UIStackViewAlignmentCenter;
+    rowStack.distribution = UIStackViewDistributionFillEqually;
+    rowStack.spacing = 8.0;
+    rowStack.translatesAutoresizingMaskIntoConstraints = NO;
+    [container addSubview:rowStack];
+    [NSLayoutConstraint activateConstraints:@[
+        [container.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor
+                                            constant:10.0],
+        [container.leadingAnchor
+            constraintEqualToAnchor:cell.contentView.leadingAnchor
+                           constant:16.0],
+        [container.trailingAnchor
+            constraintEqualToAnchor:cell.contentView.trailingAnchor
+                           constant:-16.0],
+        [container.bottomAnchor
+            constraintEqualToAnchor:cell.contentView.bottomAnchor
+                           constant:-12.0],
+        [rowStack.topAnchor constraintEqualToAnchor:container.topAnchor],
+        [rowStack.leadingAnchor constraintEqualToAnchor:container.leadingAnchor],
+        [rowStack.trailingAnchor
+            constraintEqualToAnchor:container.trailingAnchor],
+        [rowStack.bottomAnchor constraintEqualToAnchor:container.bottomAnchor],
+    ]];
+}
+
+- (void)tableView:(UITableView *)tableView
+didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    BOOL isSize = (indexPath.section == 1 && indexPath.row == 0);
+    BOOL isOpacity = (indexPath.section == 1 && indexPath.row == 1);
+    BOOL isEdge = (indexPath.section == 2 && indexPath.row == 1);
+    BOOL isHide = (indexPath.section == 2 && indexPath.row == 2);
+    if (!isSize && !isOpacity && !isEdge && !isHide) return;
+
+    NSString *title = isSize ? @"大小"
+        : isOpacity ? @"不透明度"
+        : isEdge ? @"吸附等待" : @"隐藏等待";
+    NSArray<NSNumber *> *options = isSize
+        ? @[@36, @44, @52, @60, @66, @72]
+        : isOpacity ? @[@0.54, @0.63, @0.72, @0.81, @0.90, @1.0]
+        : isEdge ? @[@1, @3, @5, @10, @15]
+                 : @[@1, @3, @5, @8, @10];
+    CGFloat current = isSize ? [LCNPSettings floatingBallDiameter]
+        : isOpacity ? [LCNPSettings floatingBallOpacity]
+        : isEdge ? [LCNPSettings floatingBallEdgeSnapDelay]
+                 : [LCNPSettings floatingBallIdleHideDelay];
+    CGFloat tolerance = isOpacity ? 0.0051 : 0.51;
+
+    UIAlertController *sheet = [UIAlertController
+        alertControllerWithTitle:title message:nil
+                  preferredStyle:UIAlertControllerStyleActionSheet];
+    __weak typeof(self) weakSelf = self;
+    for (NSNumber *option in options) {
+        CGFloat value = option.doubleValue;
+        NSString *label = isOpacity
+            ? [NSString stringWithFormat:@"%.0f%%", value * 100.0]
+            : (isSize ? option.stringValue
+                      : [NSString stringWithFormat:@"%@秒", option.stringValue]);
+        if (fabs(current - value) < tolerance) {
+            label = [@"✓ " stringByAppendingString:label];
+        }
+        [sheet addAction:[UIAlertAction actionWithTitle:label
+            style:UIAlertActionStyleDefault
+            handler:^(UIAlertAction *action) {
+                if (isSize) {
+                    [LCNPSettings setFloatingBallDiameter:value];
+                } else if (isOpacity) {
+                    [LCNPSettings setFloatingBallOpacity:value];
+                } else if (isEdge) {
+                    [LCNPSettings setFloatingBallEdgeSnapDelay:value];
+                } else {
+                    [LCNPSettings setFloatingBallIdleHideDelay:value];
+                }
+                [weakSelf applyBallSettings];
+                [weakSelf.tableView reloadData];
+            }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消"
+        style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.sourceView = tableView;
+    sheet.popoverPresentationController.sourceRect =
+        [tableView rectForRowAtIndexPath:indexPath];
+    [self presentViewController:sheet animated:YES completion:nil];
 }
 
 @end
@@ -3828,9 +4023,9 @@ titleForHeaderInSection:(NSInteger)section {
 titleForFooterInSection:(NSInteger)section {
     // 三合一原说明：时长与省电保护的判定口径照搬。
     return @"进后台播放无声音频防回收，回前台自动停播且不打断音乐。"
-           @"时长 0 为无限。最小化省电保护在 LC 本体判定：任务关完"
-           @"自动停保活；在 App 内（guest）保活由该 App 进程播放，"
-           @"关掉该 App 即停止。";
+           @"保活时长点按选择，到时自动停播。最小化省电保护在 LC "
+           @"本体判定：任务关完自动停保活；在 App 内（guest）保活"
+           @"由该 App 进程播放，关掉该 App 即停止。";
 }
 - (NSInteger)tableView:(UITableView *)tableView
  numberOfRowsInSection:(NSInteger)section {
@@ -3856,18 +4051,11 @@ titleForFooterInSection:(NSInteger)section {
             forControlEvents:UIControlEventValueChanged];
         cell.accessoryView = toggle;
     } else if (indexPath.row == 1) {
-        CGFloat minutes = [LCNPSettings backgroundKeepAliveMinutes];
-        title = @"保活时长（分钟，0=无限）";
-        detail = minutes <= 0 ? @"无限"
-            : [NSString stringWithFormat:@"%.0f 分钟", minutes];
-        UISlider *slider = [[UISlider alloc]
-            initWithFrame:CGRectMake(0, 0, 150, 31)];
-        slider.minimumValue = 0;
-        slider.maximumValue = 480;
-        slider.value = minutes;
-        [slider addTarget:self action:@selector(handleKeepAliveSlider:)
-            forControlEvents:UIControlEventValueChanged];
-        cell.accessoryView = slider;
+        title = @"保活时长";
+        detail = [self keepAliveDurationName:
+            [LCNPSettings backgroundKeepAliveMinutes]];
+        cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
     } else {
         title = @"最小化省电保护";
         detail = @"LC 本体里任务关完自动停保活";
@@ -3894,11 +4082,44 @@ titleForFooterInSection:(NSInteger)section {
     [LCNPGuestManager syncBackgroundKeepAlive];
 }
 
-- (void)handleKeepAliveSlider:(UISlider *)sender {
-    CGFloat minutes = round(LCNPClamp(sender.value, 0, 480));
-    sender.value = minutes;
-    [LCNPSettings setBackgroundKeepAliveMinutes:minutes];
-    if (sender.tracking == NO) [self.tableView reloadData];
+- (NSString *)keepAliveDurationName:(CGFloat)minutes {
+    if (minutes <= 0) return @"无限";
+    if (minutes == 60) return @"1 小时";
+    if (minutes == 120) return @"2 小时";
+    if (minutes == 240) return @"4 小时";
+    if (minutes == 480) return @"8 小时";
+    return [NSString stringWithFormat:@"%.0f 分钟", minutes];
+}
+
+- (void)tableView:(UITableView *)tableView
+didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if (indexPath.row != 1) return;
+    UIAlertController *sheet = [UIAlertController
+        alertControllerWithTitle:@"保活时长"
+                         message:@"进后台后保活多久，到时自动停播"
+                  preferredStyle:UIAlertControllerStyleActionSheet];
+    __weak typeof(self) weakSelf = self;
+    CGFloat current = [LCNPSettings backgroundKeepAliveMinutes];
+    for (NSNumber *value in @[@0, @15, @30, @60, @120, @240, @480]) {
+        CGFloat minutes = value.doubleValue;
+        NSString *title = [self keepAliveDurationName:minutes];
+        if (current == minutes) {
+            title = [@"✓ " stringByAppendingString:title];
+        }
+        [sheet addAction:[UIAlertAction actionWithTitle:title
+            style:UIAlertActionStyleDefault
+            handler:^(UIAlertAction *action) {
+                [LCNPSettings setBackgroundKeepAliveMinutes:minutes];
+                [weakSelf.tableView reloadData];
+            }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消"
+        style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.sourceView = tableView;
+    sheet.popoverPresentationController.sourceRect =
+        [tableView rectForRowAtIndexPath:indexPath];
+    [self presentViewController:sheet animated:YES completion:nil];
 }
 
 @end
