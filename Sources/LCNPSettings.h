@@ -28,9 +28,13 @@ typedef NS_ENUM(NSInteger, LCNPDesktopLayoutMode) {
 + (BOOL)floatingBallEnabled;
 + (BOOL)dockEnabled;
 + (BOOL)searchEnabled;
-/// 后台保活：LC 切到后台（回微信等）时播无声音频防系统回收客体，
-/// 回前台自动停播。默认开。
+/// 后台保活（三合一同款设置）：LC 切到后台（回微信等）时播无声音频
+/// 防系统回收客体，回前台自动停播。功能开关默认开；保活时长
+/// 0–480 分钟、0 为无限（默认 0）；最小化省电保护默认开（宿主里
+/// 任务关完自动停保活，客体进程里由该应用自己播、关掉即停）。
 + (BOOL)backgroundKeepAliveEnabled;
++ (CGFloat)backgroundKeepAliveMinutes;
++ (BOOL)backgroundKeepAlivePowerSaveEnabled;
 /// 卡片智能取色（原版列表/iOS 桌面网格/二次元游戏卡片的卡片底
 /// 按应用图标主色染色，极简图标模式无卡片不受影响）。默认开。
 + (BOOL)cardSmartTintEnabled;
@@ -64,6 +68,8 @@ typedef NS_ENUM(NSInteger, LCNPDesktopLayoutMode) {
 + (void)setDockEnabled:(BOOL)enabled;
 + (void)setSearchEnabled:(BOOL)enabled;
 + (void)setBackgroundKeepAliveEnabled:(BOOL)enabled;
++ (void)setBackgroundKeepAliveMinutes:(CGFloat)minutes;
++ (void)setBackgroundKeepAlivePowerSaveEnabled:(BOOL)enabled;
 + (void)setCardSmartTintEnabled:(BOOL)enabled;
 + (void)setDesktopLayoutMode:(LCNPDesktopLayoutMode)mode;
 + (void)setDesktopLayoutDensity:(NSInteger)density;
@@ -108,6 +114,11 @@ typedef NS_ENUM(NSInteger, LCNPDesktopLayoutMode) {
 
 /// 悬浮球设置页：开关与手势、大小与不透明度、贴边吸附、闲置隐藏、红点。
 @interface LCNPFloatingBallSettingsViewController : UITableViewController
+- (void)lcnp_refreshPage;
+@end
+
+/// 后台保活设置页（三合一同款）：功能开关、保活时长、最小化省电保护。
+@interface LCNPKeepAliveSettingsViewController : UITableViewController
 - (void)lcnp_refreshPage;
 @end
 

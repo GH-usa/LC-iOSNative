@@ -1771,12 +1771,20 @@ static void LCNPVideoSignalCallback(CFNotificationCenterRef center,
 // 播放状态。MixWithOthers 不打断正在放的音乐，停播恢复进后台
 // 前的音频类别，原本有音频在放时不 deactivate 会话，免得把
 // 客体自己的播放一起掐了。
+//
+// 设置与判定口径换三合一同款（原单开关已去掉）：功能开关默认开、
+// 保活时长 0–480 分钟（0=无限，默认 0，到时自动停播）、最小化
+// 省电保护默认开（只在 LC 本体判定：没有运行任务就不保活/任务
+// 关完停播；客体进程里由该应用自己播，关掉该应用即随进程停，
+// 不按任务数停）。开关/省电保护切换立刻同步。
 static AVAudioPlayer *LCNPKeepAlivePlayer = nil;
 static NSTimer *LCNPKeepAliveTimer = nil;
 static NSString *LCNPKeepAliveSavedCategory = nil;
 static AVAudioSessionCategoryOptions LCNPKeepAliveSavedOptions = 0;
 static BOOL LCNPKeepAliveOtherAudioWasPlaying = NO;
 static BOOL LCNPKeepAliveInstalled = NO;
+static NSDate *LCNPKeepAliveStartedAt = nil;
+static BOOL LCNPKeepAliveExpired = NO;
 // UIBackgroundTaskInvalid 是 extern 常量、非编译期常量，不能用作
 // 静态变量初始值（CI 红叉：initializer element is not a compile-time
 // constant），首次使用时再运行时赋值。
@@ -1817,8 +1825,18 @@ static NSData *LCNPKeepAliveSilentWAV(void) {
     return data;
 }
 
+// 三合一最小化省电保护：只在 LC 本体判定，本体里没有运行任务
+// 就不保活；客体进程里它自己就是那个任务，不按任务数停。
+static BOOL LCNPKeepAlivePowerSaveShouldStop(void) {
+    return [LCNPSettings backgroundKeepAlivePowerSaveEnabled] &&
+        [LCNPEnv isHostProcess] &&
+        [LCNPGuestManager sharedManager].states.count == 0;
+}
+
 static BOOL LCNPKeepAliveShouldRun(void) {
     if (![LCNPSettings backgroundKeepAliveEnabled]) return NO;
+    if (LCNPKeepAliveExpired) return NO;
+    if (LCNPKeepAlivePowerSaveShouldStop()) return NO;
     // Active 时不播（回前台停播）；Inactive（切后台途中、
     // 来电横幅等）就提前开播，别等挂起临界点。
     return UIApplication.sharedApplication.applicationState !=
@@ -1838,6 +1856,7 @@ static void LCNPKeepAliveStop(void) {
     LCNPKeepAliveRetryGeneration += 1;
     [LCNPKeepAliveTimer invalidate];
     LCNPKeepAliveTimer = nil;
+    LCNPKeepAliveStartedAt = nil;
     LCNPKeepAliveEndBGTask();
     if (LCNPKeepAlivePlayer == nil) return;
     if (LCNPKeepAlivePlayer.isPlaying) [LCNPKeepAlivePlayer stop];
@@ -1916,13 +1935,25 @@ static void LCNPKeepAliveStart(void) {
             LCNPKeepAlivePlayer = nil;
             return;
         }
+        if (LCNPKeepAliveStartedAt == nil) {
+            LCNPKeepAliveStartedAt = [NSDate date];
+        }
         [LCNPKeepAliveTimer invalidate];
         LCNPKeepAliveTimer = [NSTimer
             timerWithTimeInterval:10.0 repeats:YES
                             block:^(NSTimer *timer) {
-            // 后台里开关被关/已回前台：停播省电；播放被系统
-            // 打断停了或会话被客体改走：原地续播。
-            if (!LCNPKeepAliveShouldRun()) {
+            // 三合一同款看门狗：保活时长到时自动停播（0=无限）；
+            // 省电保护下任务关完、开关被关、已回前台也停播；
+            // 播放被系统打断停了或会话被客体改走：原地续播。
+            CGFloat minutes =
+                [LCNPSettings backgroundKeepAliveMinutes];
+            if (minutes > 0 && LCNPKeepAliveStartedAt != nil &&
+                [[NSDate date]
+                    timeIntervalSinceDate:LCNPKeepAliveStartedAt] >=
+                    minutes * 60) {
+                LCNPKeepAliveExpired = YES;
+                LCNPKeepAliveStop();
+            } else if (!LCNPKeepAliveShouldRun()) {
                 LCNPKeepAliveStop();
             } else {
                 LCNPKeepAliveStart();
@@ -1986,7 +2017,8 @@ static void LCNPKeepAliveScheduleRetries(void) {
     [center addObserverForName:UIApplicationDidBecomeActiveNotification
                         object:nil queue:[NSOperationQueue mainQueue]
                     usingBlock:^(NSNotification *note) {
-        LCNPKeepAliveStop();
+        LCNPKeepAliveStop(); // 回前台停播，不打断音乐
+        LCNPKeepAliveExpired = NO; // 下次进后台重新计时
     }];
     [center addObserverForName:AVAudioSessionInterruptionNotification
                         object:nil queue:[NSOperationQueue mainQueue]
@@ -2017,6 +2049,7 @@ static void LCNPKeepAliveScheduleRetries(void) {
 }
 
 + (void)syncBackgroundKeepAlive {
+    LCNPKeepAliveExpired = NO;
     if (LCNPKeepAliveShouldRun()) {
         LCNPKeepAliveStart();
         LCNPKeepAliveScheduleRetries();
@@ -2705,6 +2738,12 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
         }
     }
     self.states = alive;
+    // 三合一同款：任务关完立刻停保活（省电保护开时），
+    // 不等看门狗兜底。
+    if (alive.count == 0 && LCNPKeepAlivePlayer.isPlaying &&
+        LCNPKeepAlivePowerSaveShouldStop()) {
+        LCNPKeepAliveStop();
+    }
     if (self.lastVisibleState != nil &&
         ![alive containsObject:self.lastVisibleState]) {
         self.lastVisibleState = nil;

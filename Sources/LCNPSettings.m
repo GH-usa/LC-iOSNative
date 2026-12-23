@@ -69,6 +69,16 @@ static NSString *const LCNPUpdateRepo = @"boshao1996/LC-iOSNative";
 + (BOOL)backgroundKeepAliveEnabled {
     return [self boolForKey:@"module.backgroundKeepAlive" defaultValue:YES];
 }
+// 三合一同款：保活时长 0–480 分钟、0 为无限，默认 0；
+// 最小化省电保护默认开。已选过尊重存值。
++ (CGFloat)backgroundKeepAliveMinutes {
+    return [self doubleForKey:@"module.backgroundKeepAliveMinutes"
+                 defaultValue:0 min:0 max:480];
+}
++ (BOOL)backgroundKeepAlivePowerSaveEnabled {
+    return [self boolForKey:@"module.backgroundKeepAlivePowerSave"
+               defaultValue:YES];
+}
 + (BOOL)cardSmartTintEnabled {
     return [self boolForKey:@"appearance.cardSmartTint" defaultValue:YES];
 }
@@ -202,6 +212,13 @@ static NSString *const LCNPUpdateRepo = @"boshao1996/LC-iOSNative";
 + (void)setSearchEnabled:(BOOL)enabled { [self setBool:enabled forKey:@"module.search"]; }
 + (void)setBackgroundKeepAliveEnabled:(BOOL)enabled {
     [self setBool:enabled forKey:@"module.backgroundKeepAlive"];
+}
++ (void)setBackgroundKeepAliveMinutes:(CGFloat)minutes {
+    [self setDouble:LCNPClamp(round(minutes), 0, 480)
+             forKey:@"module.backgroundKeepAliveMinutes"];
+}
++ (void)setBackgroundKeepAlivePowerSaveEnabled:(BOOL)enabled {
+    [self setBool:enabled forKey:@"module.backgroundKeepAlivePowerSave"];
 }
 + (void)setCardSmartTintEnabled:(BOOL)enabled {
     [self setBool:enabled forKey:@"appearance.cardSmartTint"];
@@ -1491,18 +1508,12 @@ didCompleteWithError:(NSError *)error {
           @"symbol": @"dock.rectangle", @"color": [UIColor systemTealColor]},
         @{@"title": @"搜索", @"detail": @"桌面搜索入口", @"key": @"search",
           @"symbol": @"magnifyingglass", @"color": [UIColor systemGrayColor]},
-        @{@"title": @"后台保活", @"detail": @"切到微信等后台不被系统终止",
-          @"key": @"backgroundKeepAlive", @"symbol": @"bolt.heart.fill",
-          @"color": [UIColor systemGreenColor]},
     ];
 }
 
 - (BOOL)valueForSwitchKey:(NSString *)key {
     if ([key isEqualToString:@"launchAnimation"]) return [LCNPSettings launchAnimationEnabled];
     if ([key isEqualToString:@"dock"]) return [LCNPSettings dockEnabled];
-    if ([key isEqualToString:@"backgroundKeepAlive"]) {
-        return [LCNPSettings backgroundKeepAliveEnabled];
-    }
     return [LCNPSettings searchEnabled];
 }
 
@@ -1514,10 +1525,6 @@ didCompleteWithError:(NSError *)error {
             [LCNPSettings setLaunchAnimationEnabled:enabled];
         } else if ([key isEqualToString:@"dock"]) {
             [LCNPSettings setDockEnabled:enabled];
-        } else if ([key isEqualToString:@"backgroundKeepAlive"]) {
-            [LCNPSettings setBackgroundKeepAliveEnabled:enabled];
-            // 即时生效：关掉立刻停播（宿主进程内），客体下次进后台按新值。
-            [LCNPGuestManager syncBackgroundKeepAlive];
         } else if ([key isEqualToString:@"search"]) {
             [LCNPSettings setSearchEnabled:enabled];
         }
@@ -1559,8 +1566,9 @@ titleForFooterInSection:(NSInteger)section {
 - (NSInteger)tableView:(UITableView *)tableView
  numberOfRowsInSection:(NSInteger)section {
     if (section == 0) {
-        // 悬浮球入口 + 功能开关 + 隐藏应用说明 + 原生设置入口。
-        return 1 + (NSInteger)[self switchRows].count + 2;
+        // 悬浮球入口 + 后台保活入口（三合一设置页）+ 功能开关
+        // + 隐藏应用说明 + 原生设置入口。原保活单开关已去掉。
+        return 2 + (NSInteger)[self switchRows].count + 2;
     }
     if (section == 1) return 6;
     if (section == 2) return (NSInteger)[self updateRows].count;
@@ -1583,7 +1591,19 @@ titleForFooterInSection:(NSInteger)section {
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
             return cell;
         }
-        if (indexPath.row == 1 + (NSInteger)[self switchRows].count) {
+        if (indexPath.row == 1) {
+            // 三合一保活设置入口：功能开关/时长/省电保护都在子页。
+            LCNPConfigureNativeCell(cell,
+                LCNPSymbolSquareImage(@"bolt.heart.fill",
+                    [UIColor systemGreenColor]),
+                @"后台保活",
+                [LCNPSettings backgroundKeepAliveEnabled]
+                    ? @"已开，点按设置时长与省电保护"
+                    : @"已关，点按设置");
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            return cell;
+        }
+        if (indexPath.row == 2 + (NSInteger)[self switchRows].count) {
             LCNPConfigureNativeCell(cell,
                 LCNPSymbolSquareImage(@"eye.slash.fill",
                     [UIColor systemGrayColor]),
@@ -1591,7 +1611,7 @@ titleForFooterInSection:(NSInteger)section {
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
             return cell;
         }
-        if (indexPath.row == 2 + (NSInteger)[self switchRows].count) {
+        if (indexPath.row == 3 + (NSInteger)[self switchRows].count) {
             LCNPConfigureNativeCell(cell,
                 LCNPSymbolSquareImage(@"gearshape.2.fill",
                     [UIColor systemBlueColor]),
@@ -1601,12 +1621,12 @@ titleForFooterInSection:(NSInteger)section {
             return cell;
         }
         NSDictionary *row =
-            [self switchRows][indexPath.row - 1];
+            [self switchRows][indexPath.row - 2];
         LCNPConfigureNativeCell(cell,
             LCNPSymbolSquareImage(row[@"symbol"], row[@"color"]),
             row[@"title"], row[@"detail"]);
         UISwitch *toggle = [[UISwitch alloc] init];
-        toggle.tag = indexPath.row - 1;
+        toggle.tag = indexPath.row - 2;
         toggle.on = [self valueForSwitchKey:row[@"key"]];
         [toggle addTarget:self action:@selector(handleSwitch:)
             forControlEvents:UIControlEventValueChanged];
@@ -1796,7 +1816,12 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
         if (indexPath.section == 0) {
             if (indexPath.row == 0 && self.onOpenFloatingBall != nil) {
                 self.onOpenFloatingBall();
-            } else if (indexPath.row == 1
+            } else if (indexPath.row == 1) {
+                LCNPKeepAliveSettingsViewController *keepAlive =
+                    [[LCNPKeepAliveSettingsViewController alloc] init];
+                [self.navigationController pushViewController:keepAlive
+                                                     animated:YES];
+            } else if (indexPath.row == 2
                        + (NSInteger)[self switchRows].count) {
                 LCNPShowAlert(self, @"隐藏应用",
                     @"长按桌面应用，点「隐藏应用」即可隐藏并锁定，"
@@ -1806,7 +1831,7 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
                     @"点「解锁隐藏应用」只恢复这一个，其他隐藏应用仍保持隐藏。\n\n"
                     @"想完全不露入口，可到「功能开关 → 原生设置 → 杂项」"
                     @"打开「严格隐藏模式」。");
-            } else if (indexPath.row == 2
+            } else if (indexPath.row == 3
                        + (NSInteger)[self switchRows].count) {
                 LCNPNativeSettingsViewController *native =
                     [[LCNPNativeSettingsViewController alloc] init];
@@ -3120,8 +3145,11 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     <PHPickerViewControllerDelegate, UIDocumentPickerDelegate>
 @property (nonatomic, strong) UIView *photoLoadingView;
 @property (nonatomic, assign) BOOL photoLoading;
+@property (nonatomic, assign) BOOL photoProcessing;
+@property (nonatomic, assign) NSUInteger photoPickGeneration;
 - (void)showPhotoLoading:(NSString *)text;
 - (void)hidePhotoLoading;
+- (NSUInteger)beginPhotoProcessing;
 - (void)finishPickedWallpaperSaved:(BOOL)saved
                       failureMessage:(NSString *)failureMessage;
 - (void)processPickedImage:(UIImage *)image;
@@ -3179,6 +3207,24 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     self.photoLoading = NO;
     [self.photoLoadingView removeFromSuperview];
     self.photoLoadingView = nil;
+}
+
+/// 开始一次选图处理：记代次并挂超时看门狗。回调丢失/迟到都不会
+/// 让转圈永久卡住，旧代次的迟到回调也不会覆盖新结果。
+- (NSUInteger)beginPhotoProcessing {
+    NSUInteger generation = ++self.photoPickGeneration;
+    self.photoProcessing = YES;
+    [self showPhotoLoading:@"正在处理图片…"];
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(45 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (weakSelf.photoPickGeneration != generation ||
+            !weakSelf.photoProcessing) return;
+        [weakSelf finishPickedWallpaperSaved:NO
+            failureMessage:@"读取图片超时，请重试。"];
+    });
+    return generation;
 }
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -3418,6 +3464,9 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
 
 - (void)finishPickedWallpaperSaved:(BOOL)saved
                       failureMessage:(NSString *)failureMessage {
+    if (!self.photoProcessing) return;
+    self.photoProcessing = NO;
+    self.photoPickGeneration++;
     [self hidePhotoLoading];
     if (!saved) {
         LCNPShowAlert(self, @"设置失败", failureMessage);
@@ -3429,6 +3478,7 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
 }
 
 - (void)processPickedGIFData:(NSData *)data {
+    NSUInteger generation = self.photoPickGeneration;
     __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         BOOL animated = [LCNPSettings isAnimatedGIFData:data];
@@ -3439,6 +3489,7 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
             ? @"请选择动态 GIF。"
             : @"GIF 太大或无法保存，请换一个（16 MB 以内）。";
         dispatch_async(dispatch_get_main_queue(), ^{
+            if (weakSelf.photoPickGeneration != generation) return;
             [weakSelf finishPickedWallpaperSaved:saved
                                   failureMessage:message];
         });
@@ -3446,6 +3497,7 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
 }
 
 - (void)processPickedImage:(UIImage *)image {
+    NSUInteger generation = self.photoPickGeneration;
     __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         @try {
@@ -3471,11 +3523,13 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
                 data.length <= 8 * 1024 * 1024 &&
                 [LCNPSettings setCustomWallpaperData:data];
             dispatch_async(dispatch_get_main_queue(), ^{
+                if (weakSelf.photoPickGeneration != generation) return;
                 [weakSelf finishPickedWallpaperSaved:saved
                     failureMessage:@"图片太大或无法保存，请换一张。"];
             });
         } @catch (NSException *exception) {
             dispatch_async(dispatch_get_main_queue(), ^{
+                if (weakSelf.photoPickGeneration != generation) return;
                 [weakSelf finishPickedWallpaperSaved:NO
                     failureMessage:@"设置背景时出错，请重试。"];
             });
@@ -3486,14 +3540,15 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
 - (void)documentPicker:(UIDocumentPickerViewController *)controller
     didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
     NSURL *url = urls.firstObject;
-    if (url == nil) return;
-    [self showPhotoLoading:@"正在处理图片…"];
+    if (url == nil) { [self hidePhotoLoading]; return; }
+    NSUInteger generation = [self beginPhotoProcessing];
     __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         BOOL scoped = [url startAccessingSecurityScopedResource];
         NSData *data = [NSData dataWithContentsOfURL:url];
         if (scoped) [url stopAccessingSecurityScopedResource];
         dispatch_async(dispatch_get_main_queue(), ^{
+            if (weakSelf.photoPickGeneration != generation) return;
             if (data.length == 0) {
                 [weakSelf finishPickedWallpaperSaved:NO
                     failureMessage:@"没有读到所选 GIF。"];
@@ -3514,12 +3569,18 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
     NSItemProvider *provider = results.firstObject.itemProvider;
     if (provider == nil) {
         [picker dismissViewControllerAnimated:YES completion:nil];
+        [self hidePhotoLoading];
         return;
     }
-    [self showPhotoLoading:@"正在处理图片…"];
+    NSUInteger generation = [self beginPhotoProcessing];
     __weak typeof(self) weakSelf = self;
     [picker dismissViewControllerAnimated:YES completion:^{
-        [weakSelf showPhotoLoading:@"正在处理图片…"];
+        // 处理可能已在关闭动画期间完成并收起转圈：只有仍在处理
+        // 才补显，绝不能在完成后把转圈重新挂上（此前卡死根源）。
+        if (weakSelf.photoProcessing &&
+            weakSelf.photoPickGeneration == generation) {
+            [weakSelf showPhotoLoading:@"正在处理图片…"];
+        }
     }];
     // 动态 GIF 必须拿原始数据：走 UIImage 再转 JPEG 只剩第一帧。
     NSString *gifType = UTTypeGIF.identifier;
@@ -3527,6 +3588,7 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
         [provider loadDataRepresentationForTypeIdentifier:gifType
             completionHandler:^(NSData *data, NSError *error) {
                 dispatch_async(dispatch_get_main_queue(), ^{
+                    if (weakSelf.photoPickGeneration != generation) return;
                     if (data.length == 0) {
                         [weakSelf finishPickedWallpaperSaved:NO
                             failureMessage:@"没有读到所选 GIF。"];
@@ -3547,27 +3609,43 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
             }];
         return;
     }
-    if (![provider canLoadObjectOfClass:[UIImage class]]) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [weakSelf finishPickedWallpaperSaved:NO
-                failureMessage:@"没有读到所选图片。"];
-        });
-        return;
-    }
-    [provider loadObjectOfClass:[UIImage class]
-              completionHandler:^(id<NSItemProviderReading> object,
-                                  NSError *error) {
-        UIImage *image = [object isKindOfClass:[UIImage class]]
-            ? (UIImage *)object : nil;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            if (image == nil) {
-                [weakSelf finishPickedWallpaperSaved:NO
-                    failureMessage:@"没有读到所选图片。"];
+    // 静态图优先拿原始数据自己解码，比 loadObjectOfClass:UIImage
+    // 在容器环境里更可靠；拿不到再退回 loadObject 兜底一次。
+    [provider loadDataRepresentationForTypeIdentifier:UTTypeImage.identifier
+        completionHandler:^(NSData *data, NSError *error) {
+            UIImage *image = data.length > 0
+                ? [UIImage imageWithData:data] : nil;
+            if (image != nil) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (weakSelf.photoPickGeneration != generation) return;
+                    [weakSelf processPickedImage:image];
+                });
                 return;
             }
-            [weakSelf processPickedImage:image];
-        });
-    }];
+            if (![provider canLoadObjectOfClass:[UIImage class]]) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (weakSelf.photoPickGeneration != generation) return;
+                    [weakSelf finishPickedWallpaperSaved:NO
+                        failureMessage:@"没有读到所选图片。"];
+                });
+                return;
+            }
+            [provider loadObjectOfClass:[UIImage class]
+                      completionHandler:^(id<NSItemProviderReading> object,
+                                          NSError *loadError) {
+                UIImage *loaded = [object isKindOfClass:[UIImage class]]
+                    ? (UIImage *)object : nil;
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (weakSelf.photoPickGeneration != generation) return;
+                    if (loaded == nil) {
+                        [weakSelf finishPickedWallpaperSaved:NO
+                            failureMessage:@"没有读到所选图片。"];
+                        return;
+                    }
+                    [weakSelf processPickedImage:loaded];
+                });
+            }];
+        }];
 }
 
 @end
@@ -3713,6 +3791,113 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
         default: [LCNPSettings setFloatingBallEdgeSnapDelay:sender.value]; break;
     }
     [self applyBallSettings];
+    if (sender.tracking == NO) [self.tableView reloadData];
+}
+
+@end
+
+#pragma mark - 后台保活设置页（三合一同款）
+
+@interface LCNPKeepAliveSettingsViewController ()
+@end
+
+@implementation LCNPKeepAliveSettingsViewController
+
+- (instancetype)init {
+    return [super initWithStyle:UITableViewStyleInsetGrouped];
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    LCNPApplyNativeTableStyle(self, @"后台保活", nil);
+    [self lcnp_installEdgeSwipeBackWithTarget:nil action:NULL];
+    self.navigationItem.largeTitleDisplayMode =
+        UINavigationItemLargeTitleDisplayModeAlways;
+}
+
+- (void)lcnp_refreshPage { [self.tableView reloadData]; }
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
+    return 1;
+}
+- (NSString *)tableView:(UITableView *)tableView
+titleForHeaderInSection:(NSInteger)section {
+    return @"后台保活";
+}
+- (NSString *)tableView:(UITableView *)tableView
+titleForFooterInSection:(NSInteger)section {
+    // 三合一原说明：时长与省电保护的判定口径照搬。
+    return @"进后台播放无声音频防回收，回前台自动停播且不打断音乐。"
+           @"时长 0 为无限。最小化省电保护在 LC 本体判定：任务关完"
+           @"自动停保活；在 App 内（guest）保活由该 App 进程播放，"
+           @"关掉该 App 即停止。";
+}
+- (NSInteger)tableView:(UITableView *)tableView
+ numberOfRowsInSection:(NSInteger)section {
+    return 3;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView
+         cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    UITableViewCell *cell = LCNPCell(tableView, @"LCNPKeepAliveSettingsCell",
+                                     UITableViewCellStyleSubtitle);
+    cell.accessoryView = nil;
+    cell.accessoryType = UITableViewCellAccessoryNone;
+    cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    NSString *title = nil;
+    NSString *detail = nil;
+    if (indexPath.row == 0) {
+        title = @"后台保活（无声音频）";
+        detail = @"功能开关，关掉切后台会被系统回收";
+        UISwitch *toggle = [[UISwitch alloc] init];
+        toggle.tag = 100;
+        toggle.on = [LCNPSettings backgroundKeepAliveEnabled];
+        [toggle addTarget:self action:@selector(handleKeepAliveSwitch:)
+            forControlEvents:UIControlEventValueChanged];
+        cell.accessoryView = toggle;
+    } else if (indexPath.row == 1) {
+        CGFloat minutes = [LCNPSettings backgroundKeepAliveMinutes];
+        title = @"保活时长（分钟，0=无限）";
+        detail = minutes <= 0 ? @"无限"
+            : [NSString stringWithFormat:@"%.0f 分钟", minutes];
+        UISlider *slider = [[UISlider alloc]
+            initWithFrame:CGRectMake(0, 0, 150, 31)];
+        slider.minimumValue = 0;
+        slider.maximumValue = 480;
+        slider.value = minutes;
+        [slider addTarget:self action:@selector(handleKeepAliveSlider:)
+            forControlEvents:UIControlEventValueChanged];
+        cell.accessoryView = slider;
+    } else {
+        title = @"最小化省电保护";
+        detail = @"LC 本体里任务关完自动停保活";
+        UISwitch *toggle = [[UISwitch alloc] init];
+        toggle.tag = 101;
+        toggle.on = [LCNPSettings backgroundKeepAlivePowerSaveEnabled];
+        [toggle addTarget:self action:@selector(handleKeepAliveSwitch:)
+            forControlEvents:UIControlEventValueChanged];
+        cell.accessoryView = toggle;
+    }
+    LCNPConfigureNativeCell(cell,
+        LCNPSymbolSquareImage(@"bolt.heart.fill",
+                              [UIColor systemGreenColor]), title, detail);
+    return cell;
+}
+
+- (void)handleKeepAliveSwitch:(UISwitch *)sender {
+    if (sender.tag == 100) {
+        [LCNPSettings setBackgroundKeepAliveEnabled:sender.isOn];
+    } else {
+        [LCNPSettings setBackgroundKeepAlivePowerSaveEnabled:sender.isOn];
+    }
+    // 三合一同款：开关/省电保护切换立刻同步（关掉立刻停播）。
+    [LCNPGuestManager syncBackgroundKeepAlive];
+}
+
+- (void)handleKeepAliveSlider:(UISlider *)sender {
+    CGFloat minutes = round(LCNPClamp(sender.value, 0, 480));
+    sender.value = minutes;
+    [LCNPSettings setBackgroundKeepAliveMinutes:minutes];
     if (sender.tracking == NO) [self.tableView reloadData];
 }
 
