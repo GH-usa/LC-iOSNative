@@ -16893,9 +16893,14 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
     // 两端被压成尖角椭圆）。认不准的「已更新」同形灰底。
     UIButton *action = LCNPSBBlueCapsule(app != nil ? @"打开" : @"已更新",
                                          nil);
+    // 按钮宽度不变（网格 92、列表 104），改为缩高度
+    // （网格 26→20、列表 30→20）并上移到来源行与
+    // 日期之间的空带：来源行下缘 50，按钮顶 51 不压
+    // 来源行；网格按钮底 71 在日期上缘 72 之上不压
+    // 日期，列表日期在左侧与右侧按钮不横向重叠。
     action.frame = compact
-        ? CGRectMake(width - 104.0, height - 35.0, 92.0, 26.0)
-        : CGRectMake(width - 116.0, height - 39.0, 104.0, 30.0);
+        ? CGRectMake(width - 104.0, height - 45.0, 92.0, 20.0)
+        : CGRectMake(width - 116.0, height - 29.0, 104.0, 20.0);
     LCNPSBApplyFlatStyle(action, action.frame.size.height / 2.0,
         app != nil ? [UIColor systemGreenColor]
                    : [UIColor tertiarySystemFillColor]);
@@ -17214,7 +17219,33 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
             iconButtonCount * (iconButtonWidth + buttonGap));
         CGFloat titleButtonWidth = MIN(titleAvailable,
                                        MAX(64.0, titleNeeded));
-        CGFloat buttonX = width - buttonMargin;
+        // 无提示行时按钮跟来源文字对齐：列表全宽卡按钮与
+        // 来源行同行、靠右（来源标签收窄到按钮左缘之前，
+        // 不被压住）；网格半宽卡同行放不下三个按钮加来源
+        // 文字（会截断来源），改为按钮行左缘与来源文字
+        // 左缘对齐、贴在来源行下方。有失败提示时保持原位，
+        // 避免压住提示文字。
+        BOOL alignWithSource = notice.length == 0;
+        CGFloat buttonsTotalWidth = 0.0;
+        for (UIButton *button in buttons) {
+            buttonsTotalWidth += button.titleLabel.text.length > 0
+                ? titleButtonWidth : iconButtonWidth;
+        }
+        if (buttons.count > 1) {
+            buttonsTotalWidth += buttonGap * (buttons.count - 1);
+        }
+        CGFloat buttonsLeft = width - buttonMargin - buttonsTotalWidth;
+        if (alignWithSource && compact) {
+            buttonsLeft = MAX(buttonMargin,
+                              MIN(textX, buttonsLeft));
+        }
+        if (alignWithSource && !compact) {
+            CGRect sourceFrame = sourceChip.frame;
+            sourceFrame.size.width = MAX(0.0,
+                buttonsLeft - textX - 8.0);
+            sourceChip.frame = sourceFrame;
+        }
+        CGFloat buttonX = buttonsLeft + buttonsTotalWidth;
         for (UIButton *button in buttons) {
             BOOL isTitleButton = button.titleLabel.text.length > 0;
             CGFloat buttonWidth = isTitleButton ? titleButtonWidth
@@ -17230,7 +17261,11 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
                 }
             }
             buttonX -= buttonWidth;
-            button.frame = CGRectMake(buttonX, height - 40.0, buttonWidth, 28.0);
+            // 列表：按钮中心与来源行中心（y 47+8=55）对齐，
+            // 按钮高 28 故 y=41；网格：贴来源行下方 y=74。
+            CGFloat buttonY = !alignWithSource ? height - 40.0
+                : compact ? 74.0 : 41.0;
+            button.frame = CGRectMake(buttonX, buttonY, buttonWidth, 28.0);
             [card addSubview:button];
             buttonX -= buttonGap;
         }
