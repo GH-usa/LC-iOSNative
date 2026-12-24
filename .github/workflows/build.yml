@@ -3,7 +3,7 @@ name: Build dylib
 # 只出测试包 artifact，不发 Release。
 on:
   push:
-    branches: [main]
+    branches: [main, lcmod-build]
     paths:
       - "Sources/**"
       - "scripts/**"
