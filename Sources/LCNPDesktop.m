@@ -9108,7 +9108,6 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
 - (void)clearLaunchVisuals;
 - (void)launchAppFromFloatingDock:(LCNPAppModel *)app
                          directly:(BOOL)directly;
-- (void)lcmodCaptureGuestWindow;
 @end
 
 @implementation LCNPDesktopManager
