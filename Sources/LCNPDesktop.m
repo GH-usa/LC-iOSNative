@@ -408,6 +408,9 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 @property (nonatomic, strong) UIPanGestureRecognizer *dragPan;
 @property (nonatomic, strong) UILongPressGestureRecognizer *editLongPress;
 @property (nonatomic, assign) BOOL longPressFired;
+/// 正被拖动克隆替代：原图标全程隐藏、无减号、不抖，
+/// touchesMoved/setEditing 不得把它恢复显形（否则原位重复一个）。
+@property (nonatomic, assign) BOOL hiddenForDrag;
 @property (nonatomic, assign) BOOL didSetup;
 - (void)startJiggle;
 - (void)stopJiggle;
@@ -740,12 +743,13 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     [self setupIfNeeded];
     _editing = editing;
     // Dock 与桌面一致：抖动、减号删除、拖动换位/进出 Dock。
-    self.minusButton.hidden = !editing || self.app.isPluginPseudoApp ||
-        self.installState != nil;
-    self.dragPan.enabled = editing && self.installState == nil;
+    self.minusButton.hidden = !editing || self.hiddenForDrag ||
+        self.app.isPluginPseudoApp || self.installState != nil;
+    self.dragPan.enabled = editing && !self.hiddenForDrag &&
+        self.installState == nil;
     self.editLongPress.enabled = YES;
     self.editLongPress.allowableMovement = editing ? 1000.0 : 12.0;
-    if (editing) {
+    if (editing && !self.hiddenForDrag) {
         // 每次进编辑/重建都重启抖动：旧动画可能在重建/离屏时被系统摘掉，
         // 只查 animationForKey 会误判还在抖，表现为 Dock 伪应用不动。
         // 商店/设置不可删无减号，但抖动与拖动跟普通应用一致。
@@ -1242,7 +1246,9 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 }
 
 - (void)setPressedVisual:(BOOL)pressed {
-    self.alpha = pressed ? 0.7 : 1.0;
+    // 拖动源原图标已隐藏让克隆跟手：手指移动/松手回调不得
+    // 把 alpha 恢复成 1，否则原位又冒出一个带减号的重复图标。
+    self.alpha = self.hiddenForDrag ? 0.0 : (pressed ? 0.7 : 1.0);
 }
 
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
@@ -1404,6 +1410,13 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 @property (nonatomic, strong) LCNPAppUpdatesViewController *appUpdatesViewController;
 @property (nonatomic, strong) UIView *longPressMenuOverlayView;
 @property (nonatomic, assign) CGPoint longPressMenuStartPoint;
+/// 长按手指还没松开：菜单行/暗层一律不接受这次触摸，
+/// 拖动经过第一行「编辑主屏幕」也不能误判成点中它；
+/// 进编辑只由拖动阈值代码触发。松手后才可点菜单。
+@property (nonatomic, assign) BOOL longPressTouchActive;
+/// 菜单转拖动进编辑时暂缓重建网格：重建换掉图标视图会
+/// 把挂在旧视图上的长按手势取消，拖动就跟不上手。
+@property (nonatomic, assign) BOOL deferEditRebuild;
 /// 长按换图标：相册选图期间记住目标应用与代次，迟到回调不串应用。
 @property (nonatomic, strong) LCNPAppModel *pendingCustomIconApp;
 @property (nonatomic, assign) NSUInteger customIconPickGeneration;
@@ -1413,8 +1426,6 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 @property (nonatomic, copy) void (^pendingRenameCommit)(void);
 #pragma mark 长按菜单 / 编辑桌面状态
 @property (nonatomic, assign, getter=isEditingDesktop) BOOL editingDesktop;
-@property (nonatomic, strong) UIButton *editDoneButton;
-@property (nonatomic, strong) UIButton *editCustomButton;
 @property (nonatomic, strong) UIView *dragCloneView;
 @property (nonatomic, weak) LCNPAppIconView *dragSourceIconView;
 @property (nonatomic, strong) LCNPAppModel *draggingApp;
@@ -1523,6 +1534,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 - (void)showLongPressDeleteSheetForIconView:(LCNPAppIconView *)iconView;
 - (BOOL)safeIsGuestRunningForApp:(LCNPAppModel *)app;
 - (void)dismissLongPressMenuAnimated:(BOOL)animated;
+- (void)dismissLongPressMenuAnimated:(BOOL)animated hideClone:(BOOL)hideClone;
 - (void)showGlassMenuForIconView:(LCNPAppIconView *)iconView
                          actions:(NSArray<NSDictionary *> *)actions;
 - (NSDictionary *)glassMenuActionWithTitle:(NSString *)title
@@ -1584,11 +1596,6 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 - (void)beginDragForIconView:(LCNPAppIconView *)iconView
                      atPoint:(CGPoint)point;
 - (void)presentAppSettingsForApp:(LCNPAppModel *)app;
-- (UIButton *)makeEditGlassCapsuleWithSymbol:(NSString *)symbol
-                                       label:(NSString *)label
-                                      action:(SEL)action;
-- (void)handleEditSettingsTap;
-- (void)handleEditNativeTap;
 - (void)scheduleIconLoading;
 - (NSString *)iconLoadKeyForApp:(LCNPAppModel *)app;
 - (void)loadNextIconBatchWithToken:(NSUInteger)token
@@ -2716,11 +2723,9 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         self.searchPillView.userInteractionEnabled = NO;
         self.pageControl.userInteractionEnabled = YES;
     }
-    // 编辑态顶部左右胶囊占 safe.top+8 起 40 高：网格下移 48
-    // 给胶囊留位，首行图标减号完整露在胶囊下方不被遮挡；
-    // 行数按未下移高度算（rebuild 内补回），不因进编辑少一行。
-    CGFloat scrollTop = safe.top + hintHeight + 10.0 +
-        (self.editingDesktop ? 48.0 : 0.0);
+    // 编辑态顶部不再放按钮：网格不下移，图标原地抖动，
+    // 首行减号靠格内顶部留白完整露出。
+    CGFloat scrollTop = safe.top + hintHeight + 10.0;
     CGFloat scrollHeight = MAX(120.0, pillY - 8.0 - scrollTop);
     CGRect oldScrollFrame = self.scrollView.frame;
     self.scrollView.frame = CGRectMake(0.0, scrollTop, width, scrollHeight);
@@ -2741,15 +2746,6 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     self.emptyLabel.frame = CGRectMake(32.0, scrollTop + scrollHeight / 2.0 - 30.0,
                                        width - 64.0, 60.0);
 
-    if (self.editDoneButton != nil && self.editDoneButton.superview != nil) {
-        self.editDoneButton.frame = CGRectMake(
-            width - 16.0 - 72.0, safe.top + 8.0, 72.0, 40.0);
-    }
-    if (self.editCustomButton != nil &&
-        self.editCustomButton.superview != nil) {
-        self.editCustomButton.frame = CGRectMake(
-            16.0, safe.top + 8.0, 72.0, 40.0);
-    }
     if (self.longPressMenuOverlayView != nil) {
         self.longPressMenuOverlayView.frame = bounds;
     }
@@ -4522,15 +4518,10 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         pitchX = itemWidth + spacing;
         CGFloat basePitchY = itemHeight + rowSpacing;
         CGFloat availableHeight = MAX(basePitchY, pageHeight - originY - 22.0);
-        // 编辑态网格下移 48 后可用高变小：行数仍按正常高度算，
-        // 只压缩行距，不少一行、不把图标挤到下一页。
-        CGFloat rowsHeight = availableHeight +
-            (self.editingDesktop ? 48.0 : 0.0);
-        rows = (NSInteger)floor((rowsHeight + rowSpacing) / basePitchY);
+        rows = (NSInteger)floor((availableHeight + rowSpacing) / basePitchY);
         rows = MAX(1, MIN(12, rows));
         pitchY = availableHeight / (CGFloat)rows;
-        if (pitchY < basePitchY && !self.editingDesktop) pitchY = basePitchY;
-        if (self.editingDesktop) pitchY = MAX(itemHeight + 4.0, pitchY);
+        if (pitchY < basePitchY) pitchY = basePitchY;
     } else {
         // 极简图标一排四个占满屏宽，图标与 Dock 同大小约 72
         // （390 宽图标 72、左右边距约 18、间距约 22；375 宽
@@ -4549,8 +4540,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
             // 压到图标以下造成上下重叠。
             columns = (NSInteger)llround(pageWidth / 120.0);
             columns = MAX(4, MIN(10, columns));
-            rows = (NSInteger)floor((pageHeight +
-                (self.editingDesktop ? 48.0 : 0.0)) / 96.0);
+            rows = (NSInteger)floor(pageHeight / 96.0);
             rows = MAX(1, MIN(6, rows));
             edgeMargin = LCNPClamp(pageWidth * 0.03, 20.0, 40.0);
             // 格高不够时图标随格高收小（留标题 22pt），
@@ -4560,8 +4550,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
             nativeIconSide = iconSide;
         } else {
             columns = 4;
-            rows = [self rowCountForScrollHeight:pageHeight +
-                (self.editingDesktop ? 48.0 : 0.0)];
+            rows = [self rowCountForScrollHeight:pageHeight];
         }
         CGFloat iconGap = (pageWidth - edgeMargin * 2.0 -
                            iconSide * (CGFloat)columns) /
@@ -5528,6 +5517,9 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
             ^(__kindof UIAction *uiAction) {
             __strong typeof(weakSelf) strongSelf = weakSelf;
             if (strongSelf == nil) return;
+            // 长按手指未松开时的触摸不算点菜单行（防拖动误判
+            // 第一行「编辑主屏幕」），菜单留着等松手后点。
+            if (strongSelf.longPressTouchActive) return;
             [strongSelf dismissLongPressMenuAnimated:YES];
             if (handler != nil) handler();
         }] forControlEvents:UIControlEventTouchUpInside];
@@ -5592,10 +5584,15 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 }
 
 - (void)handleGlassMenuBackdropTap:(UITapGestureRecognizer *)recognizer {
+    if (self.longPressTouchActive) return;
     [self dismissLongPressMenuAnimated:YES];
 }
 
 - (void)dismissLongPressMenuAnimated:(BOOL)animated {
+    [self dismissLongPressMenuAnimated:animated hideClone:NO];
+}
+
+- (void)dismissLongPressMenuAnimated:(BOOL)animated hideClone:(BOOL)hideClone {
     UIView *overlay = self.longPressMenuOverlayView;
     if (overlay == nil) return;
     self.longPressMenuOverlayView = nil;
@@ -5613,6 +5610,12 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         }
         BOOL placeAbove = panel != nil && clone != nil &&
             CGRectGetMidY(panel.frame) < CGRectGetMidY(clone.frame);
+        if (hideClone) {
+            // 转拖动时拖动克隆已接管图标：菜单克隆立刻摘掉，
+            // 只让菜单面板/暗层丝滑收起，原位不留重复图标。
+            [clone removeFromSuperview];
+            clone = nil;
+        }
         void (^fadeShadow)(UIView *) = ^(UIView *layered) {
             if (layered == nil) return;
             CABasicAnimation *shadow =
@@ -5657,6 +5660,18 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
             self.folderOverlayView != nil) {
             return;
         }
+        if (recognizer.state == UIGestureRecognizerStateBegan) {
+            self.longPressTouchActive = YES;
+        } else if (recognizer.state == UIGestureRecognizerStateEnded ||
+                   recognizer.state == UIGestureRecognizerStateCancelled ||
+                   recognizer.state == UIGestureRecognizerStateFailed) {
+            // 下一帧再清：同一次触摸的抬起事件先全部派发完，
+            // 菜单行接不到这次抬起；之后的新点按正常生效。
+            __weak typeof(self) weakSelf = self;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                weakSelf.longPressTouchActive = NO;
+            });
+        }
         // 下载/安装中不进拖动、不能删应用/挪位；长按只出
         // 取消更新菜单（照原生），安装中不给取消防装一半。
         if (iconView.installState != nil) {
@@ -5683,18 +5698,26 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
                 [self updateDragAtPoint:point];
             } else if (self.longPressMenuOverlayView != nil &&
                        hypot(point.x - self.longPressMenuStartPoint.x,
-                             point.y - self.longPressMenuStartPoint.y) > 14.0) {
+                             point.y - self.longPressMenuStartPoint.y) > 8.0) {
                 // 长按后拖动：丝滑收菜单，同时进全部抖动编辑并
                 // 直接拖这个图标（同点编辑主屏幕，其余减号+抖动）。
-                [self dismissLongPressMenuAnimated:YES];
+                // 菜单克隆立刻摘掉防原位重复；拖动偏移按长按
+                // 起点算并立刻跟手，图标不先卡住再跳一截。
+                [self dismissLongPressMenuAnimated:YES hideClone:YES];
+                self.deferEditRebuild = YES;
                 [self enterEditMode];
-                [self beginDragForIconView:iconView atPoint:point];
+                self.deferEditRebuild = NO;
+                [self beginDragForIconView:iconView
+                                   atPoint:self.longPressMenuStartPoint];
+                [self updateDragAtPoint:point];
             }
         } else if (recognizer.state == UIGestureRecognizerStateEnded ||
                    recognizer.state == UIGestureRecognizerStateCancelled ||
                    recognizer.state == UIGestureRecognizerStateFailed) {
             if (self.dragCloneView != nil &&
-                self.dragSourceIconView == iconView) {
+                (self.dragSourceIconView == iconView ||
+                 [self.draggingApp.folderName
+                     isEqualToString:iconView.app.folderName])) {
                 [self endDragAtPoint:point
                            cancelled:recognizer.state !=
                                        UIGestureRecognizerStateEnded];
@@ -6595,53 +6618,6 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
     [self presentViewController:navigation animated:YES completion:nil];
 }
 
-- (UIButton *)makeEditGlassCapsuleWithSymbol:(NSString *)symbol
-                                       label:(NSString *)label
-                                      action:(SEL)action {
-    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
-    // 先定 72x40 再加玻璃层：按钮 frame 为零时给玻璃层开 flexible
-    // autoresizing，之后设 frame 会把增量叠加，玻璃层撑成两倍大。
-    button.frame = CGRectMake(0.0, 0.0, 72.0, 40.0);
-    button.backgroundColor = [UIColor clearColor];
-    UIVisualEffectView *glass = LCNPCreateLiquidGlassView(20.0);
-    glass.frame = button.bounds;
-    glass.autoresizingMask = UIViewAutoresizingFlexibleWidth |
-                             UIViewAutoresizingFlexibleHeight;
-    glass.userInteractionEnabled = NO;
-    [button insertSubview:glass atIndex:0];
-    UIImageSymbolConfiguration *configuration =
-        [UIImageSymbolConfiguration configurationWithPointSize:19.0
-                                                        weight:UIFontWeightSemibold];
-    [button setImage:[UIImage systemImageNamed:symbol
-                             withConfiguration:configuration]
-            forState:UIControlStateNormal];
-
-    button.tintColor = [UIColor whiteColor];
-    button.imageView.layer.shadowColor = [UIColor blackColor].CGColor;
-    button.imageView.layer.shadowOpacity = 0.35;
-    button.imageView.layer.shadowRadius = 3.0;
-    button.imageView.layer.shadowOffset = CGSizeMake(0.0, 1.0);
-    if (button.imageView != nil) {
-        [button bringSubviewToFront:button.imageView];
-    }
-    button.accessibilityLabel = label;
-    if (action != NULL) {
-        [button addTarget:self action:action
-         forControlEvents:UIControlEventTouchUpInside];
-    }
-    return button;
-}
-
-- (void)handleEditSettingsTap {
-    [self exitEditMode];
-    [self selectTab:3];
-}
-
-- (void)handleEditNativeTap {
-    [self exitEditMode];
-    [[LCNPDesktopManager sharedManager] hideDesktopToNativeInterface];
-}
-
 - (void)enterEditMode {
     if (self.editingDesktop || self.launching) {
         return;
@@ -6649,15 +6625,7 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
     @try {
         [self dismissLongPressMenuAnimated:NO];
         self.editingDesktop = YES;
-        // 网格动画下移给顶部胶囊留位（layout 内按 editingDesktop
-        // 算 scrollTop 并重建，行数不变、只压行距）。
-        [UIView animateWithDuration:0.25 delay:0.0
-                            options:UIViewAnimationOptionCurveEaseOut |
-                                    UIViewAnimationOptionBeginFromCurrentState
-                         animations:^{
-            [self.view setNeedsLayout];
-            [self.view layoutIfNeeded];
-        } completion:nil];
+        // 顶部无按钮，网格不下移，图标原地进编辑。
         // 编辑中也能左右滑翻页（空白处滑动；按图标拖动走图标拖动/边缘翻页）。
         [self updateDesktopScrollEnabled];
         // 先给现有图标挂编辑态并立刻提交：长按成立减号与抖动同一帧
@@ -6684,12 +6652,13 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
         // 把刚挂上的抖动动画整批换掉重来。重建出的新格子在重建
         // 内部已按 editingDesktop 设编辑态，下面再全量补一遍兜底。
         BOOL rebuilt = NO;
-        if (self.needsRebuild) {
+        if (self.needsRebuild && !self.deferEditRebuild) {
             self.needsRebuild = NO;
             rebuilt = YES;
             @try { [self rebuildGridAndDock]; }
             @catch (NSException *exception) {}
-        } else if (self.dockIconViews.count == 0) {
+        } else if (self.dockIconViews.count == 0 &&
+                   !self.deferEditRebuild) {
             rebuilt = YES;
             @try { [self rebuildDock]; } @catch (NSException *exception) {}
         }
@@ -6718,54 +6687,6 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
                 }
             }
         });
-        // 顶部左右玻璃胶囊照原生：左「自定义」、右对勾完成；
-        // 全部桌面+Dock 一起抖、减号一起出现，背景正常不模糊。
-        // 胶囊单独隔离：它抛错绝不能连带退编辑、把刚挂上的抖动全杀掉。
-        @try {
-        if (self.editDoneButton == nil) {
-            self.editDoneButton =
-                [self makeEditGlassCapsuleWithSymbol:@"checkmark"
-                                               label:@"完成"
-                                              action:@selector(exitEditMode)];
-        }
-        if (self.editCustomButton == nil) {
-            self.editCustomButton =
-                [self makeEditGlassCapsuleWithSymbol:@"paintbrush.fill"
-                                               label:@"自定义"
-                                              action:NULL];
-            __weak typeof(self) weakSelf = self;
-            self.editCustomButton.menu = [UIMenu menuWithTitle:@"自定义"
-                children:@[
-                [UIAction actionWithTitle:@"插件设置"
-                    image:[UIImage systemImageNamed:@"gearshape"]
-                   identifier:nil handler:^(__kindof UIAction *action) {
-                    [weakSelf handleEditSettingsTap];
-                }],
-                [UIAction actionWithTitle:@"LC 原生界面"
-                    image:[UIImage systemImageNamed:@"arrow.uturn.backward"]
-                   identifier:nil handler:^(__kindof UIAction *action) {
-                    [weakSelf handleEditNativeTap];
-                }],
-            ]];
-            self.editCustomButton.showsMenuAsPrimaryAction = YES;
-        }
-        CGFloat width = CGRectGetWidth(self.view.bounds);
-        CGFloat top = self.view.safeAreaInsets.top + 8.0;
-        self.editDoneButton.frame = CGRectMake(
-            width - 16.0 - 72.0, top, 72.0, 40.0);
-        self.editCustomButton.frame = CGRectMake(16.0, top, 72.0, 40.0);
-        for (UIButton *button in @[self.editDoneButton,
-                                   self.editCustomButton]) {
-            button.alpha = 0.0;
-            [self.view addSubview:button];
-            [self.view bringSubviewToFront:button];
-        }
-        [UIView animateWithDuration:0.22 animations:^{
-            self.editDoneButton.alpha = 1.0;
-            self.editCustomButton.alpha = 1.0;
-        }];
-        } @catch (NSException *exception) {
-        }
     } @catch (NSException *exception) {
         // 进编辑异常不崩；已进编辑态就保住抖动只补挂一遍，
         // 不整段退编辑（表现为长按桌面所有软件不跳动）。
@@ -6788,14 +6709,6 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
     }
     [self cancelDrag];
     self.editingDesktop = NO;
-    // 网格动画上移复位（与进编辑下移对称）。
-    [UIView animateWithDuration:0.25 delay:0.0
-                        options:UIViewAnimationOptionCurveEaseOut |
-                                UIViewAnimationOptionBeginFromCurrentState
-                     animations:^{
-        [self.view setNeedsLayout];
-        [self.view layoutIfNeeded];
-    } completion:nil];
     [self updateDesktopScrollEnabled];
     for (LCNPAppIconView *iconView in self.pageIconViews) {
         iconView.editing = NO;
@@ -6804,21 +6717,6 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
     for (LCNPAppIconView *iconView in self.dockIconViews) {
         iconView.editing = NO;
     }
-    NSArray<UIButton *> *buttons = @[self.editDoneButton ?: [NSNull null],
-                                     self.editCustomButton ?: [NSNull null]];
-    [UIView animateWithDuration:0.18 animations:^{
-        for (id button in buttons) {
-            if ([button isKindOfClass:[UIButton class]]) {
-                [(UIButton *)button setAlpha:0.0];
-            }
-        }
-    } completion:^(BOOL finished) {
-        for (id button in buttons) {
-            if ([button isKindOfClass:[UIButton class]]) {
-                [(UIButton *)button removeFromSuperview];
-            }
-        }
-    }];
     LCNPSaveCustomOrder(self.apps);
     [self saveDockOrder];
     if (self.needsRebuild) {
@@ -6997,6 +6895,7 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
 
 - (void)restoreDragSourceEditingAppearance:(LCNPAppIconView *)iconView {
     if (iconView == nil) return;
+    iconView.hiddenForDrag = NO;
     iconView.minusButton.hidden = !self.editingDesktop ||
         iconView.app.isPluginPseudoApp || iconView.installState != nil;
     if (self.editingDesktop) {
@@ -7062,9 +6961,21 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
         iconView.installState != nil) {
         return;
     }
+    // 进编辑可能重建网格换掉图标视图：拖旧视图会让新视图
+    // 原位显形重复。先换成当前在屏的同应用视图再拖。
+    if (![[self allDragIconViews] containsObject:iconView]) {
+        for (LCNPAppIconView *view in [self allDragIconViews]) {
+            if ([view.app.folderName
+                    isEqualToString:iconView.app.folderName]) {
+                iconView = view;
+                break;
+            }
+        }
+    }
     self.scrollView.scrollEnabled = NO;
     // 原生：被拖的当前软件没有减号、本身不抖；其余软件减号+抖动。
     // 快照前摘掉，避免克隆把减号/抖动相位一起带走。
+    iconView.hiddenForDrag = YES;
     iconView.minusButton.hidden = YES;
     [iconView stopJiggle];
     UIView *clone = [iconView snapshotViewAfterScreenUpdates:NO];
@@ -7770,7 +7681,7 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
 }
 
 /// 长按桌面空白处进抖动编辑模式（同 iOS 原生）。
-/// 原长按空白菜单的「插件设置 / 回 LC 原生」挪到编辑模式顶部胶囊 + 设置页。
+/// 编辑态顶部不放按钮，点空白退出编辑。
 - (void)handleBlankLongPress:(UILongPressGestureRecognizer *)recognizer {
     if (recognizer.state != UIGestureRecognizerStateBegan || self.launching ||
         self.selectedTab != 0) {
