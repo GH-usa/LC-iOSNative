@@ -1,5 +1,5 @@
 // LCNPDesktop.m
-// LC原生插件（LC-iOSNative）v1.2
+// LC原生插件（LC-iOSNative）v1.3
 // 桌面：分页图标、Dock、搜索、进应用放大动画、回原生界面逃生口。
 
 #import "LCNPDesktop.h"
@@ -339,6 +339,110 @@ static NSInteger LCNPAvailableUpdateCountForApp(LCNPAppModel *app) {
                       integerValue]);
 }
 
+
+#pragma mark - 图标白色光泽（原生液态玻璃边缘光）
+
+/// iOS 原生图标的白色光泽：不是旧式整面斜光，而是贴边一圈
+/// 高光描边（左上最亮、右下次亮、两侧渐弱）+ 顶部一层薄
+/// 光泽 + 内侧一道 faint 折射边。只叠在图标图之上，不吃手势；
+/// 文件夹只保留边缘光、关掉顶部光泽，免得迷你图标糊成白雾。
+@interface LCNPIconGlossView : UIView
+@property (nonatomic, assign) BOOL sheenEnabled;
+@property (nonatomic, assign) CGFloat glossCornerRadius;
+@property (nonatomic, strong) CAGradientLayer *sheenLayer;
+@property (nonatomic, strong) CAGradientLayer *rimLayer;
+@property (nonatomic, strong) CAShapeLayer *rimMaskLayer;
+@property (nonatomic, strong) CAShapeLayer *innerRimLayer;
+@end
+
+@implementation LCNPIconGlossView
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self == nil) return nil;
+    self.backgroundColor = [UIColor clearColor];
+    self.userInteractionEnabled = NO;
+    self.clipsToBounds = YES;
+    self.layer.cornerCurve = kCACornerCurveContinuous;
+    self.layer.masksToBounds = YES;
+    _sheenEnabled = YES;
+    _glossCornerRadius = 13.2;
+
+    // 顶部薄光泽：左上起光，向下快速衰减，底部留一丝反光。
+    self.sheenLayer = [CAGradientLayer layer];
+    self.sheenLayer.colors = @[
+        (id)[UIColor colorWithWhite:1.0 alpha:0.30].CGColor,
+        (id)[UIColor colorWithWhite:1.0 alpha:0.12].CGColor,
+        (id)[UIColor colorWithWhite:1.0 alpha:0.0].CGColor,
+        (id)[UIColor colorWithWhite:1.0 alpha:0.0].CGColor,
+        (id)[UIColor colorWithWhite:1.0 alpha:0.09].CGColor,
+    ];
+    self.sheenLayer.locations = @[@0.0, @0.20, @0.48, @0.84, @1.0];
+    self.sheenLayer.startPoint = CGPointMake(0.12, 0.0);
+    self.sheenLayer.endPoint = CGPointMake(0.88, 1.0);
+    [self.layer addSublayer:self.sheenLayer];
+
+    // 边缘白光：渐变只透过贴边描边露出，左上最亮。
+    self.rimLayer = [CAGradientLayer layer];
+    self.rimLayer.colors = @[
+        (id)[UIColor colorWithWhite:1.0 alpha:0.95].CGColor,
+        (id)[UIColor colorWithWhite:1.0 alpha:0.58].CGColor,
+        (id)[UIColor colorWithWhite:1.0 alpha:0.22].CGColor,
+        (id)[UIColor colorWithWhite:1.0 alpha:0.42].CGColor,
+    ];
+    self.rimLayer.locations = @[@0.0, @0.28, @0.62, @1.0];
+    self.rimLayer.startPoint = CGPointMake(0.0, 0.0);
+    self.rimLayer.endPoint = CGPointMake(1.0, 1.0);
+    self.rimMaskLayer = [CAShapeLayer layer];
+    self.rimMaskLayer.fillColor = [UIColor clearColor].CGColor;
+    self.rimMaskLayer.strokeColor = [UIColor whiteColor].CGColor;
+    self.rimMaskLayer.lineWidth = 1.2;
+    self.rimLayer.mask = self.rimMaskLayer;
+    [self.layer addSublayer:self.rimLayer];
+
+    // 内侧折射边：给边缘光一点厚度，不抢图标本身。
+    self.innerRimLayer = [CAShapeLayer layer];
+    self.innerRimLayer.fillColor = [UIColor clearColor].CGColor;
+    self.innerRimLayer.strokeColor =
+        [UIColor colorWithWhite:1.0 alpha:0.16].CGColor;
+    self.innerRimLayer.lineWidth = 0.6;
+    [self.layer addSublayer:self.innerRimLayer];
+    return self;
+}
+
+- (void)setSheenEnabled:(BOOL)sheenEnabled {
+    _sheenEnabled = sheenEnabled;
+    self.sheenLayer.hidden = !sheenEnabled;
+}
+
+- (void)setGlossCornerRadius:(CGFloat)glossCornerRadius {
+    _glossCornerRadius = glossCornerRadius;
+    [self setNeedsLayout];
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGRect bounds = self.bounds;
+    self.layer.cornerRadius = self.glossCornerRadius;
+    self.sheenLayer.frame = bounds;
+    self.rimLayer.frame = bounds;
+    self.rimMaskLayer.frame = bounds;
+    self.innerRimLayer.frame = bounds;
+    if (CGRectGetWidth(bounds) <= 0.0 || CGRectGetHeight(bounds) <= 0.0) {
+        return;
+    }
+    self.rimMaskLayer.path = [UIBezierPath
+        bezierPathWithRoundedRect:CGRectInset(bounds, 0.6, 0.6)
+                     cornerRadius:MAX(0.0, self.glossCornerRadius - 0.6)]
+        .CGPath;
+    self.innerRimLayer.path = [UIBezierPath
+        bezierPathWithRoundedRect:CGRectInset(bounds, 1.7, 1.7)
+                     cornerRadius:MAX(0.0, self.glossCornerRadius - 1.7)]
+        .CGPath;
+}
+
+@end
+
 #pragma mark - 图标格
 
 @class LCNPAppIconView;
@@ -385,8 +489,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 @interface LCNPAppIconView () <UIGestureRecognizerDelegate>
 @property (nonatomic, strong) UIImageView *iconImageView;
 @property (nonatomic, strong) UIVisualEffectView *folderPreviewView;
-@property (nonatomic, strong) UIView *glassHighlightView;
-@property (nonatomic, strong) CAGradientLayer *glassGradient;
+@property (nonatomic, strong) LCNPIconGlossView *glassHighlightView;
 @property (nonatomic, strong) UIVisualEffectView *cardView;
 /// 卡片智能取色染色层（玻璃卡底内、玻璃高光之下）。
 @property (nonatomic, strong) CAGradientLayer *cardTintLayer;
@@ -446,6 +549,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     self.iconImageView.contentMode = UIViewContentModeScaleAspectFill;
     self.iconImageView.clipsToBounds = YES;
     self.iconImageView.layer.cornerRadius = 13.2;
+    self.iconImageView.layer.cornerCurve = kCACornerCurveContinuous;
     self.iconImageView.backgroundColor = [UIColor colorWithRed:0.30 green:0.36 blue:0.72 alpha:1.0];
     self.iconImageView.userInteractionEnabled = NO;
     [self addSubview:self.iconImageView];
@@ -461,32 +565,22 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         mini.contentMode = UIViewContentModeScaleAspectFill;
         mini.clipsToBounds = YES;
         mini.layer.cornerRadius = 4.0;
+        mini.layer.cornerCurve = kCACornerCurveContinuous;
+        // 文件夹迷你图标同样带一圈白色边缘光，同原生小图标。
+        mini.layer.borderWidth = 0.5;
+        mini.layer.borderColor =
+            [UIColor colorWithWhite:1.0 alpha:0.35].CGColor;
         mini.backgroundColor =
             [UIColor colorWithRed:0.30 green:0.36 blue:0.72 alpha:1.0];
         mini.userInteractionEnabled = NO;
         [self.folderPreviewView.contentView addSubview:mini];
     }
 
-    // 应用图标液态玻璃质感：只叠一层很淡的斜向高光与亮边，
-    // 不遮挡原图标识别（同 iOS 原生图标的玻璃边缘感）。
-    self.glassHighlightView = [[UIView alloc] initWithFrame:CGRectZero];
-    self.glassHighlightView.layer.cornerRadius = 13.2;
-    self.glassHighlightView.clipsToBounds = YES;
-    self.glassHighlightView.layer.borderWidth = 0.5;
-    self.glassHighlightView.layer.borderColor =
-        [UIColor colorWithWhite:1.0 alpha:0.38].CGColor;
-    self.glassHighlightView.userInteractionEnabled = NO;
-    self.glassGradient = [CAGradientLayer layer];
-    self.glassGradient.colors = @[
-        (id)[UIColor colorWithWhite:1.0 alpha:0.26].CGColor,
-        (id)[UIColor colorWithWhite:1.0 alpha:0.06].CGColor,
-        (id)[UIColor colorWithWhite:1.0 alpha:0.0].CGColor,
-        (id)[UIColor colorWithWhite:0.0 alpha:0.08].CGColor,
-    ];
-    self.glassGradient.locations = @[@0.0, @0.38, @0.62, @1.0];
-    self.glassGradient.startPoint = CGPointMake(0.0, 0.0);
-    self.glassGradient.endPoint = CGPointMake(1.0, 1.0);
-    [self.glassHighlightView.layer addSublayer:self.glassGradient];
+    // 应用图标白色光泽：边缘高光描边 + 顶部薄光泽，
+    // 同 iOS 原生图标的液态玻璃边缘感，不遮挡原图标识别。
+    self.glassHighlightView =
+        [[LCNPIconGlossView alloc] initWithFrame:CGRectZero];
+    self.glassHighlightView.glossCornerRadius = 13.2;
     [self addSubview:self.glassHighlightView];
 
     // 下载/安装中原生效果层：压暗图标 + 中央进度环/百分比
@@ -883,8 +977,10 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         self.minusButton.hidden = YES;
         self.dragPan.enabled = NO;
     } else if (self.editing) {
-        self.minusButton.hidden = self.app.isPluginPseudoApp;
-        self.dragPan.enabled = YES;
+        // 拖动源全程无减号：安装态刷新不得把它恢复出来。
+        self.minusButton.hidden = self.hiddenForDrag ||
+            self.app.isPluginPseudoApp;
+        self.dragPan.enabled = !self.hiddenForDrag;
     }
     [self setNeedsLayout];
 }
@@ -949,9 +1045,10 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         : ([app cachedIconImage] ?: [app placeholderIconImage]);
     self.iconImageView.hidden = isFolder;
     self.folderPreviewView.hidden = !isFolder;
-    // 文件夹自带清透折射边，普通图标的斜向高光盖上去会把
-    // 迷你图标糊成白雾，原生文件夹图标没有这一层。
-    self.glassHighlightView.hidden = isFolder;
+    // 文件夹保留白色边缘光，只关顶部光泽，免得迷你图标
+    // 糊成白雾；普通图标边缘光 + 光泽全开。
+    self.glassHighlightView.hidden = NO;
+    self.glassHighlightView.sheenEnabled = !isFolder;
     if (isFolder) {
         for (NSInteger index = 0; index < 9; index++) {
             UIImageView *mini = (UIImageView *)
@@ -965,8 +1062,8 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
                        : [member cachedIconImage]);
         }
     }
-    self.minusButton.hidden = !self.editing || app.isPluginPseudoApp ||
-        self.installState != nil;
+    self.minusButton.hidden = !self.editing || self.hiddenForDrag ||
+        app.isPluginPseudoApp || self.installState != nil;
     self.nameLabel.text = isFolder ? self.folderDisplayName : app.effectiveDisplayName;
     self.nameLabel.hidden = !showsLabel;
     self.versionLabel.text = isFolder
@@ -1052,8 +1149,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         ? CGRectGetWidth(self.iconImageView.frame) * 0.225 : 13.2;
     self.iconImageView.layer.cornerRadius = iconCornerRadius;
     self.folderPreviewView.layer.cornerRadius = iconCornerRadius;
-    self.glassHighlightView.layer.cornerRadius = iconCornerRadius;
-    self.glassGradient.frame = self.glassHighlightView.bounds;
+    self.glassHighlightView.glossCornerRadius = iconCornerRadius;
     // 安装中遮罩严格盖图标区（文件夹盖预览区），圆角与图标一致；
     // 进度环居中，环径随图标大小夹取，Dock 小图标也不溢出。
     self.installOverlayView.frame = self.iconImageView.frame;
@@ -1831,10 +1927,10 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         // 只写本版相对上一版的新改，不重复上一版更新内容。
         NSString *updateText =
             @"更新内容：\n"
-            @"• 软件源下载页优化导入安装。\n"
-            @"• 更新与下载界面细节优化，卡片排版更和谐。\n"
-            @"• 桌面布局与长按菜单焕新，更贴近原生体验。\n"
-            @"• 精简冗余布局与菜单项，界面更清爽。\n\n";
+            @"• 多任务切换卡原位展开，上滑跟手回弹更贴近原生。\n"
+            @"• 长按拖动丝滑进编辑，合成文件夹选中框更清晰。\n"
+            @"• 极简桌面按原生大小间距排布，图标添一层白色光泽。\n"
+            @"• 应用打开过渡补齐，编辑界面更清爽。\n\n";
         NSString *floatingText =
             @"按钮说明：\n"
             @"• 单击：展开竖列。\n"
@@ -4523,9 +4619,10 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         pitchY = availableHeight / (CGFloat)rows;
         if (pitchY < basePitchY) pitchY = basePitchY;
     } else {
-        // 极简图标一排四个占满屏宽，图标与 Dock 同大小约 72
-        // （390 宽图标 72、左右边距约 18、间距约 22；375 宽
-        // 图标 69），间距由屏宽反算。Dock 本身不动。
+        // 极简图标一排四个。仅竖屏+标准密度按 iOS 原生大小
+        // 间距：图标 60（390 宽左右边距 30、图标间距 30；
+        // 375 宽边距/间距 27）；舒适/紧凑与横屏保持原几何
+        // （基准图标约 72、边距约 18）。Dock 不动。
         // 格宽=步距（含半个间距），标题/点按区随格走；
         // 原点左移半个间距差，使首尾图标外缘正好落在边距上。
         CGFloat iconSide = nativeIconSide;
@@ -4551,6 +4648,16 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         } else {
             columns = 4;
             rows = [self rowCountForScrollHeight:pageHeight];
+            if ([LCNPSettings desktopLayoutDensity] == 0) {
+                // 标准密度原生几何：图标 60，边距随屏宽分档，
+                // 间距由屏宽反算（390→30、375→27、430→40）。
+                // 行数不变，图标变小后行间留白同步多出来。
+                iconSide = pageWidth >= 340.0 ? 60.0 : 54.0;
+                edgeMargin = pageWidth >= 430.0 ? 35.0
+                           : pageWidth >= 390.0 ? 30.0
+                           : pageWidth >= 375.0 ? 27.0
+                           : pageWidth >= 340.0 ? 24.0 : 20.0;
+            }
         }
         CGFloat iconGap = (pageWidth - edgeMargin * 2.0 -
                            iconSide * (CGFloat)columns) /
@@ -5380,6 +5487,15 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     highlight.alpha = 1.0;
     highlight.tag = 7304;
     [clone addSubview:highlight];
+    // 克隆图标同样带白色光泽，与桌面原图标一致；盖在暗层
+    // 之上，变亮时边缘光不被压暗。文件夹只留边缘光。
+    LCNPIconGlossView *cloneGloss =
+        [[LCNPIconGlossView alloc] initWithFrame:clone.bounds];
+    cloneGloss.glossCornerRadius = cloneRadius;
+    cloneGloss.sheenEnabled = iconView.folderDisplayName == nil;
+    cloneGloss.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                                  UIViewAutoresizingFlexibleHeight;
+    [clone addSubview:cloneGloss];
     [overlay addSubview:clone];
 
     CGFloat width = CGRectGetWidth(self.view.bounds);
@@ -6974,11 +7090,28 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
     }
     self.scrollView.scrollEnabled = NO;
     // 原生：被拖的当前软件没有减号、本身不抖；其余软件减号+抖动。
-    // 快照前摘掉，避免克隆把减号/抖动相位一起带走。
+    // 其余图标若减号/抖动被重建或离屏摘掉，拖动开始这一帧补齐，
+    // 保证一拖就是完整编辑页效果（已正常的格子不重启免相位跳变）。
+    for (LCNPAppIconView *view in [self allDragIconViews]) {
+        if (view == iconView || view.hiddenForDrag) continue;
+        BOOL needsMinus = !view.app.isPluginPseudoApp &&
+            view.installState == nil && view.minusButton.hidden;
+        BOOL needsJiggle =
+            [view.layer animationForKey:@"LCNPJiggle"] == nil;
+        if (!view.editing || needsMinus || needsJiggle) {
+            view.editing = YES;
+        }
+    }
+    // 快照前摘掉减号/抖动。必须 afterScreenUpdates:YES 先把
+    // 「无减号」刷上屏再快照：用 NO 会截到上一帧已渲染的
+    // 减号，克隆跟手时左上角就带着减号（真机已见）。
     iconView.hiddenForDrag = YES;
     iconView.minusButton.hidden = YES;
     [iconView stopJiggle];
-    UIView *clone = [iconView snapshotViewAfterScreenUpdates:NO];
+    iconView.transform = CGAffineTransformIdentity;
+    iconView.alpha = 1.0;
+    [iconView layoutIfNeeded];
+    UIView *clone = [iconView snapshotViewAfterScreenUpdates:YES];
     if (clone == nil) {
         [self restoreDragSourceEditingAppearance:iconView];
         [self updateDesktopScrollEnabled];
@@ -7890,7 +8023,11 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
     [[LCNPDesktopManager sharedManager] prepareForGuestLaunch:app];
     // 已在前台的原客体直接带回，不重复 launch；已最小化保活的原客体
     // 恢复原客体（直接进不播展开动画），不走 launch URL、不重启。
-    if ([[LCNPGuestManager sharedManager] activateRunningGuestForApp:app]) {
+    if ([[LCNPGuestManager sharedManager]
+            activateRunningGuestForApp:app
+                             iconFrame:iconFrame
+                              directly:directly ||
+                                  ![LCNPSettings launchAnimationEnabled]]) {
         [[LCNPGuestManager sharedManager]
             minimizeVisibleGuestsExceptApp:app];
         [[LCNPDesktopManager sharedManager] noteAppLaunched:app];
@@ -7986,6 +8123,14 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
                                  UIViewAutoresizingFlexibleTopMargin |
                                  UIViewAutoresizingFlexibleBottomMargin;
     cloneIcon.tag = 2001;
+    // 启动克隆带同一层白色光泽，与桌面图标无缝衔接；
+    // 挂在 cloneIcon 内，随图标一起淡出，不留在全屏窗口上。
+    LCNPIconGlossView *launchGloss =
+        [[LCNPIconGlossView alloc] initWithFrame:cloneIcon.bounds];
+    launchGloss.glossCornerRadius = CGRectGetWidth(iconFrame) * 0.225;
+    launchGloss.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                                   UIViewAutoresizingFlexibleHeight;
+    [cloneIcon addSubview:launchGloss];
     [clone addSubview:cloneIcon];
     [window addSubview:clone];
     self.launchCloneView = clone;

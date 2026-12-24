@@ -1,5 +1,5 @@
 // LCNPCommon.m
-// LC原生插件（LC-iOSNative）v1.2
+// LC原生插件（LC-iOSNative）v1.3
 
 #import "LCNPCommon.h"
 #import <objc/message.h>
@@ -10,7 +10,7 @@
 #import <CommonCrypto/CommonDigest.h>
 #include <string.h>
 
-NSString *const LCNPVersion = @"1.2";
+NSString *const LCNPVersion = @"1.3";
 NSString *const LCNPDisplayName = @"LC原生插件（LC-iOSNative）";
 NSString *const LCNPDefaultsPrefix = @"LCNP.";
 NSString *const LCNPAppearanceModeChangedNotification =

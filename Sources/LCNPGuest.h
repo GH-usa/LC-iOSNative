@@ -1,5 +1,5 @@
 // LCNPGuest.h
-// LC原生插件（LC-iOSNative）v1.2
+// LC原生插件（LC-iOSNative）v1.3
 // 多任务客体发现/关闭/恢复与经典客体回首页核心；回桌面由悬浮球触发，
 // 不再安装上滑手势、home 条或系统手势延后。
 
@@ -51,6 +51,12 @@ NS_ASSUME_NONNULL_BEGIN
                         directly:(BOOL)directly;
 /// 已在前台运行的原客体直接带回前台（不重复 launch）。命中返回 YES。
 - (BOOL)activateRunningGuestForApp:(LCNPAppModel *)app;
+/// 同上；客体只是被插件桌面盖住、几何上仍可见时，directly=NO
+/// 必须和保活恢复一样从图标展开过渡，不能瞬间藏桌面硬切进应用。
+/// directly=YES（切换卡/竖列/关打开动画）才直接带回。
+- (BOOL)activateRunningGuestForApp:(LCNPAppModel *)app
+                         iconFrame:(CGRect)iconFrame
+                          directly:(BOOL)directly;
 /// 切换到某应用前，把其他前台客体 minimize 保活（不关闭）。
 - (void)minimizeVisibleGuestsExceptApp:(nullable LCNPAppModel *)app;
 

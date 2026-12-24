@@ -1,5 +1,5 @@
 // LCNPGuest.m
-// LC原生插件（LC-iOSNative）v1.2
+// LC原生插件（LC-iOSNative）v1.3
 // 关闭/回桌面：多任务客体发现、缩小回桌面/关闭/恢复，经典客体回首页。
 // 回桌面由悬浮球触发；不再安装上滑手势、home 条或系统手势延后。
 // 私有类与方法全部运行时防御调用，失败降级，绝不崩宿主/客体。
@@ -5308,11 +5308,70 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
 }
 
 - (BOOL)activateRunningGuestForApp:(LCNPAppModel *)app {
+    return [self activateRunningGuestForApp:app
+                                  iconFrame:CGRectZero
+                                   directly:YES];
+}
+
+- (BOOL)activateRunningGuestForApp:(LCNPAppModel *)app
+                         iconFrame:(CGRect)iconFrame
+                          directly:(BOOL)directly {
     LCNPGuestState *state = [self stateForApp:app];
     if (state == nil || ![self isStateForegroundVisible:state]) {
         return NO;
     }
-    [self activateStateDirectly:state];
+    // “有些时候打开没过渡”的根源：回桌面没走 minimize 的客体
+    // （经典回首页、launch URL 带回、桌面盖住等）几何上仍可见，
+    // 旧逻辑一律 activateStateDirectly 瞬间藏桌面硬切；保活恢复
+    // 和冷启动却都有展开动画，所以时有时无。桌面正盖着时必须
+    // 和保活恢复同款：快照克隆从图标展开，完事才藏桌面交接。
+    if (directly ||
+        ![[LCNPDesktopManager sharedManager] isDesktopVisible]) {
+        [self activateStateDirectly:state];
+        return YES;
+    }
+    UIView *guestView = state.guestView;
+    if (guestView == nil) {
+        [self activateStateDirectly:state];
+        return YES;
+    }
+    [self captureSnapshotForState:state];
+    state.minimizedByPlugin = NO;
+    state.hiddenFallback = NO;
+    state.dismissGeneration += 1;
+    NSUInteger generation = state.dismissGeneration;
+    state.transitioning = YES;
+    // 桌面留在客体之上（Normal+1）、过渡克隆再上一层（Normal+2），
+    // 展开全程不露 LC 原生列表；轮询此时 mode=UnderGuest 不藏桌面，
+    // 克隆在独立过渡窗里也不会被 clearLaunchVisuals 摘掉。
+    [[LCNPDesktopManager sharedManager]
+        showDesktopUnderGuestWindow:guestView.window];
+    [guestView.layer removeAllAnimations];
+    guestView.hidden = NO;
+    guestView.alpha = 1.0;
+    guestView.transform = CGAffineTransformIdentity;
+    [guestView.superview bringSubviewToFront:guestView];
+    [guestView setNeedsLayout];
+    [guestView layoutIfNeeded];
+    CGRect fromFrame = CGRectIsEmpty(iconFrame)
+        ? [self targetFrameForState:state] : iconFrame;
+    CGRect toFrame = [guestView convertRect:guestView.bounds toView:nil];
+    if (CGRectIsEmpty(toFrame)) toFrame = [UIScreen mainScreen].bounds;
+    __weak typeof(self) weakSelf = self;
+    [self animateTransitionCloneForState:state
+                               fromFrame:fromFrame
+                                 toFrame:toFrame
+                            cornerRadius:CGRectGetWidth(fromFrame) * 0.225
+                              completion:^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf == nil) return;
+        state.transitioning = NO;
+        if (state.dismissGeneration != generation) return;
+        [strongSelf noteVisibleState:state];
+        state.videoWasVisible = NO;
+        [[LCNPDesktopManager sharedManager] guestReturnedToForeground];
+        [strongSelf resumeVideoForState:state];
+    }];
     return YES;
 }
 
