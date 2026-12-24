@@ -1357,12 +1357,18 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
                 CGSize fitted = [self.nameLabel sizeThatFits:
                     CGSizeMake(MAX(1.0, CGRectGetWidth(frame)),
                                CGFLOAT_MAX)];
+                // 文字实高不取整：ceil 会把居中后的首行基线
+                // 估偏约半点，点心看着就与字形中心错开。
                 CGFloat blockHeight = fitted.height > 0.0
-                    ? MIN(ceil(fitted.height), CGRectGetHeight(frame))
+                    ? MIN(fitted.height, CGRectGetHeight(frame))
                     : MIN(font.lineHeight, CGRectGetHeight(frame));
                 CGFloat textTop = CGRectGetMinY(frame) +
                     MAX(0.0, (CGRectGetHeight(frame) - blockHeight) / 2.0);
-                return textTop + font.ascender - font.capHeight / 2.0;
+                CGFloat centerY = textTop + font.ascender -
+                    font.capHeight / 2.0;
+                // 点心吸附到半点像素格，圆点边缘不发虚、
+                // 与首行字形视觉中心严格同高。
+                return round(centerY * 2.0) / 2.0;
             };
             CGFloat dotCenterY = dotCenterYForFrame(nameFrame);
             if (self.cardStyle) {
@@ -4677,7 +4683,8 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     CGFloat pageWidth = CGRectGetWidth(self.scrollView.bounds);
     CGFloat pageHeight = CGRectGetHeight(self.scrollView.bounds);
     // 横屏（含 iPad 横屏）按实际宽高自适应：列数随宽度增、
-    // 行数随高度减，图标不超格高。竖屏几何一字不动。
+    // 行数随高度减，图标不超格高。iPhone 竖屏几何一字不动，
+    // iPad 竖屏（宽 >500）极简桌面同样按宽度算列数。
     BOOL landscape = pageWidth > pageHeight;
     LCNPDesktopLayoutMode layoutMode = [LCNPSettings desktopLayoutMode];
     NSInteger columns;
@@ -4715,7 +4722,8 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         pitchY = availableHeight / (CGFloat)rows;
         if (pitchY < basePitchY) pitchY = basePitchY;
     } else {
-        // 极简图标一排四个。仅竖屏+标准密度按 iOS 原生大小
+        // 极简图标 iPhone 竖屏一排四个，iPad 竖屏按宽度加列。
+        // 仅 iPhone 竖屏+标准密度按 iOS 原生大小
         // 间距：图标 60（390 宽左右边距 30、图标间距 30；
         // 375 宽边距/间距 27）；舒适/紧凑与横屏保持原几何
         // （基准图标约 72、边距约 18）。Dock 不动。
@@ -4741,6 +4749,16 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
             CGFloat cellHeight = pageHeight / (CGFloat)rows;
             iconSide = MIN(iconSide, MAX(48.0, floor(cellHeight - 24.0)));
             nativeIconSide = iconSide;
+        } else if (pageWidth > 500.0) {
+            // iPad 竖屏自适应：固定 5 列（大哥定），不再
+            // 4 列把间距拉得过宽。图标保持 72 不走标准密度
+            // 60 缩小档，边距同横屏口径（屏宽 3% 钳 20–40），
+            // 间距由屏宽反算均摊。行数仍按可用高度算
+            // （rowCountForScrollHeight 已随高度/密度自适应，
+            // iPad 竖屏约 8 行）。
+            columns = 5;
+            rows = [self rowCountForScrollHeight:pageHeight];
+            edgeMargin = LCNPClamp(pageWidth * 0.03, 20.0, 40.0);
         } else {
             columns = 4;
             rows = [self rowCountForScrollHeight:pageHeight];
