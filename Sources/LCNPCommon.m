@@ -606,15 +606,18 @@ UIColor *LCNPAverageColorForImage(UIImage *image) {
 }
 
 LCNPOpenEffectParams LCNPOpenEffectParamsCurrent(void) {
-    // C 弹出四周扩大优化版：0.38 秒、阻尼 0.86、初速 0.32，
-    // 图标轻放大 1.22 倍淡出，桌面放大 1.03 退后。
-    return (LCNPOpenEffectParams){0.38, 0.86, 0.32, 1.22, 0.02, 0.20, 1.03, 0.88};
+    // 原生启动放大：0.40 秒、阻尼 0.96 近临界、初速 0，
+    // 无回弹过冲；图标本体随窗口等比放大变形，后段才交叉
+    // 淡到启动底色（延迟 0.20、0.18 秒），桌面轻放大 1.05
+    // 退后淡出，与系统点图标展开的运动曲线一致。
+    return (LCNPOpenEffectParams){0.40, 0.96, 0.0, 0.20, 0.18, 1.05, 0.85};
 }
 
 LCNPSwitcherEffectParams LCNPSwitcherEffectParamsCurrent(void) {
-    // 原生堆叠：邻卡轻微缩小、变淡、下沉，轻甩最多两张、快甩最多三张。
-    return (LCNPSwitcherEffectParams){0.990, 0.035, 0.10, 6.0,
-        0.012, 0.06, 4.0, 0.55, 2, 3};
+    // 原生堆叠：当前卡放大居中，邻卡明显缩小、变淡、下沉
+    // 只露边，轻甩最多两张、快甩最多三张。
+    return (LCNPSwitcherEffectParams){0.990, 0.075, 0.24, 14.0,
+        0.025, 0.10, 8.0, 0.55, 2, 3};
 }
 
 void LCNPApplyLiquidGlassEdge(UIView *view, CGFloat cornerRadius) {
