@@ -34,6 +34,28 @@ static LCNPVoidIMP LCNPNativeUpdateConstraintsIMP = NULL;
 static LCNPDecoratedInitIMP LCNPNativeDecoratedInitIMP = NULL;
 static BOOL LCNPSuppressingNativeChrome = NO;
 
+#pragma mark - 切换器根控制器（Home Indicator 控制）
+
+/// 切换器呈现时隐藏 Home Indicator，使用公开 API，不影响系统手势。
+@interface LCNPSwitcherRootViewController : UIViewController
+@property (nonatomic, assign) BOOL hideHomeIndicator;
+@end
+
+@implementation LCNPSwitcherRootViewController
+- (BOOL)prefersHomeIndicatorAutoHidden {
+    return self.hideHomeIndicator;
+}
+- (UIRectEdge)preferredScreenEdgesDeferringSystemGestures {
+    // 切换器期间不额外 defer，避免干扰系统上滑回桌面手势。
+    return UIRectEdgeNone;
+}
+- (void)setHideHomeIndicator:(BOOL)hideHomeIndicator {
+    if (_hideHomeIndicator == hideHomeIndicator) return;
+    _hideHomeIndicator = hideHomeIndicator;
+    [self setNeedsUpdateOfHomeIndicatorAutoHidden];
+}
+@end
+
 #pragma mark - 客体状态
 
 @interface LCNPGuestState : NSObject
@@ -3932,6 +3954,11 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
         }
         self.switcherWindow.frame = scene.coordinateSpace.bounds;
         self.switcherWindow.alpha = 1.0;
+        if ([self.switcherRootViewController isKindOfClass:
+                [LCNPSwitcherRootViewController class]]) {
+            [(LCNPSwitcherRootViewController *)self.switcherRootViewController
+                setHideHomeIndicator:YES];
+        }
         return YES;
     }
     UIWindow *window = [[UIWindow alloc] initWithWindowScene:scene];
@@ -3940,8 +3967,10 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
     // 盖住客体与桌面，但在悬浮球（StatusBar+2）之下，球手势仍可达。
     window.windowLevel = UIWindowLevelStatusBar + 1.0;
     window.backgroundColor = [UIColor clearColor];
-    UIViewController *root = [[UIViewController alloc] init];
+    LCNPSwitcherRootViewController *root =
+        [[LCNPSwitcherRootViewController alloc] init];
     root.view.backgroundColor = [UIColor clearColor];
+    root.hideHomeIndicator = YES;
     window.rootViewController = root;
     self.switcherWindow = window;
     self.switcherRootViewController = root;
@@ -4361,17 +4390,133 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
     if (self.switcherDismissing) return;
     if (index < 0 || index >= (NSInteger)self.switcherStates.count) return;
     LCNPGuestState *state = self.switcherStates[index];
+    if (state == nil) return;
     LCNPAppModel *app = [self appForSwitcherState:state];
     BOOL alreadyVisible = [self isStateForegroundVisible:state];
-    // 点卡直接进：不播卡片放大回全屏，切换卡当场撤掉，
-    // 目标客体立刻恢复/启动，不再重新加载一遍打开效果。
-    [self dismissAppSwitcherImmediately];
-    if (alreadyVisible || app == nil) {
-        [self activateStateDirectly:state];
+
+    // 找到被点的卡片，取其当前屏幕坐标作为展开起点。
+    UIView *tappedCard = nil;
+    UIScrollView *scroll = self.switcherScrollView;
+    if (scroll != nil) {
+        for (UIView *sub in scroll.subviews) {
+            if ([sub.layer.name isEqualToString:@"LCNPSwitcherCard"] &&
+                sub.tag == index) {
+                tappedCard = sub;
+                break;
+            }
+        }
+    }
+
+    // 无卡片或减少动态时退化为直接进（保留旧路径兜底）。
+    if (tappedCard == nil || UIAccessibilityIsReduceMotionEnabled()) {
+        [self dismissAppSwitcherImmediately];
+        if (alreadyVisible || app == nil) {
+            [self activateStateDirectly:state];
+        } else {
+            [[LCNPDesktopManager sharedManager]
+                launchAppDirectlyFromSwitcherOrDock:app];
+        }
         return;
     }
-    [[LCNPDesktopManager sharedManager]
-        launchAppDirectlyFromSwitcherOrDock:app];
+
+    // 计算卡片在屏幕上的精确 frame（含当前 transform）。
+    CGRect cardBounds = tappedCard.bounds;
+    CGRect cardScreenFrame = [tappedCard convertRect:cardBounds toView:nil];
+    if (CGRectIsEmpty(cardScreenFrame) ||
+        cardScreenFrame.size.width < 8.0 ||
+        cardScreenFrame.size.height < 8.0) {
+        [self dismissAppSwitcherImmediately];
+        if (alreadyVisible || app == nil) {
+            [self activateStateDirectly:state];
+        } else {
+            [[LCNPDesktopManager sharedManager]
+                launchAppDirectlyFromSwitcherOrDock:app];
+        }
+        return;
+    }
+
+    // 预览区域（去掉顶部图标+名称 36pt）更接近原生卡面展开感。
+    CGFloat headerH = 36.0;
+    CGRect previewLocal = CGRectMake(0.0, headerH,
+        cardBounds.size.width,
+        MAX(80.0, cardBounds.size.height - headerH));
+    CGRect fromFrame = [tappedCard convertRect:previewLocal toView:nil];
+    if (CGRectIsEmpty(fromFrame) || fromFrame.size.width < 8.0) {
+        fromFrame = cardScreenFrame;
+    }
+
+    CGFloat startCorner =
+        MIN(40.0, MAX(28.0, fromFrame.size.width * 0.13));
+
+    // 最新快照，保证内容连续不闪白。
+    [self captureSnapshotForState:state];
+
+    // 锁定切换器，防止重复点击/上滑打断。
+    self.switcherDismissing = YES;
+    self.switcherDismissGeneration += 1;
+    NSUInteger generation = self.switcherDismissGeneration;
+
+    // 其他卡片与背景淡出，只留被点卡片视觉连续。
+    UIView *backdrop = self.switcherBackdropView;
+    UIScrollView *scrollView = self.switcherScrollView;
+    [UIView animateWithDuration:0.22 delay:0.0
+                        options:UIViewAnimationOptionCurveEaseOut |
+                                UIViewAnimationOptionBeginFromCurrentState
+                     animations:^{
+        if (backdrop != nil) backdrop.alpha = 0.0;
+        if (scrollView != nil) {
+            for (UIView *sub in scrollView.subviews) {
+                if (sub == tappedCard) continue;
+                if ([sub.layer.name isEqualToString:@"LCNPSwitcherCard"]) {
+                    sub.alpha = 0.0;
+                }
+            }
+        }
+        // 被点卡片本身也淡出：过渡克隆会接替它的位置。
+        tappedCard.alpha = 0.0;
+    } completion:nil];
+
+    UIWindowScene *scene = [LCNPEnv foregroundWindowScene];
+    CGRect toFrame = scene != nil
+        ? scene.coordinateSpace.bounds
+        : [UIScreen mainScreen].bounds;
+
+    __weak typeof(self) weakSelf = self;
+    void (^finishOpen)(void) = ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf == nil) return;
+        // 代次变了说明中途被外部 dismiss，不再激活。
+        if (strongSelf.switcherDismissGeneration != generation) {
+            return;
+        }
+        // 干净拆除切换器窗口。
+        UIWindow *old = [strongSelf detachSwitcherWindow];
+        if (old != nil) {
+            old.hidden = YES;
+        }
+        strongSelf.switcherDismissing = NO;
+
+        if (alreadyVisible || app == nil) {
+            [strongSelf activateStateDirectly:state];
+        } else {
+            // 直接恢复保活客体，不走带图标弹出的桌面启动动画。
+            BOOL restored = [strongSelf restoreHiddenGuestForApp:app
+                                                       iconFrame:CGRectZero
+                                                        directly:YES];
+            if (!restored) {
+                [[LCNPDesktopManager sharedManager]
+                    launchAppDirectlyFromSwitcherOrDock:app];
+            }
+        }
+    };
+
+    // 核心：从卡片预览原位置原地展开到全屏。
+    // animateTransitionClone 内部已做弹簧 + 圆角连续变化 + 快照内容。
+    [self animateTransitionCloneForState:state
+                               fromFrame:fromFrame
+                                 toFrame:toFrame
+                            cornerRadius:startCorner
+                              completion:finishOpen];
 }
 
 - (void)handleSwitcherCardTap:(UITapGestureRecognizer *)gesture {
@@ -4598,18 +4743,21 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
         return;
     }
     CGPoint velocity = [gesture velocityInView:card.superview];
-    CGFloat projected = translation.y + velocity.y * 0.22;
+    // 投影位移：结合当前位移与松手速度，更接近原生「够距或够快就关」。
+    CGFloat projected = translation.y + velocity.y * 0.18;
     BOOL shouldClose = gesture.state == UIGestureRecognizerStateEnded &&
-        (translation.y < -70.0 || projected < -150.0);
+        (translation.y < -90.0 || projected < -180.0 || velocity.y < -1200.0);
     if (!shouldClose) {
         if (self.switcherPanningCard == card) {
             self.switcherPanningCard = nil;
         }
-        [UIView animateWithDuration:0.38 delay:0
-             usingSpringWithDamping:0.82 initialSpringVelocity:0.25
+        // 未达关闭阈值：弹簧回弹到原位，手感更接近原生。
+        [UIView animateWithDuration:0.42 delay:0
+             usingSpringWithDamping:0.78 initialSpringVelocity:0.35
                             options:UIViewAnimationOptionBeginFromCurrentState |
                                     UIViewAnimationOptionAllowUserInteraction
                          animations:^{
+            card.alpha = self.switcherPanBaseAlpha;
             [self layoutSwitcherCards];
         } completion:nil];
         return;
