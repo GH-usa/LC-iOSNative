@@ -15751,12 +15751,30 @@ heightForRowAtIndexPath:(NSIndexPath *)indexPath {
     NSString *kind = row[@"kind"];
     BOOL grid = [_store layoutModeForPage:tableView.tag] == 1;
     if ([kind isEqualToString:@"source"]) return 106.0;
-    if ([kind isEqualToString:@"app"]) return grid ? 104.0 : 88.0;
     // 网格卡收紧（截图反馈按钮距上方太远）：应用/更新/
     // 已忽略网格行 112→104，下载网格行 150→136，卡内
     // 按钮上距同步减小（见 appCard/downloadCard compact）。
-    // 列表布局要放更新说明，仍 104。
-    if ([kind isEqualToString:@"update"]) return grid ? 104.0 : 104.0;
+    if (grid && ([kind isEqualToString:@"app"] ||
+                 [kind isEqualToString:@"update"])) return 104.0;
+    if ([kind isEqualToString:@"app"] ||
+        [kind isEqualToString:@"update"]) {
+        // 列表卡简介/失败行在来源行下方（y=71 起）：简介两行
+        // 高 32、失败两行高 30，旧行高 104（卡高 96）装不下，
+        // 第二行溢到卡外（真机截图）。按实际有的行加高，
+        // 简介尾部省略号收在卡内；都没有保持原行高。
+        NSDictionary *entry = [row[@"entries"] firstObject];
+        NSDictionary *snapshot = entry != nil
+            ? [_store cardStateForEntry:entry] : nil;
+        BOOL hasNotes = [kind isEqualToString:@"update"] &&
+            LCNPSBString(snapshot[@"latest"]
+                [@"localizedDescription"]).length > 0;
+        BOOL hasFailure =
+            LCNPSBString(snapshot[@"state"][@"message"]).length > 0;
+        CGFloat base = [kind isEqualToString:@"update"] ? 104.0 : 88.0;
+        CGFloat needed = 71.0 + (hasNotes ? 34.0 : 0.0) +
+            (hasFailure ? 30.0 : 0.0) + 8.0 + 8.0;
+        return MAX(base, needed);
+    }
     // 已忽略卡要同时放状态胶囊（打开）与恢复按钮并排/上下，
     // 还要一行忽略原因，行高比普通卡多留一截防重叠。
     if ([kind isEqualToString:@"ignored"]) return grid ? 120.0 : 96.0;
@@ -16614,7 +16632,11 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
             UILabel *notes = LCNPSBLabel(latest[@"localizedDescription"], 12.5,
                                          UIFontWeightRegular,
                                          [UIColor secondaryLabelColor]);
+            // 两行封顶、尾部省略号：长简介截断在卡内，
+            // 不溢出卡片（行高已按两行预留，见 heightForRow）。
             notes.numberOfLines = 2;
+            notes.lineBreakMode = NSLineBreakByTruncatingTail;
+            notes.clipsToBounds = YES;
             notes.frame = CGRectMake(textX, extraY, textWidth, 32.0);
             [card addSubview:notes];
             extraY += 34.0;
@@ -16623,6 +16645,8 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
             UILabel *failureLabel = LCNPSBLabel(failure, 12.0, UIFontWeightMedium,
                                                 [UIColor systemRedColor]);
             failureLabel.numberOfLines = 2;
+            failureLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+            failureLabel.clipsToBounds = YES;
             failureLabel.frame = CGRectMake(textX, extraY, textWidth, 30.0);
             [card addSubview:failureLabel];
         }
@@ -16650,11 +16674,14 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
             };
             [card addSubview:pill];
             if (isUpdate) {
+                // 三点对齐：右缘与下方胶囊右缘齐平（同为距卡
+                // 右 12），中心与名称行中心同高，不再居中悬在
+                // 胶囊上方。
                 UIButton *ellipsis = [UIButton buttonWithType:UIButtonTypeCustom];
-                LCNPSBStyleNeutralButton(ellipsis, 13.0);
+                LCNPSBStyleNeutralButton(ellipsis, 14.0);
                 [ellipsis setImage:LCNPSBSymbol(@"ellipsis", 15.0,
                     [UIColor labelColor]) forState:UIControlStateNormal];
-                ellipsis.frame = CGRectMake(width - 116.0, 4.0, 104.0, 24.0);
+                ellipsis.frame = CGRectMake(width - 48.0, 8.0, 36.0, 28.0);
                 ellipsis.showsMenuAsPrimaryAction = YES;
                 ellipsis.menu = [self updateMenuForEntry:entry];
                 [card addSubview:ellipsis];
@@ -16685,7 +16712,10 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
         CGFloat textWidth = width - textX - 10.0;
         UILabel *name = LCNPSBLabel(displayName, 15.0, UIFontWeightSemibold,
                                     [UIColor labelColor]);
-        name.frame = CGRectMake(textX, 8.0, textWidth, 20.0);
+        // 更新卡右上角有三点按钮，名称宽度让出其位置，
+        // 长名称省略号截断不钻到三点底下。
+        name.frame = CGRectMake(textX, 8.0,
+            isUpdate ? MAX(0.0, textWidth - 38.0) : textWidth, 20.0);
         [card addSubview:name];
         UILabel *version = LCNPSBLabel(versionText, 11.0, UIFontWeightRegular,
                                        [UIColor secondaryLabelColor]);
@@ -16723,11 +16753,13 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
             };
             [card addSubview:pill];
             if (isUpdate) {
+                // 三点对齐（网格）：右缘距卡右 10 与卡内边距
+                // 齐平，中心与名称行中心同高。
                 UIButton *ellipsis = [UIButton buttonWithType:UIButtonTypeCustom];
-                LCNPSBStyleNeutralButton(ellipsis, 13.0);
+                LCNPSBStyleNeutralButton(ellipsis, 14.0);
                 [ellipsis setImage:LCNPSBSymbol(@"ellipsis", 14.0,
                     [UIColor labelColor]) forState:UIControlStateNormal];
-                ellipsis.frame = CGRectMake(width - 42.0, 2.0, 36.0, 26.0);
+                ellipsis.frame = CGRectMake(width - 46.0, 4.0, 36.0, 28.0);
                 ellipsis.showsMenuAsPrimaryAction = YES;
                 ellipsis.menu = [self updateMenuForEntry:entry];
                 [card addSubview:ellipsis];
@@ -16924,7 +16956,7 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
     // 日期左、按钮右同一行：日期宽度收到按钮左缘之前，
     // 完整日期（如 2026-12-22）不被按钮遮住。
     CGFloat dateX = compact ? 12.0 : textX;
-    dateLabel.frame = CGRectMake(dateX, height - 24.0,
+    dateLabel.frame = CGRectMake(dateX, height - 27.5,
         MAX(0.0, width - 76.0 - dateX - 8.0), 15.0);
     [card addSubview:dateLabel];
     // 与已是最新状态胶囊统一：打开绿底、白字、13pt 半粗，
@@ -16932,13 +16964,10 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
     // 两端被压成尖角椭圆）。认不准的「已更新」同形灰底。
     UIButton *action = LCNPSBBlueCapsule(app != nil ? @"打开" : @"已更新",
                                          nil);
-    // 按钮高度恢复原样（网格 26、列表 30），长度缩短
-    // （网格 92→64、列表 104→64），与日期同一行：
-    // 按钮中心对齐日期行中心（height-24+7.5），日期在
-    // 左、按钮在右，完整日期露出、排版成一列。
-    action.frame = compact
-        ? CGRectMake(width - 76.0, height - 29.5, 64.0, 26.0)
-        : CGRectMake(width - 76.0, height - 31.5, 64.0, 30.0);
+    // 按钮高度适当收小（网格 26→24、列表 30→24），
+    // 下方留出 8pt 间距不再贴卡底；按钮中心与日期行
+    // 中心对齐（同为 height-20），日期在左、按钮在右。
+    action.frame = CGRectMake(width - 76.0, height - 32.0, 64.0, 24.0);
     LCNPSBApplyFlatStyle(action, action.frame.size.height / 2.0,
         app != nil ? [UIColor systemGreenColor]
                    : [UIColor tertiarySystemFillColor]);
