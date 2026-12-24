@@ -39,7 +39,7 @@ typedef NS_ENUM(NSInteger, LCNPDesktopLayoutMode) {
 + (LCNPDesktopLayoutMode)desktopLayoutMode;
 + (NSString *)nameForDesktopLayoutMode:(LCNPDesktopLayoutMode)mode;
 /// 布局密度：0 标准 / 1 舒适 / 2 紧凑。
-/// 未保存过选择时默认标准；已保存的选择不覆盖；已删超紧凑的旧存值 3 读取时迁移到紧凑，其余无效值回落标准。
+/// 未保存过选择时默认舒适（默认极简图标桌面即舒适密度）；已保存的选择不覆盖；已删超紧凑的旧存值 3 读取时迁移到紧凑，其余无效值回落舒适。
 + (NSInteger)desktopLayoutDensity;
 + (NSString *)nameForDesktopLayoutDensity:(NSInteger)density;
 + (CGFloat)desktopLayoutDensityFactor;
@@ -112,6 +112,14 @@ typedef NS_ENUM(NSInteger, LCNPDesktopLayoutMode) {
 @property (nonatomic, copy, nullable) void (^onBackToDesktop)(void);
 @property (nonatomic, copy, nullable) void (^onOpenFloatingBall)(void);
 - (void)lcnp_refreshPage;
+/// 「检测更新」开关是否开启（未保存过选择时默认开）。
++ (BOOL)lcnp_autoCheckUpdateEnabled;
+/// 桌面默认打开时自动检测插件更新：仅开关开启时才查，
+/// 每进程只自动查一次；有新版且未跳过才从桌面弹窗。
+/// 开关关着不查，也不占用本进程的自动检测机会，
+/// 之后打开开关回桌面仍可触发。手动检查不受开关限制。
+- (void)lcnp_autoCheckPluginUpdateFromViewController:
+    (UIViewController *)presenter;
 @end
 
 /// 悬浮球设置页：开关与手势、大小与不透明度，贴边吸附/闲置隐藏/红点闪烁三开关一排，

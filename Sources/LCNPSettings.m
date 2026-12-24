@@ -309,10 +309,10 @@ static LCNPDesktopLayoutMode LCNPDesktopLayoutModeNormalized(NSInteger mode) {
     } @catch (NSException *exception) {}
 }
 static NSInteger LCNPDesktopLayoutDensityCache = -1;
-// 已删的超紧凑旧存值 3 统一迁移到紧凑；其余无效值回落默认标准。
+// 已删的超紧凑旧存值 3 统一迁移到紧凑；其余无效值回落默认舒适。
 static NSInteger LCNPDesktopLayoutDensityNormalized(NSInteger density) {
     if (density == 3) return 2;
-    return (density >= 0 && density <= 2) ? density : 0;
+    return (density >= 0 && density <= 2) ? density : 1;
 }
 + (NSInteger)desktopLayoutDensity {
     if (LCNPDesktopLayoutDensityCache >= 0) {
@@ -346,10 +346,10 @@ static NSInteger LCNPDesktopLayoutDensityNormalized(NSInteger density) {
             }
         }
     } @catch (NSException *exception) {}
-    // 两个 defaults 都没有有效存值 = 未选过：默认标准，只缓存不落盘，
+    // 两个 defaults 都没有有效存值 = 未选过：默认舒适，只缓存不落盘，
     // 避免把未选误记成已选；已保存的选择在上面优先返回，不覆盖。
-    LCNPDesktopLayoutDensityCache = 0;
-    return 0;
+    LCNPDesktopLayoutDensityCache = 1;
+    return 1;
 }
 + (void)setDesktopLayoutDensity:(NSInteger)density {
     NSInteger valid = LCNPDesktopLayoutDensityNormalized(density);
@@ -1485,8 +1485,19 @@ didCompleteWithError:(NSError *)error {
 @property (nonatomic, strong) NSDictionary *previousUpdateInfo;
 @property (nonatomic, strong) NSURLSession *updateDownloadSession;
 @property (nonatomic, assign) BOOL previousUpdateFetchAttempted;
+/// 桌面自动检测时承接更新弹窗的桌面控制器（设置页未上屏时用）。
+@property (nonatomic, weak) UIViewController *updatePresenter;
+/// 自动检测发现新版但桌面正被更新内容弹窗等占用时，待弹窗标记。
+@property (nonatomic, assign) BOOL pendingAutoUpdateAlert;
+@property (nonatomic, assign) NSUInteger pendingAutoUpdateAlertAttempts;
 - (NSArray<NSString *> *)updateRows;
+- (BOOL)autoCheckUpdateEnabled;
+- (NSString *)skippedUpdateVersion;
 - (void)checkPluginUpdateManual:(BOOL)manual;
+- (void)presentPluginUpdateAlert;
+- (void)presentPendingAutoUpdateAlertWhenAvailable;
+- (UIViewController *)lcnp_effectiveUpdatePresenter;
+- (void)lcnp_reloadUpdateTableIfLoaded;
 @end
 
 @implementation LCNPSettingsViewController
@@ -1506,16 +1517,9 @@ didCompleteWithError:(NSError *)error {
     back.image = [UIImage systemImageNamed:@"chevron.backward"];
 
     self.navigationItem.leftBarButtonItem = back;
-    // 自动检查更新（默认开）：每次进程打开设置时查一次，
-    // 有新版且未跳过才弹窗；手动检查始终可用。
-    static BOOL autoCheckedUpdate = NO;
-    if (!autoCheckedUpdate && [self autoCheckUpdateEnabled]) {
-        autoCheckedUpdate = YES;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-            (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            [self checkPluginUpdateManual:NO];
-        });
-    }
+    // 自动检查更新改到桌面默认打开时触发（见
+    // lcnp_autoCheckPluginUpdateFromViewController:），
+    // 打开设置不再触发；手动检查始终可用。
     [self refreshPreviousUpdateInfo];
 }
 
@@ -1525,6 +1529,62 @@ didCompleteWithError:(NSError *)error {
 
 - (void)lcnp_refreshPage {
     [self.tableView reloadData];
+}
+
+- (void)lcnp_reloadUpdateTableIfLoaded {
+    // 桌面自动检测时设置页可能还没加载：别为刷新一行
+    // 把设置页整页拉起来（还会连带拉上一版本信息）。
+    if ([self isViewLoaded]) [self.tableView reloadData];
+}
+
+- (UIViewController *)lcnp_effectiveUpdatePresenter {
+    BOOL settingsVisible = [self isViewLoaded] &&
+        self.view.window != nil && !self.view.window.hidden &&
+        !self.view.hidden && !self.navigationController.view.hidden;
+    if (settingsVisible) return self;
+    return self.updatePresenter ?: self;
+}
+
+/// 设置页未上屏（桌面自动检测）时，更新弹窗/进度/失败提示
+/// 改从桌面呈现；设置页上屏时照常从设置页呈现。
+- (void)presentViewController:(UIViewController *)viewControllerToPresent
+                     animated:(BOOL)flag
+                   completion:(void (^)(void))completion {
+    UIViewController *presenter = [self lcnp_effectiveUpdatePresenter];
+    if (presenter != self) {
+        [presenter presentViewController:viewControllerToPresent
+                                animated:flag completion:completion];
+        return;
+    }
+    [super presentViewController:viewControllerToPresent
+                        animated:flag completion:completion];
+}
+
++ (BOOL)lcnp_autoCheckUpdateEnabled {
+    id value = [[LCNPEnv pluginDefaults] objectForKey:
+        [LCNPDefaultsPrefix stringByAppendingString:@"update.autoCheck"]];
+    return [value isKindOfClass:[NSNumber class]] ? [value boolValue] : YES;
+}
+
+- (void)lcnp_autoCheckPluginUpdateFromViewController:
+    (UIViewController *)presenter {
+    if (presenter == nil) return;
+    self.updatePresenter = presenter;
+    // 只开启自动检测时才查；关着不查，也不占用本进程机会，
+    // 之后打开开关回桌面仍可触发。
+    if (![self autoCheckUpdateEnabled]) return;
+    static BOOL autoCheckedUpdate = NO;
+    if (autoCheckedUpdate) return;
+    autoCheckedUpdate = YES;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+        (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf == nil) return;
+        // 延迟期间关掉开关就不查了。
+        if (![strongSelf autoCheckUpdateEnabled]) return;
+        [strongSelf checkPluginUpdateManual:NO];
+    });
 }
 
 #pragma mark 数据
@@ -1742,7 +1802,7 @@ titleForFooterInSection:(NSInteger)section {
             LCNPConfigureNativeCell(cell,
                 LCNPSymbolSquareImage(@"arrow.triangle.2.circlepath",
                     [UIColor systemBlueColor]),
-                @"自动检查更新", @"打开设置时自动检查，有新版弹窗提醒");
+                @"自动检查更新", @"打开桌面时自动检查，有新版弹窗提醒");
             UISwitch *toggle = [[UISwitch alloc] init];
             toggle.on = [self autoCheckUpdateEnabled];
             [toggle addTarget:self action:@selector(handleAutoCheckSwitch:)
@@ -2063,9 +2123,7 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
 }
 
 - (BOOL)autoCheckUpdateEnabled {
-    id value = [[LCNPEnv pluginDefaults] objectForKey:
-        [LCNPDefaultsPrefix stringByAppendingString:@"update.autoCheck"]];
-    return [value isKindOfClass:[NSNumber class]] ? [value boolValue] : YES;
+    return [[self class] lcnp_autoCheckUpdateEnabled];
 }
 - (void)handleAutoCheckSwitch:(UISwitch *)sender {
     NSUserDefaults *defaults = [LCNPEnv pluginDefaults];
@@ -2340,7 +2398,7 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     dispatch_async(dispatch_get_main_queue(), ^{
         self.checkingUpdate = NO;
         if (info != nil) self.latestUpdateInfo = info;
-        [self.tableView reloadData];
+        [self lcnp_reloadUpdateTableIfLoaded];
         if (info == nil) {
             if (manual) {
                 LCNPShowAlert(self, @"检查失败",
@@ -2350,10 +2408,16 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
             return;
         }
         if ([info[@"isNewer"] boolValue]) {
-            if (manual ||
+            if (manual) {
+                [self presentPluginUpdateAlert];
+            } else if ([self autoCheckUpdateEnabled] &&
                 ![[self skippedUpdateVersion]
                     isEqualToString:info[@"version"]]) {
-                [self presentPluginUpdateAlert];
+                // 桌面可能正弹更新内容或被客体盖住：挂待弹窗，
+                // 等桌面空出来再弹，不丢这次自动检测结果。
+                self.pendingAutoUpdateAlert = YES;
+                self.pendingAutoUpdateAlertAttempts = 0;
+                [self presentPendingAutoUpdateAlertWhenAvailable];
             }
         } else if (manual) {
             LCNPShowAlert(self, @"已是最新",
@@ -2366,7 +2430,7 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
 - (void)checkPluginUpdateManual:(BOOL)manual {
     if (self.checkingUpdate) return;
     self.checkingUpdate = YES;
-    [self.tableView reloadData];
+    [self lcnp_reloadUpdateTableIfLoaded];
     NSString *urlString = [NSString stringWithFormat:
         @"https://api.github.com/repos/%@/releases/latest?t=%lld",
         LCNPUpdateRepo,
@@ -2419,7 +2483,7 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
                 } else if (manual && listStatus < 400) {
                     dispatch_async(dispatch_get_main_queue(), ^{
                         strongSelf.checkingUpdate = NO;
-                        [strongSelf.tableView reloadData];
+                        [strongSelf lcnp_reloadUpdateTableIfLoaded];
                         LCNPShowAlert(strongSelf, @"已是最新",
                             [NSString stringWithFormat:
                                 @"暂无更新，当前 v%@ 已是最新正式版。",
@@ -2587,10 +2651,44 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [self presentViewController:alert animated:YES completion:nil];
 }
 
+- (void)presentPendingAutoUpdateAlertWhenAvailable {
+    if (!self.pendingAutoUpdateAlert) return;
+    NSDictionary *info = self.latestUpdateInfo;
+    if (![self autoCheckUpdateEnabled] || info == nil ||
+        ![info[@"isNewer"] boolValue] ||
+        [[self skippedUpdateVersion] isEqualToString:info[@"version"]]) {
+        self.pendingAutoUpdateAlert = NO;
+        return;
+    }
+    UIViewController *presenter = [self lcnp_effectiveUpdatePresenter];
+    BOOL presenterReady = presenter != nil &&
+        presenter.view.window != nil && !presenter.view.window.hidden &&
+        presenter.view.window.isKeyWindow &&
+        presenter.presentedViewController == nil &&
+        !presenter.isBeingDismissed;
+    if (!presenterReady) {
+        // 最多等约 5 分钟（更新内容弹窗/客体盖住桌面期间），
+        // 超时放弃，下次进程打开桌面再自动检测。
+        if (++self.pendingAutoUpdateAlertAttempts > 375) {
+            self.pendingAutoUpdateAlert = NO;
+            return;
+        }
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+            (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [weakSelf presentPendingAutoUpdateAlertWhenAvailable];
+        });
+        return;
+    }
+    [self presentPluginUpdateAlert];
+}
+
 - (void)presentPluginUpdateAlert {
     NSDictionary *info = self.latestUpdateInfo;
+    UIViewController *presenter = [self lcnp_effectiveUpdatePresenter];
     if (info == nil || ![info[@"isNewer"] boolValue] ||
-        self.presentedViewController != nil) return;
+        presenter.presentedViewController != nil) return;
+    self.pendingAutoUpdateAlert = NO;
     NSString *excerpt = [self updateNotesExcerpt:info[@"notes"] ?: @""];
     NSString *message = [NSString stringWithFormat:@"v%@  →  v%@",
         LCNPVersion, info[@"version"] ?: @"?"];
@@ -2611,7 +2709,7 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
         style:UIAlertActionStyleDefault
         handler:^(UIAlertAction *action) {
             [weakSelf setSkippedUpdateVersion:skipVersion];
-            [weakSelf.tableView reloadData];
+            [weakSelf lcnp_reloadUpdateTableIfLoaded];
         }]];
     if ([info[@"notes"] length] > 0) {
         [alert addAction:[UIAlertAction
@@ -2661,7 +2759,7 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
         if (best != nil) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 weakSelf.previousUpdateInfo = best;
-                [weakSelf.tableView reloadData];
+                [weakSelf lcnp_reloadUpdateTableIfLoaded];
             });
         }
     }];
@@ -2677,15 +2775,19 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
                 LCNPVersion]);
         return;
     }
+    NSString *title = [NSString stringWithFormat:
+        @"恢复上一版本(v%@)", info[@"version"] ?: @""];
+    NSString *message = [NSString stringWithFormat:
+        @"当前版本 v%@ 将恢复为 v%@。当前版本会自动备份到 "
+        @"Documents/LC-iOSNative 文件夹，恢复后需重启 "
+        @"LiveContainer 生效。",
+        LCNPVersion, info[@"version"] ?: @""];
     UIAlertController *alert = [UIAlertController
-        alertControllerWithTitle:[NSString stringWithFormat:
-            @"恢复上一版本(v%@)", info[@"version"] ?: @""]
-            message:[NSString stringWithFormat:
-                @"当前版本 v%@ 将恢复为 v%@。当前版本会自动备份到 "
-                @"Documents/LC-iOSNative 文件夹，恢复后需重启 "
-                @"LiveContainer 生效。",
-                LCNPVersion, info[@"version"] ?: @""]
+        alertControllerWithTitle:title
+            message:message
             preferredStyle:UIAlertControllerStyleAlert];
+    // 与更新弹窗同一套格式：标题蓝色、简介整段红色。
+    [self applyUpdateAlertStyle:alert title:title message:message];
     [alert addAction:[UIAlertAction actionWithTitle:@"取消"
         style:UIAlertActionStyleCancel handler:nil]];
     __weak typeof(self) weakSelf = self;

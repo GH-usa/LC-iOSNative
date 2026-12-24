@@ -1899,6 +1899,22 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
     [self maybePresentVersionNoticeIfNeeded];
+    [self maybeAutoCheckPluginUpdate];
+}
+
+/// 默认打开在桌面：桌面上屏时自动检测插件更新，
+/// 只在「检测更新」开关开启时才查（默认开），每进程一次；
+/// 有新版且未跳过才弹窗，桌面正弹更新内容时等它关掉再弹。
+- (void)maybeAutoCheckPluginUpdate {
+    if (self.selectedTab != 0 || self.view.window == nil ||
+        self.view.window.hidden) {
+        return;
+    }
+    if (![LCNPSettingsViewController lcnp_autoCheckUpdateEnabled]) return;
+    // 只创建设置控制器承接检测，不把设置页上屏。
+    (void)[self pageViewControllerForTab:3];
+    [self.settingsViewController
+        lcnp_autoCheckPluginUpdateFromViewController:self];
 }
 
 - (void)maybePresentVersionNoticeIfNeeded {
@@ -2619,6 +2635,9 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
             [self.view layoutIfNeeded];
             [self updateDesktopScrollEnabled];
         }
+        // 回桌面也算桌面打开：开关刚在设置里打开时，
+        // 回桌面即触发自动检测（每进程只查一次，内部有标记）。
+        if (tab == 0) [self maybeAutoCheckPluginUpdate];
     } @catch (NSException *exception) {
     }
 }
