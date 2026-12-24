@@ -19,6 +19,21 @@ static NSString *const LCNPRepoURLString = @"https://github.com/boshao1996/LC-iO
 static NSString *const LCNPSanHeYiRepoURLString = @"https://github.com/boshao1996/LC-SanHeYi";
 static NSString *const LCNPUpdateRepo = @"boshao1996/LC-iOSNative";
 
+/// 更新弹窗标题居中：系统标题标签不跟随富文本段落的居中
+/// （有正文时靠左），在弹窗视图树里找到标题标签强制居中，
+/// 正文左对齐不变。找不到就什么都不做，照常弹出。
+static void LCNPSettingsCenterAlertTitleLabel(UIView *view,
+                                              NSString *title) {
+    if (view == nil || title.length == 0) return;
+    if ([view isKindOfClass:[UILabel class]] &&
+        [((UILabel *)view).text isEqualToString:title]) {
+        ((UILabel *)view).textAlignment = NSTextAlignmentCenter;
+    }
+    for (UIView *subview in view.subviews) {
+        LCNPSettingsCenterAlertTitleLabel(subview, title);
+    }
+}
+
 #pragma mark - 功能开关
 
 @interface LCNPSettings ()
@@ -2524,21 +2539,31 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
 - (NSString *)formattedUpdateNotes:(NSString *)notes
                              limit:(NSUInteger)limit {
     NSMutableArray<NSString *> *lines = [NSMutableArray array];
-    for (NSString *raw in [notes componentsSeparatedByString:@"\n"]) {
+    // GitHub 简介正文是 CRLF 换行，空行只剩一个 \r；
+    // 先统一换行并按空白+换行裁剪，否则空行会变成只有圆点的空条。
+    NSString *normalized = [[notes
+        stringByReplacingOccurrencesOfString:@"\r\n" withString:@"\n"]
+        stringByReplacingOccurrencesOfString:@"\r" withString:@"\n"];
+    for (NSString *raw in [normalized componentsSeparatedByString:@"\n"]) {
         NSString *line = [raw stringByTrimmingCharactersInSet:
-            [NSCharacterSet whitespaceCharacterSet]];
+            [NSCharacterSet whitespaceAndNewlineCharacterSet]];
         while ([line hasPrefix:@"#"] || [line hasPrefix:@"-"] ||
                [line hasPrefix:@"*"] || [line hasPrefix:@">"] ||
                [line hasPrefix:@"•"]) {
             line = [[line substringFromIndex:1]
                 stringByTrimmingCharactersInSet:
-                    [NSCharacterSet whitespaceCharacterSet]];
+                    [NSCharacterSet whitespaceAndNewlineCharacterSet]];
         }
         line = [line stringByReplacingOccurrencesOfString:@"**"
                                                withString:@""];
         line = [line stringByReplacingOccurrencesOfString:@"`"
                                                withString:@""];
-        if (line.length == 0 || [line isEqualToString:@"更新内容"] ||
+        // 只剩标点的行（如孤立句号）同样跳过，不生成空圆点条。
+        NSString *contentOnly = [line stringByTrimmingCharactersInSet:
+            [NSCharacterSet characterSetWithCharactersInString:
+                @"。．.!！?？·•-—_~ \t"]];
+        if (contentOnly.length == 0 ||
+            [line isEqualToString:@"更新内容"] ||
             [line isEqualToString:@"更新内容："]) continue;
         if (![line hasSuffix:@"。"] && ![line hasSuffix:@"."] &&
             ![line hasSuffix:@"！"] && ![line hasSuffix:@"!"] &&
@@ -2556,7 +2581,8 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
 }
 
 // 在线更新弹窗与默认弹窗同一套格式：标题蓝色居中加粗，
-// 「更新内容：」小标题加正文整段红色，左对齐、圆点悬挂缩进。
+// 版本号行与「更新内容：」小标题红色，更新简介正文保持黑字
+// （labelColor 自适应深色模式），左对齐、圆点悬挂缩进。
 // UIAlertController 无公开富文本接口，走 KVC 并兜底，
 // 失败时保留纯文本标题/正文（圆点与句号已在正文里）照常弹出。
 - (void)applyUpdateAlertStyle:(UIAlertController *)alert
@@ -2579,8 +2605,10 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
         NSMutableParagraphStyle *bodyStyle =
             [[NSMutableParagraphStyle alloc] init];
         bodyStyle.alignment = NSTextAlignmentLeft;
-        bodyStyle.lineSpacing = 4.0;
-        bodyStyle.paragraphSpacing = 3.0;
+        // 条目间靠段距留适当间距，不靠空行回车；
+        // 条目内换行行距收紧，段距拉开以区分条目。
+        bodyStyle.lineSpacing = 2.0;
+        bodyStyle.paragraphSpacing = 6.0;
         bodyStyle.firstLineHeadIndent = 0.0;
         bodyStyle.headIndent = 13.0;
         UIFont *titleFont = [UIFont systemFontOfSize:18.0
@@ -2606,13 +2634,23 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
                 }];
         NSRange headingRange = [message rangeOfString:@"更新内容："];
         if (headingRange.location != NSNotFound) {
-            // 小标题与更新正文整段红字；版本行在小标题之前保持灰色。
-            NSRange updateRange = NSMakeRange(headingRange.location,
-                message.length - headingRange.location);
-            [attributedMessage addAttributes:@{
-                NSForegroundColorAttributeName: [UIColor systemRedColor],
-                NSParagraphStyleAttributeName: bodyStyle,
-            } range:updateRange];
+            // 版本号行（小标题之前）红字；「更新内容：」小标题红字保留；
+            // 更新简介正文保持黑字，不再整段红。
+            if (headingRange.location > 0) {
+                [attributedMessage addAttributes:@{
+                    NSForegroundColorAttributeName:
+                        [UIColor systemRedColor],
+                    NSParagraphStyleAttributeName: versionStyle,
+                } range:NSMakeRange(0, headingRange.location)];
+            }
+            NSRange bodyRange = NSMakeRange(NSMaxRange(headingRange),
+                message.length - NSMaxRange(headingRange));
+            if (bodyRange.length > 0) {
+                [attributedMessage addAttributes:@{
+                    NSForegroundColorAttributeName: [UIColor labelColor],
+                    NSParagraphStyleAttributeName: bodyStyle,
+                } range:bodyRange];
+            }
             [attributedMessage addAttributes:@{
                 NSFontAttributeName: headingFont,
                 NSForegroundColorAttributeName: [UIColor systemRedColor],
@@ -2696,11 +2734,12 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
         message = [message stringByAppendingFormat:
             @"\n\n更新内容：\n%@", excerpt];
     }
+    NSString *title = @"发现插件有新版可更新";
     UIAlertController *alert = [UIAlertController
-        alertControllerWithTitle:@"发现插件更新" message:message
+        alertControllerWithTitle:title message:message
             preferredStyle:UIAlertControllerStyleAlert];
     [self applyUpdateAlertStyle:alert
-                          title:@"发现插件更新" message:message];
+                          title:title message:message];
     [alert addAction:[UIAlertAction actionWithTitle:@"稍后"
         style:UIAlertActionStyleCancel handler:nil]];
     __weak typeof(self) weakSelf = self;
@@ -2726,7 +2765,18 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
         }];
     [alert addAction:update];
     alert.preferredAction = update;
-    [self presentViewController:alert animated:YES completion:nil];
+    // 标题居中：呈现前后各找一次标题标签强制居中。
+    void (^centerAlertTitle)(void) = ^{
+        @try {
+            [alert.view layoutIfNeeded];
+            LCNPSettingsCenterAlertTitleLabel(alert.view, title);
+        } @catch (NSException *exception) {
+        }
+    };
+    centerAlertTitle();
+    [self presentViewController:alert animated:YES
+                     completion:centerAlertTitle];
+    dispatch_async(dispatch_get_main_queue(), centerAlertTitle);
 }
 
 - (void)refreshPreviousUpdateInfo {

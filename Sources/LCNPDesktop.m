@@ -1946,7 +1946,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
             @"• 多任务切换卡原位展开，上滑跟手回弹更贴近原生。\n"
             @"• 长按拖动丝滑进编辑，合成文件夹选中框更清晰。\n"
             @"• 极简桌面按原生大小间距排布，图标添一层白色光泽。\n"
-            @"• 应用打开过渡补齐，编辑界面更清爽。\n\n";
+            @"• 应用打开过渡补齐，编辑界面更清爽。\n";
         NSString *floatingText =
             @"按钮说明：\n"
             @"• 单击：展开竖列。\n"
@@ -1979,8 +1979,10 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
             NSMutableParagraphStyle *bodyStyle =
                 [[NSMutableParagraphStyle alloc] init];
             bodyStyle.alignment = NSTextAlignmentLeft;
-            bodyStyle.lineSpacing = 4.0;
-            bodyStyle.paragraphSpacing = 3.0;
+            // 条目间靠段距留适当间距，不靠空行回车；
+            // 条目内换行行距收紧，段距拉开以区分条目。
+            bodyStyle.lineSpacing = 2.0;
+            bodyStyle.paragraphSpacing = 6.0;
             bodyStyle.firstLineHeadIndent = 0.0;
             bodyStyle.headIndent = 13.0;
             UIFont *titleFont = [UIFont systemFontOfSize:18.0
