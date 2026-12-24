@@ -3235,8 +3235,6 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
                                     UIViewAnimationOptionBeginFromCurrentState
                          animations:^{
             iconView.alpha = 0.0;
-            iconView.transform = CGAffineTransformMakeScale(
-                openParams.iconScale, openParams.iconScale);
         } completion:nil];
         void (^expandBlock)(void) = ^{
             clone.frame = toFrame;
