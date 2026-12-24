@@ -12774,6 +12774,7 @@ didCompleteWithError:(NSError *)error {
                 };
             setHandler(wrapped);
         };
+    if ([[LCNPDesktopManager sharedManager] presentInstallPromptOnDesktop:alert]) return;
     UIViewController *presenter = [[LCNPDesktopManager sharedManager]
         installPromptPresentingViewController];
     BOOL onPluginPage = presenter != nil &&
@@ -12840,9 +12841,14 @@ didCompleteWithError:(NSError *)error {
     void (^presentClone)(void) = ^{
         UIViewController *top = [[LCNPDesktopManager sharedManager]
             installPromptPresentingViewController] ?: presenter;
+        // === LCMod: 插件页（桌面/商店）在顶层时，弹窗挂到桌面专属窗口 ===
+        if ([[LCNPDesktopManager sharedManager] presentInstallPromptOnDesktop:alert]) return;
+        // === LCMod end ===
         if (top.presentedViewController == nil) {
             [top presentViewController:clone animated:YES
                             completion:nil];
+            // [LCMod] 搬回插件页后释放桌面的弹窗专窗
+            [[LCNPDesktopManager sharedManager] dismissInstallPromptOnDesktop];
         }
     };
     if (alert.presentingViewController != nil) {

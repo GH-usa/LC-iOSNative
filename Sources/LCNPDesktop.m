@@ -9084,6 +9084,13 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
 @property (nonatomic, strong) UIWindow *escapeWindow;
 @property (nonatomic, assign) LCNPDesktopMode mode;
 @property (nonatomic, assign) BOOL installRequested;
+// === LCMod: 安装确认弹窗的专属窗口 ===
+@property (nonatomic, strong) UIWindow *lcmodPromptWindow;
+@property (nonatomic, strong) UIAlertController *lcmodPromptAlert;
+@property (nonatomic, assign) BOOL lcmodGuestDismissHooked;
+@property (nonatomic, assign) BOOL lcmodInCsdWizard;
+@property (nonatomic, strong) UIWindow *lcmodGuestWindow;
+// === LCMod end ===
 @property (nonatomic, assign) BOOL observingActive;
 @property (nonatomic, assign) BOOL scanning;
 @property (nonatomic, assign) BOOL pendingRefresh;
@@ -9160,13 +9167,21 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                                              (int64_t)(0.5 * NSEC_PER_SEC)),
                                dispatch_get_main_queue(), ^{
-                    if (self.desktopWindow == nil) [self installDesktop];
+                    // === LCMod: 启动不经过 LC 原生界面，直接装插件桌面 ===
+                if (self.desktopWindow == nil) {
+                    [LCNPEnv
+                        lcmodInstallDesktopAtLaunchIfNeeded:self];
+                }
+                // === LCMod end ===
                 });
                 return;
             }
             LCNPDesktopViewController *viewController =
                 [[LCNPDesktopViewController alloc] init];
             UIWindow *window = [[UIWindow alloc] initWithWindowScene:scene];
+            // [LCMod] 记住接管前原 App 最上面的窗口（判断它是否压着系统弹窗）。
+            self.lcmodGuestWindow = [LCNPEnv
+                lcmodTopViewControllerInScene:scene].view.window;
             LCNPApplyAppearanceModeToWindow(window);
             window.frame = scene.coordinateSpace.bounds;
             window.windowLevel = UIWindowLevelNormal + 1.0;
@@ -9717,10 +9732,16 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
 - (UIViewController *)installPromptPresentingViewController {
     @try {
         if (self.desktopWindow == nil ||
-            self.mode != LCNPDesktopModeVisible ||
             self.desktopWindow.hidden) {
             return nil;
         }
+        // === LCMod: 桌面/商店页在顶层就算可见（push 出去的详情页曾是
+        // mode!=Visible，导致插件里看不到安装确认弹窗） ===
+        if (self.mode != LCNPDesktopModeVisible &&
+            self.mode != LCNPDesktopModeUnderGuest) {
+            return nil;
+        }
+        // === LCMod end ===
         [self.desktopWindow makeKeyWindow];
         UIViewController *top = self.desktopWindow.rootViewController;
         while (top.presentedViewController != nil &&
@@ -9827,6 +9848,156 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
         window.hidden = NO;
     } @catch (NSException *exception) {
         // 逃生按钮创建失败时至少桌面已隐藏，原生界面可用。
+    }
+}
+
+@end
+
+#pragma mark - === LCMod: 安装确认窗口挂到插件页 / 启动直进桌面 ===
+
+@implementation LCNPDesktopManager (LCModInstallPrompt)
+
+- (BOOL)lcmodPromptIsOnScreen {
+    UIWindow *w = self.lcmodPromptWindow;
+    return (w != nil && !w.hidden && w.alpha > 0.01);
+}
+
+- (UIWindowScene *)lcmodHostWindowScene {
+    @try {
+        UIWindow *w = self.desktopWindow;
+        if (w != nil && w.windowScene != nil) return w.windowScene;
+        return [LCNPEnv foregroundWindowScene];
+    } @catch (NSException *exception) {
+        return nil;
+    }
+}
+
+- (BOOL)presentInstallPromptOnDesktop:(UIAlertController *)alert {
+    if (alert == nil || ![alert isKindOfClass:[UIAlertController class]]) {
+        return NO;
+    }
+    if ([NSThread isMainThread]) {
+        return [self lcmodPresentInstallPromptNow:alert];
+    }
+    __block BOOL done = NO;
+    dispatch_sync(dispatch_get_main_queue(), ^{
+        done = [self lcmodPresentInstallPromptNow:alert];
+    });
+    return done;
+}
+
+- (BOOL)lcmodPresentInstallPromptNow:(UIAlertController *)alert {
+    @try {
+        if ([self lcmodPromptIsOnScreen]) {
+            if (self.lcmodPromptAlert == alert) return YES;
+            if (self.lcmodPromptAlert != nil &&
+                self.lcmodPromptAlert.presentingViewController != nil) {
+                return NO;
+            }
+            [self lcmodTeardownPromptWindow];
+        }
+        UIWindowScene *scene = [self lcmodHostWindowScene];
+        if (scene == nil) return NO;
+        // 客人（原界面）自己压着系统弹窗时让给它
+        // [LCMod] 客人窗口只在 showDesktopUnderGuestWindow 时存在；
+        // 普通启动时取插件接管前原 App 最上面的窗口来判断。
+        UIWindow *guest = self.lcmodGuestWindow;
+        if (guest != nil && !guest.hidden && guest.rootViewController != nil) {
+            UIViewController *top = guest.rootViewController;
+            while (top.presentedViewController != nil) {
+                top = top.presentedViewController;
+            }
+            BOOL guestInCsdWizard = NO;
+            for (UIWindow *other in guest.windowScene.windows) {
+                if (other == guest || other.windowLevel <= UIWindowLevelNormal) {
+                    continue;
+                }
+                UIViewController *o = other.rootViewController;
+                if (o != nil &&
+                    [NSStringFromClass([o class])
+                        containsString:@"AppleIDAuthentication"]) {
+                    guestInCsdWizard = YES;
+                    break;
+                }
+            }
+            if (!guestInCsdWizard && top != guest.rootViewController &&
+                [top isKindOfClass:[UIAlertController class]]) {
+                return NO;
+            }
+        }
+        UIWindow *win = [[UIWindow alloc] initWithWindowScene:scene];
+        win.windowLevel = UIWindowLevelAlert - 1.0;
+        win.backgroundColor = [UIColor clearColor];
+        UIViewController *host = [UIViewController new];
+        host.view.backgroundColor = [UIColor clearColor];
+        win.rootViewController = host;
+        [win makeKeyAndVisible];
+        self.lcmodPromptWindow = win;
+        self.lcmodPromptAlert = alert;
+        [host presentViewController:alert
+                           animated:YES
+                         completion:nil];
+        [self lcmodPromptWindow makeKeyWindow];
+        return YES;
+    } @catch (NSException *exception) {
+        [self lcmodTeardownPromptWindow];
+        return NO;
+    }
+}
+
+- (void)dismissInstallPromptOnDesktop {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self dismissInstallPromptOnDesktop];
+        });
+        return;
+    }
+    @try {
+        if (self.lcmodPromptAlert != nil &&
+            self.lcmodPromptAlert.presentingViewController != nil) {
+            [self.lcmodPromptAlert.presentingViewController
+                dismissViewControllerAnimated:NO
+                                   completion:nil];
+        }
+    } @catch (NSException *exception) {
+    }
+    [self lcmodTeardownPromptWindow];
+    if (self.homeDesktopPinned) {
+        [self lcmodReclaimKeyWindow];
+    }
+}
+
+- (void)lcmodTeardownPromptWindow {
+    UIWindow *w = self.lcmodPromptWindow;
+    self.lcmodPromptAlert = nil;
+    self.lcmodPromptWindow = nil;
+    if (w == nil) return;
+    @try {
+        w.hidden = YES;
+        w.rootViewController = nil;
+    } @catch (NSException *exception) {
+    }
+}
+
+- (void)lcmodReclaimKeyWindow {
+    @try {
+        // 客人压着时别抢（客人自己会收）
+        if (self.mode == LCNPDesktopModeUnderGuest) return;
+        NSArray<UIWindow *> *scenes = [LCNPEnv foregroundWindowScene].windows;
+        BOOL nativeFree = YES;
+        for (UIWindow *w in scenes) {
+            if (w.windowLevel > UIWindowLevelNormal) continue;
+            if (w.hidden || w == self.desktopWindow) continue;
+            if (w.rootViewController != nil) {
+                nativeFree = NO;
+                break;
+            }
+        }
+        if (!nativeFree) return;
+        UIWindow *target = self.desktopWindow;
+        if (target == nil || target.hidden) target = self.escapeWindow;
+        [target makeKeyWindow];
+    } @catch (NSException *exception) {
     }
 }
 

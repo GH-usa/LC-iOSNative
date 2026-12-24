@@ -89,6 +89,14 @@ NS_ASSUME_NONNULL_BEGIN
 /// 软件源管理长按卸载：真删应用与数据（同桌面减号删除口径）。
 - (void)deleteInstalledAppFromSourceManager:(LCNPAppModel *)app;
 
+
+// === LCMod: 安装确认窗口优先挂到桌面窗口 ===
+// 插件页（桌面/商店）在顶层时，用专属窗口呈现确认弹窗，避免被桌面
+// 窗口盖住而"只在原 LC 界面才看得到"。
+- (BOOL)presentInstallPromptOnDesktop:(UIAlertController *)alert;
+- (void)dismissInstallPromptOnDesktop;
+// === LCMod end ===
+
 @end
 
 NS_ASSUME_NONNULL_END
