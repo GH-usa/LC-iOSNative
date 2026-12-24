@@ -9164,13 +9164,15 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
                 }
             }
             if (!hostWindowReady) {
+                // === LCMod: 记下插件接管前原 App 最上面的窗口（安装弹窗要让给它） ===
+                [self lcmodCaptureGuestWindow];
+                // === LCMod end ===
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                                              (int64_t)(0.5 * NSEC_PER_SEC)),
                                dispatch_get_main_queue(), ^{
                     // === LCMod: 启动不经过 LC 原生界面，直接装插件桌面 ===
                 if (self.desktopWindow == nil) {
-                    [LCNPEnv
-                        lcmodInstallDesktopAtLaunchIfNeeded:self];
+                    [self installDesktop];
                 }
                 // === LCMod end ===
                 });
@@ -9180,8 +9182,8 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
                 [[LCNPDesktopViewController alloc] init];
             UIWindow *window = [[UIWindow alloc] initWithWindowScene:scene];
             // [LCMod] 记住接管前原 App 最上面的窗口（判断它是否压着系统弹窗）。
-            self.lcmodGuestWindow = [LCNPEnv
-                lcmodTopViewControllerInScene:scene].view.window;
+            // [LCMod] 先记下原 App 的顶层窗口，之后桌面窗口盖上来还能找回它。
+            [self lcmodCaptureGuestWindow];
             LCNPApplyAppearanceModeToWindow(window);
             window.frame = scene.coordinateSpace.bounds;
             window.windowLevel = UIWindowLevelNormal + 1.0;
@@ -9857,6 +9859,36 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
 
 @implementation LCNPDesktopManager (LCModInstallPrompt)
 
+- (void)lcmodCaptureGuestWindow {
+    if (self.desktopWindow == nil) return;
+    @try {
+        UIWindowScene *scene = nil;
+        for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
+            if ([s isKindOfClass:[UIWindowScene class]] &&
+                s.activationState == UISceneActivationStateForegroundActive) {
+                scene = (UIWindowScene *)s;
+                break;
+            }
+        }
+        if (scene == nil) {
+            for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
+                if ([s isKindOfClass:[UIWindowScene class]]) {
+                    scene = (UIWindowScene *)s;
+                    break;
+                }
+            }
+        }
+        UIWindow *best = nil;
+        for (UIWindow *w in scene.windows) {
+            if (w.hidden || w.alpha < 0.01) continue;
+            if (best == nil || w.windowLevel >= best.windowLevel) best = w;
+        }
+        self.lcmodGuestWindow = best;
+    } @catch (NSException *exception) {
+        self.lcmodGuestWindow = nil;
+    }
+}
+
 - (BOOL)lcmodPromptIsOnScreen {
     UIWindow *w = self.lcmodPromptWindow;
     return (w != nil && !w.hidden && w.alpha > 0.01);
@@ -9866,7 +9898,16 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
     @try {
         UIWindow *w = self.desktopWindow;
         if (w != nil && w.windowScene != nil) return w.windowScene;
-        return [LCNPEnv foregroundWindowScene];
+        for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
+            if ([s isKindOfClass:[UIWindowScene class]] &&
+                s.activationState == UISceneActivationStateForegroundActive) {
+                return (UIWindowScene *)s;
+            }
+        }
+        for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
+            if ([s isKindOfClass:[UIWindowScene class]]) return (UIWindowScene *)s;
+        }
+        return nil;
     } @catch (NSException *exception) {
         return nil;
     }
