@@ -4176,8 +4176,6 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
             [weakSelf confirmDeleteApp:member];
         }]];
     }
-    [actions addObject:[self glassMenuActionWithTitle:@"取消"
-        symbol:@"xmark" destructive:NO handler:^{}]] ;
     [self showGlassMenuForIconView:iconView actions:actions];
 }
 
@@ -5382,10 +5380,11 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         ? CGRectGetMinX(iconFrame)
         : CGRectGetMaxX(iconFrame) - panelWidth;
     panelX = LCNPClamp(panelX, 16.0, MAX(16.0, width - panelWidth - 16.0));
-    // 纵向永远在图标上方弹出，与放大后的图标只留约 3 小间距、
-    // 绝不翻到下方。全部项必须一次显示全：上方不够先往上顶
-    // （顶边距收至 8，不再被安全区顶住截断），还不够就缩小
-    // 行高（最低 36）硬塞进上方空间，绝不靠滚动露剩余项。
+    // 纵向灵活应变：优先在图标上方弹出，与放大后的图标只留约 3
+    // 小间距；上方空间装不下全部项时（如上面几排软件）改到图标
+    // 下面显示，不再硬塞上方压住选中图标。上下都装不下时选
+    // 空间大的一侧并缩小行高塞进该侧，全部项一次显示全、
+    // 不滚动，且菜单绝不遮挡选中图标、图标完整露出。
     CGFloat cloneScale = 1.10;
     CGRect scaledIconFrame = CGRectInset(
         iconFrame,
@@ -5393,18 +5392,34 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         -CGRectGetHeight(iconFrame) * (cloneScale - 1.0) / 2.0);
     CGFloat gap = 3.0;
     CGFloat topLimit = 8.0;
+    CGFloat bottomLimit = CGRectGetHeight(self.view.bounds) - 8.0;
     CGFloat aboveBottom = CGRectGetMinY(scaledIconFrame) - gap;
     CGFloat aboveSpace = MAX(0.0, aboveBottom - topLimit);
-    BOOL placeAbove = YES;
-    if (actions.count > 0 &&
-        rowHeight * (CGFloat)actions.count + 12.0 > aboveSpace) {
-        rowHeight = MAX(36.0,
-            floor((aboveSpace - 12.0) / (CGFloat)actions.count));
+    CGFloat belowTop = CGRectGetMaxY(scaledIconFrame) + gap;
+    CGFloat belowSpace = MAX(0.0, bottomLimit - belowTop);
+    CGFloat preferredPanelHeight =
+        rowHeight * (CGFloat)actions.count + 12.0;
+    BOOL placeAbove;
+    if (preferredPanelHeight <= aboveSpace) {
+        placeAbove = YES;
+    } else if (preferredPanelHeight <= belowSpace) {
+        placeAbove = NO;
+    } else {
+        placeAbove = aboveSpace >= belowSpace;
+    }
+    CGFloat availableSpace = placeAbove ? aboveSpace : belowSpace;
+    if (actions.count > 0 && preferredPanelHeight > availableSpace) {
+        // 缩行高精确塞进所选一侧，保证不越界、不压图标。
+        rowHeight = MAX(20.0,
+            floor((availableSpace - 12.0) / (CGFloat)actions.count));
+        if (rowHeight * (CGFloat)actions.count + 12.0 > availableSpace) {
+            rowHeight = (availableSpace - 12.0) / (CGFloat)actions.count;
+        }
     }
     CGFloat panelHeight = rowHeight * (CGFloat)actions.count + 12.0;
-    // 行高已缩到下限仍塞不进上方（如顶排图标）时整卡往上顶到
-    // 顶边距，宁可下缘压住图标也要把全部项完整露在屏内。
-    CGFloat panelY = MAX(topLimit, aboveBottom - panelHeight);
+    CGFloat panelY = placeAbove ? aboveBottom - panelHeight : belowTop;
+    panelY = LCNPClamp(panelY, topLimit,
+                       MAX(topLimit, bottomLimit - panelHeight));
 
     UIVisualEffectView *panel = LCNPCreateLiquidGlassView(28.0);
     // 缩放锚点落在靠图标一侧，菜单像从图标处长出来（原生口径）。
@@ -5682,9 +5697,6 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
                     [weakSelf confirmDeleteApp:iconView.app];
                 }]];
             }
-            [fallbackActions addObject:[self
-                glassMenuActionWithTitle:@"取消"
-                symbol:@"xmark" destructive:NO handler:^{}]];
             [self showGlassMenuForIconView:iconView
                                    actions:fallbackActions];
         }
@@ -5821,14 +5833,12 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
                 [weakSelf hideAppFromDesktop:app];
             }]];
         }
-        // 删除应用仍排最后（取消之前），走原删除确认。
+        // 删除应用排最后，走原删除确认。
         [actions addObject:[self glassMenuActionWithTitle:@"删除应用"
             symbol:@"trash" destructive:YES handler:^{
             [weakSelf confirmDeleteApp:app];
         }]];
     }
-    [actions addObject:[self glassMenuActionWithTitle:@"取消"
-        symbol:@"xmark" destructive:NO handler:^{}]] ;
     [self showGlassMenuForIconView:iconView actions:actions];
 }
 
@@ -7751,9 +7761,9 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
     [self refreshDesktopInstallStates];
 }
 
-/// 更新中长按菜单照原生：只有「取消更新」+「取消」，
+/// 更新中长按菜单照原生：只有「取消更新」，
 /// 不给删除/编辑/拖动。等待确认已交宿主安装，不给取消
-/// （菜单只剩取消，避免装一半强停装成残包/第二份）；
+/// （不弹菜单，避免装一半强停装成残包/第二份）；
 /// 待发送还没交宿主、已暂停派发可取消。
 - (void)showInstallStateMenuForIconView:(LCNPAppIconView *)iconView {
     NSDictionary *state = iconView.installState;
@@ -7776,8 +7786,7 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
             [weakSelf cancelInstallState:state];
         }]];
     }
-    [actions addObject:[self glassMenuActionWithTitle:@"取消"
-        symbol:@"xmark" destructive:NO handler:^{}]] ;
+    if (actions.count == 0) return;
     [self showGlassMenuForIconView:iconView actions:actions];
 }
 
