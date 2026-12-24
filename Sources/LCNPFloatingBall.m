@@ -4,7 +4,7 @@
 // 默认 60pt，竖列图标跟随设置大小与球同大，大小/不透明度/贴边露半/
 // 闲置隐藏/红点闪烁设置恢复，旧键名尊重旧存值）+ 新功能：
 // - 单击展开/收起竖列（圆图标与球同大、同轴居中，默认排在球上方），
-//   点当前软件留在该软件、点其他切换、首页回桌面，点后收起；
+//   点当前软件留在该软件、点其他切换、首页回桌面、首页下方设置进设置页，点后收起；
 //   竖列应用图标右上角红叉、长按竖列应用图标都真关闭该应用
 //   （长按只限竖列列表里的应用图标，别处长按不变）；
 // - 双击只开应用切换卡、不展开竖列；长按 0.5 秒关闭全部应用回桌面（中等震动）；
@@ -1091,7 +1091,8 @@ static const NSTimeInterval LCNPBallDoubleTapWindow = 0.32;
 // 竖列：圆图标大小跟随悬浮球设置（球多大图标多大），中心与悬浮球中心
 // 同轴，默认排在球上方（上方连首页都放不下才排下方），不与球重叠；
 // 球展开时保持原大小不放大。点当前软件留在该软件、点其他切换、
-// 首页回插件桌面，点后立即收起。应用图标右上角红叉、长按应用图标
+// 首页回插件桌面，首页下方同尺寸齿轮设置进插件设置页，点后立即收起。
+// 应用图标右上角红叉、长按应用图标
 // 真关闭该应用（长按只挂竖列应用图标，别处长按不变），关完竖列刷新。
 static const CGFloat LCNPdockItemSpacing = 10.0;
 
@@ -1109,7 +1110,7 @@ static const CGFloat LCNPdockItemSpacing = 10.0;
     NSArray<LCNPAppModel *> *apps =
         [[LCNPGuestManager sharedManager] floatingDockRunningApps];
     // 可显示数默认按球上方空间算，竖列不因下方更长就改排下方；
-    // 上方连首页都放不下时才按下方算。竖列绝不压到球上。
+    // 上方连首页+设置都放不下时才按下方算。竖列绝不压到球上。
     CGRect bounds = self.window.bounds;
     UIEdgeInsets safe = self.window.safeAreaInsets;
     CGFloat top = MAX(safe.top + 8.0, 24.0);
@@ -1119,12 +1120,13 @@ static const CGFloat LCNPdockItemSpacing = 10.0;
     CGFloat below = bottom - (CGRectGetMaxY(ballFrame) + 10.0);
     CGFloat above = (CGRectGetMinY(ballFrame) - 10.0) - top;
     CGFloat itemDiameter = [self dockItemDiameter];
-    CGFloat directionSpace = above >= itemDiameter + 12.0 ? above : below;
+    CGFloat directionSpace = above >= itemDiameter * 2.0 +
+            LCNPdockItemSpacing + 12.0 ? above : below;
     CGFloat available = MAX(0.0, directionSpace - 12.0);
     NSInteger maxItems = (NSInteger)floor(
         (available + LCNPdockItemSpacing) /
         (itemDiameter + LCNPdockItemSpacing));
-    NSInteger maxApps = MAX(0, maxItems - 1); // 首页
+    NSInteger maxApps = MAX(0, maxItems - 2); // 首页 + 设置
     if ((NSInteger)apps.count > maxApps) {
         apps = [apps subarrayWithRange:NSMakeRange(0, (NSUInteger)maxApps)];
     }
@@ -1181,7 +1183,7 @@ static const CGFloat LCNPdockItemSpacing = 10.0;
     NSArray<LCNPAppModel *> *apps = [self currentDockApps];
     self.dockApps = apps;
     self.dockSignature = [self signatureForDockApps:apps];
-    NSUInteger itemCount = apps.count + 1;
+    NSUInteger itemCount = apps.count + 2; // 应用 + 首页 + 设置
     CGFloat itemDiameter = [self dockItemDiameter];
     // 四周留 6pt 给右上角红叉跨角显示、不被竖列边界裁掉。
     CGFloat dockPadding = 6.0;
@@ -1198,7 +1200,7 @@ static const CGFloat LCNPdockItemSpacing = 10.0;
     CGFloat ballCenterX = self.ball != nil ? self.ball.center.x
                                            : CGRectGetMidX(ballFrame);
     CGFloat x = ballCenterX - itemDiameter / 2.0 - dockPadding;
-    // 默认排球上方；上方连首页都放不下才排下方。应用数已按上方
+    // 默认排球上方；上方连首页+设置都放不下才排下方。应用数已按上方
     // 空间截断，正常不会走到 clamp 与球重叠。
     CGFloat yBelow = CGRectGetMaxY(ballFrame) + 10.0;
     CGFloat yAbove = CGRectGetMinY(ballFrame) - 10.0 - totalHeight;
@@ -1257,10 +1259,15 @@ static const CGFloat LCNPdockItemSpacing = 10.0;
             // 认出长按就取消按钮点按，松手不误进应用。
             longPress.cancelsTouchesInView = YES;
             [button addGestureRecognizer:longPress];
-        } else {
+        } else if (index == apps.count) {
             button = [self dockCircleButtonWithSymbol:@"house.fill"
                                                 label:@"回桌面"
                                                action:@selector(handleDockHomeTap)];
+        } else {
+            // 设置在首页正下方：同圆按钮、同尺寸、同玻璃样式，齿轮图标。
+            button = [self dockCircleButtonWithSymbol:@"gearshape.fill"
+                                                label:@"设置"
+                                               action:@selector(handleDockSettingsTap)];
         }
         button.frame = CGRectMake(dockPadding, itemY, itemDiameter,
                                   itemDiameter);
@@ -1433,6 +1440,13 @@ static const CGFloat LCNPdockItemSpacing = 10.0;
     [self scheduleIdleHide];
 }
 
+- (void)handleDockSettingsTap {
+    [self ballActionFeedback];
+    [self collapseDockAnimated:NO];
+    [self openPluginSettings];
+    [self scheduleIdleHide];
+}
+
 #pragma mark 核心动作
 
 - (void)returnToDesktop {
@@ -1446,6 +1460,30 @@ static const CGFloat LCNPdockItemSpacing = 10.0;
     if (!returned) {
         [[LCNPDesktopManager sharedManager] showDesktopFromFloatingBall];
     }
+}
+
+/// 竖列设置：进插件设置页。先记 pendingTab=3，客体收起/经典回宿主
+/// 完成时桌面消费它切到设置页；无客体时直接露设置页。
+- (void)openPluginSettings {
+    [[LCNPGuestManager sharedManager] dismissAppSwitcher];
+    @try {
+        NSUserDefaults *defaults = [LCNPEnv pluginDefaults];
+        [defaults setInteger:3 forKey:[LCNPDefaultsPrefix
+            stringByAppendingString:@"pendingTab"]];
+        [defaults synchronize];
+    } @catch (NSException *exception) {
+    }
+    if (self.classicMode) {
+        [[LCNPGuestManager sharedManager] classicReturnHomeFromFloatingBall];
+        return;
+    }
+    BOOL returned =
+        [[LCNPGuestManager sharedManager] returnVisibleGuestToDesktop];
+    if (!returned) {
+        [[LCNPDesktopManager sharedManager] showSettingsFromFloatingBall];
+    }
+    // 有客体时 returnVisibleGuest... 完成会 showDesktopFromFloatingBall
+    // 并消费 pendingTab 切设置页，不在此抢先露桌面盖住收起动画。
 }
 
 @end

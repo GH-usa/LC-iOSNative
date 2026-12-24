@@ -2023,14 +2023,14 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
             @"• 应用打开过渡补齐，编辑界面更清爽。\n";
         NSString *floatingText =
             @"按钮说明：\n"
-            @"• 单击：展开竖列。\n"
+            @"• 单击：展开竖列，点首页回桌面，点设置进设置页。\n"
             @"• 双击：应用切换卡。\n"
             @"• 长按：关闭全部应用。\n"
             @"• 竖列红叉/长按图标：关闭该应用。\n"
             @"• 拖动：四边吸附。";
         NSString *message = [updateText stringByAppendingString:floatingText];
         NSString *title = [NSString stringWithFormat:
-            @"LC-iOSNative_v%@ 更新内容", LCNPVersion];
+            @"LC-iOSNative v%@", LCNPVersion];
         UIAlertController *alert = [UIAlertController
             alertControllerWithTitle:title
                              message:message
@@ -9275,6 +9275,32 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
                 return;
             }
             [self forceShowDesktopSelectingTab:0];
+            [self consumePendingTabIfNeeded];
+        } @catch (NSException *exception) {
+        }
+    });
+}
+
+- (void)showSettingsFromFloatingBall {
+    self.homeDesktopPinned = YES;
+    if ([NSThread isMainThread] && self.desktopWindow != nil) {
+        [self forceShowDesktopSelectingTab:3];
+        [self consumePendingTabIfNeeded];
+        return;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        @try {
+            if (self.desktopWindow == nil) {
+                NSUserDefaults *defaults = [LCNPEnv pluginDefaults];
+                [defaults setBool:YES forKey:[LCNPDefaultsPrefix
+                    stringByAppendingString:@"pendingHomeDesktop"]];
+                [defaults setInteger:3 forKey:[LCNPDefaultsPrefix
+                    stringByAppendingString:@"pendingTab"]];
+                [defaults synchronize];
+                [self installDesktop];
+                return;
+            }
+            [self forceShowDesktopSelectingTab:3];
             [self consumePendingTabIfNeeded];
         } @catch (NSException *exception) {
         }
