@@ -9108,6 +9108,7 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
 - (void)clearLaunchVisuals;
 - (void)launchAppFromFloatingDock:(LCNPAppModel *)app
                          directly:(BOOL)directly;
+- (void)lcmodCaptureGuestWindow;
 @end
 
 @implementation LCNPDesktopManager
@@ -9860,7 +9861,7 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
 @implementation LCNPDesktopManager (LCModInstallPrompt)
 
 - (void)lcmodCaptureGuestWindow {
-    if (self.desktopWindow == nil) return;
+    if (self.lcmodGuestWindow != nil) return;
     @try {
         UIWindowScene *scene = nil;
         for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
@@ -9888,6 +9889,8 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
         self.lcmodGuestWindow = nil;
     }
 }
+
+
 
 - (BOOL)lcmodPromptIsOnScreen {
     UIWindow *w = self.lcmodPromptWindow;
@@ -9978,7 +9981,6 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
         [host presentViewController:alert
                            animated:YES
                          completion:nil];
-        [self lcmodPromptWindow makeKeyWindow];
         return YES;
     } @catch (NSException *exception) {
         [self lcmodTeardownPromptWindow];
