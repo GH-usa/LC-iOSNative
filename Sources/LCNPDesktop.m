@@ -1815,8 +1815,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
             @"• 软件源下载页优化导入安装。\n"
             @"• 更新与下载界面细节优化，卡片排版更和谐。\n"
             @"• 桌面布局与长按菜单焕新，更贴近原生体验。\n"
-            @"• 精简冗余布局与菜单项，界面更清爽。\n"
-            @"• 启动与多任务切换动画更贴近原生体验。\n\n";
+            @"• 精简冗余布局与菜单项，界面更清爽。\n\n";
         NSString *floatingText =
             @"按钮说明：\n"
             @"• 单击：展开竖列。\n"
@@ -5272,11 +5271,12 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     if (actions.count == 0) return;
     UIView *overlay = [[UIView alloc] initWithFrame:self.view.bounds];
     overlay.backgroundColor = [UIColor clearColor];
-    // 视频口径：背景不模糊、不变暗，桌面保持原样；
-    // 透明层只接点按收菜单，当前图标点亮、菜单在其上方弹出。
+    // 原生口径：桌面整层盖一层变暗（不模糊），选中图标克隆
+    // 浮在暗层之上从暗变亮带阴影，菜单紧贴图标上方小间距。
     UIView *backdrop = [[UIView alloc] initWithFrame:overlay.bounds];
     backdrop.tag = 7301; // 收起反向动画按 tag 取回各层
-    backdrop.backgroundColor = [UIColor clearColor];
+    backdrop.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.28];
+    backdrop.alpha = 0.0;
     backdrop.autoresizingMask = UIViewAutoresizingFlexibleWidth |
                                 UIViewAutoresizingFlexibleHeight;
     [overlay addSubview:backdrop];
@@ -5288,14 +5288,13 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     // 坐标；用 window 坐标会让菜单整体偏移、压住图标。
     CGRect iconFrame = [iconView convertRect:[iconView iconImageFrameInBounds]
                                       toView:self.view];
-    CGRect iconViewFrame = [iconView convertRect:iconView.bounds
-                                           toView:self.view];
-    // 当前图标克隆原位点亮放大浮起，桌面其余部分原样不动。
+    // 当前图标克隆原位浮在暗层之上，先随桌面一起暗、再变亮放大。
     UIImageView *clone = [[UIImageView alloc] initWithFrame:iconFrame];
     clone.image = [iconView currentIconImage] ?:
         [iconView.app cachedIconImage] ?: [iconView.app iconImage];
     clone.contentMode = UIViewContentModeScaleAspectFill;
-    clone.clipsToBounds = YES;
+    // 阴影要露出来不能裁剪；图标图本身带圆角透明边。
+    clone.clipsToBounds = NO;
     clone.layer.cornerRadius = 12.0;
     clone.layer.cornerCurve = kCACornerCurveContinuous;
     clone.layer.shadowColor = [UIColor blackColor].CGColor;
@@ -5304,19 +5303,22 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     clone.layer.shadowOffset = CGSizeMake(0, 8);
     clone.userInteractionEnabled = NO;
     clone.tag = 7302;
-    // 点亮层：白色高光盖在图标上，弹出时渐显、收起时渐隐。
+    // 变亮层：先盖一层与桌面同浓度的暗色（图标从暗起步），
+    // 弹出时暗层渐退，图标由暗变亮。
     UIView *highlight = [[UIView alloc] initWithFrame:clone.bounds];
-    highlight.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.22];
+    highlight.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.28];
     highlight.autoresizingMask = UIViewAutoresizingFlexibleWidth |
                                  UIViewAutoresizingFlexibleHeight;
     highlight.userInteractionEnabled = NO;
-    highlight.alpha = 0.0;
+    highlight.layer.cornerRadius = 12.0;
+    highlight.layer.cornerCurve = kCACornerCurveContinuous;
+    highlight.layer.masksToBounds = YES;
+    highlight.alpha = 1.0;
     highlight.tag = 7304;
     [clone addSubview:highlight];
     [overlay addSubview:clone];
 
     CGFloat width = CGRectGetWidth(self.view.bounds);
-    CGFloat height = CGRectGetHeight(self.view.bounds);
     // 照 iOS 原生长按菜单收小：宽 240、行高 44，最多露 7 行、
     // 其余在卡内滚动（原 264×56 整体偏大）。
     CGFloat panelWidth = MIN(width - 32.0, 240.0);
@@ -5329,28 +5331,20 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         ? CGRectGetMinX(iconFrame)
         : CGRectGetMaxX(iconFrame) - panelWidth;
     panelX = LCNPClamp(panelX, 16.0, MAX(16.0, width - panelWidth - 16.0));
-    // 纵向优先在图标上方弹出，与放大后的图标留约 6 小间距、绝不遮图标；
-    // 上方放不下整卡才翻到图标（连名称）下方。两侧都放不下时
-    // 选空间大的一侧并收矮卡片内滚，仍不压图标。
+    // 纵向永远在图标上方弹出，与放大后的图标只留约 3 小间距、
+    // 绝不翻到下方、绝不遮图标；上方放不下整卡就收矮卡片内滚。
     CGFloat cloneScale = 1.10;
     CGRect scaledIconFrame = CGRectInset(
         iconFrame,
         -CGRectGetWidth(iconFrame) * (cloneScale - 1.0) / 2.0,
         -CGRectGetHeight(iconFrame) * (cloneScale - 1.0) / 2.0);
-    CGFloat gap = 6.0;
+    CGFloat gap = 3.0;
     CGFloat topLimit = self.view.safeAreaInsets.top + 8.0;
-    CGFloat bottomLimit = height - self.view.safeAreaInsets.bottom - 8.0;
     CGFloat aboveBottom = CGRectGetMinY(scaledIconFrame) - gap;
-    CGFloat belowTop = MAX(CGRectGetMaxY(scaledIconFrame),
-                           CGRectGetMaxY(iconViewFrame)) + gap;
-    CGFloat aboveSpace = aboveBottom - topLimit;
-    CGFloat belowSpace = bottomLimit - belowTop;
-    BOOL placeAbove = aboveSpace >= desiredPanelHeight ||
-                      aboveSpace >= belowSpace;
-    CGFloat panelHeight = MIN(desiredPanelHeight,
-                              MAX(rowHeight + 12.0,
-                                  placeAbove ? aboveSpace : belowSpace));
-    CGFloat panelY = placeAbove ? aboveBottom - panelHeight : belowTop;
+    CGFloat aboveSpace = MAX(0.0, aboveBottom - topLimit);
+    BOOL placeAbove = YES;
+    CGFloat panelHeight = MIN(desiredPanelHeight, aboveSpace);
+    CGFloat panelY = aboveBottom - panelHeight;
 
     UIVisualEffectView *panel = LCNPCreateLiquidGlassView(28.0);
     // 缩放锚点落在靠图标一侧，菜单像从图标处长出来（原生口径）。
@@ -5448,11 +5442,12 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     [[[UIImpactFeedbackGenerator alloc]
         initWithStyle:UIImpactFeedbackStyleLight] impactOccurred];
     if (UIAccessibilityIsReduceMotionEnabled()) {
+        backdrop.alpha = 1.0;
         clone.transform = CGAffineTransformMakeScale(cloneScale, cloneScale);
-        highlight.alpha = 1.0;
+        highlight.alpha = 0.0;
     } else {
-        // 视频过渡：桌面原样不动，当前图标先点亮放大浮起、
-        // 阴影渐显；菜单晚 50ms 从靠图标一侧的锚点弹簧
+        // 原生过渡：桌面暗层渐入，当前图标暗层渐退由暗变亮、
+        // 放大浮起、阴影渐显；菜单晚 50ms 从靠图标一侧锚点弹簧
         // 长出来（缩小+贴近图标起步，展开到定位，轻微过冲）。
         panel.alpha = 0.0;
         panel.transform = CGAffineTransformConcat(
@@ -5481,9 +5476,10 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
              usingSpringWithDamping:0.78 initialSpringVelocity:0.25
                             options:UIViewAnimationOptionBeginFromCurrentState
                          animations:^{
-            // 图标原位点亮放大浮起（中心不动），同视频效果。
+            // 桌面变暗，图标由暗变亮放大浮起（中心不动）。
+            backdrop.alpha = 1.0;
             clone.transform = CGAffineTransformMakeScale(cloneScale, cloneScale);
-            highlight.alpha = 1.0;
+            highlight.alpha = 0.0;
         } completion:nil];
         [UIView animateWithDuration:0.42 delay:0.05
              usingSpringWithDamping:0.80 initialSpringVelocity:0.35
@@ -5505,7 +5501,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     self.longPressMenuOverlayView = nil;
     if (animated && !UIAccessibilityIsReduceMotionEnabled()) {
         // 收起走弹出反向：菜单缩回靠图标一侧锚点并贴近图标
-        // 淡出、图标克隆熄灭落回原大小，桌面全程原样。
+        // 淡出、图标克隆重新变暗落回原大小、桌面暗层渐退。
         // 打断弹出动画时从当前状态接续。
         UIView *backdrop = nil;
         UIView *clone = nil;
@@ -5533,7 +5529,8 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
              usingSpringWithDamping:0.90 initialSpringVelocity:0.1
                             options:UIViewAnimationOptionBeginFromCurrentState
                          animations:^{
-            [clone viewWithTag:7304].alpha = 0.0;
+            backdrop.alpha = 0.0;
+            [clone viewWithTag:7304].alpha = 1.0;
             clone.transform = CGAffineTransformIdentity;
             panel.alpha = 0.0;
             panel.transform = CGAffineTransformConcat(
@@ -7813,10 +7810,8 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
         return;
     }
 
-    if (directly || ![LCNPSettings launchAnimationEnabled] ||
-        UIAccessibilityIsReduceMotionEnabled()) {
-        // 直接进（切换卡/竖列）、进应用动画关掉或系统减弱动态：
-        // 不做放大克隆，
+    if (directly || ![LCNPSettings launchAnimationEnabled]) {
+        // 直接进（切换卡/竖列）或进应用动画关掉：不做放大克隆，
         // 直接启动（仍先把 key 还给 LC 原生窗口）。
         [self saveCurrentPage];
         [[LCNPDesktopManager sharedManager] resignKeyToNativeWindow];
@@ -7857,8 +7852,8 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
             [[LCNPDesktopManager sharedManager] isDesktopVisible]];
     });
 
-    // 打开：窗口从图标位置四周扩大到全屏，图标本体随窗口
-    // 等比放大变形，后段交叉淡到启动底色衔接应用启动页。
+    // 打开：窗口从图标位置弹出、四周扩大到全屏；启动底色随
+    // 窗口展开，图标只在原尺寸短暂出现并快速淡出，绝不拉伸。
     [self.launchCloneView removeFromSuperview];
     UIView *clone = [[UIView alloc] initWithFrame:iconFrame];
     clone.backgroundColor = LCNPAverageColorForImage([app iconImage]);
@@ -7875,12 +7870,13 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
     cloneIcon.clipsToBounds = YES;
     cloneIcon.layer.cornerRadius = CGRectGetWidth(iconFrame) * 0.225;
     cloneIcon.layer.cornerCurve = kCACornerCurveContinuous;
-    // 图标本体随窗口等比放大变形（原生点图标展开：图标图
-    // 本身长大成窗口），后段交叉淡出露启动底色衔接启动页，
-    // 不在小尺寸就消失、也不拉伸变形（AspectFill 等比裁切）。
+    // 图标固定原尺寸居中：窗口四周扩大时它不跟随拉伸，
+    // 只在小尺寸停留一瞬后淡出，展开的是窗口与启动底色。
     LCNPOpenEffectParams openParams = LCNPOpenEffectParamsCurrent();
-    cloneIcon.autoresizingMask = UIViewAutoresizingFlexibleWidth |
-                                 UIViewAutoresizingFlexibleHeight;
+    cloneIcon.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin |
+                                 UIViewAutoresizingFlexibleRightMargin |
+                                 UIViewAutoresizingFlexibleTopMargin |
+                                 UIViewAutoresizingFlexibleBottomMargin;
     cloneIcon.tag = 2001;
     [clone addSubview:cloneIcon];
     [window addSubview:clone];
@@ -7925,8 +7921,7 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
             }
         });
     }
-    // 原生启动放大：近临界弹簧四周扩大、无回弹，圆角同程
-    // 收平。先提交
+    // C 打开效果：弹簧弹出四周扩大，圆角同程收平。先提交
     // 起始帧再挂动画，避免克隆首帧未上屏就跳到展开中段。
     [clone layoutIfNeeded];
     [CATransaction flush];
@@ -7941,12 +7936,12 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
                                 UIViewAnimationOptionBeginFromCurrentState
                      animations:^{
         cloneIcon.alpha = 0.0;
+        cloneIcon.transform = CGAffineTransformMakeScale(
+            openParams.iconScale, openParams.iconScale);
     } completion:nil];
     void (^expandBlock)(void) = ^{
         clone.frame = window.bounds;
         clone.transform = CGAffineTransformIdentity;
-        cloneIcon.frame = window.bounds;
-        cloneIcon.transform = CGAffineTransformIdentity;
         CGAffineTransform zoom = CGAffineTransformMakeScale(
             openParams.desktopScale, openParams.desktopScale);
         weakSelf.contentView.transform = zoom;
@@ -7986,8 +7981,8 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
         if (strongSelf == nil || strongSelf.launchToken != token) {
             return;
         }
-        [UIView animateWithDuration:0.18 delay:0.0
-                            options:UIViewAnimationOptionCurveEaseInOut |
+        [UIView animateWithDuration:0.14 delay:0.0
+                            options:UIViewAnimationOptionCurveEaseOut |
                                     UIViewAnimationOptionBeginFromCurrentState
                          animations:^{
             clone.alpha = 0.0;
@@ -8011,15 +8006,15 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
         cloneIcon.alpha = 1.0;
     } completion:nil];
     __weak typeof(self) weakSelf = self;
-    // 反向镜像展开：0.38 秒、阻尼 0.92、初速 0 缩回图标
-    // 位置无回弹，圆角同弹簧连续收回图标半径，桌面同步恢复。
+    // 反向镜像展开：0.42 秒、阻尼 0.84、初速 0.2 弹簧缩回图标
+    // 位置，圆角同弹簧连续收回图标半径，桌面缩放/alpha 同步恢复。
     LCNPAnimateLaunchCornerRadius(clone,
                                   CGRectGetWidth(iconFrame) * 0.225,
-                                  0.38, 0.92);
-    [UIView animateWithDuration:0.38
+                                  0.42, 0.84);
+    [UIView animateWithDuration:0.42
                           delay:0.0
-         usingSpringWithDamping:0.92
-          initialSpringVelocity:0.0
+         usingSpringWithDamping:0.84
+          initialSpringVelocity:0.2
                         options:UIViewAnimationOptionBeginFromCurrentState
                      animations:^{
         clone.frame = iconFrame;

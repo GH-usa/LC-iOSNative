@@ -288,15 +288,15 @@ void LCNPApplyLiquidGlassEdge(UIView *view, CGFloat cornerRadius);
 /// 图标平均色：打开动画里图标淡出后露出的底色，避免白/黑硬切。
 UIColor *LCNPAverageColorForImage(UIImage *_Nullable image);
 
-#pragma mark - 打开效果（原生启动放大）
+#pragma mark - 打开效果（C 弹出四周扩大）
 
-/// 原生启动放大参数：窗口从图标位置四周扩大到全屏，图标
-/// 本体随窗口等比放大变形、后段交叉淡到启动底色，桌面
-/// 轻微放大退后；近临界阻尼、无回弹，贴系统运动曲线。
+/// 用户选定的 C 打开效果参数：窗口从图标弹出、四周扩大到全屏，
+/// 内容贴满窗口等比长大，图标轻放大淡出，桌面轻微退后。
 typedef struct {
     NSTimeInterval duration;
     CGFloat damping;
     CGFloat velocity;
+    CGFloat iconScale;
     NSTimeInterval iconFadeDelay;
     NSTimeInterval iconFadeDuration;
     CGFloat desktopScale;
