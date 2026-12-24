@@ -43,6 +43,80 @@ static void LCNPCenterAlertTitleLabel(UIView *view, NSString *title) {
     }
 }
 
+/// 长文弹窗别太透：系统毛玻璃在亮色桌面上会让正文发虚，
+/// 在弹窗卡片内容层最底下垫一层接近不透明的系统底色，
+/// 只留一点透感，深浅模式都跟随系统。找不到卡片层就
+/// 什么都不做，照常弹出，绝不影响弹窗本身。
+static UILabel *LCNPFindAlertTitleLabel(UIView *view, NSString *title) {
+    if (view == nil || title.length == 0) return nil;
+    if ([view isKindOfClass:[UILabel class]] &&
+        [((UILabel *)view).text isEqualToString:title]) {
+        return (UILabel *)view;
+    }
+    for (UIView *subview in view.subviews) {
+        UILabel *found = LCNPFindAlertTitleLabel(subview, title);
+        if (found != nil) return found;
+    }
+    return nil;
+}
+
+static const NSInteger LCNPAlertBackingTag = 9103;
+
+static void LCNPApplyAlertReadableBacking(UIView *root, NSString *title) {
+    UILabel *titleLabel = LCNPFindAlertTitleLabel(root, title);
+    if (titleLabel == nil) return;
+    // 从标题往上找最外层卡片大小的祖先（弹窗卡宽约 270~320，
+    // 全屏压暗层比这宽，不会误垫到整屏）。
+    UIView *card = nil;
+    for (UIView *view = titleLabel; view != nil; view = view.superview) {
+        CGFloat width = CGRectGetWidth(view.bounds);
+        CGFloat height = CGRectGetHeight(view.bounds);
+        if (width >= 220.0 && width <= 340.0 && height >= 120.0) {
+            card = view;
+        }
+        if (view == root) break;
+    }
+    if (card == nil) return;
+    UIView *backing = [card viewWithTag:LCNPAlertBackingTag];
+    if (backing == nil || backing.superview != card) {
+        backing = [[UIView alloc] initWithFrame:card.bounds];
+        backing.tag = LCNPAlertBackingTag;
+        backing.userInteractionEnabled = NO;
+        backing.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                                   UIViewAutoresizingFlexibleHeight;
+        [card insertSubview:backing atIndex:0];
+    }
+    backing.frame = card.bounds;
+    backing.backgroundColor = [[UIColor systemBackgroundColor]
+        colorWithAlphaComponent:0.94];
+    backing.layer.cornerRadius = MAX(card.layer.cornerRadius, 24.0);
+    backing.clipsToBounds = YES;
+    [card sendSubviewToBack:backing];
+}
+
+/// 弹窗别太透：系统毛玻璃底上叠一层半实底色，字看得清，
+/// 仍保留一点透感。找不到毛玻璃层就什么都不做。
+static void LCNPStabilizeAlertBackground(UIView *view) {
+    if (view == nil) return;
+    if ([view isKindOfClass:[UIVisualEffectView class]]) {
+        UIView *content = ((UIVisualEffectView *)view).contentView;
+        if ([content viewWithTag:9103] == nil) {
+            UIView *overlay = [[UIView alloc] initWithFrame:content.bounds];
+            overlay.tag = 9103;
+            overlay.backgroundColor = [[UIColor systemBackgroundColor]
+                colorWithAlphaComponent:0.55];
+            overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                UIViewAutoresizingFlexibleHeight;
+            overlay.userInteractionEnabled = NO;
+            [content insertSubview:overlay atIndex:0];
+        }
+        return;
+    }
+    for (UIView *subview in view.subviews) {
+        LCNPStabilizeAlertBackground(subview);
+    }
+}
+
 /// 启动克隆圆角连续过渡：UIView 弹簧块不保证插值 layer.cornerRadius，
 /// 单独挂同周期/同阻尼的 CASpringAnimation 与 frame 展开同步；
 /// 从 presentationLayer 当前值起步，中途反向缩回也不跳变。
@@ -1981,8 +2055,8 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
             bodyStyle.alignment = NSTextAlignmentLeft;
             // 条目间靠段距留适当间距，不靠空行回车；
             // 条目内换行行距收紧，段距拉开以区分条目。
-            bodyStyle.lineSpacing = 2.0;
-            bodyStyle.paragraphSpacing = 6.0;
+            bodyStyle.lineSpacing = 1.0;
+            bodyStyle.paragraphSpacing = 3.0;
             bodyStyle.firstLineHeadIndent = 0.0;
             bodyStyle.headIndent = 13.0;
             UIFont *titleFont = [UIFont systemFontOfSize:18.0
@@ -2046,6 +2120,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
             @try {
                 [alert.view layoutIfNeeded];
                 LCNPCenterAlertTitleLabel(alert.view, title);
+                LCNPStabilizeAlertBackground(alert.view);
             } @catch (NSException *exception) {
             }
         };

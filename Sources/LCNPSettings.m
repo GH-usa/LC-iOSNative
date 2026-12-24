@@ -44,6 +44,29 @@ static void LCNPSettingsCenterAlertTitleLabel(UIView *view,
 + (BOOL)hasCustomWallpaper;
 @end
 
+/// 弹窗别太透：系统毛玻璃底上叠一层半实底色，字看得清，
+/// 仍保留一点透感。找不到毛玻璃层就什么都不做。
+static void LCNPStabilizeAlertBackground(UIView *view) {
+    if (view == nil) return;
+    if ([view isKindOfClass:[UIVisualEffectView class]]) {
+        UIView *content = ((UIVisualEffectView *)view).contentView;
+        if ([content viewWithTag:9103] == nil) {
+            UIView *overlay = [[UIView alloc] initWithFrame:content.bounds];
+            overlay.tag = 9103;
+            overlay.backgroundColor = [[UIColor systemBackgroundColor]
+                colorWithAlphaComponent:0.55];
+            overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                UIViewAutoresizingFlexibleHeight;
+            overlay.userInteractionEnabled = NO;
+            [content insertSubview:overlay atIndex:0];
+        }
+        return;
+    }
+    for (UIView *subview in view.subviews) {
+        LCNPStabilizeAlertBackground(subview);
+    }
+}
+
 @implementation LCNPSettings
 
 + (BOOL)boolForKey:(NSString *)key defaultValue:(BOOL)defaultValue {
@@ -2607,8 +2630,8 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
         bodyStyle.alignment = NSTextAlignmentLeft;
         // 条目间靠段距留适当间距，不靠空行回车；
         // 条目内换行行距收紧，段距拉开以区分条目。
-        bodyStyle.lineSpacing = 2.0;
-        bodyStyle.paragraphSpacing = 6.0;
+        bodyStyle.lineSpacing = 1.0;
+        bodyStyle.paragraphSpacing = 3.0;
         bodyStyle.firstLineHeadIndent = 0.0;
         bodyStyle.headIndent = 13.0;
         UIFont *titleFont = [UIFont systemFontOfSize:18.0
@@ -2667,6 +2690,7 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
         }
         [alert setValue:attributedTitle forKey:@"attributedTitle"];
         [alert setValue:attributedMessage forKey:@"attributedMessage"];
+        LCNPStabilizeAlertBackground(alert.view);
     } @catch (NSException *exception) {
     }
 }
@@ -2734,7 +2758,7 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
         message = [message stringByAppendingFormat:
             @"\n\n更新内容：\n%@", excerpt];
     }
-    NSString *title = @"发现插件有新版可更新";
+    NSString *title = @"插件有新版可更新";
     UIAlertController *alert = [UIAlertController
         alertControllerWithTitle:title message:message
             preferredStyle:UIAlertControllerStyleAlert];
@@ -7463,7 +7487,7 @@ static NSString *LCNPModuleIdentityKey(NSString *name) {
         if (syncFailed.count > 0) {
             LCNPShowAlert(strongSelf, @"模块同步失败",
                 [NSString stringWithFormat:
-                    @"这些模块没同步到应用组，共享客体可能加载旧版：%@。",
+                    @"这些模块双目录没对齐，共享客体可能加载旧版或已删模块：%@。",
                     [syncFailed componentsJoinedByString:@"、"]]);
         }
     }];
@@ -7883,7 +7907,7 @@ static NSString *LCNPModuleIdentityKey(NSString *name) {
                 [doneSelf reloadModules];
                 NSString *syncText = syncFailed.count > 0
                     ? [NSString stringWithFormat:
-                        @"\n这些模块没同步到应用组：%@。",
+                        @"\n这些模块双目录没对齐：%@。",
                         [syncFailed componentsJoinedByString:@"、"]] : @"";
                 if (success) {
                     LCNPShowAlert(doneSelf, @"已全部签名",
@@ -8067,7 +8091,7 @@ static NSString *LCNPModuleIdentityKey(NSString *name) {
             [doneSelf installModuleBarButtons];
             for (NSString *name in syncFailed) {
                 [failed addObject:[NSString stringWithFormat:
-                    @"%@（没同步到应用组）", name]];
+                    @"%@（双目录没对齐）", name]];
             }
             [doneSelf reloadModules];
             if (!success) {
@@ -8152,10 +8176,12 @@ static NSString *LCNPModuleIdentityKey(NSString *name) {
 /// 客体的全局模块目录是应用组那份，且 LC 容器重签/重装后 Documents
 /// 可能换新、应用组还在。只落一份就会出现「添加签名成功、重启模块
 /// 没了/不加载」：导入必须双写，打开模块页只把原生目录同步到
-/// 应用组（见 performSyncModuleMirrors）。应用组里原生目录没有的陌生模块
-/// 不回同步、不进列表/签名，避免别的 LC/插件留在应用组的文件
-/// 被镜像回原生目录后突然显形；已在原生目录的模块启停/删除仍
-/// 双目录一起处理。
+/// 应用组（见 performSyncModuleMirrors）。普通模块以原生目录为准：
+/// 应用组里原生目录没有的副本视为已在原生目录手动删除，同步时
+/// 清理应用组残留，绝不回同步/进列表/签名，避免删掉的模块被
+/// 另一份副本补回来、共享客体还继续加载。本插件例外，保留
+/// 应用组副本回补原生目录（自更新/重签恢复）；已在原生目录的
+/// 模块启停/删除仍双目录一起处理。
 - (NSArray<NSURL *> *)tweakDirectoryURLs {
     NSMutableArray<NSURL *> *urls = [NSMutableArray array];
     NSMutableSet<NSString *> *seen = [NSMutableSet set];
@@ -8588,10 +8614,11 @@ static NSString *LCNPModuleIdentityKey(NSString *name) {
 /// - 两份启停状态不一致时以原生那份为准改应用组那份（原生页开关
 ///   只改 Documents，不同步应用组就会共享客体仍加载/列表显示与
 ///   实际不一致）；
-/// - 应用组独有、原生没有的陌生模块绝不复制回原生目录。它们可能
-///   是别的 LC/插件留在共享应用组的文件，回同步会让原生模块列表
-///   突然多出用户没导入的模块（如 CZFKeychainBridge）。
-/// 本插件导入仍在导入时明确双写两份，重启后原生目录那份可见。
+/// - 应用组独有、原生没有的普通模块绝不复制回原生目录，并清理
+///   应用组残留：用户在原生 Tweaks 文件夹手动删掉后，另一份副本
+///   不能把模块补回来，共享客体也不能继续加载已删模块。
+/// 本插件例外：dedupeSelfModuleAliasesInDirectories 已先把应用组
+/// 副本回补原生目录（自更新/重签恢复），这里不清理本插件。
 /// 同名同启停也要比内容：原生目录里换了新版（同名）时，
 /// 应用组旧版一并换掉。返回同步失败的模块名，调用方上报。
 /// 只在 LCNPModuleSyncQueue 上跑（哈希/复制耗时），不要主线程直调，
@@ -8732,30 +8759,36 @@ static NSString *LCNPModuleIdentityKey(NSString *name) {
                 }
             }
         }
-        // 应用组独有、原生没有：补回原生目录双向对齐。
-        // 自更新/重签后原生那份丢失时靠这步认回，模块页与
-        // LC 原生页才看得到同一份；启停状态随文件名一起带回。
+        // 应用组独有、原生没有的普通模块：原生目录为准，清理
+        // 应用组残留（启用/停用两份都删），不补回原生目录。
+        // 本插件已由上面的别名去重回补双目录；去重失败时也保留
+        // 应用组那份作恢复备份，绝不在这里删掉。
         for (NSString *base in sharedByBase) {
-            if (nativeByBase[base] != nil) continue;
-            NSArray<NSString *> *sharedNames = sharedByBase[base];
-            NSString *sharedName = nil;
-            for (NSString *name in sharedNames) {
-                if (![name hasSuffix:@".disabled"]) {
-                    sharedName = name;
+            if (nativeByBase[base] != nil ||
+                LCNPIsSelfModuleName(base)) {
+                continue;
+            }
+            // 同步期间原生目录又出现同名模块（手动放回/重新导入）：
+            // 这份应用组副本不再是残留，留给下一轮按原生对齐。
+            BOOL nativeReappeared = NO;
+            for (NSString *candidate in @[base,
+                    [base stringByAppendingString:@".disabled"]]) {
+                NSURL *nativeCopy = [nativeDirectory
+                    URLByAppendingPathComponent:candidate];
+                if ([fileManager fileExistsAtPath:nativeCopy.path]) {
+                    nativeReappeared = YES;
                     break;
                 }
             }
-            if (sharedName == nil) sharedName = sharedNames.firstObject;
-            if (sharedName == nil) continue;
-            NSURL *source = [sharedDirectory
-                URLByAppendingPathComponent:sharedName];
-            if (![fileManager fileExistsAtPath:source.path]) continue;
-            if (![self replaceModuleMirrorFromURL:source
-                                      toDirectory:nativeDirectory
-                                             name:sharedName
-                                          oldName:nil] &&
-                ![failed containsObject:base]) {
-                [failed addObject:base];
+            if (nativeReappeared) continue;
+            for (NSString *sharedName in sharedByBase[base]) {
+                NSURL *residue = [sharedDirectory
+                    URLByAppendingPathComponent:sharedName];
+                if ([fileManager fileExistsAtPath:residue.path] &&
+                    ![fileManager removeItemAtURL:residue error:NULL] &&
+                    ![failed containsObject:base]) {
+                    [failed addObject:base];
+                }
             }
         }
     } @catch (NSException *exception) {
@@ -8767,19 +8800,20 @@ static NSString *LCNPModuleIdentityKey(NSString *name) {
     NSMutableArray<NSDictionary *> *modules = [NSMutableArray array];
     @try {
         NSFileManager *fileManager = [NSFileManager defaultManager];
-        // 列表只认原生 Documents/Tweaks，与 LC 原生模块页一致。
-        // 应用组独有、原生没有的陌生模块不显示，也不会被同步回来；
-        // 本插件导入时已双写，原生那份足够保证重启可见。启停/删除
-        // 已显示模块时仍双目录一起处理。
+        // 模块文件只认原生 Documents/Tweaks，与 LC 原生模块页一致。
+        // 应用组独有、原生没有的普通模块不显示，同步时会清理残留，
+        // 不会被补回来；本插件由同步回补原生目录后显示。文件夹仍
+        // 双目录合并（共享/私有应用的模块文件夹可能只在一边）。
+        // 启停/删除已显示模块时仍双目录一起处理。
         // 开关只认原生文件启停（下次打开 LC 是否加载），不认当前进程
         // 是否已加载——已加载的关掉后本次运行还在，但开关必须显示关，
         // 否则点了关又弹回开、像没关掉。
         NSMutableDictionary<NSString *, NSMutableDictionary *> *byName =
             [NSMutableDictionary dictionary];
-        // 双目录合并显示（私有在前作代表）：只认私有会与原生/
-        // 应用组实际文件对不上，应用组独有的模块像消失了一样。
         NSArray<NSURL *> *directories = [self tweakDirectoryURLs];
-        for (NSURL *directory in directories) {
+        for (NSUInteger directoryIndex = 0;
+             directoryIndex < directories.count; directoryIndex++) {
+            NSURL *directory = directories[directoryIndex];
             NSArray<NSURL *> *entries = [fileManager
                 contentsOfDirectoryAtURL:directory
               includingPropertiesForKeys:@[NSURLFileSizeKey, NSURLIsDirectoryKey]
@@ -8798,6 +8832,9 @@ static NSString *LCNPModuleIdentityKey(NSString *name) {
                                  forKey:NSURLIsDirectoryKey error:NULL];
                 BOOL isFolder = [isDirectory boolValue] &&
                     ![baseName.lowercaseString hasSuffix:@".framework"];
+                // 应用组只合并文件夹；模块文件以原生目录为准，
+                // 应用组副本不进列表、也不影响开关状态。
+                if (directoryIndex > 0 && !isFolder) continue;
                 if (!isFolder &&
                     ![baseName.lowercaseString hasSuffix:@".dylib"] &&
                     ![baseName.lowercaseString hasSuffix:@".framework"]) {
