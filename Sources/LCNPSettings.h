@@ -9,15 +9,13 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-/// 桌面布局：四套。0 为极简图标（原原生桌面），1 为 iOS 桌面网格。
-/// 未保存过选择时默认极简图标模式；已保存的选择不覆盖。
-/// 已删布局的旧存值 3/4/5/6/7 读取时迁移到 iOS 桌面网格；其余数值保持不变，
-/// 避免已保存的布局因枚举重排而串位。
+/// 桌面布局：两套。0 为极简图标桌面（原原生桌面），1 为 iOS 桌面网格。
+/// 未保存过选择时默认极简图标桌面；已保存的选择不覆盖。
+/// 已删布局的旧存值 2/3/4/5/6/7/8 读取时迁移到 iOS 桌面网格；保留数值
+/// 不重排，避免已保存的布局因枚举变化而串位。
 typedef NS_ENUM(NSInteger, LCNPDesktopLayoutMode) {
-    LCNPDesktopLayoutModeNative = 0,          // 极简图标模式
+    LCNPDesktopLayoutModeNative = 0,          // 极简图标桌面
     LCNPDesktopLayoutModeSanHeYiGrid = 1,    // iOS 桌面网格
-    LCNPDesktopLayoutModeAnimeCard = 2,      // 二次元游戏卡片
-    LCNPDesktopLayoutModeNativeList = 8,     // 原版列表
 };
 
 /// 功能开关（桌面默认常开、无开关）。全部未选过时默认开、已选尊重存值，
@@ -35,13 +33,13 @@ typedef NS_ENUM(NSInteger, LCNPDesktopLayoutMode) {
 + (BOOL)backgroundKeepAliveEnabled;
 + (CGFloat)backgroundKeepAliveMinutes;
 + (BOOL)backgroundKeepAlivePowerSaveEnabled;
-/// 卡片智能取色（原版列表/iOS 桌面网格/二次元游戏卡片的卡片底
-/// 按应用图标主色染色，极简图标模式无卡片不受影响）。默认开。
+/// 卡片智能取色（iOS 桌面网格的卡片底按应用图标主色染色，
+/// 极简图标桌面无卡片不受影响）。默认开。
 + (BOOL)cardSmartTintEnabled;
 + (LCNPDesktopLayoutMode)desktopLayoutMode;
 + (NSString *)nameForDesktopLayoutMode:(LCNPDesktopLayoutMode)mode;
-/// 布局密度（三合一式）：0 标准 / 1 舒适 / 2 紧凑 / 3 超紧凑。
-/// 未保存过选择时默认舒适；已保存的选择不覆盖。
+/// 布局密度：0 标准 / 1 舒适 / 2 紧凑。
+/// 未保存过选择时默认标准；已保存的选择不覆盖；已删超紧凑的旧存值 3 读取时迁移到紧凑，其余无效值回落标准。
 + (NSInteger)desktopLayoutDensity;
 + (NSString *)nameForDesktopLayoutDensity:(NSInteger)density;
 + (CGFloat)desktopLayoutDensityFactor;

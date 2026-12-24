@@ -236,19 +236,21 @@ static NSString *const LCNPUpdateRepo = @"boshao1996/LC-iOSNative";
 // 布局模式内存缓存：选完立即以缓存为准重建桌面，不等 defaults
 // 跨 suite 同步（宿主 appGroup 与 standard 可能读到旧值，表现为选了无效）。
 static NSInteger LCNPDesktopLayoutModeCache = -1;
-// 未选过布局时的默认：极简图标模式。只在两个 defaults 都没有有效存值时使用，
+// 未选过布局时的默认：极简图标桌面。只在两个 defaults 都没有有效存值时使用，
 // 不写回存值，避免把默认误记成用户已选择；已有选择始终优先、不覆盖。
 static const LCNPDesktopLayoutMode LCNPDefaultDesktopLayoutMode =
     LCNPDesktopLayoutModeNative;
-// 已删的横向游戏封面(3)/大型海报展示(4)/横幅磁贴(5)/聚合文件夹(6)/精选混合桌面(7)旧存值统一迁移到 iOS 桌面网格。
+// 已删的二次元游戏卡片(2)/横向游戏封面(3)/大型海报展示(4)/横幅磁贴(5)/
+// 聚合文件夹(6)/精选混合桌面(7)/原版列表(8)旧存值统一迁移到 iOS 桌面网格。
 static BOOL LCNPDesktopLayoutModeIsValid(NSInteger mode) {
     return mode == LCNPDesktopLayoutModeNative ||
-           mode == LCNPDesktopLayoutModeSanHeYiGrid ||
-           mode == LCNPDesktopLayoutModeAnimeCard ||
-           mode == LCNPDesktopLayoutModeNativeList;
+           mode == LCNPDesktopLayoutModeSanHeYiGrid;
+}
+static BOOL LCNPDesktopLayoutModeIsDeleted(NSInteger mode) {
+    return mode >= 2 && mode <= 8;
 }
 static LCNPDesktopLayoutMode LCNPDesktopLayoutModeNormalized(NSInteger mode) {
-    if (mode == 3 || mode == 4 || mode == 5 || mode == 6 || mode == 7) {
+    if (LCNPDesktopLayoutModeIsDeleted(mode)) {
         return LCNPDesktopLayoutModeSanHeYiGrid;
     }
     return LCNPDesktopLayoutModeIsValid(mode)
@@ -273,7 +275,7 @@ static LCNPDesktopLayoutMode LCNPDesktopLayoutModeNormalized(NSInteger mode) {
             if ([value isKindOfClass:[NSNumber class]]) {
                 NSInteger mode = [value integerValue];
                 if (LCNPDesktopLayoutModeIsValid(mode) ||
-                    mode == 3 || mode == 4 || mode == 5 || mode == 6 || mode == 7) {
+                    LCNPDesktopLayoutModeIsDeleted(mode)) {
                     LCNPDesktopLayoutMode normalized =
                         LCNPDesktopLayoutModeNormalized(mode);
                     if (normalized != (LCNPDesktopLayoutMode)mode) {
@@ -287,7 +289,7 @@ static LCNPDesktopLayoutMode LCNPDesktopLayoutModeNormalized(NSInteger mode) {
             }
         }
     } @catch (NSException *exception) {}
-    // 两个 defaults 都没有有效存值 = 未选过：默认极简图标，只缓存不落盘。
+    // 两个 defaults 都没有有效存值 = 未选过：默认极简图标桌面，只缓存不落盘。
     LCNPDesktopLayoutModeCache = LCNPDefaultDesktopLayoutMode;
     return LCNPDefaultDesktopLayoutMode;
 }
@@ -307,9 +309,19 @@ static LCNPDesktopLayoutMode LCNPDesktopLayoutModeNormalized(NSInteger mode) {
     } @catch (NSException *exception) {}
 }
 static NSInteger LCNPDesktopLayoutDensityCache = -1;
+// 已删的超紧凑旧存值 3 统一迁移到紧凑；其余无效值回落默认标准。
+static NSInteger LCNPDesktopLayoutDensityNormalized(NSInteger density) {
+    if (density == 3) return 2;
+    return (density >= 0 && density <= 2) ? density : 0;
+}
 + (NSInteger)desktopLayoutDensity {
-    if (LCNPDesktopLayoutDensityCache >= 0 && LCNPDesktopLayoutDensityCache <= 3) {
-        return LCNPDesktopLayoutDensityCache;
+    if (LCNPDesktopLayoutDensityCache >= 0) {
+        NSInteger cached =
+            LCNPDesktopLayoutDensityNormalized(LCNPDesktopLayoutDensityCache);
+        if (cached != LCNPDesktopLayoutDensityCache) {
+            [self setDesktopLayoutDensity:cached];
+        }
+        return cached;
     }
     @try {
         NSString *key = [LCNPDefaultsPrefix
@@ -321,19 +333,26 @@ static NSInteger LCNPDesktopLayoutDensityCache = -1;
             if ([value isKindOfClass:[NSNumber class]]) {
                 NSInteger density = [value integerValue];
                 if (density >= 0 && density <= 3) {
-                    LCNPDesktopLayoutDensityCache = density;
-                    return density;
+                    NSInteger normalized =
+                        LCNPDesktopLayoutDensityNormalized(density);
+                    if (normalized != density) {
+                        // 双写回迁移后的值，下次启动不再读到已删密度。
+                        [self setDesktopLayoutDensity:normalized];
+                    } else {
+                        LCNPDesktopLayoutDensityCache = normalized;
+                    }
+                    return normalized;
                 }
             }
         }
     } @catch (NSException *exception) {}
-    // 两个 defaults 都没有有效存值 = 未选过：默认舒适，只缓存不落盘，
+    // 两个 defaults 都没有有效存值 = 未选过：默认标准，只缓存不落盘，
     // 避免把未选误记成已选；已保存的选择在上面优先返回，不覆盖。
-    LCNPDesktopLayoutDensityCache = 1;
-    return 1;
+    LCNPDesktopLayoutDensityCache = 0;
+    return 0;
 }
 + (void)setDesktopLayoutDensity:(NSInteger)density {
-    NSInteger valid = (density >= 0 && density <= 3) ? density : 1;
+    NSInteger valid = LCNPDesktopLayoutDensityNormalized(density);
     LCNPDesktopLayoutDensityCache = valid;
     @try {
         NSString *key = [LCNPDefaultsPrefix
@@ -347,10 +366,9 @@ static NSInteger LCNPDesktopLayoutDensityCache = -1;
     } @catch (NSException *exception) {}
 }
 + (NSString *)nameForDesktopLayoutDensity:(NSInteger)density {
-    switch (density) {
+    switch (LCNPDesktopLayoutDensityNormalized(density)) {
         case 1: return @"舒适";
         case 2: return @"紧凑";
-        case 3: return @"超紧凑";
         default: return @"标准";
     }
 }
@@ -358,17 +376,14 @@ static NSInteger LCNPDesktopLayoutDensityCache = -1;
     switch ([self desktopLayoutDensity]) {
         case 1: return 1.12;
         case 2: return 0.88;
-        case 3: return 0.76;
         default: return 1.0;
     }
 }
 + (NSString *)nameForDesktopLayoutMode:(LCNPDesktopLayoutMode)mode {
     switch (LCNPDesktopLayoutModeNormalized(mode)) {
         case LCNPDesktopLayoutModeSanHeYiGrid: return @"iOS 桌面网格";
-        case LCNPDesktopLayoutModeAnimeCard: return @"二次元游戏卡片";
-        case LCNPDesktopLayoutModeNativeList: return @"原版列表";
         case LCNPDesktopLayoutModeNative:
-        default: return @"极简图标模式";
+        default: return @"极简图标桌面";
     }
 }
 
@@ -1684,7 +1699,7 @@ titleForFooterInSection:(NSInteger)section {
             LCNPConfigureNativeCell(cell,
                 LCNPSymbolSquareImage(@"paintpalette.fill", [UIColor systemPurpleColor]),
                 @"卡片智能取色",
-                @"列表/网格/二次元卡片按应用图标主色染色，极简图标模式不受影响");
+                @"网格卡片按应用图标主色染色，极简图标桌面不受影响");
             UISwitch *toggle = [[UISwitch alloc] init];
             toggle.on = [LCNPSettings cardSmartTintEnabled];
             [toggle addTarget:self action:@selector(handleCardSmartTintSwitch:)
@@ -1893,10 +1908,8 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
                 alertControllerWithTitle:@"桌面布局" message:nil
                           preferredStyle:UIAlertControllerStyleActionSheet];
             __weak typeof(self) weakSelf = self;
-            // 菜单正序四套：原版列表在前。
-            for (NSNumber *value in @[@(LCNPDesktopLayoutModeNativeList),
-                                      @(LCNPDesktopLayoutModeSanHeYiGrid),
-                                      @(LCNPDesktopLayoutModeAnimeCard),
+            // 菜单只留两套：iOS 桌面网格、极简图标桌面。
+            for (NSNumber *value in @[@(LCNPDesktopLayoutModeSanHeYiGrid),
                                       @(LCNPDesktopLayoutModeNative)]) {
                 LCNPDesktopLayoutMode mode = (LCNPDesktopLayoutMode)value.integerValue;
                 NSString *title = [LCNPSettings nameForDesktopLayoutMode:mode];
@@ -1924,7 +1937,7 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
                 alertControllerWithTitle:@"布局密度" message:@"紧凑档一屏放更多，桌面下方空位会被利用起来"
                           preferredStyle:UIAlertControllerStyleActionSheet];
             __weak typeof(self) weakSelf = self;
-            for (NSNumber *value in @[@1, @0, @2, @3]) {
+            for (NSNumber *value in @[@1, @0, @2]) {
                 NSInteger density = value.integerValue;
                 NSString *title = [LCNPSettings nameForDesktopLayoutDensity:density];
                 if ([LCNPSettings desktopLayoutDensity] == density) {

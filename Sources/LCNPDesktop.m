@@ -227,7 +227,7 @@ static NSArray<LCNPAppModel *> *LCNPAppsInCustomOrder(
 #pragma mark - 卡片智能取色（照三合一列表行口径）
 
 /// 卡片染色：玻璃卡底之上叠应用图标主色半透明渐变层
-/// （上 0.28 → 下 0.16），保留玻璃高光/亮边；极简图标模式
+/// （上 0.28 → 下 0.16），保留玻璃高光/亮边；极简图标桌面
 /// 无卡片，永不染色。取色失败退当前主题代表色，再退系统蓝。
 static NSCache<NSString *, UIColor *> *LCNPCardTintCache(void) {
     static NSCache<NSString *, UIColor *> *cache = nil;
@@ -349,7 +349,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 @interface LCNPAppIconView : UIView
 @property (nonatomic, strong) LCNPAppModel *app;
 @property (nonatomic, assign) BOOL showsLabel;
-/// 四套布局（极简图标无卡片，其余玻璃卡片）。
+/// 两套布局（极简图标桌面无卡片，iOS 桌面网格为玻璃卡片）。
 @property (nonatomic, assign) LCNPDesktopLayoutMode layoutMode;
 /// 极简图标边长（桌面按屏宽 58/64/69/72；Dock/文件夹成员固定 60 不动）。
 @property (nonatomic, assign) CGFloat nativeIconSide;
@@ -1018,22 +1018,9 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     [self setupIfNeeded];
     if (self.cardStyle) {
         CGFloat height = CGRectGetHeight(self.bounds);
-        CGFloat width = CGRectGetWidth(self.bounds);
-        switch (self.layoutMode) {
-            case LCNPDesktopLayoutModeAnimeCard: {
-                CGFloat side = MIN(72.0, MAX(44.0, height - 64.0));
-                return CGRectMake((width - side) / 2.0, 16.0, side, side);
-            }
-            case LCNPDesktopLayoutModeNativeList: {
-                CGFloat side = MIN(52.0, height - 16.0);
-                return CGRectMake(14.0, (height - side) / 2.0, side, side);
-            }
-            default: {
-                // iOS 桌面网格：图标 58，左距 14，垂直居中。
-                CGFloat side = MIN(58.0, MAX(40.0, height - 24.0));
-                return CGRectMake(14.0, (height - side) / 2.0, side, side);
-            }
-        }
+        // iOS 桌面网格：图标 58，左距 14，垂直居中。
+        CGFloat side = MIN(58.0, MAX(40.0, height - 24.0));
+        return CGRectMake(14.0, (height - side) / 2.0, side, side);
     }
     CGFloat side = self.nativeIconSide > 0.0
         ? LCNPClamp(self.nativeIconSide, 44.0, 72.0) : 72.0;
@@ -1109,20 +1096,8 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     }
     self.cardView.frame = self.bounds;
     self.cardTintLayer.frame = self.cardView.bounds;
-    if (self.cardStyle &&
-        self.layoutMode == LCNPDesktopLayoutModeAnimeCard) {
-        // 二次元卡片：图标上、名称与版本居中在下。
-        CGFloat width = CGRectGetWidth(self.bounds);
-        CGFloat textY = CGRectGetMaxY(self.iconImageView.frame) + 8.0;
-        self.nameLabel.font = [UIFont systemFontOfSize:16.0
-                                                weight:UIFontWeightSemibold];
-        self.nameLabel.textAlignment = NSTextAlignmentCenter;
-        self.nameLabel.numberOfLines = 1;
-        self.nameLabel.frame = CGRectMake(8.0, textY, width - 16.0, 22.0);
-        self.versionLabel.textAlignment = NSTextAlignmentCenter;
-        self.versionLabel.frame = CGRectMake(8.0, textY + 24.0, width - 16.0, 18.0);
-    } else if (self.cardStyle) {
-        // 其余卡片文字：名称 17 半粗、版本 13.5，图标右侧左对齐。
+    if (self.cardStyle) {
+        // 网格卡片文字：名称 17 半粗、版本 13.5，图标右侧左对齐。
         CGFloat textX = CGRectGetMaxX(self.iconImageView.frame) + 12.0;
         CGFloat textW = MAX(40.0, CGRectGetWidth(self.bounds) - textX - 10.0);
         CGFloat midY = CGRectGetHeight(self.bounds) / 2.0;
@@ -1195,7 +1170,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
             // 居中绘制（单行字在两行高框里下沉半行），按
             // textRect 算点就浮在标题上方（真机反馈）。改按
             // 文字实高算居中后的首行基线，点心对齐字形
-            // 视觉中心（基线 - capHeight/2），三套布局一致。
+            // 视觉中心（基线 - capHeight/2），两套布局一致。
             CGRect nameFrame = self.nameLabel.frame;
             CGRect textRect = [self.nameLabel
                 textRectForBounds:self.nameLabel.bounds
@@ -1214,8 +1189,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
                 return textTop + font.ascender - font.capHeight / 2.0;
             };
             CGFloat dotCenterY = dotCenterYForFrame(nameFrame);
-            if (self.cardStyle &&
-                !(self.layoutMode == LCNPDesktopLayoutModeAnimeCard)) {
+            if (self.cardStyle) {
                 // 左对齐卡片：蓝点占标题原左端，标题右移
                 // 点宽+间距，点右缘紧贴字形左缘。
                 self.blueDotView.frame = CGRectMake(
@@ -1226,11 +1200,11 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
                     nameFrame.size.width - dotSide - dotGap);
                 self.nameLabel.frame = nameFrame;
             } else {
-                // 居中标题（极简/网格桌面、二次元卡片）：
+                // 居中标题（极简图标桌面）：
                 // 点+标题居中成组，标题框收窄到文字实宽后
                 // 按文字实际矩形定组宽，点右缘紧贴字形左缘；
                 // 长名称截断时文字实宽封顶，整组仍居中。
-                CGFloat sideInset = self.cardStyle ? 20.0 : 8.0;
+                CGFloat sideInset = 8.0;
                 CGFloat maxTextWidth = MAX(20.0,
                     CGRectGetWidth(self.bounds) - dotSide - dotGap -
                         sideInset);
@@ -1524,8 +1498,6 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 - (void)closeRunningApp:(LCNPAppModel *)app;
 - (void)openDataFolderForApp:(LCNPAppModel *)app
                    container:(NSString *)containerFolder;
-- (void)saveIconForApp:(LCNPAppModel *)app
-              iconView:(LCNPAppIconView *)iconView;
 /// 长按重命名/换图标/恢复默认三项（桌面与文件夹成员菜单共用）。
 - (void)addCustomizationActionsTo:(NSMutableArray<NSDictionary *> *)actions
                               app:(LCNPAppModel *)app
@@ -1840,7 +1812,10 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         // 只写本版相对上一版的新改，不重复上一版更新内容。
         NSString *updateText =
             @"更新内容：\n"
-            @"• 软件源下载页优化导入安装。\n\n";
+            @"• 软件源下载页优化导入安装。\n"
+            @"• 更新与下载界面细节优化，卡片排版更和谐。\n"
+            @"• 桌面布局与长按菜单焕新，更贴近原生体验。\n"
+            @"• 精简冗余布局与菜单项，界面更清爽。\n\n";
         NSString *floatingText =
             @"按钮说明：\n"
             @"• 单击：展开竖列。\n"
@@ -4496,23 +4471,14 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     CGFloat originX, originY, itemWidth, itemHeight, pitchX, pitchY;
     CGFloat nativeIconSide = LCNPNativeIconSideForScreenWidth(pageWidth);
     if (layoutMode != LCNPDesktopLayoutModeNative) {
-        // 四套布局几何（列数/卡高按各布局规格，边距左右 16/上 12/下 22）。
+        // iOS 桌面网格几何（边距左右 16/上 12/下 22）：
+        // 2 列、图标 58、间距 14、行距 16、卡高 92。
         CGFloat spacing = 14.0;
-        switch (layoutMode) {
-            case LCNPDesktopLayoutModeAnimeCard:
-                columns = 2; itemHeight = 150.0; break;
-            case LCNPDesktopLayoutModeNativeList:
-                columns = 1; itemHeight = 72.0; spacing = 10.0; break;
-            case LCNPDesktopLayoutModeSanHeYiGrid:
-            default:
-                // iOS 桌面网格：2 列、图标 58、间距 14、行距 16、卡高 92。
-                columns = 2; itemHeight = 92.0; break;
-        }
+        columns = 2; itemHeight = 92.0;
         if (landscape) {
             // 横屏/iPad 宽屏加列，卡片不被拉成一整条：
-            // 每列目标宽约 340（列表约 420），列数随宽度算。
-            CGFloat targetColumnWidth =
-                layoutMode == LCNPDesktopLayoutModeNativeList ? 420.0 : 340.0;
+            // 每列目标宽约 340，列数随宽度算。
+            CGFloat targetColumnWidth = 340.0;
             NSInteger wideColumns = (NSInteger)floor(
                 (pageWidth - 32.0 + spacing) /
                 (targetColumnWidth + spacing));
@@ -5305,76 +5271,102 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     if (actions.count == 0) return;
     UIView *overlay = [[UIView alloc] initWithFrame:self.view.bounds];
     overlay.backgroundColor = [UIColor clearColor];
-    // 参考图口径：桌面背景清晰可见、不全屏模糊变暗，
-    // 只有菜单大玻璃卡本身透出背景色；透明层只接点按收菜单。
+    // 原生口径：背景全屏模糊变暗退后，图标克隆与菜单浮在
+    // 模糊层之上保持清晰；背景层接点按收菜单。
     UIView *backdrop = [[UIView alloc] initWithFrame:overlay.bounds];
-    backdrop.backgroundColor = [UIColor clearColor];
+    backdrop.tag = 7301; // 收起反向动画按 tag 取回三层
     backdrop.autoresizingMask = UIViewAutoresizingFlexibleWidth |
                                 UIViewAutoresizingFlexibleHeight;
+    UIVisualEffectView *blur = LCNPCreateLiquidGlassBackdropView();
+    blur.frame = backdrop.bounds;
+    blur.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                            UIViewAutoresizingFlexibleHeight;
+    blur.userInteractionEnabled = NO;
+    [backdrop addSubview:blur];
+    UIView *dim = [[UIView alloc] initWithFrame:backdrop.bounds];
+    dim.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.18];
+    dim.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                           UIViewAutoresizingFlexibleHeight;
+    dim.userInteractionEnabled = NO;
+    [backdrop addSubview:dim];
     [overlay addSubview:backdrop];
     UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc]
         initWithTarget:self action:@selector(handleGlassMenuBackdropTap:)];
     [backdrop addGestureRecognizer:tap];
 
-    CGRect iconFrame = [self frameInWindowForIconView:iconView];
-    if (CGRectIsEmpty(iconFrame)) {
-        iconFrame = [iconView convertRect:[iconView iconImageFrameInBounds]
-                                   toView:self.view];
-    }
+    // overlay 是 self.view 的子视图，锚点必须换算到 self.view
+    // 坐标；用 window 坐标会让菜单整体偏移、压住图标。
+    CGRect iconFrame = [iconView convertRect:[iconView iconImageFrameInBounds]
+                                      toView:self.view];
+    CGRect iconViewFrame = [iconView convertRect:iconView.bounds
+                                           toView:self.view];
     // 当前图标克隆浮在模糊层之上，清晰放大。
     UIImageView *clone = [[UIImageView alloc] initWithFrame:iconFrame];
     clone.image = [iconView currentIconImage] ?:
         [iconView.app cachedIconImage] ?: [iconView.app iconImage];
     clone.contentMode = UIViewContentModeScaleAspectFill;
     clone.clipsToBounds = YES;
-    clone.layer.cornerRadius = 14.0;
+    clone.layer.cornerRadius = 12.0;
     clone.layer.cornerCurve = kCACornerCurveContinuous;
     clone.layer.shadowColor = [UIColor blackColor].CGColor;
     clone.layer.shadowOpacity = 0.30;
     clone.layer.shadowRadius = 16.0;
     clone.layer.shadowOffset = CGSizeMake(0, 8);
     clone.userInteractionEnabled = NO;
+    clone.tag = 7302;
     [overlay addSubview:clone];
 
     CGFloat width = CGRectGetWidth(self.view.bounds);
     CGFloat height = CGRectGetHeight(self.view.bounds);
-    // iOS 原生长按菜单是贴图标的大玻璃卡，不是全屏面板：
-    // 宽约 264、行高 56，最多露 7 行、其余在卡内滚动。
-    CGFloat panelWidth = MIN(width - 32.0, 264.0);
-    CGFloat rowHeight = 56.0;
-    CGFloat panelHeight = MIN(rowHeight * actions.count,
-                              rowHeight * 7.0 + 8.0);
-    panelHeight = MAX(rowHeight, panelHeight);
+    // 照 iOS 原生长按菜单收小：宽 240、行高 44，最多露 7 行、
+    // 其余在卡内滚动（原 264×56 整体偏大）。
+    CGFloat panelWidth = MIN(width - 32.0, 240.0);
+    CGFloat rowHeight = 44.0;
+    CGFloat desiredPanelHeight =
+        rowHeight * MIN((CGFloat)actions.count, 7.0) + 12.0;
     // 横向贴图标对齐（原生口径）：图标在左半屏菜单左缘对齐图标左缘，
     // 在右半屏右缘对齐图标右缘，不居中悬空。
     CGFloat panelX = CGRectGetMidX(iconFrame) <= width / 2.0
         ? CGRectGetMinX(iconFrame)
         : CGRectGetMaxX(iconFrame) - panelWidth;
     panelX = LCNPClamp(panelX, 16.0, MAX(16.0, width - panelWidth - 16.0));
-    // 纵向优先贴图标下方；下方放不下整卡才翻到图标上方（Dock 图标走这条）。
-    CGFloat panelY = CGRectGetMaxY(iconFrame) + 12.0;
-    if (panelY + panelHeight >
-        height - self.view.safeAreaInsets.bottom - 12.0) {
-        panelY = CGRectGetMinY(iconFrame) - 12.0 - panelHeight;
-    }
-    panelY = LCNPClamp(panelY, self.view.safeAreaInsets.top + 8.0,
-                       MAX(self.view.safeAreaInsets.top + 8.0,
-                           height - panelHeight -
-                               self.view.safeAreaInsets.bottom - 8.0));
+    // 纵向优先在图标上方弹出，与放大后的图标留 12 间距、绝不遮图标；
+    // 上方放不下整卡才翻到图标（连名称）下方。两侧都放不下时
+    // 选空间大的一侧并收矮卡片内滚，仍不压图标。
+    CGFloat cloneScale = 1.10;
+    CGRect scaledIconFrame = CGRectInset(
+        iconFrame,
+        -CGRectGetWidth(iconFrame) * (cloneScale - 1.0) / 2.0,
+        -CGRectGetHeight(iconFrame) * (cloneScale - 1.0) / 2.0);
+    CGFloat gap = 12.0;
+    CGFloat topLimit = self.view.safeAreaInsets.top + 8.0;
+    CGFloat bottomLimit = height - self.view.safeAreaInsets.bottom - 8.0;
+    CGFloat aboveBottom = CGRectGetMinY(scaledIconFrame) - gap;
+    CGFloat belowTop = MAX(CGRectGetMaxY(scaledIconFrame),
+                           CGRectGetMaxY(iconViewFrame)) + gap;
+    CGFloat aboveSpace = aboveBottom - topLimit;
+    CGFloat belowSpace = bottomLimit - belowTop;
+    BOOL placeAbove = aboveSpace >= desiredPanelHeight ||
+                      aboveSpace >= belowSpace;
+    CGFloat panelHeight = MIN(desiredPanelHeight,
+                              MAX(rowHeight + 12.0,
+                                  placeAbove ? aboveSpace : belowSpace));
+    CGFloat panelY = placeAbove ? aboveBottom - panelHeight : belowTop;
 
-    UIVisualEffectView *panel = LCNPCreateLiquidGlassView(32.0);
-    // 缩放锚点落在靠图标一侧，菜单像从图标下方长出来（原生口径）。
+    UIVisualEffectView *panel = LCNPCreateLiquidGlassView(28.0);
+    // 缩放锚点落在靠图标一侧，菜单像从图标处长出来（原生口径）。
     CGFloat anchorX = panelWidth > 0.0
         ? LCNPClamp((CGRectGetMidX(iconFrame) - panelX) / panelWidth,
                     0.0, 1.0)
         : 0.5;
-    CGFloat anchorY = panelY >= CGRectGetMaxY(iconFrame) ? 0.0 : 1.0;
+    CGFloat anchorY = placeAbove ? 1.0 : 0.0;
     panel.layer.anchorPoint = CGPointMake(anchorX, anchorY);
     panel.frame = CGRectMake(panelX, panelY, panelWidth, panelHeight);
     panel.layer.shadowColor = [UIColor blackColor].CGColor;
     panel.layer.shadowOpacity = 0.24;
-    panel.layer.shadowRadius = 30.0;
-    panel.layer.shadowOffset = CGSizeMake(0, 14);
+    panel.layer.shadowRadius = 24.0;
+    panel.layer.shadowOffset = CGSizeMake(0, 10);
+    panel.tag = 7303;
     [overlay addSubview:panel];
 
     UIScrollView *scroll = [[UIScrollView alloc]
@@ -5389,18 +5381,18 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         NSDictionary *action = actions[index];
         BOOL destructive = [action[@"destructive"] boolValue];
         UIButton *row = [UIButton buttonWithType:UIButtonTypeCustom];
-        row.frame = CGRectMake(8.0, index * rowHeight,
-                               panelWidth - 16.0, rowHeight);
+        row.frame = CGRectMake(6.0, index * rowHeight,
+                               panelWidth - 12.0, rowHeight);
         row.tag = index;
         row.accessibilityLabel = action[@"title"];
         UIImageView *symbolView = [[UIImageView alloc]
-            initWithFrame:CGRectMake(20.0, (rowHeight - 28.0) / 2.0,
-                                     32.0, 28.0)];
+            initWithFrame:CGRectMake(14.0, (rowHeight - 24.0) / 2.0,
+                                     26.0, 24.0)];
         symbolView.contentMode = UIViewContentModeScaleAspectFit;
         symbolView.tintColor = destructive ? [UIColor systemRedColor]
                                            : [UIColor labelColor];
         UIImageSymbolConfiguration *configuration =
-            [UIImageSymbolConfiguration configurationWithPointSize:23.0
+            [UIImageSymbolConfiguration configurationWithPointSize:20.0
                                                             weight:UIImageSymbolWeightRegular];
         symbolView.image =
             [UIImage systemImageNamed:action[@"symbol"] ?: @"app"
@@ -5409,10 +5401,10 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         symbolView.userInteractionEnabled = NO;
         [row addSubview:symbolView];
         UILabel *label = [[UILabel alloc]
-            initWithFrame:CGRectMake(66.0, 0.0, panelWidth - 110.0,
+            initWithFrame:CGRectMake(52.0, 0.0, panelWidth - 92.0,
                                      rowHeight)];
         label.text = action[@"title"];
-        label.font = [UIFont systemFontOfSize:20.0];
+        label.font = [UIFont systemFontOfSize:17.0];
         label.textColor = destructive ? [UIColor systemRedColor]
                                       : [UIColor labelColor];
         label.numberOfLines = 1;
@@ -5421,10 +5413,10 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         [row addSubview:label];
         if ([action[@"checked"] boolValue]) {
             UILabel *check = [[UILabel alloc]
-                initWithFrame:CGRectMake(panelWidth - 44.0, 0.0, 26.0,
+                initWithFrame:CGRectMake(panelWidth - 38.0, 0.0, 24.0,
                                          rowHeight)];
             check.text = @"✓";
-            check.font = [UIFont systemFontOfSize:20.0
+            check.font = [UIFont systemFontOfSize:17.0
                                            weight:UIFontWeightSemibold];
             check.textColor = [UIColor systemBlueColor];
             check.textAlignment = NSTextAlignmentCenter;
@@ -5433,7 +5425,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         }
         if (index < (NSInteger)actions.count - 1) {
             UIView *separator = [[UIView alloc] initWithFrame:
-                CGRectMake(66.0, rowHeight - 0.5, panelWidth - 82.0, 0.5)];
+                CGRectMake(52.0, rowHeight - 0.5, panelWidth - 64.0, 0.5)];
             separator.backgroundColor =
                 [UIColor colorWithWhite:0.0 alpha:0.10];
             separator.userInteractionEnabled = NO;
@@ -5450,24 +5442,62 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         [scroll addSubview:row];
     }
 
-    overlay.alpha = 0.0;
     [self.view addSubview:overlay];
     [self.view bringSubviewToFront:overlay];
     self.longPressMenuOverlayView = overlay;
+    // 原生触感：菜单浮起时一记轻震（同 iOS 长按预览）。
+    [[[UIImpactFeedbackGenerator alloc]
+        initWithStyle:UIImpactFeedbackStyleLight] impactOccurred];
     if (UIAccessibilityIsReduceMotionEnabled()) {
-        overlay.alpha = 1.0;
-        clone.transform = CGAffineTransformMakeScale(1.18, 1.18);
+        clone.transform = CGAffineTransformMakeScale(cloneScale, cloneScale);
     } else {
-        panel.transform = CGAffineTransformMakeScale(0.85, 0.85);
+        // 原生过渡分三层错峰，不是整层一起淡入生硬展示：
+        // ① 背景模糊+变暗先渐入退后；② 图标克隆原位浮起放大、
+        // 阴影渐显；③ 菜单晚 50ms 从靠图标一侧的锚点弹簧
+        // 长出来（缩小+贴近图标起步，展开到定位，轻微过冲）。
+        backdrop.alpha = 0.0;
+        panel.alpha = 0.0;
+        panel.transform = CGAffineTransformConcat(
+            CGAffineTransformMakeScale(0.80, 0.80),
+            CGAffineTransformMakeTranslation(0.0, placeAbove ? 14.0 : -14.0));
         clone.transform = CGAffineTransformIdentity;
+        clone.layer.shadowOpacity = 0.0;
+        panel.layer.shadowOpacity = 0.0;
         [UIView animateWithDuration:0.30 delay:0
-             usingSpringWithDamping:0.86 initialSpringVelocity:0.2
+                            options:UIViewAnimationOptionCurveEaseOut |
+                                    UIViewAnimationOptionBeginFromCurrentState
+                         animations:^{
+            backdrop.alpha = 1.0;
+        } completion:nil];
+        CABasicAnimation *cloneShadow =
+            [CABasicAnimation animationWithKeyPath:@"shadowOpacity"];
+        cloneShadow.fromValue = @0.0;
+        cloneShadow.toValue = @0.30;
+        cloneShadow.duration = 0.35;
+        [clone.layer addAnimation:cloneShadow forKey:@"lcnpMenuShadow"];
+        clone.layer.shadowOpacity = 0.30;
+        CABasicAnimation *panelShadow =
+            [CABasicAnimation animationWithKeyPath:@"shadowOpacity"];
+        panelShadow.fromValue = @0.0;
+        panelShadow.toValue = @0.24;
+        panelShadow.duration = 0.40;
+        panelShadow.beginTime = CACurrentMediaTime() + 0.05;
+        panelShadow.fillMode = kCAFillModeBackwards;
+        [panel.layer addAnimation:panelShadow forKey:@"lcnpMenuShadow"];
+        panel.layer.shadowOpacity = 0.24;
+        [UIView animateWithDuration:0.38 delay:0
+             usingSpringWithDamping:0.78 initialSpringVelocity:0.25
                             options:UIViewAnimationOptionBeginFromCurrentState
                          animations:^{
-            overlay.alpha = 1.0;
+            // 图标原位放大浮起（中心不动），同 iOS 原生长按。
+            clone.transform = CGAffineTransformMakeScale(cloneScale, cloneScale);
+        } completion:nil];
+        [UIView animateWithDuration:0.42 delay:0.05
+             usingSpringWithDamping:0.80 initialSpringVelocity:0.35
+                            options:UIViewAnimationOptionBeginFromCurrentState
+                         animations:^{
+            panel.alpha = 1.0;
             panel.transform = CGAffineTransformIdentity;
-            // 图标原位放大（中心不动），同 iOS 原生长按。
-            clone.transform = CGAffineTransformMakeScale(1.18, 1.18);
         } completion:nil];
     }
 }
@@ -5481,8 +5511,42 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     if (overlay == nil) return;
     self.longPressMenuOverlayView = nil;
     if (animated && !UIAccessibilityIsReduceMotionEnabled()) {
-        [UIView animateWithDuration:0.20 animations:^{
-            overlay.alpha = 0.0;
+        // 收起走弹出反向：菜单缩回靠图标一侧锚点并贴近图标
+        // 淡出、图标克隆落回原大小、背景模糊变暗渐退，
+        // 不是整层一起淡掉。打断弹出动画时从当前状态接续。
+        UIView *backdrop = nil;
+        UIView *clone = nil;
+        UIView *panel = nil;
+        for (UIView *subview in overlay.subviews) {
+            if (subview.tag == 7301) backdrop = subview;
+            else if (subview.tag == 7302) clone = subview;
+            else if (subview.tag == 7303) panel = subview;
+        }
+        BOOL placeAbove = panel != nil && clone != nil &&
+            CGRectGetMidY(panel.frame) < CGRectGetMidY(clone.frame);
+        void (^fadeShadow)(UIView *) = ^(UIView *layered) {
+            if (layered == nil) return;
+            CABasicAnimation *shadow =
+                [CABasicAnimation animationWithKeyPath:@"shadowOpacity"];
+            shadow.fromValue = @(layered.layer.shadowOpacity);
+            shadow.toValue = @0.0;
+            shadow.duration = 0.24;
+            [layered.layer addAnimation:shadow forKey:@"lcnpMenuShadow"];
+            layered.layer.shadowOpacity = 0.0;
+        };
+        fadeShadow(clone);
+        fadeShadow(panel);
+        [UIView animateWithDuration:0.24 delay:0
+             usingSpringWithDamping:0.90 initialSpringVelocity:0.1
+                            options:UIViewAnimationOptionBeginFromCurrentState
+                         animations:^{
+            backdrop.alpha = 0.0;
+            clone.transform = CGAffineTransformIdentity;
+            panel.alpha = 0.0;
+            panel.transform = CGAffineTransformConcat(
+                CGAffineTransformMakeScale(0.80, 0.80),
+                CGAffineTransformMakeTranslation(
+                    0.0, placeAbove ? 14.0 : -14.0));
         } completion:^(BOOL finished) {
             [overlay removeFromSuperview];
         }];
@@ -5687,15 +5751,6 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
                                      container:selectedContainer];
             }]];
         }
-        [actions addObject:[self glassMenuActionWithTitle:@"保存App图标"
-            symbol:@"square.and.arrow.down" destructive:NO handler:^{
-            [weakSelf saveIconForApp:app iconView:iconView];
-        }]];
-        [actions addObject:[self glassMenuActionWithTitle:@"创建AppClip"
-            symbol:@"appclip" destructive:NO handler:^{
-            [weakSelf showMessage:
-                @"创建AppClip 请回 LC 原生界面长按应用操作"];
-        }]];
         // LC 原版隐藏选项：普通应用「隐藏应用」，双击解锁后显示的
         // 隐藏应用「解锁隐藏应用」（取消隐藏并解锁）。
         if (app.isHidden) {
@@ -5783,25 +5838,6 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         }];
     } @catch (NSException *exception) {
         [self showMessage:@"打开数据文件夹失败"];
-    }
-}
-
-- (void)saveIconForApp:(LCNPAppModel *)app
-              iconView:(LCNPAppIconView *)iconView {
-    @try {
-        UIImage *icon = [app iconImage] ?: [iconView currentIconImage];
-        if (icon == nil || self.presentedViewController != nil) {
-            [self showMessage:@"图标还没加载好，稍后再试"];
-            return;
-        }
-        UIActivityViewController *share =
-            [[UIActivityViewController alloc]
-                initWithActivityItems:@[icon] applicationActivities:nil];
-        share.popoverPresentationController.sourceView = iconView;
-        share.popoverPresentationController.sourceRect = iconView.bounds;
-        [self presentViewController:share animated:YES completion:nil];
-    } @catch (NSException *exception) {
-        [self showMessage:@"保存图标失败"];
     }
 }
 
@@ -7015,16 +7051,6 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
     CGRect cell = [self cellFrameInScrollForIndex:index];
     CGRect frame = [self.scrollView convertRect:cell toView:self.view];
     switch ([LCNPSettings desktopLayoutMode]) {
-        case LCNPDesktopLayoutModeAnimeCard: {
-            CGFloat side = MIN(72.0, MAX(44.0, CGRectGetHeight(frame) - 64.0));
-            return CGPointMake(CGRectGetMidX(frame),
-                               CGRectGetMinY(frame) + 16.0 + side / 2.0);
-        }
-        case LCNPDesktopLayoutModeNativeList: {
-            CGFloat side = MIN(52.0, CGRectGetHeight(frame) - 16.0);
-            return CGPointMake(CGRectGetMinX(frame) + 14.0 + side / 2.0,
-                               CGRectGetMidY(frame));
-        }
         case LCNPDesktopLayoutModeSanHeYiGrid: {
             CGFloat side = MIN(58.0, MAX(40.0, CGRectGetHeight(frame) - 24.0));
             return CGPointMake(CGRectGetMinX(frame) + 14.0 + side / 2.0,
