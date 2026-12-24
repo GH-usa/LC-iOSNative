@@ -1289,14 +1289,22 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     } else {
         self.nameLabel.font = [UIFont systemFontOfSize:12.0];
         self.nameLabel.textAlignment = NSTextAlignmentCenter;
-        self.nameLabel.numberOfLines = 2;
+        // 手机竖屏紧凑格又窄又矮，塞不下两行标题：改单行
+        // 省略号截断，文字不压下一行图标；其余格（舒适/
+        // 标准/文件夹）格宽格高都够，保持两行不变。
+        BOOL singleLineLabel =
+            CGRectGetWidth(self.bounds) < 82.0 &&
+            CGRectGetHeight(self.bounds) <
+                CGRectGetWidth(self.iconImageView.frame) + 36.0;
+        self.nameLabel.numberOfLines = singleLineLabel ? 1 : 2;
         CGFloat labelY = CGRectGetMaxY(self.iconImageView.frame) + 3.0;
         // 标题框只给两行高：框太高时单行字在框内垂直居中、
         // textRect 起点随框高漂移，蓝点按它算就偏下对不齐
         // 名称首行。框高定死两行，点心与首行文字恒对齐。
         CGFloat labelHeight = MIN(
             MAX(0.0, CGRectGetHeight(self.bounds) - labelY),
-            ceil(self.nameLabel.font.lineHeight * 2.0));
+            ceil(self.nameLabel.font.lineHeight *
+                 (singleLineLabel ? 1.0 : 2.0)));
         self.nameLabel.frame = CGRectMake(2.0, labelY,
                                           CGRectGetWidth(self.bounds) - 4.0, labelHeight);
     }
@@ -4787,17 +4795,19 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         if (pitchY < basePitchY) pitchY = basePitchY;
         }
     } else {
-        // 极简图标 iPhone 竖屏一排四个，iPad 竖屏按宽度加列。
-        // 仅 iPhone 竖屏+标准密度按 iOS 原生大小
-        // 间距：图标 60（390 宽左右边距 30、图标间距 30；
-        // 375 宽边距/间距 27）；舒适/紧凑与横屏保持原几何
-        // （基准图标约 72、边距约 18）。Dock 不动。
+        // 极简图标 iPhone 竖屏舒适/标准一排四个、紧凑一排
+        // 五个，iPad 竖屏按宽度加列。仅 iPhone 竖屏+标准
+        // 密度按 iOS 原生大小间距：图标 60（390 宽左右
+        // 边距 30、图标间距 30；375 宽边距/间距 27）；
+        // 舒适与横屏保持原几何（基准图标约 72、边距约
+        // 18），紧凑单独收列距行距（见下）。Dock 不动。
         // 格宽=步距（含半个间距），标题/点按区随格走；
         // 原点左移半个间距差，使首尾图标外缘正好落在边距上。
         CGFloat iconSide = nativeIconSide;
         CGFloat edgeMargin =
             LCNPNativeEdgeMarginForScreenWidth(pageWidth);
         BOOL largeScreen = MIN(pageWidth, pageHeight) > 500.0;
+        BOOL phoneCompactPortrait = NO;
         CGFloat largePitchY = 0.0;
         if (largeScreen) {
             // iPad 大屏自适应（竖/横屏同口径）：列数必须
@@ -4859,7 +4869,45 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         } else {
             columns = 4;
             rows = [self rowCountForScrollHeight:pageHeight];
-            if ([LCNPSettings desktopLayoutDensity] == 0) {
+            if ([LCNPSettings desktopLayoutDensity] == 2) {
+                // 手机竖屏紧凑必须真紧凑，且分设备档：此前
+                // 只把图标收至 62、仍 4 列同边距，省下的
+                // 宽度全摊进横向间距（390 宽间距反涨到约
+                // 35），行数又被两行标题格高底线压回 5
+                // 行、纵向摊到约 115，比舒适还稀。按屏宽
+                // 分档定列数与图标，间距由屏宽反算落在约
+                // 19–26、边距约 14–17；行数按可用高度与
+                // 一排标题格高直接算（不走密度系数行数，
+                // 免得 375/393 这类高度被系数压少一行、
+                // 行距又摊大）。典型值：375 宽 5 列图标
+                // 50、间距约 24，812 高 7 行行距约 78；
+                // 390/393 宽 5 列图标 53、间距约 23–24、
+                // 7 行行距约 82；402 宽 5 列图标 55、间
+                // 距约 24、7 行行距约 85；428/430 宽 6
+                // 列图标 50、间距约 19、8 行行距约 82。
+                // 长名称单行省略号（见图标标题排版），
+                // 文字与下一行图标仍留约 10pt，不叠。
+                phoneCompactPortrait = YES;
+                if (pageWidth >= 420.0) {
+                    columns = 6; iconSide = 50.0;
+                } else if (pageWidth >= 402.0) {
+                    columns = 5; iconSide = 55.0;
+                } else if (pageWidth >= 390.0) {
+                    columns = 5; iconSide = 53.0;
+                } else if (pageWidth >= 375.0) {
+                    columns = 5; iconSide = 50.0;
+                } else if (pageWidth >= 360.0) {
+                    columns = 5; iconSide = 48.0;
+                } else if (pageWidth >= 340.0) {
+                    columns = 5; iconSide = 46.0;
+                } else {
+                    columns = 4; iconSide = 54.0;
+                }
+                edgeMargin = LCNPClamp(pageWidth * 0.04, 14.0, 18.0);
+                rows = (NSInteger)floor(
+                    MAX(0.0, pageHeight - 10.0) / (iconSide + 28.0));
+                rows = MAX(1, MIN(8, rows));
+            } else if ([LCNPSettings desktopLayoutDensity] == 0) {
                 // 标准密度原生几何：图标 60，边距随屏宽分档，
                 // 间距由屏宽反算（390→30、375→27、430→40）。
                 // 行数不变，图标变小后行间留白同步多出来。
@@ -4872,16 +4920,28 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         }
         if (!largeScreen &&
             [LCNPSettings desktopLayoutDensity] == 2) {
-            // 紧凑档不能只加行数还保持 72 图标：格高会被压到
-            // 标题压住下一行图标。图标收至 62，并按
-            // 图标 62 + 图文距 3 + 两行标题约 29 + 行间留白
-            // 反算最多行数，保证格高至少 98、文字与下一行
-            // 图标之间仍有数 pt 间距（iPad 竖/横屏同样适用）。
-            iconSide = MIN(iconSide, 62.0);
-            CGFloat minimumCellHeight = iconSide + 36.0;
-            NSInteger maximumRows = (NSInteger)floor(
-                MAX(0.0, pageHeight - 10.0) / minimumCellHeight);
-            rows = MIN(rows, MAX(1, maximumRows));
+            if (phoneCompactPortrait) {
+                // 手机竖屏紧凑标题单行：格高底线按图标 +
+                // 图文距 3 + 一行标题约 15 + 行间留白约
+                // 10 反算最多行数，文字不压下一行图标，
+                // 行距也不再被可用高度摊大。
+                CGFloat minimumCellHeight = iconSide + 28.0;
+                NSInteger maximumRows = (NSInteger)floor(
+                    MAX(0.0, pageHeight - 10.0) / minimumCellHeight);
+                rows = MIN(rows, MAX(1, maximumRows));
+            } else {
+                // 手机横屏紧凑不能只加行数还保持 72 图标：
+                // 格高会被压到标题压住下一行图标。图标收
+                // 至 62，并按图标 62 + 图文距 3 + 两行标题
+                // 约 29 + 行间留白反算最多行数，保证格高
+                // 至少 98、文字与下一行图标之间仍有数 pt
+                // 间距。
+                iconSide = MIN(iconSide, 62.0);
+                CGFloat minimumCellHeight = iconSide + 36.0;
+                NSInteger maximumRows = (NSInteger)floor(
+                    MAX(0.0, pageHeight - 10.0) / minimumCellHeight);
+                rows = MIN(rows, MAX(1, maximumRows));
+            }
         }
         CGFloat iconGap = (pageWidth - edgeMargin * 2.0 -
                            iconSide * (CGFloat)columns) /
