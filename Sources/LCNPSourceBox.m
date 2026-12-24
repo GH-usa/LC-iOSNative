@@ -14729,6 +14729,12 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
             [searchBox addSubview:_searchField];
             _chipsScroll = [[UIScrollView alloc] initWithFrame:CGRectZero];
             _chipsScroll.showsHorizontalScrollIndicator = NO;
+            // 源导航只在默认对齐范围（左右各留 16，同搜索框/下方卡片）内横滑：
+            // 视口本身内缩并裁剪，关回弹，标签不贴边、不滑出界。
+            _chipsScroll.clipsToBounds = YES;
+            _chipsScroll.bounces = NO;
+            _chipsScroll.alwaysBounceHorizontal = NO;
+            _chipsScroll.contentInset = UIEdgeInsetsZero;
             _chipsScroll.tag = 9003;
             [pageView addSubview:_chipsScroll];
             tableY = extraY + 46.0 + 8.0 + 42.0 + 6.0;
@@ -14989,7 +14995,17 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
     UIView *searchBox = [_pageViews[1] viewWithTag:9001];
     searchBox.frame = CGRectMake(16.0, 152.0, width - 32.0, 46.0);
     _searchField.frame = CGRectMake(38.0, 0, width - 32.0 - 48.0, 46.0);
-    _chipsScroll.frame = CGRectMake(0, 206.0, width, 42.0);
+    // 左右各留 16 间距：横滑范围与搜索框、下方卡片左右对齐，滑到头
+    // 首/末标签也停在间距内侧，不贴屏幕边。
+    _chipsScroll.frame = CGRectMake(16.0, 206.0,
+                                    MAX(0.0, width - 32.0), 42.0);
+    CGFloat chipsMaxOffset = MAX(0.0, _chipsScroll.contentSize.width -
+                                       _chipsScroll.bounds.size.width);
+    if (_chipsScroll.contentOffset.x < 0 ||
+        _chipsScroll.contentOffset.x > chipsMaxOffset) {
+        _chipsScroll.contentOffset = CGPointMake(
+            MIN(MAX(0.0, _chipsScroll.contentOffset.x), chipsMaxOffset), 0);
+    }
     UIButton *importButton = [_pageViews[3] viewWithTag:9006];
     UIButton *linkButton = [_pageViews[3] viewWithTag:9007];
     // 换主题后回源页布局即刷新两按钮主题色。
@@ -15613,7 +15629,8 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
                            @"name": [_store sourceNameForRecord:record],
                            @"urlString": record[@"urlString"] ?: @""}];
     }
-    CGFloat x = 16.0;
+    // 视口已内缩 16，内容从 0 起排，首标签正好落在左间距内侧。
+    CGFloat x = 0;
     for (NSDictionary *chip in chips) {
         BOOL selected = [_sourceFilterID ?: @"" isEqualToString:chip[@"id"]];
         UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom];
@@ -15650,7 +15667,15 @@ static UILabel *LCNPSBSourceChipLabel(NSString *text, UIColor *tint, BOOL compac
         [_chipsScroll addSubview:button];
         x += chipWidth + 8.0;
     }
-    _chipsScroll.contentSize = CGSizeMake(x + 8.0, 42.0);
+    // x 已含末标签后的 8 间隔，扣掉后末标签右缘与内容尾齐平：
+    // 滑到头时末标签停在右间距内侧，不多滑出一段空白。
+    CGFloat chipsContentWidth = MAX(0.0, x - 8.0);
+    _chipsScroll.contentSize = CGSizeMake(chipsContentWidth, 42.0);
+    CGFloat chipsMaxOffset = MAX(0.0, chipsContentWidth -
+                                       _chipsScroll.bounds.size.width);
+    if (_chipsScroll.contentOffset.x > chipsMaxOffset) {
+        _chipsScroll.contentOffset = CGPointMake(chipsMaxOffset, 0);
+    }
 }
 
 - (void)chipTapped:(UIButton *)sender {
@@ -17032,7 +17057,9 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
     } else if ([LCNPSBString(job[@"errorMessage"]) hasPrefix:@"服务器限流"]) {
         notice = job[@"errorMessage"];
         noticeColor = [UIColor systemOrangeColor];
-    } else if (active && jobSpeed > 0) {
+    } else if (compact && active && jobSpeed > 0) {
+        // 非网格列表的速度已在进度胶囊里显示，灰字再写一遍会重复且被胶囊挡住；
+        // 网格胶囊只显示百分比，灰字速度保留。
         notice = LCNPSBSpeed(jobSpeed);
         noticeColor = [UIColor secondaryLabelColor];
     }
