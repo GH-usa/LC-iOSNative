@@ -30,6 +30,8 @@ static void LCNPEntryAttempt(void) {
         if ([LCNPEnv isHostProcess]) {
             // 插件默认多任务：宿主一进来就打开 LC 全局多任务启动，
             // 未单独指定为否/经典模式的应用都多客体保活。
+            // 先装应用设置合并保护，再建桌面：宿主旧内存 save 不冲插件设置。
+            [LCNPEnv installAppInfoSaveMergeProtection];
             [LCNPEnv ensureMultitaskLaunchDefaultsWithVirtualWindow:NO];
             [[LCNPDesktopManager sharedManager] installDesktop];
             [[LCNPGuestManager sharedManager] startHostMonitoring];

@@ -1520,16 +1520,10 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 - (void)handleMinusTapForIconView:(LCNPAppIconView *)iconView;
 - (void)enterEditMode;
 - (void)exitEditMode;
-- (BOOL)shouldLaunchInMultitaskForApp:(LCNPAppModel *)app;
 - (void)ensureDefaultMultitaskLaunchForApp:(LCNPAppModel *)app;
 - (void)closeRunningApp:(LCNPAppModel *)app;
 - (void)openDataFolderForApp:(LCNPAppModel *)app
                    container:(NSString *)containerFolder;
-- (void)launchApp:(LCNPAppModel *)app
-         iconView:(LCNPAppIconView *)iconView
-oppositeMultitask:(BOOL)currentlyMultitask;
-- (void)copyLaunchURLForApp:(LCNPAppModel *)app
-                  container:(NSString *)containerFolder;
 - (void)saveIconForApp:(LCNPAppModel *)app
               iconView:(LCNPAppIconView *)iconView;
 /// 长按重命名/换图标/恢复默认三项（桌面与文件夹成员菜单共用）。
@@ -5661,17 +5655,12 @@ oppositeMultitask:(BOOL)currentlyMultitask;
                 [weakSelf closeRunningApp:app];
             }]];
         }
-        // 删除项放菜单前部一眼可见，走原删除确认（confirmDeleteApp）。
-        [actions addObject:[self glassMenuActionWithTitle:@"删除应用"
-            symbol:@"trash" destructive:YES handler:^{
-            [weakSelf confirmDeleteApp:app];
-        }]];
         [actions addObject:[self glassMenuActionWithTitle:@"应用设置"
             symbol:@"gear" destructive:NO handler:^{
             [weakSelf presentAppSettingsForApp:app];
         }]];
         [self addCustomizationActionsTo:actions app:app closeFolder:NO];
-        // LC 原生菜单原有选项一并保留（容器/数据/多任务/主屏幕/设置）。
+        // LC 原生菜单原有选项一并保留（容器/数据/主屏幕/设置）。
         NSString *selectedContainer =
             [LCNPEnv selectedContainerFolderNameForApp:app];
         NSArray<NSDictionary *> *containers = [LCNPEnv containersForApp:app];
@@ -5698,20 +5687,6 @@ oppositeMultitask:(BOOL)currentlyMultitask;
                                      container:selectedContainer];
             }]];
         }
-        BOOL multitask = [self shouldLaunchInMultitaskForApp:app];
-        [actions addObject:[self
-            glassMenuActionWithTitle:multitask ? @"启动" : @"多任务"
-            symbol:multitask ? @"play.fill" : @"macwindow.badge.plus"
-            destructive:NO handler:^{
-            [weakSelf launchApp:app
-                      iconView:iconView
-             oppositeMultitask:multitask];
-        }]];
-        [actions addObject:[self glassMenuActionWithTitle:@"复制启动链接"
-            symbol:@"link" destructive:NO handler:^{
-            [weakSelf copyLaunchURLForApp:app
-                                container:selectedContainer];
-        }]];
         [actions addObject:[self glassMenuActionWithTitle:@"保存App图标"
             symbol:@"square.and.arrow.down" destructive:NO handler:^{
             [weakSelf saveIconForApp:app iconView:iconView];
@@ -5734,6 +5709,11 @@ oppositeMultitask:(BOOL)currentlyMultitask;
                 [weakSelf hideAppFromDesktop:app];
             }]];
         }
+        // 删除排应用菜单最后（编辑主屏幕/取消之前），走原删除确认。
+        [actions addObject:[self glassMenuActionWithTitle:@"删除应用"
+            symbol:@"trash" destructive:YES handler:^{
+            [weakSelf confirmDeleteApp:app];
+        }]];
     }
     [actions addObject:[self glassMenuActionWithTitle:@"编辑主屏幕"
         symbol:@"apps.iphone" destructive:NO handler:^{
@@ -5742,24 +5722,6 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     [actions addObject:[self glassMenuActionWithTitle:@"取消"
         symbol:@"xmark" destructive:NO handler:^{}]] ;
     [self showGlassMenuForIconView:iconView actions:actions];
-}
-
-- (BOOL)shouldLaunchInMultitaskForApp:(LCNPAppModel *)app {
-    @try {
-        NSDictionary *info = [LCNPEnv appInfoDictionaryForApp:app];
-        if ([info[@"classicMode"] boolValue]) {
-            return NO; // 明确经典模式的应用不强行多任务
-        }
-        NSInteger specified = [info[@"MultitaskSpecified"] integerValue];
-        if (specified == 1) {
-            return NO; // MultitaskSpecifiedNo：用户为此应用单独关了
-        }
-        // specified=2 或未指定（0）都默认多任务：WU 口径默认就应该是
-        // 多任务的，不能再跟随 LC 全局开关关着就单客体启动、关掉已有应用。
-        return YES;
-    } @catch (NSException *exception) {
-        return YES;
-    }
 }
 
 - (void)ensureDefaultMultitaskLaunchForApp:(LCNPAppModel *)app {
@@ -5778,7 +5740,7 @@ oppositeMultitask:(BOOL)currentlyMultitask;
         // 客体创建前预置原生坞折叠：标题栏首帧不露、灰坞不出现。
         [[LCNPGuestManager sharedManager] suppressNativeMultitaskChrome];
     } @catch (NSException *exception) {
-        // 写不下也不挡启动；shouldLaunch 口径仍按默认多任务显示。
+        // 写不下也不挡启动。
     }
 }
 
@@ -5822,49 +5784,6 @@ oppositeMultitask:(BOOL)currentlyMultitask;
     } @catch (NSException *exception) {
         [self showMessage:@"打开数据文件夹失败"];
     }
-}
-
-/// 多任务⇄启动：临时写 MultitaskSpecified 再走启动链接，几秒后恢复原值。
-- (void)launchApp:(LCNPAppModel *)app
-         iconView:(LCNPAppIconView *)iconView
-oppositeMultitask:(BOOL)currentlyMultitask {
-    @try {
-        NSDictionary *info = [LCNPEnv appInfoDictionaryForApp:app];
-        id original = info[@"MultitaskSpecified"];
-        NSNumber *temporary = currentlyMultitask ? @1 : @2;
-        BOOL wrote = [LCNPEnv setAppInfoValue:temporary
-                                       forKey:@"MultitaskSpecified"
-                                          app:app];
-        [self handleIconTap:iconView];
-        if (wrote) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                         (int64_t)(5.0 * NSEC_PER_SEC)),
-                           dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-                [LCNPEnv setAppInfoValue:original
-                                  forKey:@"MultitaskSpecified"
-                                     app:app];
-            });
-        }
-    } @catch (NSException *exception) {
-        [self handleIconTap:iconView];
-    }
-}
-
-- (void)copyLaunchURLForApp:(LCNPAppModel *)app
-                  container:(NSString *)containerFolder {
-    NSString *scheme = [LCNPEnv currentAppURLScheme] ?: @"livecontainer";
-    NSCharacterSet *querySafe = [NSCharacterSet
-        characterSetWithCharactersInString:
-            @"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"];
-    NSMutableString *url = [NSMutableString stringWithFormat:
-        @"%@://livecontainer-launch?bundle-name=%@", scheme,
-        [app.folderName stringByAddingPercentEncodingWithAllowedCharacters:querySafe]];
-    if (containerFolder.length > 0) {
-        [url appendFormat:@"&container-folder-name=%@",
-            [containerFolder stringByAddingPercentEncodingWithAllowedCharacters:querySafe]];
-    }
-    [UIPasteboard generalPasteboard].string = url;
-    [self showMessage:@"启动链接已复制"];
 }
 
 - (void)saveIconForApp:(LCNPAppModel *)app

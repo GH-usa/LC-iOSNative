@@ -12204,7 +12204,8 @@ didCompleteWithError:(NSError *)error {
     // 当前页，宿主选项框必须在当前页弹选新装/覆盖/终止，
     // 不能跳去原版 LC 弹窗。派发前夺回 key window 并盯守：
     // 宿主弹窗若挂到原生窗口，盯守把它搬回当前插件页重弹
-    // （见 manualPromptWatcherTick）；选完立刻回桌面。
+    // （见 manualPromptWatcherTick）；选新装/覆盖回桌面，
+    // 选终止安装留在当前页面。
     // 同包预判没认出时也盯，防弹窗无人搬走跳原版。
     if (manualImport) {
         [[LCNPDesktopManager sharedManager] reclaimKeyWindow];
@@ -12708,7 +12709,8 @@ didCompleteWithError:(NSError *)error {
         return;
     }
     // 认领全部选项：先走宿主原 handler（新装/覆盖落位或
-    // 终止中止），选完立刻回插件桌面，不停原版 LC/源页。
+    // 终止中止）；选新装/覆盖立刻回插件桌面，选终止留在
+    // 当前页面，不停原版 LC。
     // 任一 handler 取不到就整框不碰、回退原弹窗，绝不
     // 半包装把选择弄丢。
     NSMutableArray<NSDictionary *> *captured = [NSMutableArray array];
@@ -12745,9 +12747,18 @@ didCompleteWithError:(NSError *)error {
                 ^(UIAlertAction *tappedAction) {
                     original(tappedAction);
                     if (terminate) {
+                        // 选终止安装：不回桌面，留在当前页面
+                        // （下载页/源下载页），原包保留可重发。
+                        // 只夺回插件 key 窗口防宿主把界面带去
+                        // 原版 LC，不切桌面、不记已回桌面。
                         [weakSelf
                             noteManualPromptTerminatedForJobID:jobID];
+                        [[LCNPDesktopManager sharedManager]
+                            reclaimKeyWindow];
+                        return;
                     }
+                    // 选新装/覆盖：原逻辑，选完立刻回桌面
+                    // 看图标安装进度。
                     NSDictionary *job =
                         [[LCNPSBDownloadEngine sharedEngine]
                             jobWithID:jobID];
@@ -12770,7 +12781,7 @@ didCompleteWithError:(NSError *)error {
         alert.view.window == presenter.view.window;
     if (presenter == nil || onPluginPage) {
         // 已在当前插件页（或拿不到当前页回退原框）：原地
-        // 包装全部选项，选完回桌面。
+        // 包装全部选项，选新装/覆盖回桌面、选终止留本页。
         @try {
             for (NSDictionary *item in captured) {
                 UIAlertAction *action = item[@"action"];
@@ -15750,7 +15761,32 @@ heightForRowAtIndexPath:(NSIndexPath *)indexPath {
     // 还要一行忽略原因，行高比普通卡多留一截防重叠。
     if ([kind isEqualToString:@"ignored"]) return grid ? 120.0 : 96.0;
     if ([kind isEqualToString:@"recent"]) return grid ? 104.0 : 88.0;
-    if ([kind isEqualToString:@"download"]) return grid ? 136.0 : 118.0;
+    if ([kind isEqualToString:@"download"]) {
+        if (!grid) {
+            // 列表卡高自适应：无提示行卡高 100，有失败/
+            // 限流提示行卡高 117，上下留白同为 10，
+            // 下方大片留白收起。
+            for (NSDictionary *job in row[@"entries"]) {
+                if ([job[@"state"] isEqualToString:@"failed"] ||
+                    [LCNPSBString(job[@"errorMessage"])
+                        hasPrefix:@"服务器限流"]) {
+                    return 125.0;
+                }
+            }
+            return 108.0;
+        }
+        // 网格卡高自适应：已完成且无提示行时收起下方
+        // 留白（卡高 108，上下留白同为 10）；进行中/
+        // 失败要给速度/错误提示行留位，卡高 124。
+        for (NSDictionary *job in row[@"entries"]) {
+            if (![job[@"state"] isEqualToString:@"completed"] ||
+                [LCNPSBString(job[@"errorMessage"])
+                    hasPrefix:@"服务器限流"]) {
+                return 132.0;
+            }
+        }
+        return 116.0;
+    }
     if ([kind isEqualToString:@"empty"]) return 240.0;
     if ([kind isEqualToString:@"banner"]) return 52.0;
     if ([kind isEqualToString:@"clipboard"]) return 64.0;
@@ -16885,22 +16921,24 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
         date != nil && date.timeIntervalSince1970 > 0
             ? LCNPSBRelativeDate(date, NO, YES) : @"",
         11.5, UIFontWeightRegular, [UIColor tertiaryLabelColor]);
-    dateLabel.frame = CGRectMake(compact ? 12.0 : textX,
-                                 height - 24.0, textWidth, 15.0);
+    // 日期左、按钮右同一行：日期宽度收到按钮左缘之前，
+    // 完整日期（如 2026-12-22）不被按钮遮住。
+    CGFloat dateX = compact ? 12.0 : textX;
+    dateLabel.frame = CGRectMake(dateX, height - 24.0,
+        MAX(0.0, width - 76.0 - dateX - 8.0), 15.0);
     [card addSubview:dateLabel];
     // 与已是最新状态胶囊统一：打开绿底、白字、13pt 半粗，
     // 圆角取高度一半的真胶囊（旧蓝按钮圆角 18 大于半高，
     // 两端被压成尖角椭圆）。认不准的「已更新」同形灰底。
     UIButton *action = LCNPSBBlueCapsule(app != nil ? @"打开" : @"已更新",
                                          nil);
-    // 按钮宽度不变（网格 92、列表 104），改为缩高度
-    // （网格 26→20、列表 30→20）并上移到来源行与
-    // 日期之间的空带：来源行下缘 50，按钮顶 51 不压
-    // 来源行；网格按钮底 71 在日期上缘 72 之上不压
-    // 日期，列表日期在左侧与右侧按钮不横向重叠。
+    // 按钮高度恢复原样（网格 26、列表 30），长度缩短
+    // （网格 92→64、列表 104→64），与日期同一行：
+    // 按钮中心对齐日期行中心（height-24+7.5），日期在
+    // 左、按钮在右，完整日期露出、排版成一列。
     action.frame = compact
-        ? CGRectMake(width - 104.0, height - 45.0, 92.0, 20.0)
-        : CGRectMake(width - 116.0, height - 29.0, 104.0, 20.0);
+        ? CGRectMake(width - 76.0, height - 29.5, 64.0, 26.0)
+        : CGRectMake(width - 76.0, height - 31.5, 64.0, 30.0);
     LCNPSBApplyFlatStyle(action, action.frame.size.height / 2.0,
         app != nil ? [UIColor systemGreenColor]
                    : [UIColor tertiarySystemFillColor]);
@@ -16983,18 +17021,26 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
     // 图标缩小、文字右移收窄、提示整行、底部按钮自适应，
     // 名称 / 版本·大小 / 来源 / 进度互不重叠。
     CGFloat sideMargin = compact ? 10.0 : 14.0;
-    CGFloat iconSize = compact ? 48.0 : 54.0;
+    // 网格：图标与右边三行文字整块对齐——图标 52 高，
+    // 名称/版本/来源行高与间距自适应排满同样的 52
+    // （20+1+15+1+15），上下缘齐平（y 10–62）。
+    // 列表：图标自适应调小到 46，与右边三行文字整块
+    // 对齐（19+1+13+1+13=47≈46，y 10–56/57）。
+    CGFloat iconSize = compact ? 52.0 : 46.0;
     LCNPSBIconView *icon = [[LCNPSBIconView alloc]
         initWithFrame:CGRectMake(sideMargin, 10.0, iconSize, iconSize)];
     [icon configureWithURLString:job[@"iconURL"] name:job[@"appName"]
                             tint:[UIColor systemBlueColor]
                        localPath:job[@"localIconPath"]];
     [card addSubview:icon];
-    CGFloat textX = compact ? 66.0 : 80.0;
+    CGFloat textX = 70.0;
     CGFloat textWidth = MAX(0.0, width - textX - sideMargin);
-    UILabel *name = LCNPSBLabel(job[@"appName"], compact ? 15.0 : 16.0,
+    UILabel *name = LCNPSBLabel(job[@"appName"], 15.0,
                                 UIFontWeightSemibold, [UIColor labelColor]);
-    name.frame = CGRectMake(textX, compact ? 10.0 : 8.0, textWidth, 21.0);
+    name.frame = CGRectMake(textX, 10.0, textWidth,
+                            compact ? 20.0 : 19.0);
+    name.adjustsFontSizeToFitWidth = YES;
+    name.minimumScaleFactor = 0.85;
     [card addSubview:name];
     long long total = [job[@"totalBytes"] longLongValue];
     long long downloaded = [[LCNPSBDownloadEngine sharedEngine]
@@ -17043,16 +17089,20 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
             versionText.length > 0 ? versionText : @"?",
             LCNPSBBytes(total > 0 ? total : downloaded)];
     }
-    UILabel *versionLabel = LCNPSBLabel(versionLine, compact ? 11.0 : 12.0,
+    UILabel *versionLabel = LCNPSBLabel(versionLine, compact ? 11.0 : 11.5,
                                         UIFontWeightRegular,
                                         [UIColor secondaryLabelColor]);
-    versionLabel.frame = CGRectMake(textX, compact ? 32.0 : 30.0,
-                                    textWidth, 16.0);
+    versionLabel.frame = CGRectMake(textX, compact ? 31.0 : 30.0,
+                                    textWidth, compact ? 15.0 : 13.0);
+    // 长状态文字（如已终止安装提示）完整显示不被遮：
+    // 文字整行宽，必要时微缩字号。
+    versionLabel.adjustsFontSizeToFitWidth = YES;
+    versionLabel.minimumScaleFactor = 0.85;
     [card addSubview:versionLabel];
     UILabel *sourceChip = LCNPSBSourceChipLabel(sourceText,
         LCNPSBColorFromHex(sourceTint), compact);
-    sourceChip.frame = CGRectMake(textX, compact ? 49.0 : 47.0,
-                                  textWidth, 16.0);
+    sourceChip.frame = CGRectMake(textX, compact ? 47.0 : 44.0,
+                                  textWidth, compact ? 15.0 : 13.0);
     [card addSubview:sourceChip];
     // 错误/限流退避单独一行，不再挤掉版本和来源。
     NSString *notice = nil;
@@ -17072,8 +17122,8 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
         UILabel *noticeLabel = LCNPSBLabel(notice, 11.5, UIFontWeightMedium,
                                            noticeColor);
         noticeLabel.frame = compact
-            ? CGRectMake(sideMargin, 70.0, width - sideMargin * 2.0, 15.0)
-            : CGRectMake(textX, 63.0, textWidth, 15.0);
+            ? CGRectMake(sideMargin, 66.0, width - sideMargin * 2.0, 15.0)
+            : CGRectMake(textX, 59.0, textWidth, 14.0);
         [card addSubview:noticeLabel];
     }
     __weak typeof(self) weakSelf = self;
@@ -17095,8 +17145,11 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
         CGFloat pillWidth = compact
             ? MIN(128.0, MAX(0.0, width - sideMargin * 2.0))
             : MIN(168.0, MAX(0.0, width - textX - sideMargin));
+        // 胶囊底距与上方留白一致（同为 10），在文字下方，
+        // 不遮版本/来源文字。
         LCNPSBStatePill *pill = [[LCNPSBStatePill alloc] initWithFrame:
-            CGRectMake(pillX, height - 40.0, pillWidth, 28.0)];
+            CGRectMake(pillX, height - 38.0,
+                       pillWidth, 28.0)];
         [pill configureWithState:pillState compact:compact];
         pill.onTap = ^{
             if ([job[@"state"] isEqualToString:@"paused"]) [engine resumeJob:job];
@@ -17219,12 +17272,9 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
             iconButtonCount * (iconButtonWidth + buttonGap));
         CGFloat titleButtonWidth = MIN(titleAvailable,
                                        MAX(64.0, titleNeeded));
-        // 无提示行时按钮跟来源文字对齐：列表全宽卡按钮与
-        // 来源行同行、靠右（来源标签收窄到按钮左缘之前，
-        // 不被压住）；网格半宽卡同行放不下三个按钮加来源
-        // 文字（会截断来源），改为按钮行左缘与来源文字
-        // 左缘对齐、贴在来源行下方。有失败提示时保持原位，
-        // 避免压住提示文字。
+        // 列表：三个按钮移到文字下方靠右，版本/来源文字
+        // 整行完整显示不被遮；网格半宽卡按钮行左缘与
+        // 来源文字左缘对齐、贴在来源行下方。
         BOOL alignWithSource = notice.length == 0;
         CGFloat buttonsTotalWidth = 0.0;
         for (UIButton *button in buttons) {
@@ -17238,12 +17288,6 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
         if (alignWithSource && compact) {
             buttonsLeft = MAX(buttonMargin,
                               MIN(textX, buttonsLeft));
-        }
-        if (alignWithSource && !compact) {
-            CGRect sourceFrame = sourceChip.frame;
-            sourceFrame.size.width = MAX(0.0,
-                buttonsLeft - textX - 8.0);
-            sourceChip.frame = sourceFrame;
         }
         CGFloat buttonX = buttonsLeft + buttonsTotalWidth;
         for (UIButton *button in buttons) {
@@ -17261,10 +17305,11 @@ moveRowAtIndexPath:(NSIndexPath *)sourceIndexPath
                 }
             }
             buttonX -= buttonWidth;
-            // 列表：按钮中心与来源行中心（y 47+8=55）对齐，
-            // 按钮高 28 故 y=41；网格：贴来源行下方 y=74。
-            CGFloat buttonY = !alignWithSource ? height - 40.0
-                : compact ? 74.0 : 41.0;
+            // 按钮锚卡底，底距与上方留白一致（同为 10）：
+            // 列表无提示卡高 100 按钮 y=62 在来源行下缘
+            // 57 之下，有提示卡高 117 按钮 y=79 在提示行
+            // 下缘 73 之下；网格同理不压文字/提示。
+            CGFloat buttonY = height - 38.0;
             button.frame = CGRectMake(buttonX, buttonY, buttonWidth, 28.0);
             [card addSubview:button];
             buttonX -= buttonGap;

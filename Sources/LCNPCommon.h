@@ -173,6 +173,9 @@ BOOL LCNPInstanceMethodSignatureMatches(Class _Nullable cls,
 /// 双击应用数量解锁隐藏应用前的锁定验证（照 LC authenticateUser：设备主人验证，
 /// 面容/触控/密码；没设密码视为通过）。completion 在主线程回调。
 + (void)authenticateHiddenAppsWithCompletion:(void (^)(BOOL success))completion;
+/// 给宿主 LCAppInfo save 装合并保护：保存前重读磁盘合并插件改动，
+/// 宿主刚改的键优先。宿主进程入口调用，重复调用无副作用。
++ (void)installAppInfoSaveMergeProtection;
 /// 读某应用 LCAppInfo.plist 全部键（读不到返回空字典）。
 + (NSDictionary *)appInfoDictionaryForApp:(LCNPAppModel *)app;
 /// 写 LCAppInfo.plist 一个键（保留其余键，二进制原子写并回读校验；value 为 nil 则删键）。

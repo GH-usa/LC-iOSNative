@@ -1837,6 +1837,184 @@ void LCNPMarkAppOpenedForUpdates(LCNPAppModel *app) {
 
 #pragma mark - LCNPEnv
 
+
+#pragma mark - 宿主 LCAppInfo 保存合并保护
+
+// 应用设置冲突修复：插件与原生 LC 读写同一份 LCAppInfo.plist。
+// 插件每次现读现写单个键；宿主 LCAppInfo 只在 init 时读进内存 _info，
+// 之后 setter 改内存、save 整表写回，从不重读磁盘。宿主内存是插件改
+// 设置之前创建的旧份时，启动应用写 lastLaunched 等任一次 save 都会把
+// 插件刚改的键（MultitaskSpecified 多任务选否等全部开关）冲回旧值，
+// 表现就是开关变回去、不生效。
+// 保护：swizzle 宿主 -[LCAppInfo save]，保存前重读磁盘合并：
+//   基线 = 该实例上次保存/初始化时的磁盘快照（关联对象存）；
+//   内存相对基线变了的键 = 宿主刚改，宿主优先；
+//   磁盘相对基线变了、或插件 setAppInfoValue 登记过的键 = 外部改动，
+//   磁盘优先。合并结果写回内存 _info 再走原 save，宿主 getter 也同步。
+// 插件全部应用设置开关都走 setAppInfoValue 登记，覆盖全部键。
+
+static IMP LCNPAppInfoOrigSaveIMP = NULL;
+static IMP LCNPAppInfoOrigInitIMP = NULL;
+static BOOL LCNPAppInfoMergeInstalled = NO;
+static NSMutableDictionary<NSString *, NSMutableDictionary *> *
+    LCNPAppInfoExternalWrites = nil;
+static const void *LCNPAppInfoBaselineKey = &LCNPAppInfoBaselineKey;
+
+static BOOL LCNPAppInfoValuesEqual(id a, id b) {
+    if (a == b) return YES;
+    if (a == nil || b == nil) return NO;
+    return [a isEqual:b];
+}
+
+static id LCNPAppInfoHostValue(id target, NSString *key) {
+    @try {
+        return [target valueForKey:key];
+    } @catch (NSException *exception) {
+        return nil;
+    }
+}
+
+static NSMutableDictionary *LCNPAppInfoHostInfoDict(id target) {
+    id info = LCNPAppInfoHostValue(target, @"info");
+    if (![info isKindOfClass:[NSDictionary class]]) {
+        Ivar ivar = class_getInstanceVariable([target class], "_info");
+        if (ivar != NULL) {
+            info = object_getIvar(target, ivar);
+        }
+    }
+    return [info isKindOfClass:[NSMutableDictionary class]] ? info : nil;
+}
+
+static NSString *LCNPAppInfoHostPlistPath(id target) {
+    id bundlePath = LCNPAppInfoHostValue(target, @"bundlePath");
+    if (![bundlePath isKindOfClass:[NSString class]] ||
+        [bundlePath length] == 0) {
+        Ivar ivar = class_getInstanceVariable([target class], "_bundlePath");
+        if (ivar != NULL) {
+            bundlePath = object_getIvar(target, ivar);
+        }
+    }
+    if (![bundlePath isKindOfClass:[NSString class]] ||
+        [bundlePath length] == 0) {
+        return nil;
+    }
+    if ([bundlePath hasSuffix:@"LCAppInfo.plist"]) {
+        return bundlePath;
+    }
+    return [bundlePath stringByAppendingPathComponent:@"LCAppInfo.plist"];
+}
+
+static void LCNPAppInfoRecordExternalWrite(NSString *path, NSString *key,
+                                           id value) {
+    if (path.length == 0 || key.length == 0) return;
+    @synchronized ([LCNPEnv class]) {
+        if (LCNPAppInfoExternalWrites == nil) {
+            LCNPAppInfoExternalWrites = [NSMutableDictionary dictionary];
+        }
+        NSMutableDictionary *writes = LCNPAppInfoExternalWrites[path];
+        if (writes == nil) {
+            writes = [NSMutableDictionary dictionary];
+            LCNPAppInfoExternalWrites[path] = writes;
+        }
+        writes[key] = value != nil ? [value copy] : [NSNull null];
+    }
+}
+
+static void LCNPAppInfoMergeBeforeSave(id target) {
+    @try {
+        NSMutableDictionary *memory = LCNPAppInfoHostInfoDict(target);
+        NSString *path = LCNPAppInfoHostPlistPath(target);
+        if (memory == nil || path.length == 0) return;
+        NSDictionary *disk = [NSDictionary dictionaryWithContentsOfFile:path];
+        if (![disk isKindOfClass:[NSDictionary class]]) return;
+        NSDictionary *baseline =
+            objc_getAssociatedObject(target, LCNPAppInfoBaselineKey);
+        NSDictionary *external = nil;
+        @synchronized ([LCNPEnv class]) {
+            external = [LCNPAppInfoExternalWrites[path] copy];
+        }
+        NSMutableSet<NSString *> *keys = [NSMutableSet set];
+        [keys addObjectsFromArray:memory.allKeys];
+        [keys addObjectsFromArray:disk.allKeys];
+        if (baseline != nil) [keys addObjectsFromArray:baseline.allKeys];
+        if (external != nil) [keys addObjectsFromArray:external.allKeys];
+        NSMutableDictionary *merged = [memory mutableCopy];
+        for (NSString *key in keys) {
+            id memoryValue = memory[key];
+            id diskValue = disk[key];
+            if (LCNPAppInfoValuesEqual(memoryValue, diskValue)) continue;
+            BOOL hostChanged = baseline != nil &&
+                !LCNPAppInfoValuesEqual(memoryValue, baseline[key]);
+            id recorded = external[key];
+            BOOL externalRecorded = recorded != nil &&
+                ((recorded == [NSNull null] && diskValue == nil) ||
+                 LCNPAppInfoValuesEqual(diskValue, recorded));
+            BOOL diskChanged = baseline != nil &&
+                !LCNPAppInfoValuesEqual(diskValue, baseline[key]);
+            // 宿主刚改优先；否则外部（插件）改动以磁盘为准。
+            // 无基线时只认插件登记过的键，避免把宿主未保存的新值误判。
+            if (!hostChanged && (externalRecorded || diskChanged)) {
+                if (diskValue == nil) {
+                    [merged removeObjectForKey:key];
+                } else {
+                    merged[key] = diskValue;
+                }
+            }
+        }
+        if (![merged isEqualToDictionary:memory]) {
+            [memory removeAllObjects];
+            [memory addEntriesFromDictionary:merged];
+        }
+        // 本次保存后基线与登记都以合并结果为准。
+        objc_setAssociatedObject(target, LCNPAppInfoBaselineKey,
+                                 [merged copy],
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if (external.count > 0) {
+            @synchronized ([LCNPEnv class]) {
+                NSMutableDictionary *writes =
+                    LCNPAppInfoExternalWrites[path];
+                for (NSString *key in external) {
+                    if ([writes[key] isEqual:external[key]]) {
+                        [writes removeObjectForKey:key];
+                    }
+                }
+                if (writes.count == 0) {
+                    [LCNPAppInfoExternalWrites removeObjectForKey:path];
+                }
+            }
+        }
+    } @catch (NSException *exception) {
+        // 合并失败不挡宿主保存，退回原行为。
+    }
+}
+
+static void LCNPAppInfoSaveSwizzled(id target, SEL selector) {
+    LCNPAppInfoMergeBeforeSave(target);
+    if (LCNPAppInfoOrigSaveIMP != NULL) {
+        ((void (*)(id, SEL))LCNPAppInfoOrigSaveIMP)(target, selector);
+    }
+}
+
+static id LCNPAppInfoInitSwizzled(id target, SEL selector, id bundlePath) {
+    id result = LCNPAppInfoOrigInitIMP != NULL
+        ? ((id (*)(id, SEL, id))LCNPAppInfoOrigInitIMP)(target, selector,
+                                                        bundlePath)
+        : target;
+    @try {
+        // 初始化时内存与磁盘一致，记基线供 save 时分辨谁刚改。
+        NSString *path = LCNPAppInfoHostPlistPath(result);
+        NSDictionary *disk = path.length > 0
+            ? [NSDictionary dictionaryWithContentsOfFile:path] : nil;
+        if ([disk isKindOfClass:[NSDictionary class]]) {
+            objc_setAssociatedObject(result, LCNPAppInfoBaselineKey,
+                                     [disk copy],
+                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+    } @catch (NSException *exception) {
+    }
+    return result;
+}
+
 @implementation LCNPEnv
 
 #pragma mark 进程判定
@@ -2064,6 +2242,33 @@ void LCNPMarkAppOpenedForUpdates(LCNPAppModel *app) {
     }
 }
 
+
++ (void)installAppInfoSaveMergeProtection {
+    @try {
+        if (LCNPAppInfoMergeInstalled) return;
+        Class cls = NSClassFromString(@"LCAppInfo");
+        if (cls == Nil) return;
+        Method save = class_getInstanceMethod(cls, @selector(save));
+        if (save == NULL) return;
+        const char *encoding = method_getTypeEncoding(save);
+        // 只接 void save，签名对不上宁可不装也不乱换实现。
+        if (encoding == NULL || encoding[0] != 'v') return;
+        LCNPAppInfoOrigSaveIMP =
+            method_setImplementation(save, (IMP)LCNPAppInfoSaveSwizzled);
+        Method init = class_getInstanceMethod(
+            cls, NSSelectorFromString(@"initWithBundlePath:"));
+        if (init != NULL) {
+            const char *initEncoding = method_getTypeEncoding(init);
+            if (initEncoding != NULL && initEncoding[0] == '@') {
+                LCNPAppInfoOrigInitIMP = method_setImplementation(
+                    init, (IMP)LCNPAppInfoInitSwizzled);
+            }
+        }
+        LCNPAppInfoMergeInstalled = YES;
+    } @catch (NSException *exception) {
+    }
+}
+
 + (NSString *)lcAppInfoPathForApp:(LCNPAppModel *)app {
     if (app == nil || app.appURL == nil) {
         return nil;
@@ -2118,10 +2323,14 @@ void LCNPMarkAppOpenedForUpdates(LCNPAppModel *app) {
             return NO;
         }
         NSDictionary *verify = [NSDictionary dictionaryWithContentsOfFile:path];
-        if (value == nil) {
-            return verify[key] == nil;
+        BOOL verified = value == nil ? verify[key] == nil
+                                     : [verify[key] isEqual:value];
+        if (verified) {
+            // 登记外部改动，宿主 save 合并时磁盘值优先，不被旧内存冲掉。
+            [self installAppInfoSaveMergeProtection];
+            LCNPAppInfoRecordExternalWrite(path, key, value);
         }
-        return [verify[key] isEqual:value];
+        return verified;
     } @catch (NSException *exception) {
         return NO;
     }
