@@ -4693,24 +4693,31 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     CGFloat nativeIconSide = LCNPNativeIconSideForScreenWidth(pageWidth);
     if (layoutMode != LCNPDesktopLayoutModeNative) {
         // iOS 桌面网格几何（边距左右 16/上 12/下 22）：
-        // 2 列、图标 58、间距 14、行距 16、卡高 92。
+        // 手机竖屏 2 列、图标 58、间距 14、行距 16、卡高 92；
+        // iPad 竖屏（宽 >500）自适应一排 3 列，卡片不再被
+        // 拉成一整条（768 宽卡约 236、820 宽卡约 253）。
         CGFloat spacing = 14.0;
-        columns = 2; itemHeight = 92.0;
+        columns = pageWidth > 500.0 && !landscape ? 3 : 2;
+        itemHeight = 92.0;
         if (landscape) {
-            // 横屏/iPad 宽屏加列，卡片不被拉成一整条：
-            // 每列目标宽约 340，列数随宽度算。
-            CGFloat targetColumnWidth = 340.0;
+            // 横屏按宽度自适应加列：每列目标宽约 300，
+            // iPad 横屏（1024 起）至少 3 列、1366 宽 4 列；
+            // 手机横屏仍 2 列，几何不变。
+            CGFloat targetColumnWidth = 300.0;
             NSInteger wideColumns = (NSInteger)floor(
                 (pageWidth - 32.0 + spacing) /
                 (targetColumnWidth + spacing));
             columns = MAX(columns, MIN(4, wideColumns));
+            if (pageWidth >= 1000.0) columns = MAX(columns, 3);
         }
         // 布局密度：缩放卡高与间距，紧凑档一屏多放几行；
         // 行距再均摊填满可用高度，桌面下方不留一大块空位。
         CGFloat factor = [LCNPSettings desktopLayoutDensityFactor];
-        spacing = MAX(6.0, spacing * factor);
-        itemHeight = MAX(48.0, floor(itemHeight * factor));
-        CGFloat rowSpacing = MAX(8.0, 16.0 * factor);
+        // 紧凑档也留底线间距：卡片横向至少 10、行间至少 12，
+        // 卡高至少 84，图标与右侧文字不贴、不叠。
+        spacing = MAX(10.0, spacing * factor);
+        itemHeight = MAX(84.0, floor(itemHeight * factor));
+        CGFloat rowSpacing = MAX(12.0, 16.0 * factor);
         originX = 16.0; originY = 12.0;
         itemWidth = floor((pageWidth - 32.0 -
                            spacing * (columns - 1)) / columns);
@@ -4750,15 +4757,21 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
             iconSide = MIN(iconSide, MAX(48.0, floor(cellHeight - 24.0)));
             nativeIconSide = iconSide;
         } else if (pageWidth > 500.0) {
-            // iPad 竖屏自适应：固定 5 列（大哥定），不再
-            // 4 列把间距拉得过宽。图标保持 72 不走标准密度
-            // 60 缩小档，边距同横屏口径（屏宽 3% 钳 20–40），
-            // 间距由屏宽反算均摊。行数仍按可用高度算
+            // iPad 竖屏自适应：列数按屏宽算，不写死。
+            // 以图标 72 + 目标间距约 32 为步距反算列数
+            // （744/768/820 宽约 7 列、1024 宽约 9 列，
+            // 钳 5–9 列），间距再由屏宽反算均摊，不再
+            // 4/5 列把间距拉得过宽。图标保持 72 不走标准
+            // 密度 60 缩小档，边距同横屏口径（屏宽 3%
+            // 钳 20–40）。行数仍按可用高度算
             // （rowCountForScrollHeight 已随高度/密度自适应，
             // iPad 竖屏约 8 行）。
-            columns = 5;
-            rows = [self rowCountForScrollHeight:pageHeight];
             edgeMargin = LCNPClamp(pageWidth * 0.03, 20.0, 40.0);
+            columns = (NSInteger)floor(
+                (pageWidth - edgeMargin * 2.0 + 32.0) /
+                (iconSide + 32.0));
+            columns = MAX(5, MIN(9, columns));
+            rows = [self rowCountForScrollHeight:pageHeight];
         } else {
             columns = 4;
             rows = [self rowCountForScrollHeight:pageHeight];
@@ -4772,6 +4785,18 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
                            : pageWidth >= 375.0 ? 27.0
                            : pageWidth >= 340.0 ? 24.0 : 20.0;
             }
+        }
+        if ([LCNPSettings desktopLayoutDensity] == 2) {
+            // 紧凑档不能只加行数还保持 72 图标：格高会被压到
+            // 标题压住下一行图标。图标收至 62，并按
+            // 图标 62 + 图文距 3 + 两行标题约 29 + 行间留白
+            // 反算最多行数，保证格高至少 98、文字与下一行
+            // 图标之间仍有数 pt 间距（iPad 竖/横屏同样适用）。
+            iconSide = MIN(iconSide, 62.0);
+            CGFloat minimumCellHeight = iconSide + 36.0;
+            NSInteger maximumRows = (NSInteger)floor(
+                MAX(0.0, pageHeight - 10.0) / minimumCellHeight);
+            rows = MIN(rows, MAX(1, maximumRows));
         }
         CGFloat iconGap = (pageWidth - edgeMargin * 2.0 -
                            iconSide * (CGFloat)columns) /
