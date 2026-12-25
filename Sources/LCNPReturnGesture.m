@@ -26,6 +26,8 @@ static char kLCNPReturnGestureKey;
 
 static const CGFloat LCNPReturnUpDistance = 110.0;   // 两指平均上滑距离（pt）
 static const CGFloat LCNPReturnMaxDrift = 60.0;      // 允许的左右漂移（pt）
+/// 每根手指至少要往上走的距离，防止「双指缩放时中心被带着上移」误触发。
+static const CGFloat LCNPReturnFingerUpDistance = 30.0;
 static const NSTimeInterval LCNPReturnMaxDuration = 1.4; // 最长用时（秒）
 static const NSTimeInterval LCNPReturnCooldown = 1.5;    // 两次触发最小间隔
 
@@ -63,6 +65,7 @@ static void LCNPTriggerReturnHome(void) {
 @property (nonatomic, assign) BOOL tracking;
 @property (nonatomic, assign) CGPoint startPoint;
 @property (nonatomic, assign) NSTimeInterval startTime;
+@property (nonatomic, strong) NSMutableDictionary<NSValue *, NSValue *> *fingerStarts;
 @end
 
 @implementation LCNPReturnGestureRecognizer
@@ -113,6 +116,7 @@ static NSInteger LCNPActiveTouchCount(NSSet<UITouch *> *touches) {
 - (void)resetTracking {
     self.tracking = NO;
     self.startTime = 0;
+    [self.fingerStarts removeAllObjects];
 }
 
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
@@ -129,6 +133,18 @@ static NSInteger LCNPActiveTouchCount(NSSet<UITouch *> *touches) {
     self.tracking = YES;
     self.startTime = CACurrentMediaTime();
     self.startPoint = LCNPAveragePoint(all, host);
+    if (self.fingerStarts == nil) {
+        self.fingerStarts = [NSMutableDictionary dictionary];
+    }
+    [self.fingerStarts removeAllObjects];
+    for (UITouch *touch in all) {
+        UITouchPhase phase = touch.phase;
+        if (phase != UITouchPhaseBegan && phase != UITouchPhaseMoved && phase != UITouchPhaseStationary) {
+            continue;
+        }
+        NSValue *key = [NSValue valueWithPointer:(__bridge void *)touch];
+        self.fingerStarts[key] = [NSValue valueWithCGPoint:[touch locationInView:host]];
+    }
 }
 
 - (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
@@ -155,7 +171,24 @@ static NSInteger LCNPActiveTouchCount(NSSet<UITouch *> *touches) {
         [self resetTracking];
         return;
     }
-    if (dy <= -LCNPReturnUpDistance && fabs(dx) <= LCNPReturnMaxDrift) {
+    BOOL everyFingerUp = (self.fingerStarts.count == 2);
+    if (everyFingerUp) {
+        for (NSValue *key in self.fingerStarts) {
+            UITouch *touch = (__bridge UITouch *)key.pointerValue;
+            UITouchPhase phase = touch.phase;
+            if (phase == UITouchPhaseEnded || phase == UITouchPhaseCancelled) {
+                everyFingerUp = NO;
+                break;
+            }
+            CGPoint now = [touch locationInView:host];
+            CGPoint start = self.fingerStarts[key].CGPointValue;
+            if (now.y - start.y > -LCNPReturnFingerUpDistance) {
+                everyFingerUp = NO;
+                break;
+            }
+        }
+    }
+    if (everyFingerUp && dy <= -LCNPReturnUpDistance && fabs(dx) <= LCNPReturnMaxDrift) {
         [self resetTracking];
         if (self.handler) {
             self.handler();
