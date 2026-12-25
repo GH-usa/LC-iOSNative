@@ -2,13 +2,7 @@ name: Build dylib
 
 # 产物：artifact（需登录下载）+ Release lc-latest（匿名可下）。
 on:
-  push:
-    branches: [main, lcmod-build]
-    paths:
-      - "Sources/**"
-      - "scripts/**"
-      - "VERSION"
-      - ".github/workflows/build.yml"
+  # 只保留手动触发：日常构建走 build-linux.yml（ubuntu runner 不排队）。
   workflow_dispatch:
 
 permissions:
