@@ -92,9 +92,18 @@ static void LCNPEntryScheduleHostRetry(void) {
     });
 }
 
+// [LCMod] 入口改成 +[LCNPEntryLoad load]：和 LC-SanHeYi / LCOS 一样在类加载时
+// 立刻执行，比 constructor 更早，也不依赖 Info.plist 里的 NSPrincipalClass。
+// 第一件事就把日志写出来，方便确认 dylib 到底有没有被注入。
 __attribute__((constructor))
 static void LCNPEntryPoint(void) {
     @try {
+        LCNPDebugLogWrite(@"entry attempt #%d live=%d host=%d classic=%d bundle=%@",
+                          (int)LCNPEntryAttempts,
+                          (int)[LCNPEnv isLiveProcess],
+                          (int)[LCNPEnv isHostProcess],
+                          (int)[LCNPEnv isClassicGuestProcess],
+                          [[NSBundle mainBundle] bundleIdentifier]);
         [[NSNotificationCenter defaultCenter]
             addObserverForName:UIWindowDidBecomeVisibleNotification
                         object:nil
