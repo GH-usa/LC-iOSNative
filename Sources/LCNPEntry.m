@@ -76,9 +76,32 @@ static void LCNPEntryAttempt(void) {
     }
 }
 
+// [LCMod] 照 LC-SanHeYi 的做法：窗口从隐藏变可见时再补一次，最多 12 次。
+// 旧代码只在冷启动后 0.5s 尝试一次，场景没就绪就永远没桌面。
+static NSInteger LCNPEntryHostRetries = 0;
+
+static void LCNPEntryScheduleHostRetry(void) {
+    if (LCNPEntryHostRetries >= 12) {
+        return;
+    }
+    LCNPEntryHostRetries += 1;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        LCNPDebugLogWrite(@"host retry #%d", (int)LCNPEntryHostRetries);
+        LCNPEntryAttempt();
+    });
+}
+
 __attribute__((constructor))
 static void LCNPEntryPoint(void) {
     @try {
+        [[NSNotificationCenter defaultCenter]
+            addObserverForName:UIWindowDidBecomeVisibleNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification *note) {
+            LCNPEntryScheduleHostRetry();
+        }];
         dispatch_async(dispatch_get_main_queue(), ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
                                          (int64_t)(0.5 * NSEC_PER_SEC)),

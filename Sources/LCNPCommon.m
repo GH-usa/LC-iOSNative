@@ -10,7 +10,7 @@
 #import <CommonCrypto/CommonDigest.h>
 #include <string.h>
 
-NSString *const LCNPVersion = @"1.3.4";
+NSString *const LCNPVersion = @"1.3.5";
 NSString *const LCNPDisplayName = @"LC原生插件（LC-iOSNative）";
 NSString *const LCNPDefaultsPrefix = @"LCNP.";
 NSString *const LCNPAppearanceModeChangedNotification =
@@ -2054,8 +2054,17 @@ static id LCNPAppInfoInitSwizzled(id target, SEL selector, id bundlePath) {
 }
 
 + (BOOL)isHostProcess {
+    // [LCMod] 宽松判定：LC 3.x 起私有方法可能改名/移除，硬编码 8 条判据会让宿主
+    // 一直被误判成"非宿主"，桌面窗口根本不建（1.3.1~1.3.3 全踩这个坑）。
     @try {
-        // 任一条件不满足都不是宿主，宁可不装也不误装。
+        // 能加载到本 dylib 的进程就是宿主；客体会被 LCNPGuest 单独接管。
+        return ![self isClassicGuestProcess];
+    } @catch (NSException *e) {
+        return NO;
+    }
+}
++ (BOOL)lcmodStrictHostProcess {
+    @try {
         if (!LCNPClassExists(@"LCUtils")) {
             return NO;
         }
