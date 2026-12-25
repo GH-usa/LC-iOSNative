@@ -9224,12 +9224,20 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
 }
 
 - (void)handleDidBecomeActive {
-    if (!self.installRequested) {
-        return;
-    }
+    // === LCMod: 启动/回前台一律拉起插件桌面 ===
+    // 原版靠 installRequested（只有客体进程才置 YES），宿主 App 冷启动进来是 NO，
+    // 于是这里直接 return，桌面窗口从来不创建 —— 用户看到的就是原生界面。
     if (self.desktopWindow == nil) {
-        [self installDesktop];
-        return;
+        self.installRequested = YES;
+        [self startObservingActiveIfNeeded];
+        [self installDesktop];      // 无场景时会自己等 didBecomeActive 再试
+        if (self.desktopWindow == nil) {
+            return;
+        }
+    }
+    if (!self.installRequested) {
+        self.installRequested = YES;
+        if (!self.scanning) [self startObservingActiveIfNeeded];
     }
     if ([self consumePendingHomeDesktopIfNeeded]) {
         return;
@@ -9241,8 +9249,15 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
             [self.desktopViewController prepareForForegroundReturn];
         } @catch (NSException *exception) {
         }
-        // 前台恢复必回桌面：原版窗口可能在后台期间被顶成 key/盖住桌面。
-        if (![[LCNPGuestManager sharedManager] hasVisibleGuestWindow]) {
+        // LCMod: 不管原生界面是否"看起来可见"，插件开着就把桌面亮出来。
+        if ([self lcmodDesktopShouldStayVisible]) {
+            [self clearLaunchVisuals];
+            self.desktopWindow.windowLevel = UIWindowLevelNormal + 1.0;
+            self.desktopWindow.alpha = 1.0;
+            self.desktopWindow.hidden = NO;
+            [self.desktopWindow makeKeyAndVisible];
+            self.mode = LCNPDesktopModeVisible;
+        } else if (![[LCNPGuestManager sharedManager] hasVisibleGuestWindow]) {
             [self clearLaunchVisuals];
             self.desktopWindow.windowLevel = UIWindowLevelNormal + 1.0;
             self.desktopWindow.alpha = 1.0;
@@ -9250,6 +9265,17 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
         }
     } else if (self.mode == LCNPDesktopModeAutoHiddenByGuest ||
                self.mode == LCNPDesktopModeUnderGuest) {
+        // LCMod: 插件开着就别让"客人可见"把桌面留在后台。
+        if ([self lcmodDesktopShouldStayVisible]) {
+            [self clearLaunchVisuals];
+            self.desktopWindow.windowLevel = UIWindowLevelNormal + 1.0;
+            self.desktopWindow.alpha = 1.0;
+            self.desktopWindow.hidden = NO;
+            [self.desktopWindow makeKeyAndVisible];
+            self.mode = LCNPDesktopModeVisible;
+            [self refreshApps];
+            return;
+        }
         // 客体在后台已关/最小化、轮询没赶上：前台当场恢复，不等下一轮。
         if (![[LCNPGuestManager sharedManager] hasVisibleGuestWindow]) {
             [self showDesktopAfterGuestDismissed];
