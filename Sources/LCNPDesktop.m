@@ -9193,6 +9193,12 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
             self.desktopWindow = window;
             self.mode = LCNPDesktopModeVisible;
             [window makeKeyAndVisible];
+            // 桌面窗口已上屏：即使 App 列表还在后台扫，也保证 0.35s 后黑幕必撤
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                         (int64_t)(0.35 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                LCNPLaunchShieldReveal();
+            });
             if ([self consumePendingHomeDesktopIfNeeded]) {
                 return;
             }
