@@ -7,6 +7,7 @@
 #import "LCNPSettings.h"
 #import "LCNPFloatingBall.h"
 #import "LCNPLaunchShield.h"
+#import "LCNPNativeUninstall.h"
 #import <QuartzCore/QuartzCore.h>
 #import <PhotosUI/PhotosUI.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
@@ -6649,7 +6650,28 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
     __weak typeof(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.55 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
-        [weakSelf presentNativeUninstallGuideForName:name batch:batch];
+        if (batch) {
+            [weakSelf presentNativeUninstallGuideForName:name batch:YES];
+        } else {
+            [weakSelf attemptNativeUninstallTriggerForName:name attempts:4];
+        }
+    });
+}
+
+/// 优先替用户点开 LC 自己的卸载入口（弹出它的确认框），成功就不打扰；
+/// 目标 App 不在可视列表里、或 LC 版本结构对不上时退回文字引导。
+- (void)attemptNativeUninstallTriggerForName:(NSString *)name attempts:(NSInteger)attempts {
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.7 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (LCNPNativeUninstallTriggerForAppName(name)) {
+            return;
+        }
+        if (attempts > 1) {
+            [weakSelf attemptNativeUninstallTriggerForName:name attempts:attempts - 1];
+            return;
+        }
+        [weakSelf presentNativeUninstallGuideForName:name batch:NO];
     });
 }
 
