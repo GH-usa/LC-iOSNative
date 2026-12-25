@@ -17,6 +17,10 @@ NS_ASSUME_NONNULL_BEGIN
 /// 桌面当前是否显示（自动被客体盖住或逃生隐藏时为 NO）。
 @property (nonatomic, readonly, getter=isDesktopVisible) BOOL desktopVisible;
 
+/// 桌面可见时返回「能把弹窗呈现给人的 VC」（桌面页顶层，已消解已呈现链）。
+/// 桌面不可见/窗口未挂载时返回 nil，调用方按原路径弹。
+- (nullable UIViewController *)lcnpAlertPresenterIfVisible;
+
 /// 后台重扫应用并刷新桌面。
 - (void)refreshApps;
 /// 逃生口：隐藏桌面回 LC 原生界面，显示可拖动的「桌面」浮动按钮。

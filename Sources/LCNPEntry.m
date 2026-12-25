@@ -6,6 +6,7 @@
 #import "LCNPDesktop.h"
 #import "LCNPGuest.h"
 #import "LCNPFloatingBall.h"
+#import "LCNPLaunchShield.h"
 
 static BOOL LCNPEntryInstalled = NO;
 static NSInteger LCNPEntryAttempts = 0;
@@ -72,9 +73,12 @@ static void LCNPEntryAttempt(void) {
 __attribute__((constructor))
 static void LCNPEntryPoint(void) {
     @try {
+        // 第一时间挂上冷启动遮罩/弹窗重定向：此刻 LC 的 UIWindow 还没建，
+        // 等它 makeKeyAndVisible 时黑幕同步盖上，原生界面一帧都不露。
+        LCNPLaunchShieldInstall();
         dispatch_async(dispatch_get_main_queue(), ^{
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                         (int64_t)(0.5 * NSEC_PER_SEC)),
+                                         (int64_t)(0.05 * NSEC_PER_SEC)),
                            dispatch_get_main_queue(), ^{
                 LCNPEntryAttempt();
             });

@@ -6,6 +6,7 @@
 #import "LCNPGuest.h"
 #import "LCNPSettings.h"
 #import "LCNPFloatingBall.h"
+#import "LCNPLaunchShield.h"
 #import <QuartzCore/QuartzCore.h>
 #import <PhotosUI/PhotosUI.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
@@ -9121,10 +9122,26 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
             self.mode == LCNPDesktopModeUnderGuest);
 }
 
+// 把弹窗呈现到「人真正看得见的那一层」：桌面窗口在最上面时，
+// LC 从原生 VC 弹的 UIAlertController 会被桌面盖死，这里换呈现源。
+- (UIViewController *)lcnpAlertPresenterIfVisible {
+    if (![self isDesktopVisible]) return nil;
+    UIViewController *vc = self.desktopViewController;
+    if (!vc || !vc.isViewLoaded) return nil;
+    if (vc.view.window != self.desktopWindow) return nil;
+    NSInteger guard = 0;
+    while (vc.presentedViewController && guard++ < 8) {
+        vc = vc.presentedViewController;
+    }
+    return vc;
+}
+
 - (void)installDesktop {
     dispatch_async(dispatch_get_main_queue(), ^{
         @try {
             self.installRequested = YES;
+            // 宿主窗口可能已经可见（swizzle 没赶上），先把黑幕补上再搭桌面
+            LCNPLaunchShieldEnsure();
             [self startObservingActiveIfNeeded];
             if (self.desktopWindow != nil) {
                 if ([self consumePendingHomeDesktopIfNeeded]) {
@@ -9264,6 +9281,8 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
                     // 旧扫描模型落地不能把新名冲回原名。
                     [LCNPEnv applyAppCustomizationsToApps:apps];
                     [self.desktopViewController applyApps:apps];
+                    // 首屏图标已落地，撤掉冷启动黑幕
+                    LCNPLaunchShieldReveal();
                 } @catch (NSException *exception) {
                     // 刷新失败保持旧列表。
                 }
