@@ -54,15 +54,15 @@ jobs:
             echo "== compile =="
             for f in Sources/*.m; do
               echo "-- $f"
-              clang -target arm64-apple-ios16.0 -isysroot "$SDK" \
+              clang -target arm64-apple-ios15.0 -isysroot "$SDK" \
                 -fobjc-arc -fblocks -Oz -g0 -fvisibility=hidden \
                 -Wno-incomplete-implementation \
                 -I Sources -c "$f" -o "obj/$(basename "$f" .m).o" \
                 || exit 1
             done
             echo "== link =="
-            ld64.lld -dylib -arch arm64 \
-              -platform_version ios 16.0 16.5 \
+            ld64.lld -dylib -arch arm64 -x -S \
+              -platform_version ios 15.0 16.5 \
               -install_name "@rpath/LC-iOSNative.dylib" \
               -undefined dynamic_lookup \
               -o "dist/LC-iOSNative_v${VERSION}.dylib" obj/*.o
@@ -110,6 +110,7 @@ jobs:
           F="dist/LC-iOSNative_v${VERSION}.dylib"
           SHA=$(sha256sum "$F" | awk '{print $1}')
           gh release view lc-latest >/dev/null 2>&1 || gh release create lc-latest -t "LC-iOSNative latest" -n "最新构建"
-          gh release upload lc-latest "$F" --clobber
+          cp "$F" dist/LC-iOSNative-latest.dylib
+          gh release upload lc-latest "$F" dist/LC-iOSNative-latest.dylib --clobber
           echo "sha256 $SHA"
           echo "https://github.com/${GITHUB_REPOSITORY}/releases/download/lc-latest/LC-iOSNative_v${VERSION}.dylib"
