@@ -48,3 +48,7 @@ fr[10].save("/var/minis/workspace/lc_launch_145_mid.png")
 fr[10].save("/var/minis/attachments/lc_launch_145.gif",save_all=True,
             append_images=fr[11:],duration=32,loop=0)
 print("ok")
+import os
+os.makedirs('/tmp/pv',exist_ok=True)
+for k in range(90):
+    frame(0.033*k).save('/tmp/pv/f%03d.png'%k)
