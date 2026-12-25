@@ -1,9 +1,9 @@
 name: Build dylib
 
-# 只出测试包 artifact，不发 Release。
+# 产物：artifact（需登录下载）+ Release lc-latest（匿名可下）。
 on:
   push:
-    branches: [main]
+    branches: [main, lcmod-build]
     paths:
       - "Sources/**"
       - "scripts/**"
@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: build-${{ github.ref }}
@@ -20,7 +20,9 @@ concurrency:
 
 jobs:
   build:
-    runs-on: macos-15
+    # 用 Intel 版 macOS runner：arm64（macos-latest）排队常年拿不到机，
+    # 而 xcrun --sdk iphoneos clang -arch arm64 交叉编译在 Intel 机器上同样可用。
+    runs-on: macos-15-intel
     timeout-minutes: 25
     steps:
       - name: Checkout
@@ -83,3 +85,15 @@ jobs:
             dist/SHA256SUMS.txt
             logs/build.log
           if-no-files-found: error
+
+      # artifact 需要登录才能下载，所以再挂一份到 Release（匿名可下）：
+      # https://github.com/GH-usa/LC-iOSNative/releases/download/lc-latest/...
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          V="$(tr -d '[:space:]' < VERSION)"
+          gh release create lc-latest --title "LC-iOSNative 最新构建" \
+            --notes "v$V build ${{ github.run_number }}（${{ github.sha }}）" --latest=false 2>/dev/null || true
+          cp "dist/LC-iOSNative_v$V.dylib" dist/LC-iOSNative-latest.dylib
+          gh release upload lc-latest "dist/LC-iOSNative_v$V.dylib" dist/LC-iOSNative-latest.dylib dist/SHA256SUMS.txt --clobber

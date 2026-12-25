@@ -10,7 +10,7 @@
 #import <CommonCrypto/CommonDigest.h>
 #include <string.h>
 
-NSString *const LCNPVersion = @"1.3";
+NSString *const LCNPVersion = @"1.4";
 NSString *const LCNPDisplayName = @"LC原生插件（LC-iOSNative）";
 NSString *const LCNPDefaultsPrefix = @"LCNP.";
 NSString *const LCNPAppearanceModeChangedNotification =
@@ -1818,6 +1818,7 @@ void LCNPMarkAppOpenedForUpdates(LCNPAppModel *app) {
 @interface LCNPEnv ()
 + (id)guestAppIdObject;
 + (BOOL)hasGuestMarkerObject:(id)object;
++ (BOOL)lcnpLegacyIsHostProcess;
 + (NSUserDefaults *)hostGroupDefaults;
 + (BOOL)boolValueFromObject:(id)object;
 + (nullable LCNPAppModel *)modelForAppURL:(NSURL *)appURL
@@ -2054,6 +2055,38 @@ static id LCNPAppInfoInitSwizzled(id target, SEL selector, id bundlePath) {
 }
 
 + (BOOL)isHostProcess {
+    // 旧实现要求 LC 的 6 个私有方法（isLiveProcess / lcGuestAppId /
+    // guestAppInfo / isSideStore / lcMainBundle …）全部存在，任一缺失就返回 NO。
+    // LC 3.x 上这些 selector 不全，宿主被误判成"非宿主"，插件桌面干脆不安装
+    // —— 表现就是"打开 LC 一直停在原生 App 列表"。
+    // 新口径：只做"正向客体识别"，能确认是客体才返回 NO，其余一律当宿主。
+    // 想回到旧行为：NSUserDefaults 置 lcnpStrictHostProcess = YES。
+    @try {
+        if ([[NSUserDefaults standardUserDefaults] boolForKey:@"lcnpStrictHostProcess"]) {
+            return [self lcnpLegacyIsHostProcess];
+        }
+        if (!LCNPClassExists(@"LCUtils")) {
+            return NO;
+        }
+        Class defaultsClass = [NSUserDefaults class];
+        SEL liveSelector = NSSelectorFromString(@"isLiveProcess");
+        if ([defaultsClass respondsToSelector:liveSelector] && [self isLiveProcess]) {
+            return NO;
+        }
+        if ([self hasGuestMarkerObject:[self guestAppIdObject]]) {
+            return NO;
+        }
+        if ([self hasGuestMarkerObject:
+                LCNPCallObjectClassMethod(@"NSUserDefaults", @"guestAppInfo")]) {
+            return NO;
+        }
+        return YES;
+    } @catch (NSException *exception) {
+        return NO;
+    }
+}
+
++ (BOOL)lcnpLegacyIsHostProcess {
     @try {
         // 任一条件不满足都不是宿主，宁可不装也不误装。
         if (!LCNPClassExists(@"LCUtils")) {
