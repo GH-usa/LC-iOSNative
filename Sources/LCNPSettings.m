@@ -100,6 +100,7 @@ static void LCNPStabilizeAlertBackground(UIView *view) {
 + (BOOL)launchAnimationEnabled { return [self boolForKey:@"module.launchAnimation"]; }
 // 悬浮球未选过时默认开启；用户已手动关过则尊重存值。
 + (BOOL)floatingBallEnabled {
+    return NO; // 悬浮球功能已整体移除
     return [self boolForKey:@"module.floatingBall" defaultValue:YES];
 }
 + (BOOL)dockEnabled { return [self boolForKey:@"module.dock"]; }
@@ -1698,7 +1699,7 @@ titleForFooterInSection:(NSInteger)section {
     if (section == 0) {
         // 悬浮球入口 + 后台保活入口（三合一设置页）+ 功能开关
         // + 隐藏应用说明 + 原生设置入口。原保活单开关已去掉。
-        return 3 + (NSInteger)[self switchRows].count + 2;
+        return 2 + (NSInteger)[self switchRows].count + 2;
     }
     if (section == 1) return 6;
     if (section == 2) return (NSInteger)[self updateRows].count;
@@ -1717,17 +1718,10 @@ titleForFooterInSection:(NSInteger)section {
         if (indexPath.row == 0) {
             LCNPConfigureNativeCell(cell,
                 LCNPSymbolSquareImage(@"iphone", [UIColor systemTealColor]),
-                @"LC 原生界面", @"隐藏插件桌面，点浮动「桌面」按钮可回来");
+                @"LC 原生界面", @"隐藏插件桌面，重开 LC 即恢复");
             return cell;
         }
         if (indexPath.row == 1) {
-            LCNPConfigureNativeCell(cell,
-                LCNPSymbolSquareImage(@"circle.circle.fill", [UIColor systemOrangeColor]),
-                @"悬浮球", @"单击竖列、双击切换卡、长按关闭全部");
-            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-            return cell;
-        }
-        if (indexPath.row == 2) {
             // 三合一保活设置入口：功能开关/时长/省电保护都在子页。
             LCNPConfigureNativeCell(cell,
                 LCNPSymbolSquareImage(@"bolt.heart.fill",
@@ -1739,7 +1733,7 @@ titleForFooterInSection:(NSInteger)section {
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
             return cell;
         }
-        if (indexPath.row == 3 + (NSInteger)[self switchRows].count) {
+        if (indexPath.row == 2 + (NSInteger)[self switchRows].count) {
             LCNPConfigureNativeCell(cell,
                 LCNPSymbolSquareImage(@"eye.slash.fill",
                     [UIColor systemGrayColor]),
@@ -1747,7 +1741,7 @@ titleForFooterInSection:(NSInteger)section {
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
             return cell;
         }
-        if (indexPath.row == 4 + (NSInteger)[self switchRows].count) {
+        if (indexPath.row == 3 + (NSInteger)[self switchRows].count) {
             LCNPConfigureNativeCell(cell,
                 LCNPSymbolSquareImage(@"gearshape.2.fill",
                     [UIColor systemBlueColor]),
@@ -1757,12 +1751,12 @@ titleForFooterInSection:(NSInteger)section {
             return cell;
         }
         NSDictionary *row =
-            [self switchRows][indexPath.row - 3];
+            [self switchRows][indexPath.row - 2];
         LCNPConfigureNativeCell(cell,
             LCNPSymbolSquareImage(row[@"symbol"], row[@"color"]),
             row[@"title"], row[@"detail"]);
         UISwitch *toggle = [[UISwitch alloc] init];
-        toggle.tag = indexPath.row - 3;
+        toggle.tag = indexPath.row - 2;
         toggle.on = [self valueForSwitchKey:row[@"key"]];
         [toggle addTarget:self action:@selector(handleSwitch:)
             forControlEvents:UIControlEventValueChanged];
@@ -1904,7 +1898,7 @@ titleForFooterInSection:(NSInteger)section {
         LCNPConfigureNativeCell(cell,
             LCNPSymbolSquareImage(@"arrow.uturn.backward.circle.fill",
                 [UIColor systemOrangeColor]),
-            @"LC 原生界面", @"隐藏插件桌面，点浮动「桌面」按钮可回来");
+            @"LC 原生界面", @"隐藏插件桌面，重开 LC 即恢复");
     } else if (indexPath.row == 1) {
         LCNPConfigureNativeCell(cell,
             LCNPSymbolSquareImage(@"app.badge.fill",
@@ -1952,14 +1946,12 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
         if (indexPath.section == 0) {
             if (indexPath.row == 0) {
                 [[LCNPDesktopManager sharedManager] hideDesktopToNativeInterface];
-            } else if (indexPath.row == 1 && self.onOpenFloatingBall != nil) {
-                self.onOpenFloatingBall();
-            } else if (indexPath.row == 2) {
+            } else if (indexPath.row == 1) {
                 LCNPKeepAliveSettingsViewController *keepAlive =
                     [[LCNPKeepAliveSettingsViewController alloc] init];
                 [self.navigationController pushViewController:keepAlive
                                                      animated:YES];
-            } else if (indexPath.row == 3
+            } else if (indexPath.row == 2
                        + (NSInteger)[self switchRows].count) {
                 LCNPShowAlert(self, @"隐藏应用",
                     @"长按桌面应用，点「隐藏应用」即可隐藏并锁定，"
@@ -1969,7 +1961,7 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
                     @"点「解锁隐藏应用」只恢复这一个，其他隐藏应用仍保持隐藏。\n\n"
                     @"想完全不露入口，可到「功能开关 → 原生设置 → 杂项」"
                     @"打开「严格隐藏模式」。");
-            } else if (indexPath.row == 4
+            } else if (indexPath.row == 3
                        + (NSInteger)[self switchRows].count) {
                 LCNPNativeSettingsViewController *native =
                     [[LCNPNativeSettingsViewController alloc] init];

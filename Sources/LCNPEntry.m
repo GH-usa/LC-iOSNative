@@ -20,7 +20,7 @@ static void LCNPEntryAttempt(void) {
             // LiveProcess（多任务客体）里不建桌面/悬浮球，只旁听触摸
             // 跨进程通知宿主唤回闲置隐藏的悬浮球：客体触摸不进宿主
             // 事件入口，不装这个在应用里摸任意处球不出来。
-            [LCNPFloatingBallManager installLiveProcessTouchListener];
+    // 悬浮球已整体移除：[LCNPFloatingBallManager installLiveProcessTouchListener];
             // 视频自动暂停：播放器在客体进程里，宿主只按应用+容器
             // 发信号，这里暂停/恢复自己真正在播的视频。
             [LCNPGuestManager startGuestVideoAutoPauseClassic:NO];
@@ -43,7 +43,7 @@ static void LCNPEntryAttempt(void) {
         if ([LCNPEnv isClassicGuestProcess]) {
             [LCNPGuestManager startGuestVideoAutoPauseClassic:YES];
             [LCNPGuestManager startBackgroundKeepAlive];
-            [[LCNPFloatingBallManager sharedManager] installClassicFloatingBall];
+    // 悬浮球已整体移除：[[LCNPFloatingBallManager sharedManager] installClassicFloatingBall];
             LCNPEntryInstalled = YES;
             return;
         }

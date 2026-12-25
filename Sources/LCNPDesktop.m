@@ -9303,7 +9303,8 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
     void (^apply)(void) = ^{
         @try {
             [self.desktopViewController applyModuleSettings];
-            [[LCNPFloatingBallManager sharedManager] applyEnabledSetting];
+            // 悬浮球已整体移除
+            // [[LCNPFloatingBallManager sharedManager] applyEnabledSetting];
         } @catch (NSException *exception) {
             // 开关生效异常不崩。
         }
