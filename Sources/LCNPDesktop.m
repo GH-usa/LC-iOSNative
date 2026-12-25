@@ -9856,11 +9856,6 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
     }
 }
 
-@end
-
-#pragma mark - === LCMod: 安装确认窗口挂到插件页 / 启动直进桌面 ===
-
-@implementation LCNPDesktopManager (LCModInstallPrompt)
 
 - (void)lcmodCaptureGuestWindow {
     if (self.lcmodGuestWindow != nil) return;
