@@ -77,37 +77,7 @@ jobs:
               -lSystem.B -lobjc.A -lz.1 \
               -undefined dynamic_lookup \
               -o "dist/LC-iOSNative_v${VERSION}.dylib" obj/*.o
-            echo "== verify symbol binding =="
-            python3 - "dist/LC-iOSNative_v${VERSION}.dylib" <<'PY'
-import struct, sys
-p = sys.argv[1]
-d = open(p, 'rb').read()
-ncmds = struct.unpack_from('<I', d, 16)[0]
-off = 32; st = None; deps = []
-for _ in range(ncmds):
-    cmd, sz = struct.unpack_from('<II', d, off)
-    if cmd == 0x2:
-        st = struct.unpack_from('<IIII', d, off + 8)
-    if cmd in (0xc, 0x8000001f):
-        deps.append(d[off + 24:off + sz].split(b'\0', 1)[0].decode())
-    off += sz
-symoff, nsyms, stroff, strsz = st
-flat = []; bound = 0
-for i in range(nsyms):
-    strx, typ, sect, desc, val = struct.unpack_from('<IBBHQ', d, symoff + i * 16)
-    if (typ & 0x0e) == 0:
-        if (desc >> 8) == 0:
-            flat.append(d[stroff + strx:].split(b'\0', 1)[0].decode())
-        else:
-            bound += 1
-print('LC_LOAD_DYLIB (%d):' % len(deps))
-for x in deps: print('  ' + x)
-print('undefined: bound=%d flat=%d' % (bound, len(flat)))
-if flat:
-    print('FLAT UNDEFINED -> dlopen 会失败:')
-    for x in flat: print('  ' + x)
-    sys.exit(1)
-PY
+            python3 scripts/verify_bindings.py "dist/LC-iOSNative_v${VERSION}.dylib"
             echo "== strip =="
             llvm-strip -x "dist/LC-iOSNative_v${VERSION}.dylib" 2>/dev/null || strip -x "dist/LC-iOSNative_v${VERSION}.dylib" || true
             ls -l dist/
