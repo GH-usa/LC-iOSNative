@@ -1552,6 +1552,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 @end
 
 @interface LCNPDesktopViewController ()
+@property (nonatomic, assign) BOOL uninstallGuideVisible;
 @property (nonatomic, strong) UIView *wallpaperView;
 @property (nonatomic, strong) CAGradientLayer *wallpaperGradient;
 @property (nonatomic, strong) NSMutableArray<CAGradientLayer *> *blobLayers;
@@ -6633,32 +6634,92 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
     }];
 }
 
+#pragma mark 卸载改走原生列表
+
+/// 插件不再自己删 App 文件：LC 原生列表是启动时扫盘建好的 SwiftUI 内存
+/// 模型，插件直接删目录它不会更新，会残留到下次启动。所以卸载改成
+/// 「切到原生列表 + 提示」，由用户在 LC 自己的删除流程里操作，两边一致。
+- (void)redirectUninstallToNativeListForApp:(LCNPAppModel *)app batchCount:(NSInteger)count {
+    if (app == nil) {
+        return;
+    }
+    NSString *name = app.effectiveDisplayName.length > 0 ? app.effectiveDisplayName : @"该应用";
+    BOOL batch = count > 1;
+    [[LCNPDesktopManager sharedManager] hideDesktopToNativeInterface];
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.55 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        [weakSelf presentNativeUninstallGuideForName:name batch:batch];
+    });
+}
+
+- (void)presentNativeUninstallGuideForName:(NSString *)name batch:(BOOL)batch {
+    if (self.uninstallGuideVisible) {
+        return;
+    }
+    UIWindow *nativeWindow = nil;
+    for (UIWindow *window in [LCNPEnv allWindows]) {
+        if (window.hidden || window.rootViewController == nil) {
+            continue;
+        }
+        if (window.windowLevel > UIWindowLevelNormal) {
+            continue;
+        }
+        NSString *rootClass = NSStringFromClass([window.rootViewController class]);
+        if ([rootClass hasPrefix:@"LCNP"]) {
+            continue;
+        }
+        nativeWindow = window;
+        break;
+    }
+    UIViewController *top = nativeWindow.rootViewController;
+    while (top.presentedViewController != nil) {
+        top = top.presentedViewController;
+    }
+    if (top == nil) {
+        return;
+    }
+    self.uninstallGuideVisible = YES;
+    NSString *message = batch
+        ? [NSString stringWithFormat:@"请在列表里逐个长按「%@」等应用 → 卸载；删完点右侧「桌面」按钮回来，两边列表会自动同步。", name]
+        : [NSString stringWithFormat:@"长按「%@」图标 → 卸载；删完点右侧「桌面」按钮回来，两边列表会自动同步。", name];
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:@"已切到 LC 原生列表"
+                         message:message
+                  preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"知道了"
+                                             style:UIAlertActionStyleCancel
+                                           handler:^(UIAlertAction *action) {
+        weakSelf.uninstallGuideVisible = NO;
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"回到桌面"
+                                             style:UIAlertActionStyleDefault
+                                           handler:^(UIAlertAction *action) {
+        weakSelf.uninstallGuideVisible = NO;
+        [[LCNPDesktopManager sharedManager] showDesktopFromFloatingBall];
+    }]];
+    [top presentViewController:alert animated:YES completion:nil];
+}
+
 - (void)confirmDeleteFolder:(LCNPAppModel *)folder {
     if (self.presentedViewController != nil) return;
     NSArray<LCNPAppModel *> *members = [self folderMembersForApp:folder];
     UIAlertController *alert = [UIAlertController
         alertControllerWithTitle:@"删除文件夹内全部应用？"
                          message:[NSString stringWithFormat:
-                             @"文件夹内共 %ld 个应用。保留数据只删"
-                             @"应用包体，容器数据与钥匙串保留，"
-                             @"重装同包名可认回；删除应用和数据"
-                             @"无法撤销。",
+                             @"文件夹内共 %ld 个应用。LC 原生列表在启动时"
+                             @"建立应用清单，插件直接删文件会让它残留到"
+                             @"下次启动，所以改为切到原生列表逐个卸载，"
+                             @"两边列表会自动同步。",
                              (long)members.count]
                   preferredStyle:UIAlertControllerStyleAlert];
     __weak typeof(self) weakSelf = self;
     [alert addAction:[UIAlertAction actionWithTitle:@"取消"
         style:UIAlertActionStyleCancel handler:nil]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"保留数据删除"
+    [alert addAction:[UIAlertAction actionWithTitle:@"去原生列表卸载"
         style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-        for (LCNPAppModel *member in members) {
-            [weakSelf deleteApp:member keepData:YES];
-        }
-    }]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"删除应用和数据"
-        style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
-        for (LCNPAppModel *member in members) {
-            [weakSelf deleteApp:member keepData:NO];
-        }
+        [weakSelf redirectUninstallToNativeListForApp:folder batchCount:members.count];
     }]];
     [self presentViewController:alert animated:YES completion:nil];
 }
@@ -6676,20 +6737,17 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
         alertControllerWithTitle:[NSString stringWithFormat:
                                      @"删除「%@」？",
                                      app.effectiveDisplayName ?: @"应用"]
-                         message:@"保留数据只删应用包体，容器数据与"
-                                 @"钥匙串保留，重装同包名可认回；"
-                                 @"删除应用和数据无法撤销。"
+                         message:@"LC 原生列表在启动时建立应用清单，"
+                                 @"插件直接删文件会让它残留到下次启动，"
+                                 @"所以改为切到原生列表，在 LC 自己的"
+                                 @"删除里操作，两边列表会自动同步。"
                   preferredStyle:UIAlertControllerStyleAlert];
     __weak typeof(self) weakSelf = self;
     [alert addAction:[UIAlertAction actionWithTitle:@"取消"
         style:UIAlertActionStyleCancel handler:nil]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"保留数据删除"
+    [alert addAction:[UIAlertAction actionWithTitle:@"去原生列表卸载"
         style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-        [weakSelf deleteApp:app keepData:YES];
-    }]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"删除应用和数据"
-        style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
-        [weakSelf deleteApp:app keepData:NO];
+        [weakSelf redirectUninstallToNativeListForApp:app batchCount:1];
     }]];
     [self presentViewController:alert animated:YES completion:nil];
 }
@@ -6723,6 +6781,9 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
 - (void)deleteApp:(LCNPAppModel *)app keepData:(BOOL)keepData {
     if (app.isPluginPseudoApp) return;
     if (app == nil) return;
+    // 卸载改走原生列表：插件直接删文件会让 LC 原生列表残留到下次启动。
+    [self redirectUninstallToNativeListForApp:app batchCount:1];
+    return;
     // 运行中先真关闭，再删文件，避免客体占着目录删一半。
     // closeGuestForApp 的 completion 不代表真关：closeWindow 失败时
     // 客体层只隐藏客体（hiddenFallback）也回调。handled=NO 或回调后
