@@ -97,3 +97,4 @@ jobs:
             --notes "v$V build ${{ github.run_number }}（${{ github.sha }}）" --latest=false 2>/dev/null || true
           cp "dist/LC-iOSNative_v$V.dylib" dist/LC-iOSNative-latest.dylib
           gh release upload lc-latest "dist/LC-iOSNative_v$V.dylib" dist/LC-iOSNative-latest.dylib dist/SHA256SUMS.txt --clobber
+# retrigger 1623 - 1
