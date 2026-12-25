@@ -5,6 +5,7 @@
 #import "LCNPCommon.h"
 #import "LCNPDesktop.h"
 #import "LCNPGuest.h"
+#import "LCNPReturnGesture.h"
 #import "LCNPFloatingBall.h"
 #import "LCNPLaunchShield.h"
 
@@ -43,7 +44,8 @@ static void LCNPEntryAttempt(void) {
         if ([LCNPEnv isClassicGuestProcess]) {
             [LCNPGuestManager startGuestVideoAutoPauseClassic:YES];
             [LCNPGuestManager startBackgroundKeepAlive];
-    // 悬浮球已整体移除：[[LCNPFloatingBallManager sharedManager] installClassicFloatingBall];
+            // 悬浮球已整体移除，改用双指上滑“回桌面”（同样跑在经典客体进程）。
+            LCNPReturnGestureInstall();
             LCNPEntryInstalled = YES;
             return;
         }
