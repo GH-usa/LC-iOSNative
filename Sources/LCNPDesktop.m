@@ -6667,6 +6667,19 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
                    dispatch_get_main_queue(), ^{
         NSString *reason = nil;
         if (LCNPNativeUninstallTriggerForAppNameDetailed(name, &reason)) {
+            // 触发成功还要确认 LC 真的把确认框弹出来了；
+            // 没弹出来就退回文字引导，避免「点了删除没有任何反应」。
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                if (LCNPNativeAlertIsPresented()) {
+                    return;
+                }
+                [[LCNPDesktopManager sharedManager] hideDesktopToNativeInterface];
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{
+                    [weakSelf presentNativeUninstallGuideForName:name batch:NO reason:@"no-alert"];
+                });
+            });
             return;
         }
         if (attempts > 1) {

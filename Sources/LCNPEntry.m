@@ -7,6 +7,7 @@
 #import "LCNPGuest.h"
 #import "LCNPFloatingBall.h"
 #import "LCNPLaunchShield.h"
+#import "LCNPEdgeHandle.h"
 
 static BOOL LCNPEntryInstalled = NO;
 static NSInteger LCNPEntryAttempts = 0;
@@ -35,6 +36,8 @@ static void LCNPEntryAttempt(void) {
             [LCNPEnv installAppInfoSaveMergeProtection];
             [LCNPEnv ensureMultitaskLaunchDefaultsWithVirtualWindow:NO];
             [[LCNPDesktopManager sharedManager] installDesktop];
+            // 右边缘把手：贴右上滑在「插件桌面 ↔ LC 原生界面」之间切换。
+            [LCNPEdgeHandle install];
             [[LCNPGuestManager sharedManager] startHostMonitoring];
             [LCNPGuestManager startBackgroundKeepAlive];
             LCNPEntryInstalled = YES;

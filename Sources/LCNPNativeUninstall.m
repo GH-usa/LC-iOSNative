@@ -126,6 +126,42 @@ static id LCNPUActionHandlerBlock(UIAction *action) {
     return block;
 }
 
+static BOOL LCNPUViewHasLabelContaining(UIView *view, NSString *text) {
+    if (view == nil || text.length == 0) {
+        return NO;
+    }
+    if ([view isKindOfClass:[UILabel class]]) {
+        NSString *labelText = LCNPUTrim(((UILabel *)view).text);
+        if (labelText.length > 0 &&
+            [labelText rangeOfString:text options:NSCaseInsensitiveSearch].location != NSNotFound) {
+            return YES;
+        }
+    }
+    for (UIView *sub in view.subviews) {
+        if (LCNPUViewHasLabelContaining(sub, text)) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+/// 触发后用来确认「LC 真的把确认框弹出来了」；否则回退文字引导。
+BOOL LCNPNativeAlertIsPresented(void) {
+    for (UIWindow *window in [LCNPEnv allWindows]) {
+        if (window.hidden || window.rootViewController == nil) {
+            continue;
+        }
+        UIViewController *vc = window.rootViewController;
+        while (vc != nil) {
+            if ([vc isKindOfClass:[UIAlertController class]] && vc.view.window != nil) {
+                return YES;
+            }
+            vc = vc.presentedViewController;
+        }
+    }
+    return NO;
+}
+
 BOOL LCNPNativeUninstallTriggerForAppNameDetailed(NSString *displayName, NSString **outReason) {
     if (outReason != NULL) {
         *outReason = nil;
@@ -165,11 +201,27 @@ BOOL LCNPNativeUninstallTriggerForAppNameDetailed(NSString *displayName, NSStrin
         }
         return NO;
     }
+    SEL menuSelector = NSSelectorFromString(@"contextMenuInteraction:configurationForMenuAtLocation:");
     UIViewController *target = nil;
-    for (UIViewController *banner in banners) {
-        if (LCNPUViewHasLabelText(banner.view, displayName)) {
-            target = banner;
+    for (UIViewController *vc in vcs) {
+        if (![vc respondsToSelector:menuSelector]) {
+            continue;
+        }
+        if (LCNPUViewHasLabelText(vc.view, displayName)) {
+            target = vc;
             break;
+        }
+    }
+    // 名字被 LC 加工过（后缀/空格）时退一步用包含匹配。
+    if (target == nil) {
+        for (UIViewController *vc in vcs) {
+            if (![vc respondsToSelector:menuSelector]) {
+                continue;
+            }
+            if (LCNPUViewHasLabelContaining(vc.view, displayName)) {
+                target = vc;
+                break;
+            }
         }
     }
     if (target == nil) {
@@ -181,7 +233,7 @@ BOOL LCNPNativeUninstallTriggerForAppNameDetailed(NSString *displayName, NSStrin
         }
         return NO;
     }
-    SEL selector = NSSelectorFromString(@"contextMenuInteraction:configurationForMenuAtLocation:");
+    SEL selector = menuSelector;
     if (![target respondsToSelector:selector]) {
         if (outReason != NULL) {
             *outReason = [NSString stringWithFormat:@"no-selector(%@)",
