@@ -61,11 +61,53 @@ jobs:
                 || exit 1
             done
             echo "== link =="
+            # 必须显式链接框架（不能只靠 -undefined dynamic_lookup）：
+            # 否则 ObjC 类引用会变成 flat 查找，宿主未加载对应框架时
+            # dlopen 直接报 "symbol not found in flat namespace '_OBJC_CLASS_$_PHPickerConfiguration'"
             ld64.lld -dylib -arch arm64 -x -S \
               -platform_version ios 15.0 16.5 \
               -install_name "@rpath/LC-iOSNative.dylib" \
+              -F "$SDK/System/Library/Frameworks" \
+              -L "$SDK/usr/lib" \
+              -framework UIKit -framework Foundation -framework CoreGraphics \
+              -framework QuartzCore -framework UniformTypeIdentifiers \
+              -framework LocalAuthentication -framework AVFoundation \
+              -framework AVKit -framework ImageIO -framework PhotosUI \
+              -framework CoreFoundation \
+              -lSystem.B -lobjc.A -lz.1 \
               -undefined dynamic_lookup \
               -o "dist/LC-iOSNative_v${VERSION}.dylib" obj/*.o
+            echo "== verify symbol binding =="
+            python3 - "dist/LC-iOSNative_v${VERSION}.dylib" <<'PY'
+import struct, sys
+p = sys.argv[1]
+d = open(p, 'rb').read()
+ncmds = struct.unpack_from('<I', d, 16)[0]
+off = 32; st = None; deps = []
+for _ in range(ncmds):
+    cmd, sz = struct.unpack_from('<II', d, off)
+    if cmd == 0x2:
+        st = struct.unpack_from('<IIII', d, off + 8)
+    if cmd in (0xc, 0x8000001f):
+        deps.append(d[off + 24:off + sz].split(b'\0', 1)[0].decode())
+    off += sz
+symoff, nsyms, stroff, strsz = st
+flat = []; bound = 0
+for i in range(nsyms):
+    strx, typ, sect, desc, val = struct.unpack_from('<IBBHQ', d, symoff + i * 16)
+    if (typ & 0x0e) == 0:
+        if (desc >> 8) == 0:
+            flat.append(d[stroff + strx:].split(b'\0', 1)[0].decode())
+        else:
+            bound += 1
+print('LC_LOAD_DYLIB (%d):' % len(deps))
+for x in deps: print('  ' + x)
+print('undefined: bound=%d flat=%d' % (bound, len(flat)))
+if flat:
+    print('FLAT UNDEFINED -> dlopen 会失败:')
+    for x in flat: print('  ' + x)
+    sys.exit(1)
+PY
             echo "== strip =="
             llvm-strip -x "dist/LC-iOSNative_v${VERSION}.dylib" 2>/dev/null || strip -x "dist/LC-iOSNative_v${VERSION}.dylib" || true
             ls -l dist/
