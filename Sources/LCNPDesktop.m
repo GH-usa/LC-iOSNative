@@ -9704,6 +9704,21 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
 }
 
 - (void)guestReturnedToForeground {
+    // === LCMod: 插件开着就常显桌面 ===
+    // 原版这里一律把桌面藏起来，只留原生界面；启动回前台也走这条，所以
+    // 光改 guestVisibilityChanged: 没用。逃生口（点首页钉回原生）照旧。
+    if (self.mode != LCNPDesktopModeHiddenToNative && [self lcmodDesktopShouldStayVisible]) {
+        self.homeDesktopPinned = NO;
+        [self clearLaunchVisuals];
+        self.desktopWindow.windowLevel = UIWindowLevelNormal + 1.0;
+        self.desktopWindow.alpha = 1.0;
+        self.desktopWindow.hidden = NO;
+        [self.desktopWindow layoutIfNeeded];
+        [self.desktopWindow makeKeyAndVisible];
+        self.mode = LCNPDesktopModeVisible;
+        self.escapeWindow.hidden = YES;
+        return;
+    }
     self.homeDesktopPinned = NO;
     if (self.mode == LCNPDesktopModeHiddenToNative) {
         self.escapeWindow.hidden = YES;
