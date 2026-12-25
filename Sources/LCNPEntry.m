@@ -7,7 +7,6 @@
 #import "LCNPGuest.h"
 #import "LCNPFloatingBall.h"
 #import "LCNPDebugLog.h"
-#import "LCNPDebugLog.h"
 
 static BOOL LCNPEntryInstalled = NO;
 static NSInteger LCNPEntryAttempts = 0;
