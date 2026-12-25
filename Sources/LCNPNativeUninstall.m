@@ -3,17 +3,21 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import <string.h>
+#import <stdlib.h>
 
-static UIViewController *_Nullable LCNPUHostRootViewController(void) {
-    for (UIWindow *window in [LCNPEnv allWindows]) {
+static UIViewController *LCNPUNativeRootVC(NSInteger *outCount) {
+    NSArray<UIWindow *> *windows = [LCNPEnv allWindows];
+    if (outCount != NULL) {
+        *outCount = (NSInteger)windows.count;
+    }
+    for (UIWindow *window in windows) {
         if (window.hidden || window.rootViewController == nil) {
             continue;
         }
         if (window.windowLevel > UIWindowLevelNormal) {
             continue;
         }
-        NSString *rootClass = NSStringFromClass([window.rootViewController class]);
-        if ([rootClass hasPrefix:@"LCNP"]) {
+        if ([NSStringFromClass([window.rootViewController class]) hasPrefix:@"LCNP"]) {
             continue;
         }
         return window.rootViewController;
@@ -21,45 +25,63 @@ static UIViewController *_Nullable LCNPUHostRootViewController(void) {
     return nil;
 }
 
-static void LCNPUCollectControllers(UIViewController *controller, NSMutableArray<UIViewController *> *out) {
-    if (controller == nil) {
+static void LCNPUCollectVCs(UIViewController *vc, NSMutableArray *out) {
+    if (vc == nil) {
         return;
     }
-    [out addObject:controller];
-    NSArray<UIViewController *> *children = controller.childViewControllers;
-    for (UIViewController *child in children) {
-        LCNPUCollectControllers(child, out);
+    [out addObject:vc];
+    for (UIViewController *child in vc.childViewControllers) {
+        LCNPUCollectVCs(child, out);
     }
-    if (controller.presentedViewController != nil) {
-        LCNPUCollectControllers(controller.presentedViewController, out);
-    }
+    LCNPUCollectVCs(vc.presentedViewController, out);
 }
 
-static BOOL LCNPUViewContainsLabelText(UIView *view, NSString *text) {
+static NSString *LCNPUTrim(NSString *text) {
+    if (text.length == 0) {
+        return @"";
+    }
+    return [text stringByTrimmingCharactersInSet:
+        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+}
+
+static BOOL LCNPUViewHasLabelText(UIView *view, NSString *text) {
     if (view == nil) {
         return NO;
     }
     if ([view isKindOfClass:[UILabel class]]) {
-        UILabel *label = (UILabel *)view;
-        NSString *labelText = [label.text stringByTrimmingCharactersInSet:
-            [NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        if (labelText.length > 0 && [labelText isEqualToString:text]) {
+        NSString *labelText = LCNPUTrim(((UILabel *)view).text);
+        if (labelText.length > 0 && [labelText caseInsensitiveCompare:text] == NSOrderedSame) {
             return YES;
         }
     }
-    for (UIView *sub in view.subviews) {
-        if (LCNPUViewContainsLabelText(sub, text)) {
+    for (UIView *subview in view.subviews) {
+        if (LCNPUViewHasLabelText(subview, text)) {
             return YES;
         }
     }
     return NO;
 }
 
-static UIAction *_Nullable LCNPUFindDestructiveAction(NSArray<UIMenuElement *> *elements) {
+static void LCNPUCollectLabelTexts(UIView *view, NSMutableArray<NSString *> *out, NSInteger limit) {
+    if (view == nil || (NSInteger)out.count >= limit) {
+        return;
+    }
+    if ([view isKindOfClass:[UILabel class]]) {
+        NSString *labelText = LCNPUTrim(((UILabel *)view).text);
+        if (labelText.length > 0) {
+            [out addObject:labelText];
+        }
+    }
+    for (UIView *subview in view.subviews) {
+        LCNPUCollectLabelTexts(subview, out, limit);
+    }
+}
+
+static UIAction *LCNPUFindDestructiveAction(NSArray<UIMenuElement *> *elements) {
     for (UIMenuElement *element in elements) {
         if ([element isKindOfClass:[UIAction class]]) {
             UIAction *action = (UIAction *)element;
-            if ((action.attributes & UIMenuElementAttributesDestructive) != 0) {
+            if (action.attributes & UIMenuElementAttributesDestructive) {
                 return action;
             }
         } else if ([element isKindOfClass:[UIMenu class]]) {
@@ -72,7 +94,7 @@ static UIAction *_Nullable LCNPUFindDestructiveAction(NSArray<UIMenuElement *> *
     return nil;
 }
 
-static id _Nullable LCNPUActionHandlerBlock(UIAction *action) {
+static id LCNPUActionHandlerBlock(UIAction *action) {
     @try {
         id handler = [action valueForKey:@"handler"];
         if (handler != nil) {
@@ -82,88 +104,116 @@ static id _Nullable LCNPUActionHandlerBlock(UIAction *action) {
     }
     unsigned int count = 0;
     Ivar *ivars = class_copyIvarList([UIAction class], &count);
-    id handler = nil;
-    for (unsigned int i = 0; i < count; i++) {
-        const char *name = ivar_getName(ivars[i]);
-        const char *type = ivar_getTypeEncoding(ivars[i]);
+    id block = nil;
+    for (unsigned int index = 0; index < count; index++) {
+        const char *name = ivar_getName(ivars[index]);
+        const char *type = ivar_getTypeEncoding(ivars[index]);
         if (name == NULL || strstr(name, "handler") == NULL) {
             continue;
         }
         if (type == NULL || type[0] != '@') {
             continue;
         }
-        {
-            id value = object_getIvar(action, ivars[i]);
-            if (value != nil) {
-                handler = value;
-                break;
-            }
+        id value = object_getIvar(action, ivars[index]);
+        if (value != nil) {
+            block = value;
+            break;
         }
     }
     if (ivars != NULL) {
         free(ivars);
     }
-    return handler;
+    return block;
 }
 
-BOOL LCNPNativeUninstallTriggerForAppName(NSString *displayName) {
-    displayName = [displayName stringByTrimmingCharactersInSet:
-        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+BOOL LCNPNativeUninstallTriggerForAppNameDetailed(NSString *displayName, NSString **outReason) {
+    if (outReason != NULL) {
+        *outReason = nil;
+    }
+    displayName = LCNPUTrim(displayName);
     if (displayName.length == 0) {
+        if (outReason != NULL) {
+            *outReason = @"no-name";
+        }
         return NO;
     }
-    UIViewController *root = LCNPUHostRootViewController();
+    NSInteger windowCount = 0;
+    UIViewController *root = LCNPUNativeRootVC(&windowCount);
     if (root == nil) {
+        if (outReason != NULL) {
+            *outReason = [NSString stringWithFormat:@"no-window(%ld)", (long)windowCount];
+        }
         return NO;
     }
-    NSMutableArray<UIViewController *> *controllers = [NSMutableArray array];
-    LCNPUCollectControllers(root, controllers);
-
-    UIViewController *banner = nil;
-    for (UIViewController *controller in controllers) {
-        NSString *className = NSStringFromClass([controller class]);
-        if ([className rangeOfString:@"LCAppBannerViewController"].location == NSNotFound) {
+    NSMutableArray *vcs = [NSMutableArray array];
+    LCNPUCollectVCs(root, vcs);
+    NSMutableArray<UIViewController *> *banners = [NSMutableArray array];
+    NSMutableArray<NSString *> *bannerClasses = [NSMutableArray array];
+    for (UIViewController *vc in vcs) {
+        NSString *className = NSStringFromClass([vc class]);
+        if (![className containsString:@"Banner"]) {
             continue;
         }
-        if (!LCNPUViewContainsLabelText(controller.view, displayName)) {
-            continue;
+        [banners addObject:vc];
+        if (![bannerClasses containsObject:className]) {
+            [bannerClasses addObject:className];
         }
-        banner = controller;
-        break;
     }
-    if (banner == nil) {
+    if (banners.count == 0) {
+        if (outReason != NULL) {
+            *outReason = [NSString stringWithFormat:@"no-banner(vc=%ld)", (long)vcs.count];
+        }
         return NO;
     }
-
-    SEL configSelector = NSSelectorFromString(@"contextMenuInteraction:configurationForMenuAtLocation:");
-    if (![banner respondsToSelector:configSelector]) {
-        return NO;
-    }
-    NSMethodSignature *signature = [banner methodSignatureForSelector:configSelector];
-    if (signature == nil || signature.numberOfArguments < 4) {
-        return NO;
-    }
-    const char *returnType = signature.methodReturnType;
-    if (returnType == NULL || returnType[0] != '@') {
-        return NO;
-    }
-
-    id interaction = nil;
-    for (id candidate in banner.view.interactions) {
-        if ([candidate isKindOfClass:[UIContextMenuInteraction class]]) {
-            interaction = candidate;
+    UIViewController *target = nil;
+    for (UIViewController *banner in banners) {
+        if (LCNPUViewHasLabelText(banner.view, displayName)) {
+            target = banner;
             break;
         }
     }
-
+    if (target == nil) {
+        NSMutableArray<NSString *> *labels = [NSMutableArray array];
+        LCNPUCollectLabelTexts(banners.firstObject.view, labels, 3);
+        if (outReason != NULL) {
+            *outReason = [NSString stringWithFormat:@"no-label(%@ | want=%@)",
+                          [labels componentsJoinedByString:@"/"], displayName];
+        }
+        return NO;
+    }
+    SEL selector = NSSelectorFromString(@"contextMenuInteraction:configurationForMenuAtLocation:");
+    if (![target respondsToSelector:selector]) {
+        if (outReason != NULL) {
+            *outReason = [NSString stringWithFormat:@"no-selector(%@)",
+                          NSStringFromClass([target class])];
+        }
+        return NO;
+    }
+    NSMethodSignature *signature = [target methodSignatureForSelector:selector];
+    if (signature.numberOfArguments != 4 || signature.methodReturnType[0] != '@') {
+        if (outReason != NULL) {
+            *outReason = @"bad-signature";
+        }
+        return NO;
+    }
     id config = nil;
     @try {
+        id interaction = nil;
+        for (id candidate in target.view.interactions) {
+            if ([candidate isKindOfClass:[UIContextMenuInteraction class]]) {
+                interaction = candidate;
+                break;
+            }
+        }
         typedef id (*LCNPUConfigIMP)(id, SEL, id, CGPoint);
-        config = ((LCNPUConfigIMP)(void *)objc_msgSend)(banner, configSelector, interaction, CGPointZero);
+        config = ((LCNPUConfigIMP)(void *)objc_msgSend)(target, selector, interaction, CGPointZero);
     } @catch (NSException *exception) {
         config = nil;
     }
     if (config == nil) {
+        if (outReason != NULL) {
+            *outReason = @"no-config";
+        }
         return NO;
     }
     id provider = nil;
@@ -173,6 +223,9 @@ BOOL LCNPNativeUninstallTriggerForAppName(NSString *displayName) {
         provider = nil;
     }
     if (provider == nil) {
+        if (outReason != NULL) {
+            *outReason = @"no-provider";
+        }
         return NO;
     }
     UIMenu *menu = nil;
@@ -183,22 +236,43 @@ BOOL LCNPNativeUninstallTriggerForAppName(NSString *displayName) {
         menu = nil;
     }
     if (menu == nil) {
+        if (outReason != NULL) {
+            *outReason = @"no-menu";
+        }
         return NO;
     }
-    UIAction *uninstallAction = LCNPUFindDestructiveAction(menu.children);
-    if (uninstallAction == nil) {
+    UIAction *uninstall = LCNPUFindDestructiveAction(menu.children);
+    if (uninstall == nil) {
+        if (outReason != NULL) {
+            *outReason = [NSString stringWithFormat:@"no-action(menu=%lu)",
+                          (unsigned long)menu.children.count];
+        }
         return NO;
     }
-    id handler = LCNPUActionHandlerBlock(uninstallAction);
+    id handler = LCNPUActionHandlerBlock(uninstall);
     Class blockClass = NSClassFromString(@"NSBlock");
     if (handler == nil || blockClass == Nil || ![handler isKindOfClass:blockClass]) {
+        if (outReason != NULL) {
+            *outReason = @"no-handler";
+        }
         return NO;
     }
     @try {
         void (^runAction)(UIAction *) = handler;
-        runAction(uninstallAction);
+        runAction(uninstall);
     } @catch (NSException *exception) {
+        if (outReason != NULL) {
+            NSString *reason = exception.reason ?: @"?";
+            if (reason.length > 60) {
+                reason = [reason substringToIndex:60];
+            }
+            *outReason = [NSString stringWithFormat:@"handler-threw(%@)", reason];
+        }
         return NO;
     }
     return YES;
+}
+
+BOOL LCNPNativeUninstallTriggerForAppName(NSString *displayName) {
+    return LCNPNativeUninstallTriggerForAppNameDetailed(displayName, NULL);
 }

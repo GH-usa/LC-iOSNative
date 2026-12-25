@@ -6645,37 +6645,44 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
         return;
     }
     NSString *name = app.effectiveDisplayName.length > 0 ? app.effectiveDisplayName : @"该应用";
-    BOOL batch = count > 1;
-    [[LCNPDesktopManager sharedManager] hideDesktopToNativeInterface];
-    __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.55 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        if (batch) {
-            [weakSelf presentNativeUninstallGuideForName:name batch:YES];
-        } else {
-            [weakSelf attemptNativeUninstallTriggerForName:name attempts:4];
-        }
-    });
+    if (count > 1) {
+        [[LCNPDesktopManager sharedManager] hideDesktopToNativeInterface];
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.55 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            [weakSelf presentNativeUninstallGuideForName:name batch:YES reason:nil];
+        });
+        return;
+    }
+    // 单个应用：留在插件桌面直接触发 LC 自己的卸载入口，
+    // 确认框会像安装弹窗一样被上浮到桌面上，不需要切界面。
+    [self attemptNativeUninstallTriggerForName:name attempts:5];
 }
 
 /// 优先替用户点开 LC 自己的卸载入口（弹出它的确认框），成功就不打扰；
 /// 目标 App 不在可视列表里、或 LC 版本结构对不上时退回文字引导。
 - (void)attemptNativeUninstallTriggerForName:(NSString *)name attempts:(NSInteger)attempts {
     __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.7 * NSEC_PER_SEC)),
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
-        if (LCNPNativeUninstallTriggerForAppName(name)) {
+        NSString *reason = nil;
+        if (LCNPNativeUninstallTriggerForAppNameDetailed(name, &reason)) {
             return;
         }
         if (attempts > 1) {
             [weakSelf attemptNativeUninstallTriggerForName:name attempts:attempts - 1];
             return;
         }
-        [weakSelf presentNativeUninstallGuideForName:name batch:NO];
+        // 触发不了才退回老流程：切原生列表 + 文字引导。
+        [[LCNPDesktopManager sharedManager] hideDesktopToNativeInterface];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            [weakSelf presentNativeUninstallGuideForName:name batch:NO reason:reason];
+        });
     });
 }
 
-- (void)presentNativeUninstallGuideForName:(NSString *)name batch:(BOOL)batch {
+- (void)presentNativeUninstallGuideForName:(NSString *)name batch:(BOOL)batch reason:(NSString *)reason {
     if (self.uninstallGuideVisible) {
         return;
     }
@@ -6705,6 +6712,9 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
     NSString *message = batch
         ? [NSString stringWithFormat:@"请在列表里逐个长按「%@」等应用 → 卸载；删完点右侧「桌面」按钮回来，两边列表会自动同步。", name]
         : [NSString stringWithFormat:@"长按「%@」图标 → 卸载；删完点右侧「桌面」按钮回来，两边列表会自动同步。", name];
+    if (reason.length > 0) {
+        message = [message stringByAppendingFormat:@"\n（自动弹窗未生效：%@）", reason];
+    }
     UIAlertController *alert = [UIAlertController
         alertControllerWithTitle:@"已切到 LC 原生列表"
                          message:message
@@ -6757,18 +6767,17 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
     }
     UIAlertController *alert = [UIAlertController
         alertControllerWithTitle:[NSString stringWithFormat:
-                                     @"删除「%@」？",
+                                     @"卸载「%@」？",
                                      app.effectiveDisplayName ?: @"应用"]
-                         message:@"LC 原生列表在启动时建立应用清单，"
-                                 @"插件直接删文件会让它残留到下次启动，"
-                                 @"所以改为切到原生列表，在 LC 自己的"
-                                 @"删除里操作，两边列表会自动同步。"
+                         message:@"确认后会直接弹出 LC 自己的卸载框"
+                                 @"（浮在桌面上），删除与原生列表刷新"
+                                 @"都由 LC 完成，两边状态天然一致。"
                   preferredStyle:UIAlertControllerStyleAlert];
     __weak typeof(self) weakSelf = self;
     [alert addAction:[UIAlertAction actionWithTitle:@"取消"
         style:UIAlertActionStyleCancel handler:nil]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"去原生列表卸载"
-        style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+    [alert addAction:[UIAlertAction actionWithTitle:@"卸载"
+        style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
         [weakSelf redirectUninstallToNativeListForApp:app batchCount:1];
     }]];
     [self presentViewController:alert animated:YES completion:nil];
