@@ -6,6 +6,8 @@
 #import "LCNPDesktop.h"
 #import "LCNPGuest.h"
 #import "LCNPFloatingBall.h"
+#import "LCNPDebugLog.h"
+#import "LCNPDebugLog.h"
 
 static BOOL LCNPEntryInstalled = NO;
 static NSInteger LCNPEntryAttempts = 0;
@@ -15,6 +17,12 @@ static void LCNPEntryAttempt(void) {
         if (LCNPEntryInstalled) {
             return;
         }
+        LCNPDebugLogWrite(@"entry attempt #%d live=%d host=%d classic=%d bundle=%@",
+                          (int)LCNPEntryAttempts,
+                          (int)[LCNPEnv isLiveProcess],
+                          (int)[LCNPEnv isHostProcess],
+                          (int)[LCNPEnv isClassicGuestProcess],
+                          [[NSBundle mainBundle] bundleIdentifier]);
         if ([LCNPEnv isLiveProcess]) {
             // LiveProcess（多任务客体）里不建桌面/悬浮球，只旁听触摸
             // 跨进程通知宿主唤回闲置隐藏的悬浮球：客体触摸不进宿主

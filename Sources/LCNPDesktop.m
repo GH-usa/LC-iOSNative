@@ -3,6 +3,7 @@
 // 桌面：分页图标、Dock、搜索、进应用放大动画、回原生界面逃生口。
 
 #import "LCNPDesktop.h"
+#import "LCNPDebugLog.h"
 #import "LCNPGuest.h"
 #import "LCNPSettings.h"
 #import "LCNPFloatingBall.h"
@@ -9132,6 +9133,8 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
 }
 
 - (void)installDesktop {
+    LCNPDebugLogWrite(@"installDesktop called (window=%d mode=%d)",
+                      self.desktopWindow != nil, (int)self.mode);
     dispatch_async(dispatch_get_main_queue(), ^{
         @try {
             self.installRequested = YES;
@@ -9148,6 +9151,8 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
                 return;
             }
             UIWindowScene *scene = [LCNPEnv foregroundWindowScene];
+            LCNPDebugLogWrite(@"installDesktop scene=%@ scenes=%lu",
+                              scene, (unsigned long)[UIApplication sharedApplication].connectedScenes.count);
             if (scene == nil ||
                 scene.activationState != UISceneActivationStateForegroundActive) {
                 // 等 UIApplicationDidBecomeActiveNotification 再试。
@@ -9196,12 +9201,15 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
             self.desktopWindow = window;
             self.mode = LCNPDesktopModeVisible;
             [window makeKeyAndVisible];
+            LCNPDebugLogWrite(@"desktop window created key=%d level=%.0f",
+                              window.isKeyWindow, (double)window.windowLevel);
             if ([self consumePendingHomeDesktopIfNeeded]) {
                 return;
             }
             [self refreshApps];
         } @catch (NSException *exception) {
             // 桌面装不上也不能影响宿主。
+            LCNPDebugLogWrite(@"installDesktop exception: %@", exception);
         }
     });
 }
@@ -9224,6 +9232,8 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
 }
 
 - (void)handleDidBecomeActive {
+    LCNPDebugLogWrite(@"didBecomeActive window=%d mode=%d",
+                      self.desktopWindow != nil, (int)self.mode);
     // === LCMod: 启动/回前台一律拉起插件桌面 ===
     // 原版靠 installRequested（只有客体进程才置 YES），宿主 App 冷启动进来是 NO，
     // 于是这里直接 return，桌面窗口从来不创建 —— 用户看到的就是原生界面。
@@ -9616,6 +9626,9 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
 }
 
 - (void)guestVisibilityChanged:(BOOL)guestVisible {
+    LCNPDebugLogWrite(@"guestVisibilityChanged visible=%d stay=%d mode=%d",
+                      guestVisible, [self lcmodDesktopShouldStayVisible],
+                      (int)self.mode);
     dispatch_async(dispatch_get_main_queue(), ^{
         if ([self lcmodDesktopShouldStayVisible]) {
             [self clearLaunchVisuals];
