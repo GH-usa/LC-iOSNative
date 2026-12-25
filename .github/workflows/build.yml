@@ -22,7 +22,7 @@ jobs:
   build:
     # 用 Intel 版 macOS runner：arm64（macos-latest）排队常年拿不到机，
     # 而 xcrun --sdk iphoneos clang -arch arm64 交叉编译在 Intel 机器上同样可用。
-    runs-on: macos-15-intel
+    runs-on: macos-15
     timeout-minutes: 25
     steps:
       - name: Checkout
@@ -98,3 +98,4 @@ jobs:
           cp "dist/LC-iOSNative_v$V.dylib" dist/LC-iOSNative-latest.dylib
           gh release upload lc-latest "dist/LC-iOSNative_v$V.dylib" dist/LC-iOSNative-latest.dylib dist/SHA256SUMS.txt --clobber
 # retrigger 1623 - 1
+# retrigger 2
