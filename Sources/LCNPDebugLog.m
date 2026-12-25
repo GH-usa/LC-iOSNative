@@ -91,10 +91,10 @@ void LCNPDebugLogWrite(NSString *format, ...) {
                                  LCNPDebugLogFilePath];
         if (handle == nil) {
             // lcmod.log 被删掉就重建。
-            [[line writeToFile:LCNPDebugLogFilePath
-                    atomically:YES
-                      encoding:NSUTF8StringEncoding
-                         error:nil] length];
+            [line writeToFile:LCNPDebugLogFilePath
+                   atomically:YES
+                     encoding:NSUTF8StringEncoding
+                        error:nil];
             return;
         }
         [handle seekToEndOfFile];
