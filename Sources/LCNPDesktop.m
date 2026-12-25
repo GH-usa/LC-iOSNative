@@ -9090,6 +9090,8 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
 @property (nonatomic, assign) BOOL observingActive;
 @property (nonatomic, assign) BOOL scanning;
 @property (nonatomic, assign) BOOL pendingRefresh;
+@property (nonatomic, strong) dispatch_source_t appsWatchTimer;
+@property (nonatomic, copy) NSString *appsWatchFingerprint;
 /// 单击回首页/设置/逃生回桌面后锁定：轮询即使误判客体仍可见，
 /// 也不能藏掉插件桌面露出 LC 原生列表。插件主动进应用/回原生时解除。
 @property (nonatomic, assign) BOOL homeDesktopPinned;
@@ -9260,7 +9262,83 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
     [self refreshApps];
 }
 
+
+#pragma mark 应用目录监听（安装/卸载后自动刷新桌面）
+
+/// 桌面图标列表原本只在启动 / 切回桌面时扫盘，LC 原生列表里装完或删完
+/// 不会主动通知插件，于是会出现「装了没图标 / 删了还在」。
+/// 这里加一个 2 秒一次的低成本指纹轮询（只读目录名，不碰 plist/图标），
+/// 指纹一变就延迟 0.9 秒重建列表（等安装写入落稳）。
+- (void)startApplicationsWatcherIfNeeded {
+    if (self.appsWatchTimer != nil) {
+        return;
+    }
+    self.appsWatchFingerprint = [self lcnp_applicationsFingerprint];
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+                                                    dispatch_get_main_queue());
+    dispatch_source_set_timer(timer,
+                              dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)),
+                              (uint64_t)(2.0 * NSEC_PER_SEC),
+                              (uint64_t)(0.5 * NSEC_PER_SEC));
+    __weak typeof(self) weakSelf = self;
+    dispatch_source_set_event_handler(timer, ^{
+        [weakSelf lcnp_pollApplicationsChange];
+    });
+    dispatch_resume(timer);
+    self.appsWatchTimer = timer;
+}
+
+/// 私有目录 + 共享目录的应用文件夹名集合（排序后拼串）。
+- (NSString *)lcnp_applicationsFingerprint {
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    NSMutableArray<NSURL *> *dirs = [NSMutableArray array];
+    NSURL *privateURL = [LCNPEnv privateApplicationsURL];
+    NSURL *sharedURL = [LCNPEnv sharedApplicationsURL];
+    if (privateURL != nil) [dirs addObject:privateURL];
+    if (sharedURL != nil) [dirs addObject:sharedURL];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSURL *url in dirs) {
+        NSString *path = url.path;
+        if (path.length == 0) {
+            continue;
+        }
+        NSArray<NSString *> *names = [fm contentsOfDirectoryAtPath:path error:NULL];
+        NSArray<NSString *> *sorted = [names sortedArrayUsingSelector:@selector(compare:)];
+        [parts addObject:[NSString stringWithFormat:@"%@:%lu:%@",
+                          path.lastPathComponent,
+                          (unsigned long)sorted.count,
+                          [sorted componentsJoinedByString:@","]]];
+    }
+    return [parts componentsJoinedByString:@"|"];
+}
+
+- (void)lcnp_pollApplicationsChange {
+    NSString *fingerprint = [self lcnp_applicationsFingerprint];
+    if (fingerprint.length == 0) {
+        return;
+    }
+    if (self.appsWatchFingerprint == nil) {
+        self.appsWatchFingerprint = fingerprint;
+        return;
+    }
+    if ([fingerprint isEqualToString:self.appsWatchFingerprint]) {
+        return;
+    }
+    self.appsWatchFingerprint = fingerprint;
+    [NSObject cancelPreviousPerformRequestsWithTarget:self
+                                             selector:@selector(lcnp_refreshAfterApplicationsChange)
+                                               object:nil];
+    [self performSelector:@selector(lcnp_refreshAfterApplicationsChange)
+               withObject:nil
+               afterDelay:0.9];
+}
+
+- (void)lcnp_refreshAfterApplicationsChange {
+    [self refreshApps];
+}
+
 - (void)refreshApps {
+    [self startApplicationsWatcherIfNeeded];
     dispatch_async(dispatch_get_main_queue(), ^{
         if (self.scanning) {
             self.pendingRefresh = YES;
