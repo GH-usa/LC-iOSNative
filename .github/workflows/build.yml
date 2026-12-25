@@ -20,7 +20,9 @@ concurrency:
 
 jobs:
   build:
-    runs-on: macos-latest
+    # 用 Intel 版 macOS runner：arm64（macos-latest）排队常年拿不到机，
+    # 而 xcrun --sdk iphoneos clang -arch arm64 交叉编译在 Intel 机器上同样可用。
+    runs-on: macos-15-intel
     timeout-minutes: 25
     steps:
       - name: Checkout
