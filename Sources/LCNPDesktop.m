@@ -9570,8 +9570,40 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
 
 #pragma mark 显隐与逃生口
 
+// === LCMod: 插件期间不让原生 LC 界面抢回桌面 ===
+// 原版：客人（原生 LC 界面）一可见就把 desktopWindow 藏掉，所以「桌面」只在
+// 上滑/回首页时露一下，启动后看到的仍是原生列表。插件开着时这里改成常显。
+- (BOOL)lcmodInHiddenMode {
+    return self.mode == LCNPDesktopModeHiddenToNative;
+}
+
+- (BOOL)lcmodInUnderGuestMode {
+    return self.mode == LCNPDesktopModeUnderGuest;
+}
+
+- (BOOL)lcmodDesktopShouldStayVisible {
+    if (self.desktopWindow == nil) return NO;
+    if ([self lcmodInHiddenMode]) return NO; // 逃生口径不动
+    if ([self lcmodInUnderGuestMode]) return NO;     // 上滑中主动露出不管
+    if (self.homeDesktopPinned) return NO; // 原版逃生口径（点首页钉回原生）优先
+    return YES;
+}
+
 - (void)guestVisibilityChanged:(BOOL)guestVisible {
     dispatch_async(dispatch_get_main_queue(), ^{
+        if ([self lcmodDesktopShouldStayVisible]) {
+            [self clearLaunchVisuals];
+            if (self.desktopWindow.isHidden || self.desktopWindow.alpha <= 0.01) {
+                self.desktopWindow.windowLevel = UIWindowLevelNormal + 1.0;
+                self.desktopWindow.alpha = 1.0;
+                self.desktopWindow.hidden = NO;
+                [self.desktopWindow layoutIfNeeded];
+                [self.desktopWindow makeKeyAndVisible];
+            }
+            self.mode = LCNPDesktopModeVisible;
+            self.escapeWindow.hidden = YES;
+            return;
+        }
         if (self.homeDesktopPinned &&
             self.mode != LCNPDesktopModeHiddenToNative) {
             // 回首页已锁定插件桌面：minimize 异步隐藏期间/误判客体可见时
