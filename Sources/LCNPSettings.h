@@ -43,6 +43,17 @@ typedef NS_ENUM(NSInteger, LCNPDesktopLayoutMode) {
 + (NSInteger)desktopLayoutDensity;
 + (NSString *)nameForDesktopLayoutDensity:(NSInteger)density;
 + (CGFloat)desktopLayoutDensityFactor;
+/// 图标大小：80~130（百分比），默认 100。与布局密度相乘生效。
++ (NSInteger)desktopIconScale;
++ (void)setDesktopIconScale:(NSInteger)scale;
++ (CGFloat)desktopIconScaleFactor;
+/// 显示图标名称：默认 YES。关掉后桌面/文件夹内只显示图标。
++ (BOOL)desktopIconLabelsVisible;
++ (void)setDesktopIconLabelsVisible:(BOOL)visible;
+/// 网格列数：0 自动（默认，由密度/屏幕宽决定）/ 3 / 4 / 5。
++ (NSInteger)desktopGridColumns;
++ (void)setDesktopGridColumns:(NSInteger)columns;
++ (NSString *)nameForDesktopGridColumns:(NSInteger)columns;
 
 + (void)setLaunchAnimationEnabled:(BOOL)enabled;
 + (void)setFloatingBallEnabled:(BOOL)enabled;

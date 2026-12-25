@@ -417,6 +417,91 @@ static NSInteger LCNPDesktopLayoutDensityNormalized(NSInteger density) {
         default: return 1.0;
     }
 }
+#pragma mark - 图标大小（80~130%）
+
++ (NSInteger)desktopIconScale {
+    NSInteger valid = 100;
+    @try {
+        NSString *key = [LCNPDefaultsPrefix stringByAppendingString:@"desktop.iconScale"];
+        for (NSUserDefaults *defaults in
+             @[[LCNPEnv pluginDefaults], [NSUserDefaults standardUserDefaults]]) {
+            NSInteger raw = [defaults integerForKey:key];
+            if (raw > 0) { valid = raw; break; }
+        }
+    } @catch (NSException *exception) {}
+    return MIN(MAX(valid, 80), 130);
+}
++ (void)setDesktopIconScale:(NSInteger)scale {
+    NSInteger valid = MIN(MAX(scale, 80), 130);
+    @try {
+        NSString *key = [LCNPDefaultsPrefix stringByAppendingString:@"desktop.iconScale"];
+        for (NSUserDefaults *defaults in
+             @[[LCNPEnv pluginDefaults], [NSUserDefaults standardUserDefaults]]) {
+            [defaults setInteger:valid forKey:key];
+            [defaults synchronize];
+        }
+    } @catch (NSException *exception) {}
+}
++ (CGFloat)desktopIconScaleFactor {
+    return [self desktopIconScale] / 100.0;
+}
+#pragma mark - 显示图标名称
+
++ (BOOL)desktopIconLabelsVisible {
+    @try {
+        NSString *key = [LCNPDefaultsPrefix stringByAppendingString:@"desktop.iconLabels"];
+        for (NSUserDefaults *defaults in
+             @[[LCNPEnv pluginDefaults], [NSUserDefaults standardUserDefaults]]) {
+            if ([defaults objectForKey:key] != nil) {
+                return [defaults boolForKey:key];
+            }
+        }
+    } @catch (NSException *exception) {}
+    return YES;
+}
++ (void)setDesktopIconLabelsVisible:(BOOL)visible {
+    @try {
+        NSString *key = [LCNPDefaultsPrefix stringByAppendingString:@"desktop.iconLabels"];
+        for (NSUserDefaults *defaults in
+             @[[LCNPEnv pluginDefaults], [NSUserDefaults standardUserDefaults]]) {
+            [defaults setBool:visible forKey:key];
+            [defaults synchronize];
+        }
+    } @catch (NSException *exception) {}
+}
+#pragma mark - 网格列数（0 自动 / 3 / 4 / 5）
+
++ (NSInteger)desktopGridColumns {
+    NSInteger valid = 0;
+    @try {
+        NSString *key = [LCNPDefaultsPrefix stringByAppendingString:@"desktop.gridColumns"];
+        for (NSUserDefaults *defaults in
+             @[[LCNPEnv pluginDefaults], [NSUserDefaults standardUserDefaults]]) {
+            NSInteger raw = [defaults integerForKey:key];
+            if (raw == 3 || raw == 4 || raw == 5) { valid = raw; break; }
+        }
+    } @catch (NSException *exception) {}
+    return valid;
+}
++ (void)setDesktopGridColumns:(NSInteger)columns {
+    NSInteger valid = (columns == 3 || columns == 4 || columns == 5) ? columns : 0;
+    @try {
+        NSString *key = [LCNPDefaultsPrefix stringByAppendingString:@"desktop.gridColumns"];
+        for (NSUserDefaults *defaults in
+             @[[LCNPEnv pluginDefaults], [NSUserDefaults standardUserDefaults]]) {
+            [defaults setInteger:valid forKey:key];
+            [defaults synchronize];
+        }
+    } @catch (NSException *exception) {}
+}
++ (NSString *)nameForDesktopGridColumns:(NSInteger)columns {
+    switch (columns) {
+        case 3: return @"3 列";
+        case 4: return @"4 列";
+        case 5: return @"5 列";
+        default: return @"自动";
+    }
+}
 + (NSString *)nameForDesktopLayoutMode:(LCNPDesktopLayoutMode)mode {
     switch (LCNPDesktopLayoutModeNormalized(mode)) {
         case LCNPDesktopLayoutModeSanHeYiGrid: return @"iOS 桌面网格";
@@ -1671,6 +1756,21 @@ didCompleteWithError:(NSError *)error {
 
 #pragma mark 表格
 
+- (void)handleIconScaleSlider:(UISlider *)slider {
+    NSInteger stepped = (NSInteger)(round(slider.value / 5.0) * 5.0);
+    stepped = MIN(MAX(stepped, 80), 130);
+    slider.value = stepped;
+    [LCNPSettings setDesktopIconScale:stepped];
+    [[LCNPDesktopManager sharedManager] applyModuleSettings];
+    [self.tableView reloadData];
+}
+
+- (void)handleIconLabelSwitch:(UISwitch *)toggle {
+    [LCNPSettings setDesktopIconLabelsVisible:toggle.on];
+    [[LCNPDesktopManager sharedManager] applyModuleSettings];
+    [self.tableView reloadData];
+}
+
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
     return 4;
 }
@@ -1698,7 +1798,7 @@ titleForFooterInSection:(NSInteger)section {
         // + 隐藏应用说明 + 原生设置入口。原保活单开关已去掉。
         return 2 + (NSInteger)[self switchRows].count + 2;
     }
-    if (section == 1) return 6;
+    if (section == 1) return 9;
     if (section == 2) return (NSInteger)[self updateRows].count;
     return 3;
 }
@@ -1783,6 +1883,37 @@ titleForFooterInSection:(NSInteger)section {
                     [LCNPSettings desktopLayoutDensity]]);
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         } else if (indexPath.row == 3) {
+            LCNPConfigureNativeCell(cell,
+                LCNPSymbolSquareImage(@"app.dashed", [UIColor systemTealColor]),
+                @"图标大小",
+                [NSString stringWithFormat:@"%ld%%", (long)[LCNPSettings desktopIconScale]]);
+            UISlider *slider = [[UISlider alloc] initWithFrame:CGRectMake(0, 0, 132, 32)];
+            slider.minimumValue = 80;
+            slider.maximumValue = 130;
+            slider.value = [LCNPSettings desktopIconScale];
+            slider.continuous = NO;
+            [slider addTarget:self action:@selector(handleIconScaleSlider:)
+                forControlEvents:UIControlEventValueChanged];
+            cell.accessoryView = slider;
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        } else if (indexPath.row == 4) {
+            LCNPConfigureNativeCell(cell,
+                LCNPSymbolSquareImage(@"character.cursor.ibeam", [UIColor systemOrangeColor]),
+                @"显示图标名称",
+                @"关掉后桌面与文件夹里只显示图标");
+            UISwitch *toggle = [[UISwitch alloc] init];
+            toggle.on = [LCNPSettings desktopIconLabelsVisible];
+            [toggle addTarget:self action:@selector(handleIconLabelSwitch:)
+                forControlEvents:UIControlEventValueChanged];
+            cell.accessoryView = toggle;
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        } else if (indexPath.row == 5) {
+            LCNPConfigureNativeCell(cell,
+                LCNPSymbolSquareImage(@"square.grid.3x3.fill", [UIColor systemGreenColor]),
+                @"网格列数",
+                [LCNPSettings nameForDesktopGridColumns:[LCNPSettings desktopGridColumns]]);
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        } else if (indexPath.row == 6) {
             NSString *themeName = [LCNPSettings selectedWallpaperThemeName];
             LCNPConfigureNativeCell(cell,
                 LCNPSymbolSquareImage(@"photo.fill", [UIColor systemPinkColor]),
@@ -1793,7 +1924,7 @@ titleForFooterInSection:(NSInteger)section {
                         ? [NSString stringWithFormat:@"主题 · %@", themeName]
                         : @"选风景主题，或从相册选择图片"));
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-        } else if (indexPath.row == 4) {
+        } else if (indexPath.row == 7) {
             LCNPConfigureNativeCell(cell,
                 LCNPSymbolSquareImage(@"paintpalette.fill", [UIColor systemPurpleColor]),
                 @"卡片智能取色",
@@ -1804,7 +1935,7 @@ titleForFooterInSection:(NSInteger)section {
                 forControlEvents:UIControlEventValueChanged];
             cell.accessoryView = toggle;
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
-        } else if (indexPath.row == 5) {
+        } else if (indexPath.row == 8) {
             LCNPConfigureNativeCell(cell,
                 LCNPSymbolSquareImage(@"arrow.counterclockwise", [UIColor systemGrayColor]),
                 @"恢复默认背景", @"清除自定义图片与主题");
@@ -2057,14 +2188,42 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
             [self presentViewController:sheet animated:YES completion:nil];
             return;
         }
-        if (indexPath.section == 1 && indexPath.row == 3) {
+        if (indexPath.section == 1 && indexPath.row == 5) {
+            UIAlertController *sheet = [UIAlertController
+                alertControllerWithTitle:@"网格列数"
+                                 message:@"自动：按屏幕宽度和布局密度决定列数"
+                          preferredStyle:UIAlertControllerStyleActionSheet];
+            __weak typeof(self) weakSelf = self;
+            for (NSNumber *value in @[@0, @3, @4, @5]) {
+                NSInteger columns = value.integerValue;
+                NSString *title = [LCNPSettings nameForDesktopGridColumns:columns];
+                if ([LCNPSettings desktopGridColumns] == columns) {
+                    title = [@"✓ " stringByAppendingString:title];
+                }
+                [sheet addAction:[UIAlertAction actionWithTitle:title
+                    style:UIAlertActionStyleDefault
+                    handler:^(UIAlertAction *action) {
+                        [LCNPSettings setDesktopGridColumns:columns];
+                        [[LCNPDesktopManager sharedManager] applyModuleSettings];
+                        [weakSelf.tableView reloadData];
+                    }]];
+            }
+            [sheet addAction:[UIAlertAction actionWithTitle:@"取消"
+                style:UIAlertActionStyleCancel handler:nil]];
+            sheet.popoverPresentationController.sourceView = tableView;
+            sheet.popoverPresentationController.sourceRect =
+                [tableView rectForRowAtIndexPath:indexPath];
+            [self presentViewController:sheet animated:YES completion:nil];
+            return;
+        }
+        if (indexPath.section == 1 && indexPath.row == 6) {
             LCNPWallpaperThemeViewController *themes =
                 [[LCNPWallpaperThemeViewController alloc] init];
             [self.navigationController pushViewController:themes
                                                  animated:YES];
             return;
         }
-        if (indexPath.section == 1 && indexPath.row == 5) {
+        if (indexPath.section == 1 && indexPath.row == 8) {
             if (![LCNPSettings hasCustomWallpaper] &&
                 [LCNPSettings selectedWallpaperThemeID].length == 0) return;
             if ([LCNPSettings setCustomWallpaperData:nil]) {

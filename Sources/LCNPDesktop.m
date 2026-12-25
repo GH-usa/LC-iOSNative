@@ -1108,7 +1108,9 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 - (void)configureWithApp:(LCNPAppModel *)app showsLabel:(BOOL)showsLabel {
     [self setupIfNeeded];
     self.app = app;
-    self.showsLabel = showsLabel;
+    // 用户关闭「显示图标名称」后，桌面与文件夹统一只显示图标；
+    // Dock 与文件夹迷你格同样走这里，所以一处开关全局生效。
+    self.showsLabel = showsLabel && [LCNPSettings desktopIconLabelsVisible];
     // 只查缓存：可见区由 scheduleIconLoading 首帧前同步预载刷上，
     // 其余页没加载完先占位，分片加载后 refreshIconFromCache 换上，
     // 避免批量建格时逐个同步生成图标卡住桌面刷新。
@@ -4794,6 +4796,26 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
         rows = MAX(1, MIN(12, rows));
         pitchY = availableHeight / (CGFloat)rows;
         if (pitchY < basePitchY) pitchY = basePitchY;
+        }
+        // 用户自定义网格列数（0=自动）：手机竖屏按 3/4/5 列重排，
+        // 卡宽随之整除，行数按卡高不变重算，避免与上面自动列数打架。
+        NSInteger forcedColumns = [LCNPSettings desktopGridColumns];
+        if (forcedColumns >= 3 && !landscape && pageWidth < 500.0) {
+            columns = forcedColumns;
+            itemWidth = floor((pageWidth - 32.0 -
+                               spacing * (columns - 1)) / columns);
+            pitchX = itemWidth + spacing;
+            CGFloat availableHeight2 = MAX(92.0, pageHeight - 12.0 - 22.0);
+            rows = (NSInteger)floor(availableHeight2 / pitchY);
+            rows = MAX(1, MIN(12, rows));
+        }
+        // 图标大小（80~130%）：整格等比缩放，行距同步收放，
+        // 保证一行行对齐且图标不越出格宽。
+        CGFloat iconFactor = [LCNPSettings desktopIconScaleFactor];
+        if (fabs(iconFactor - 1.0) > 0.001) {
+            itemHeight = floor(itemHeight * iconFactor);
+            pitchY = floor(pitchY * iconFactor);
+            if (pitchY < itemHeight) pitchY = itemHeight;
         }
     } else {
         // 极简图标 iPhone 竖屏舒适/标准一排四个、紧凑一排
