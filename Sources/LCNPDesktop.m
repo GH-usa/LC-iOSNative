@@ -1993,7 +1993,8 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
-    [self maybePresentVersionNoticeIfNeeded];
+    // 版本更新说明弹窗已整体关闭（用户要求不再弹任何更新内容）。
+    // [self maybePresentVersionNoticeIfNeeded];
     [self maybeAutoCheckPluginUpdate];
 }
 
@@ -2013,6 +2014,7 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
 }
 
 - (void)maybePresentVersionNoticeIfNeeded {
+    return; // 已停用：不再弹「LC-iOSNative vX 更新内容」窗口
     if (self.versionNoticePresented || self.presentedViewController != nil ||
         self.selectedTab != 0 || self.view.window == nil ||
         self.view.window.hidden) {
