@@ -10,7 +10,7 @@
 #import <CommonCrypto/CommonDigest.h>
 #include <string.h>
 
-NSString *const LCNPVersion = @"1.4.7.21";
+NSString *const LCNPVersion = @"1.4.7.22";
 NSString *const LCNPDisplayName = @"LC原生插件（LC-iOSNative）";
 NSString *const LCNPDefaultsPrefix = @"LCNP.";
 NSString *const LCNPAppearanceModeChangedNotification =
@@ -2794,6 +2794,18 @@ static id LCNPAppInfoInitSwizzled(id target, SEL selector, id bundlePath) {
                 // LCHideCollapsedDock，应用组域读；多域写兼容旧版）。
                 if (![defaults boolForKey:@"LCHideCollapsedDock"]) {
                     [defaults setBool:YES forKey:@"LCHideCollapsedDock"];
+                    changed = YES;
+                }
+                // 客体进程结束（被系统回收/崩溃/回桌面）时，LC 默认
+                // 会在多任务窗口里留一屏「App 已被终止。」，卡片就废了。
+                // 打开官方的跳过终止屏 + 自动重启，退出后直接卷页收窗
+                // 并由 MultitaskRelaunchManager 重开，卡片不再停在终止页。
+                if (![defaults boolForKey:@"LCSkipTerminatedScreen"]) {
+                    [defaults setBool:YES forKey:@"LCSkipTerminatedScreen"];
+                    changed = YES;
+                }
+                if (![defaults boolForKey:@"LCRestartTerminatedApp"]) {
+                    [defaults setBool:YES forKey:@"LCRestartTerminatedApp"];
                     changed = YES;
                 }
                 if (changed) [defaults synchronize];
