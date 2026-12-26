@@ -318,8 +318,10 @@ static NSString *const kLCNPPendingSwitcherKey = @"LCNPPendingSwitcher";
     NSLog(@"[LCNPSwipe] installed, bounds=%@", NSStringFromCGRect(bounds));
 
     NSUserDefaults *defaults = [LCNPEnv pluginDefaults];
+    // 宿主与客体各提示一次：客体里能看到这条提示，就说明插件确实进了客体进程。
+    NSString *hintScope = [self lcnpIsGuestProcess] ? @"guest" : @"host";
     NSString *hintKey =
-        [LCNPDefaultsPrefix stringByAppendingString:@"homeSwipeHintShown"];
+        [NSString stringWithFormat:@"%@homeSwipeHintShown.%@", LCNPDefaultsPrefix, hintScope];
     if (defaults != nil && ![defaults boolForKey:hintKey]) {
         [defaults setBool:YES forKey:hintKey];
         __weak typeof(self) weakSelf = self;
