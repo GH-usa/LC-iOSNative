@@ -123,6 +123,7 @@ jobs:
           SHA=$(sha256sum "$F" | awk '{print $1}')
           gh release view lc-latest >/dev/null 2>&1 || gh release create lc-latest -t "LC-iOSNative latest" -n "最新构建"
           cp "$F" dist/LC-iOSNative-latest.dylib
-          gh release upload lc-latest "$F" dist/LC-iOSNative-latest.dylib --clobber
+          cp "$F" "dist/LC-iOSNative_${VERSION}_latest.dylib"
+          gh release upload lc-latest "$F" dist/LC-iOSNative-latest.dylib "dist/LC-iOSNative_${VERSION}_latest.dylib" --clobber
           echo "sha256 $SHA"
           echo "https://github.com/${GITHUB_REPOSITORY}/releases/download/lc-latest/LC-iOSNative_v${VERSION}.dylib"

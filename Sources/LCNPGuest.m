@@ -4546,6 +4546,8 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
 }
 
 - (void)handleSwitcherCardTap:(UITapGestureRecognizer *)gesture {
+    // 与 LCOS 的背景点击一致：settling（收起动画中）不接收输入。
+    if (self.switcherDismissing) return;
     [self activateSwitcherStateAtIndex:gesture.view.tag];
 }
 
@@ -4771,10 +4773,9 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
         return;
     }
     CGPoint velocity = [gesture velocityInView:card.superview];
-    // 投影位移：结合当前位移与松手速度，更接近原生「够距或够快就关」。
-    CGFloat projected = translation.y + velocity.y * 0.18;
+    // 阈值对齐 LCOS：上移超过 100pt，或松手时向上速度超过 800pt/s，就关掉这个 App。
     BOOL shouldClose = gesture.state == UIGestureRecognizerStateEnded &&
-        (translation.y < -90.0 || projected < -180.0 || velocity.y < -1200.0);
+        (translation.y < -100.0 || velocity.y < -800.0);
     if (!shouldClose) {
         if (self.switcherPanningCard == card) {
             self.switcherPanningCard = nil;
