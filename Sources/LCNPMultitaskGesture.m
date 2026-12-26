@@ -295,14 +295,8 @@ static const NSTimeInterval kLCNPToastLife = 1.7;
     edgePan.cancelsTouchesInView = NO;
     edgePan.delegate = self;
     [view addGestureRecognizer:edgePan];
-
-    UIPanGestureRecognizer *pan =
-        [[UIPanGestureRecognizer alloc] initWithTarget:self
-                                                action:@selector(lcnpHandleSwipe:)];
-    pan.maximumNumberOfTouches = 1;
-    pan.cancelsTouchesInView = NO;
-    pan.delegate = self;
-    [view addGestureRecognizer:pan];
+    // 只加屏幕边缘识别器：挂在业务视图上时冲突面最小，
+    // 普通 pan 留在独立热区窗口里，不影响桌面翻页/滚动。
     NSLog(@"[LCNPSwipe] attached to %@", NSStringFromClass([view class]));
 }
 
