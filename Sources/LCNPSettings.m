@@ -4601,6 +4601,157 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
 - (NSArray<NSDictionary *> *)nativeSections;
 @end
 
+#pragma mark - 跳转 LC 原生管理页面
+
+static UIWindow *LCNPNativeSettingsWindow(void) {
+    for (UIWindow *window in [LCNPEnv allWindows]) {
+        if (window.hidden || window.rootViewController == nil) continue;
+        if (window.windowLevel > UIWindowLevelNormal) continue;
+        NSString *cls = NSStringFromClass([window.rootViewController class]);
+        if ([cls hasPrefix:@"LCNP"]) continue;
+        return window;
+    }
+    return nil;
+}
+
+/// 按文案找可点元素并激活（等价于 VoiceOver 双击）。
+/// SwiftUI 常把行挂在 accessibilityElements 里，所以两条树都要走。
+static BOOL LCNPActivateLabeledElement(id node, NSString *needle,
+                                      NSInteger depth) {
+    if (node == nil || needle.length == 0 || depth > 60) return NO;
+    if ([node isKindOfClass:[NSArray class]]) {
+        for (id child in (NSArray *)node) {
+            if (LCNPActivateLabeledElement(child, needle, depth + 1)) return YES;
+        }
+        return NO;
+    }
+    NSString *label = nil;
+    if ([node respondsToSelector:@selector(accessibilityLabel)]) {
+        label = [node accessibilityLabel];
+    }
+    if (label.length > 0 && [label containsString:needle]) {
+        UIAccessibilityTraits traits = 0;
+        if ([node respondsToSelector:@selector(accessibilityTraits)]) {
+            traits = [node accessibilityTraits];
+        }
+        BOOL interactive = (traits & (UIAccessibilityTraitButton |
+                                      UIAccessibilityTraitLink)) != 0;
+        if (interactive &&
+            [node respondsToSelector:@selector(accessibilityActivate)] &&
+            [node accessibilityActivate]) {
+            return YES;
+        }
+    }
+    if ([node respondsToSelector:@selector(accessibilityElements)]) {
+        id elements = [node accessibilityElements];
+        if (elements &&
+            LCNPActivateLabeledElement(elements, needle, depth + 1)) {
+            return YES;
+        }
+    }
+    if ([node isKindOfClass:[UIView class]]) {
+        for (UIView *sub in ((UIView *)node).subviews) {
+            if (LCNPActivateLabeledElement(sub, needle, depth + 1)) return YES;
+        }
+    }
+    return NO;
+}
+
+static UITabBar *LCNPFindTabBar(UIView *root) {
+    if ([root isKindOfClass:[UITabBar class]]) return (UITabBar *)root;
+    for (UIView *sub in root.subviews) {
+        UITabBar *bar = LCNPFindTabBar(sub);
+        if (bar != nil) return bar;
+    }
+    return nil;
+}
+
+static UIScrollView *LCNPBiggestScrollViewIn(UIView *root) {
+    UIScrollView *best = nil;
+    CGFloat bestScore = 0;
+    NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:root];
+    while (stack.count > 0) {
+        UIView *view = stack.lastObject;
+        [stack removeLastObject];
+        if ([view isKindOfClass:[UIScrollView class]] && view.window != nil) {
+            UIScrollView *scroll = (UIScrollView *)view;
+            CGFloat height = CGRectGetHeight(scroll.bounds);
+            CGFloat scrollable = MAX(0, scroll.contentSize.height - height);
+            if (height >= 100) {
+                CGFloat score = scroll.bounds.size.width * height + scrollable;
+                if (score > bestScore) {
+                    bestScore = score;
+                    best = scroll;
+                }
+            }
+        }
+        for (UIView *sub in view.subviews) [stack addObject:sub];
+    }
+    return best;
+}
+
+/// 从底部一屏一屏往上找（存储/数据管理在原生设置页靠下）。
+static void LCNPNativeScanUpForRow(UIWindow *window, NSString *title,
+                                   NSInteger steps) {
+    if (window == nil || steps <= 0) return;
+    if (LCNPActivateLabeledElement(window.rootViewController.view, title, 0)) {
+        return;
+    }
+    UIScrollView *scroll = LCNPBiggestScrollViewIn(window.rootViewController.view);
+    if (scroll == nil) return;
+    CGFloat height = CGRectGetHeight(scroll.bounds);
+    CGFloat y = MAX(0, scroll.contentOffset.y - height * 0.75);
+    [scroll setContentOffset:CGPointMake(0, y) animated:NO];
+    [scroll layoutIfNeeded];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.18 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        LCNPNativeScanUpForRow(window, title, steps - 1);
+    });
+}
+
+/// 切到原生界面并把「存储管理 / 数据管理」那一页打开。
+void LCNPNativeOpenSettingsPage(NSString *title) {
+    [[LCNPDesktopManager sharedManager] hideDesktopToNativeInterface];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.18 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        UIWindow *window = LCNPNativeSettingsWindow();
+        if (window == nil) return;
+        UIView *root = window.rootViewController.view;
+        if (LCNPActivateLabeledElement(root, title, 0)) return;
+        // 先切「设置」tab（优先在 UITabBar 里找，避免误点别处同名按钮）
+        UITabBar *tabBar = LCNPFindTabBar(root);
+        BOOL switched = NO;
+        if (tabBar != nil) {
+            switched = LCNPActivateLabeledElement(tabBar, @"设置", 0)
+                || LCNPActivateLabeledElement(tabBar, @"Settings", 0);
+        }
+        if (!switched) {
+            switched = LCNPActivateLabeledElement(root, @"设置", 0)
+                || LCNPActivateLabeledElement(root, @"Settings", 0);
+        }
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                     (int64_t)((switched ? 0.45 : 0.05) * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            UIWindow *w = LCNPNativeSettingsWindow();
+            if (w == nil) return;
+            UIScrollView *scroll = LCNPBiggestScrollViewIn(w.rootViewController.view);
+            if (scroll != nil) {
+                CGFloat maxY = MAX(0, scroll.contentSize.height -
+                                      CGRectGetHeight(scroll.bounds));
+                [scroll setContentOffset:CGPointMake(0, maxY) animated:NO];
+                [scroll layoutIfNeeded];
+            }
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.22 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                if (LCNPActivateLabeledElement(w.rootViewController.view, title, 0)) {
+                    return;
+                }
+                LCNPNativeScanUpForRow(w, title, 6);
+            });
+        });
+    });
+}
+
 @implementation LCNPNativeSettingsViewController
 
 - (instancetype)init {
@@ -4725,6 +4876,18 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
                 key:@"LCDontSignApp" store:@"group" default:NO
                 symbol:@"signature" color:[UIColor systemRedColor]],
         ]}];
+    [sections addObject:@{
+        @"title": @"数据",
+        @"footer": @"打开 LiveContainer 原生的管理页面。",
+        @"rows": @[
+            @{@"kind": @"action", @"action": @"storage",
+              @"title": @"存储管理", @"detail": @"查看每个 App 占用的空间",
+              @"symbol": @"internaldrive", @"color": [UIColor systemBlueColor]},
+            @{@"kind": @"action", @"action": @"data",
+              @"title": @"数据管理", @"detail": @"清理缓存、临时文件与数据",
+              @"symbol": @"cylinder.split.1x2",
+              @"color": [UIColor systemPurpleColor]},
+        ]}];
     return sections;
 }
 
@@ -4827,6 +4990,18 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
 - (void)tableView:(UITableView *)tableView
     didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    NSArray *sections = [self nativeSections];
+    if ((NSUInteger)indexPath.section >= sections.count) return;
+    NSArray *rows = sections[(NSUInteger)indexPath.section][@"rows"];
+    if ((NSUInteger)indexPath.row >= rows.count) return;
+    NSDictionary *row = rows[(NSUInteger)indexPath.row];
+    if (![row[@"kind"] isEqualToString:@"action"]) return;
+    NSString *action = row[@"action"];
+    if ([action isEqualToString:@"storage"]) {
+        LCNPNativeOpenSettingsPage(@"存储管理");
+    } else if ([action isEqualToString:@"data"]) {
+        LCNPNativeOpenSettingsPage(@"数据管理");
+    }
 }
 
 @end
