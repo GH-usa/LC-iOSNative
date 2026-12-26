@@ -6657,61 +6657,102 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
     // 单个应用：留在插件桌面直接触发 LC 自己的卸载入口，
     // 确认框会像安装弹窗一样被上浮到桌面上，不需要切界面。
     LCNPNativeScrollListReset();
-    [self attemptNativeUninstallTriggerForName:name bundleId:app.bundleId attempts:3];
+    [self attemptNativeUninstallTriggerForName:name
+                                     bundleId:app.bundleId
+                                   bundlePath:app.appURL.path
+                                        stage:0
+                                     attempts:2
+                                        delay:0.10];
 }
 
 /// 优先替用户点开 LC 自己的卸载入口（弹出它的确认框），成功就不打扰；
 /// 目标 App 不在可视列表里、或 LC 版本结构对不上时退回文字引导。
+/// 触发流程（速度优先）：
+///   stage 0  0.10s 后先试一次（目标行本来就在可视区时，立刻出框）
+///   stage 1  用原生 .searchable 搜索框按 bundleId 过滤（0.2s 防抖），0.38s 后再试
+///   stage 2  搜索不可用/没命中 → 恢复列表，滚 UIScrollView 一屏一屏扫（0.15s/步）
 - (void)attemptNativeUninstallTriggerForName:(NSString *)name
                                     bundleId:(NSString *)bundleId
-                                    attempts:(NSInteger)attempts {
+                                  bundlePath:(NSString *)bundlePath
+                                       stage:(NSInteger)stage
+                                    attempts:(NSInteger)attempts
+                                       delay:(NSTimeInterval)delay {
     __weak typeof(self) weakSelf = self;
     void (^handOff)(NSString *) = ^(NSString *reason) {
         // 触发不了才退回老流程：切到原生列表 + 文字引导（带诊断码）。
         [[LCNPDesktopManager sharedManager] hideDesktopToNativeInterface];
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)),
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             [weakSelf presentNativeUninstallGuideForName:name batch:NO reason:reason];
         });
     };
     void (^verify)(void) = ^{
         // 触发成功还要确认 LC 真的把确认框弹出来了。
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
-            if (!LCNPNativeAlertIsPresented()) {
+            if (LCNPNativeAlertIsPresented()) {
+                // 搜索过滤状态等卸载结束后自动恢复，别在确认框还开着时动列表。
+                LCNPNativeScheduleSearchCleanup(bundlePath);
+            } else {
                 handOff(@"no-alert");
             }
         });
     };
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)),
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         NSString *reason = nil;
         if (LCNPNativeUninstallTriggerForAppIdentity(name, bundleId, &reason)) {
             verify();
             return;
         }
-        // 目标行还没被 LazyVStack 实例化：把原生列表往前滚一屏再试。
-        if (LCNPNativeScrollListAdvance()) {
-            [weakSelf attemptNativeUninstallTriggerForName:name bundleId:bundleId attempts:attempts];
+        if (stage == 0) {
+            if (LCNPNativeSearchListForApp(name, bundleId)) {
+                [weakSelf attemptNativeUninstallTriggerForName:name
+                                                     bundleId:bundleId
+                                                   bundlePath:bundlePath
+                                                        stage:1
+                                                     attempts:2
+                                                        delay:0.38];
+                return;
+            }
+            [weakSelf attemptNativeUninstallTriggerForName:name
+                                                 bundleId:bundleId
+                                               bundlePath:bundlePath
+                                                    stage:2
+                                                 attempts:2
+                                                    delay:0.05];
             return;
         }
-        // 整屏扫完还没命中：回到顶部再扫一遍（首次列表可能还没铺完）。
+        if (stage == 1) {
+            // 搜索没帮上忙：恢复完整列表，改用滚动扫描。
+            LCNPNativeSearchListClear();
+            LCNPNativeScrollListReset();
+            [weakSelf attemptNativeUninstallTriggerForName:name
+                                                 bundleId:bundleId
+                                               bundlePath:bundlePath
+                                                    stage:2
+                                                 attempts:2
+                                                    delay:0.12];
+            return;
+        }
+        // stage 2：滚动扫描（步长 0.86×可视高，保证不漏行）
+        if (LCNPNativeScrollListAdvance()) {
+            [weakSelf attemptNativeUninstallTriggerForName:name
+                                                 bundleId:bundleId
+                                               bundlePath:bundlePath
+                                                    stage:2
+                                                 attempts:attempts
+                                                    delay:0.15];
+            return;
+        }
         if (attempts > 1) {
             LCNPNativeScrollListReset();
-            [weakSelf attemptNativeUninstallTriggerForName:name bundleId:bundleId attempts:attempts - 1];
-            return;
-        }
-        // 还不行就用原生 .searchable 搜索框按 bundleId 过滤，把目标行逼出来。
-        if (LCNPNativeSearchListForApp(name, bundleId)) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.9 * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{
-                NSString *searchReason = nil;
-                if (LCNPNativeUninstallTriggerForAppIdentity(name, bundleId, &searchReason)) {
-                    verify();
-                    return;
-                }
-                handOff(searchReason ?: @"no-search");
-            });
+            [weakSelf attemptNativeUninstallTriggerForName:name
+                                                 bundleId:bundleId
+                                               bundlePath:bundlePath
+                                                    stage:2
+                                                 attempts:attempts - 1
+                                                    delay:0.15];
             return;
         }
         handOff(reason);

@@ -16,6 +16,8 @@ FOUNDATION_EXPORT BOOL LCNPNativeUninstallTriggerForAppIdentity(NSString *displa
 
 /// 目标行没被 SwiftUI 实例化时，用滚动把它「滚」出来：每次向前推进一屏。
 FOUNDATION_EXPORT BOOL LCNPNativeSearchListForApp(NSString *displayName, NSString *bundleId);
+FOUNDATION_EXPORT void LCNPNativeSearchListClear(void);
+FOUNDATION_EXPORT void LCNPNativeScheduleSearchCleanup(NSString *bundlePath);
 FOUNDATION_EXPORT void LCNPNativeScrollListReset(void);
 FOUNDATION_EXPORT BOOL LCNPNativeScrollListAdvance(void);
 

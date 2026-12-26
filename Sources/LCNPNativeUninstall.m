@@ -289,51 +289,112 @@ static NSInteger gLCNPUScrollStep = -1;
 static CGFloat gLCNPUScrollStepSize = 0;
 static NSInteger gLCNPUScrollMaxStep = -1;
 
-/// 原生列表是 SwiftUI 的 LazyVStack：目标 App 不在窗口里时不会被创建。
-/// 用 .searchable 的搜索框按 bundleId 过滤，让目标行立刻出现。
-BOOL LCNPNativeSearchListForApp(NSString *displayName, NSString *bundleId) {
+static BOOL gLCNPUNativeSearchActive = NO;
+
+/// 找到原生 .searchable 的搜索框（UISearchBar 及其内部 UITextField）。
+static UISearchBar *LCNPUNativeSearchBar(UITextField **outField) {
+    if (outField != NULL) {
+        *outField = nil;
+    }
     NSInteger windowCount = 0;
     UIViewController *root = LCNPUNativeRootVC(&windowCount);
     if (root == nil) {
-        return NO;
+        return nil;
     }
-    NSString *query = bundleId.length > 0 ? bundleId : displayName;
-    if (query.length == 0) {
-        return NO;
-    }
-    UISearchBar *searchBar = nil;
-    UITextField *searchField = nil;
     NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:root.view];
     while (stack.count > 0) {
         UIView *view = stack.lastObject;
         [stack removeLastObject];
         if ([view isKindOfClass:[UISearchBar class]]) {
-            searchBar = (UISearchBar *)view;
-            if ([searchBar respondsToSelector:@selector(searchTextField)]) {
-                searchField = searchBar.searchTextField;
+            UISearchBar *bar = (UISearchBar *)view;
+            if (bar.window == nil) {
+                continue;
             }
-            if (searchField == nil) {
-                searchField = [searchBar valueForKey:@"searchField"];
+            UITextField *field = nil;
+            if ([bar respondsToSelector:@selector(searchTextField)]) {
+                field = bar.searchTextField;
             }
-            if (searchField != nil && searchBar.window != nil) {
-                break;
+            if (field == nil) {
+                field = [bar valueForKey:@"searchField"];
+            }
+            if (field != nil) {
+                if (outField != NULL) {
+                    *outField = field;
+                }
+                return bar;
             }
         }
         for (UIView *sub in view.subviews) {
             [stack addObject:sub];
         }
     }
-    if (searchBar == nil || searchField == nil || searchBar.window == nil) {
+    return nil;
+}
+
+static void LCNPUNativeSearchApply(UISearchBar *bar, UITextField *field, NSString *text) {
+    [bar setText:text];
+    [field setText:text];
+    id delegate = bar.delegate;
+    if ([delegate respondsToSelector:@selector(searchBar:textDidChange:)]) {
+        [delegate searchBar:bar textDidChange:text];
+    }
+    [field sendActionsForControlEvents:UIControlEventEditingChanged];
+}
+
+/// 原生列表是 SwiftUI 的 LazyVStack：目标 App 不在窗口里时不会被创建。
+/// 用 .searchable 的搜索框按 bundleId 过滤（0.2s 防抖），让目标行立刻出现。
+BOOL LCNPNativeSearchListForApp(NSString *displayName, NSString *bundleId) {
+    NSString *query = bundleId.length > 0 ? bundleId : displayName;
+    if (query.length == 0) {
         return NO;
     }
-    [searchBar setText:query];
-    [searchField setText:query];
-    id delegate = searchBar.delegate;
-    if ([delegate respondsToSelector:@selector(searchBar:textDidChange:)]) {
-        [delegate searchBar:searchBar textDidChange:query];
+    UITextField *field = nil;
+    UISearchBar *bar = LCNPNativeSearchBar(&field);
+    if (bar == nil || field == nil) {
+        return NO;
     }
-    [searchField sendActionsForControlEvents:UIControlEventEditingChanged];
+    LCNPUNativeSearchApply(bar, field, query);
+    gLCNPUNativeSearchActive = YES;
     return YES;
+}
+
+/// 清掉搜索过滤，恢复原生列表的完整内容（确认框流程走完后才能调）。
+void LCNPNativeSearchListClear(void) {
+    if (!gLCNPUNativeSearchActive) {
+        return;
+    }
+    gLCNPUNativeSearchActive = NO;
+    UITextField *field = nil;
+    UISearchBar *bar = LCNPNativeSearchBar(&field);
+    if (bar == nil || field == nil) {
+        return;
+    }
+    LCNPUNativeSearchApply(bar, field, @"");
+}
+
+/// 卸载流程结束后把搜索框恢复，避免原生列表一直停在过滤状态。
+void LCNPNativeScheduleSearchCleanup(NSString *bundlePath) {
+    if (!gLCNPUNativeSearchActive) {
+        return;
+    }
+    __block NSInteger ticks = 0;
+    __block NSTimeInterval lastAlertSeen = 0;
+    NSTimer *timer = [NSTimer timerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *t) {
+        ticks++;
+        NSTimeInterval now = CACurrentMediaTime();
+        if (LCNPNativeAlertIsPresented()) {
+            lastAlertSeen = now;
+            return;
+        }
+        BOOL appGone = bundlePath.length > 0
+            && ![[NSFileManager defaultManager] fileExistsAtPath:bundlePath];
+        BOOL cancelled = (lastAlertSeen > 0 && (now - lastAlertSeen) > 6.0);
+        if (appGone || cancelled || ticks > 240) {
+            [t invalidate];
+            LCNPNativeSearchListClear();
+        }
+    }];
+    [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
 }
 
 void LCNPNativeScrollListReset(void) {
@@ -354,14 +415,14 @@ BOOL LCNPNativeScrollListAdvance(void) {
         if (height < 100) {
             height = 600;
         }
-        gLCNPUScrollStepSize = MAX(140.0, height * 0.62);
+        gLCNPUScrollStepSize = MAX(140.0, height * 0.86);
         CGFloat maxY = MAX(0.0, gLCNPUScrollList.contentSize.height - height);
         gLCNPUScrollMaxStep = (NSInteger)floor(maxY / gLCNPUScrollStepSize);
     }
     // LazyVStack 的 contentSize 会随着行被实例化而变大，每次都要重算。
     CGFloat height = CGRectGetHeight(gLCNPUScrollList.bounds);
     CGFloat maxY = MAX(0.0, gLCNPUScrollList.contentSize.height - height);
-    gLCNPUScrollStepSize = MAX(140.0, height * 0.62);
+    gLCNPUScrollStepSize = MAX(140.0, height * 0.86);
     gLCNPUScrollMaxStep = (NSInteger)floor(maxY / gLCNPUScrollStepSize);
     NSInteger next = gLCNPUScrollStep + 1;
     if (next > gLCNPUScrollMaxStep) {
