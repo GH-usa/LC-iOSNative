@@ -571,10 +571,12 @@ static NSString *const kLCNPPendingSwitcherKey = @"LCNPPendingSwitcher";
                    dispatch_get_main_queue(), ^{
         BOOL handled = NO;
         @try {
-            handled = [[LCNPGuestManager sharedManager] classicReturnHomeFastForSwipe];
+            // 同一进程里（LC 把客体跑在宿主窗口里）优先走插件自己的收客体
+            // 快路径：桌面瞬显 + 立即最小化，不经 LC 原生切回，手势最跟手。
+            handled = [[LCNPGuestManager sharedManager] returnVisibleGuestToDesktopFastForSwipe];
         } @catch (NSException *exception) {}
         if (!handled) {
-            @try { handled = [[LCNPGuestManager sharedManager] classicReturnHomeFromFloatingBall]; } @catch (NSException *exception) {}
+            @try { handled = [[LCNPGuestManager sharedManager] classicReturnHomeFastForSwipe]; } @catch (NSException *exception) {}
         }
         if (!handled) {
             @try { [LCNPEnv returnToHostHome]; } @catch (NSException *exception) {}
