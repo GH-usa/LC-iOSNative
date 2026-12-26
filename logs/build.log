@@ -1,0 +1,35 @@
+SDK: /tmp/fakesdk
+Version: 1
+Sources: Sources/LCNPCommon.m Sources/LCNPDesktop.m Sources/LCNPEntry.m Sources/LCNPGuest.m Sources/LCNPSettings.m
+Variant 0 (完整版) -> dist/LC-iOSNative_v1.dylib
++ xcrun --sdk iphoneos clang -isysroot /tmp/fakesdk -arch arm64 -miphoneos-version-min=16.0 -fobjc-arc -fblocks -O2 -dynamiclib -install_name @rpath/LC-iOSNative.dylib -DLCNP_VARIANT=0 -framework UIKit -framework Foundation -framework CoreGraphics -framework QuartzCore -weak_framework PhotosUI -Wl,-needed_framework,Security -I Sources Sources/LCNPCommon.m Sources/LCNPDesktop.m Sources/LCNPEntry.m Sources/LCNPGuest.m Sources/LCNPSettings.m -o dist/LC-iOSNative_v1.dylib
++ local clang_status=0
++ set +x
+Variant 1 (A对照 constructor不做事) -> dist/LC-iOSNative_v1_A对照.dylib
++ xcrun --sdk iphoneos clang -isysroot /tmp/fakesdk -arch arm64 -miphoneos-version-min=16.0 -fobjc-arc -fblocks -O2 -dynamiclib -install_name @rpath/LC-iOSNative.dylib -DLCNP_VARIANT=1 -framework UIKit -framework Foundation -framework CoreGraphics -framework QuartzCore -weak_framework PhotosUI -Wl,-needed_framework,Security -I Sources Sources/LCNPCommon.m Sources/LCNPDesktop.m Sources/LCNPEntry.m Sources/LCNPGuest.m Sources/LCNPSettings.m -o $'dist/LC-iOSNative_v1_A\345\257\271\347\205\247.dylib'
++ local clang_status=0
++ set +x
+Variant 2 (B只轮询 不装桌面) -> dist/LC-iOSNative_v1_B只轮询.dylib
++ xcrun --sdk iphoneos clang -isysroot /tmp/fakesdk -arch arm64 -miphoneos-version-min=16.0 -fobjc-arc -fblocks -O2 -dynamiclib -install_name @rpath/LC-iOSNative.dylib -DLCNP_VARIANT=2 -framework UIKit -framework Foundation -framework CoreGraphics -framework QuartzCore -weak_framework PhotosUI -Wl,-needed_framework,Security -I Sources Sources/LCNPCommon.m Sources/LCNPDesktop.m Sources/LCNPEntry.m Sources/LCNPGuest.m Sources/LCNPSettings.m -o $'dist/LC-iOSNative_v1_B\345\217\252\350\275\256\350\257\242.dylib'
++ local clang_status=0
++ set +x
+Variant 3 (C完整关延后) -> dist/LC-iOSNative_v1_C完整关延后.dylib
++ xcrun --sdk iphoneos clang -isysroot /tmp/fakesdk -arch arm64 -miphoneos-version-min=16.0 -fobjc-arc -fblocks -O2 -dynamiclib -install_name @rpath/LC-iOSNative.dylib -DLCNP_VARIANT=3 -framework UIKit -framework Foundation -framework CoreGraphics -framework QuartzCore -weak_framework PhotosUI -Wl,-needed_framework,Security -I Sources Sources/LCNPCommon.m Sources/LCNPDesktop.m Sources/LCNPEntry.m Sources/LCNPGuest.m Sources/LCNPSettings.m -o $'dist/LC-iOSNative_v1_C\345\256\214\346\225\264\345\205\263\345\273\266\345\220\216.dylib'
++ local clang_status=0
++ set +x
+Variant 4 (D空桌面不扫描) -> dist/LC-iOSNative_v1_D空桌面不扫描.dylib
++ xcrun --sdk iphoneos clang -isysroot /tmp/fakesdk -arch arm64 -miphoneos-version-min=16.0 -fobjc-arc -fblocks -O2 -dynamiclib -install_name @rpath/LC-iOSNative.dylib -DLCNP_VARIANT=4 -framework UIKit -framework Foundation -framework CoreGraphics -framework QuartzCore -weak_framework PhotosUI -Wl,-needed_framework,Security -I Sources Sources/LCNPCommon.m Sources/LCNPDesktop.m Sources/LCNPEntry.m Sources/LCNPGuest.m Sources/LCNPSettings.m -o $'dist/LC-iOSNative_v1_D\347\251\272\346\241\214\351\235\242\344\270\215\346\211\253\346\217\217.dylib'
++ local clang_status=0
++ set +x
+Variant 5 (E只建窗 不装桌面VC) -> dist/LC-iOSNative_v1_E只建窗.dylib
++ xcrun --sdk iphoneos clang -isysroot /tmp/fakesdk -arch arm64 -miphoneos-version-min=16.0 -fobjc-arc -fblocks -O2 -dynamiclib -install_name @rpath/LC-iOSNative.dylib -DLCNP_VARIANT=5 -framework UIKit -framework Foundation -framework CoreGraphics -framework QuartzCore -weak_framework PhotosUI -Wl,-needed_framework,Security -I Sources Sources/LCNPCommon.m Sources/LCNPDesktop.m Sources/LCNPEntry.m Sources/LCNPGuest.m Sources/LCNPSettings.m -o $'dist/LC-iOSNative_v1_E\345\217\252\345\273\272\347\252\227.dylib'
++ local clang_status=0
++ set +x
+total 0
+-rw-rw---- 1 root nogroup 0 Dec 21 04:57 LC-iOSNative_v1.dylib
+-rw-rw---- 1 root nogroup 0 Dec 21 04:57 LC-iOSNative_v1_A对照.dylib
+-rw-rw---- 1 root nogroup 0 Dec 21 04:57 LC-iOSNative_v1_B只轮询.dylib
+-rw-rw---- 1 root nogroup 0 Dec 21 04:57 LC-iOSNative_v1_C完整关延后.dylib
+-rw-rw---- 1 root nogroup 0 Dec 21 04:57 LC-iOSNative_v1_D空桌面不扫描.dylib
+-rw-rw---- 1 root nogroup 0 Dec 21 04:57 LC-iOSNative_v1_E只建窗.dylib
+BUILD OK -> dist/LC-iOSNative_v1.dylib dist/LC-iOSNative_v1_A对照.dylib dist/LC-iOSNative_v1_B只轮询.dylib dist/LC-iOSNative_v1_C完整关延后.dylib dist/LC-iOSNative_v1_D空桌面不扫描.dylib dist/LC-iOSNative_v1_E只建窗.dylib

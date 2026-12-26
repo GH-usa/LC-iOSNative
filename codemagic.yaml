@@ -1,0 +1,15 @@
+workflows:
+  build-dylib:
+    name: Build LC-iOSNative dylib
+    max_build_duration: 30
+    instance_type: mac_mini_m2
+    environment:
+      xcode: latest
+    scripts:
+      - name: Build dylib
+        script: |
+          bash scripts/build.sh
+          VERSION="$(cat VERSION)"
+          python3 scripts/verify_macho.py "dist/LC-iOSNative_v${VERSION}.dylib"
+    artifacts:
+      - dist/LC-iOSNative_v1.3.dylib

@@ -1,0 +1,193 @@
+== compile ==
+-- Sources/LCNPCommon.m
+-- Sources/LCNPDataPages.m
+-- Sources/LCNPDesktop.m
+Sources/LCNPDesktop.m:2797:13: warning: object of type 'NSObject<NSCoding> * _Nonnull' is not compatible with array element type 'UIView *' [-Wobjc-literal-conversion]
+ 2797 |             self.view ?: [NSNull null],
+      |             ^~~~~~~~~~~~~~~~~~~~~~~~~~
+Sources/LCNPDesktop.m:2798:13: warning: object of type 'NSObject<NSCoding> * _Nonnull' is not compatible with array element type 'UIView *' [-Wobjc-literal-conversion]
+ 2798 |             self.wallpaperView ?: [NSNull null],
+      |             ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Sources/LCNPDesktop.m:2799:13: warning: object of type 'NSObject<NSCoding> * _Nonnull' is not compatible with array element type 'UIView *' [-Wobjc-literal-conversion]
+ 2799 |             self.contentView ?: [NSNull null],
+      |             ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Sources/LCNPDesktop.m:2800:13: warning: object of type 'NSObject<NSCoding> * _Nonnull' is not compatible with array element type 'UIView *' [-Wobjc-literal-conversion]
+ 2800 |             self.scrollView ?: [NSNull null],
+      |             ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Sources/LCNPDesktop.m:2801:13: warning: object of type 'NSObject<NSCoding,NSSecureCoding> * _Nonnull' is not compatible with array element type 'UIView *' [-Wobjc-literal-conversion]
+ 2801 |             self.dockView ?: [NSNull null],
+      |             ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Sources/LCNPDesktop.m:2802:13: warning: object of type 'NSObject<NSCoding> * _Nonnull' is not compatible with array element type 'UIView *' [-Wobjc-literal-conversion]
+ 2802 |             self.searchPillView ?: [NSNull null],
+      |             ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Sources/LCNPDesktop.m:2803:13: warning: object of type 'NSObject<NSCoding> * _Nonnull' is not compatible with array element type 'UIView *' [-Wobjc-literal-conversion]
+ 2803 |             self.pageControl ?: [NSNull null],
+      |             ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Sources/LCNPDesktop.m:2804:13: warning: object of type 'NSObject<NSCoding> * _Nonnull' is not compatible with array element type 'UIView *' [-Wobjc-literal-conversion]
+ 2804 |             self.appCountView ?: [NSNull null],
+      |             ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+8 warnings generated.
+-- Sources/LCNPEntry.m
+-- Sources/LCNPFloatingBall.m
+-- Sources/LCNPGuest.m
+-- Sources/LCNPLaunchShield.m
+Sources/LCNPLaunchShield.m:373:66: warning: 'windows' is deprecated: first deprecated in iOS 15.0 - Use UIWindowScene.windows on a relevant window scene instead [-Wdeprecated-declarations]
+  373 |         for (UIWindow *window in UIApplication.sharedApplication.windows) {
+      |                                                                  ^
+/tmp/sdks/iPhoneOS16.5.sdk/System/Library/Frameworks/UIKit.framework/Headers/UIApplication.h:136:62: note: 'windows' has been explicitly marked deprecated here
+  136 | @property(nonatomic,readonly) NSArray<__kindof UIWindow *>  *windows API_DEPRECATED("Use UIWindowScene.windows on a relevant window scene instead", ios(2.0, 15.0));
+      |                                                              ^
+1 warning generated.
+-- Sources/LCNPMultitaskGesture.m
+-- Sources/LCNPNativeUninstall.m
+-- Sources/LCNPSettings.m
+Sources/LCNPSettings.m:5232:23: warning: 'titleEdgeInsets' is deprecated: first deprecated in iOS 15.0 - This property is ignored when using UIButtonConfiguration [-Wdeprecated-declarations]
+ 5232 |     self.actionButton.titleEdgeInsets =
+      |                       ^
+/tmp/sdks/iPhoneOS16.5.sdk/System/Library/Frameworks/UIKit.framework/Headers/UIButton.h:163:35: note: 'titleEdgeInsets' has been explicitly marked deprecated here
+  163 | @property(nonatomic) UIEdgeInsets titleEdgeInsets API_DEPRECATED("This property is ignored when using UIButtonConfiguration", ios(2.0,15.0), tvos(2.0,15.0));                // default is UIEdgeInsetsZero
+      |                                   ^
+1 warning generated.
+-- Sources/LCNPSourceBox.m
+Sources/LCNPSourceBox.m:634:12: warning: 'contentEdgeInsets' is deprecated: first deprecated in iOS 15.0 - This property is ignored when using UIButtonConfiguration [-Wdeprecated-declarations]
+  634 |     button.contentEdgeInsets = UIEdgeInsetsMake(0, 14, 0, 14);
+      |            ^
+/tmp/sdks/iPhoneOS16.5.sdk/System/Library/Frameworks/UIKit.framework/Headers/UIButton.h:162:35: note: 'contentEdgeInsets' has been explicitly marked deprecated here
+  162 | @property(nonatomic) UIEdgeInsets contentEdgeInsets API_DEPRECATED("This property is ignored when using UIButtonConfiguration", ios(2.0,15.0), tvos(2.0,15.0)) UI_APPEARANCE_SELECTOR; // default is UIEdgeInsetsZero. On tvOS 10 or later, default is nonzero except for custom buttons.
+      |                                   ^
+Sources/LCNPSourceBox.m:638:16: warning: 'imageEdgeInsets' is deprecated: first deprecated in iOS 15.0 - This property is ignored when using UIButtonConfiguration [-Wdeprecated-declarations]
+  638 |         button.imageEdgeInsets = UIEdgeInsetsMake(0, -4, 0, 4);
+      |                ^
+/tmp/sdks/iPhoneOS16.5.sdk/System/Library/Frameworks/UIKit.framework/Headers/UIButton.h:164:35: note: 'imageEdgeInsets' has been explicitly marked deprecated here
+  164 | @property(nonatomic) UIEdgeInsets imageEdgeInsets API_DEPRECATED("This property is ignored when using UIButtonConfiguration", ios(2.0,15.0), tvos(2.0,15.0));                // default is UIEdgeInsetsZero
+      |                                   ^
+Sources/LCNPSourceBox.m:5423:34: warning: incompatible pointer types assigning to 'NSMutableDictionary<NSString *,NSArray<NSDictionary *> *> *' from 'NSMutableDictionary<NSString *,NSMutableArray<NSDictionary *> *> *' [-Wincompatible-pointer-types]
+ 5423 |             self->_sourceEntries = bySource;
+      |                                  ^ ~~~~~~~~
+Sources/LCNPSourceBox.m:14648:12: warning: 'contentEdgeInsets' is deprecated: first deprecated in iOS 15.0 - This property is ignored when using UIButtonConfiguration [-Wdeprecated-declarations]
+ 14648 |     button.contentEdgeInsets = UIEdgeInsetsMake(0, 12, 0, 12);
+       |            ^
+/tmp/sdks/iPhoneOS16.5.sdk/System/Library/Frameworks/UIKit.framework/Headers/UIButton.h:162:35: note: 'contentEdgeInsets' has been explicitly marked deprecated here
+  162 | @property(nonatomic) UIEdgeInsets contentEdgeInsets API_DEPRECATED("This property is ignored when using UIButtonConfiguration", ios(2.0,15.0), tvos(2.0,15.0)) UI_APPEARANCE_SELECTOR; // default is UIEdgeInsetsZero. On tvOS 10 or later, default is nonzero except for custom buttons.
+      |                                   ^
+Sources/LCNPSourceBox.m:14827:12: warning: 'imageEdgeInsets' is deprecated: first deprecated in iOS 15.0 - This property is ignored when using UIButtonConfiguration [-Wdeprecated-declarations]
+ 14827 |     button.imageEdgeInsets = UIEdgeInsetsMake(
+       |            ^
+/tmp/sdks/iPhoneOS16.5.sdk/System/Library/Frameworks/UIKit.framework/Headers/UIButton.h:164:35: note: 'imageEdgeInsets' has been explicitly marked deprecated here
+  164 | @property(nonatomic) UIEdgeInsets imageEdgeInsets API_DEPRECATED("This property is ignored when using UIButtonConfiguration", ios(2.0,15.0), tvos(2.0,15.0));                // default is UIEdgeInsetsZero
+      |                                   ^
+Sources/LCNPSourceBox.m:14829:12: warning: 'titleEdgeInsets' is deprecated: first deprecated in iOS 15.0 - This property is ignored when using UIButtonConfiguration [-Wdeprecated-declarations]
+ 14829 |     button.titleEdgeInsets = UIEdgeInsetsMake(
+       |            ^
+/tmp/sdks/iPhoneOS16.5.sdk/System/Library/Frameworks/UIKit.framework/Headers/UIButton.h:163:35: note: 'titleEdgeInsets' has been explicitly marked deprecated here
+  163 | @property(nonatomic) UIEdgeInsets titleEdgeInsets API_DEPRECATED("This property is ignored when using UIButtonConfiguration", ios(2.0,15.0), tvos(2.0,15.0));                // default is UIEdgeInsetsZero
+      |                                   ^
+Sources/LCNPSourceBox.m:14850:16: warning: 'contentEdgeInsets' is deprecated: first deprecated in iOS 15.0 - This property is ignored when using UIButtonConfiguration [-Wdeprecated-declarations]
+ 14850 |         button.contentEdgeInsets = UIEdgeInsetsMake(0, 4, 0, 4);
+       |                ^
+/tmp/sdks/iPhoneOS16.5.sdk/System/Library/Frameworks/UIKit.framework/Headers/UIButton.h:162:35: note: 'contentEdgeInsets' has been explicitly marked deprecated here
+  162 | @property(nonatomic) UIEdgeInsets contentEdgeInsets API_DEPRECATED("This property is ignored when using UIButtonConfiguration", ios(2.0,15.0), tvos(2.0,15.0)) UI_APPEARANCE_SELECTOR; // default is UIEdgeInsetsZero. On tvOS 10 or later, default is nonzero except for custom buttons.
+      |                                   ^
+Sources/LCNPSourceBox.m:15659:16: warning: 'contentEdgeInsets' is deprecated: first deprecated in iOS 15.0 - This property is ignored when using UIButtonConfiguration [-Wdeprecated-declarations]
+ 15659 |         button.contentEdgeInsets = UIEdgeInsetsMake(0, 15, 0, 15);
+       |                ^
+/tmp/sdks/iPhoneOS16.5.sdk/System/Library/Frameworks/UIKit.framework/Headers/UIButton.h:162:35: note: 'contentEdgeInsets' has been explicitly marked deprecated here
+  162 | @property(nonatomic) UIEdgeInsets contentEdgeInsets API_DEPRECATED("This property is ignored when using UIButtonConfiguration", ios(2.0,15.0), tvos(2.0,15.0)) UI_APPEARANCE_SELECTOR; // default is UIEdgeInsetsZero. On tvOS 10 or later, default is nonzero except for custom buttons.
+      |                                   ^
+Sources/LCNPSourceBox.m:16248:16: warning: 'contentEdgeInsets' is deprecated: first deprecated in iOS 15.0 - This property is ignored when using UIButtonConfiguration [-Wdeprecated-declarations]
+ 16248 |         button.contentEdgeInsets = UIEdgeInsetsMake(0, 16, 0, 16);
+       |                ^
+/tmp/sdks/iPhoneOS16.5.sdk/System/Library/Frameworks/UIKit.framework/Headers/UIButton.h:162:35: note: 'contentEdgeInsets' has been explicitly marked deprecated here
+  162 | @property(nonatomic) UIEdgeInsets contentEdgeInsets API_DEPRECATED("This property is ignored when using UIButtonConfiguration", ios(2.0,15.0), tvos(2.0,15.0)) UI_APPEARANCE_SELECTOR; // default is UIEdgeInsetsZero. On tvOS 10 or later, default is nonzero except for custom buttons.
+      |                                   ^
+Sources/LCNPSourceBox.m:16879:13: warning: 'contentEdgeInsets' is deprecated: first deprecated in iOS 15.0 - This property is ignored when using UIButtonConfiguration [-Wdeprecated-declarations]
+ 16879 |     restore.contentEdgeInsets = UIEdgeInsetsMake(0, 12, 0, 12);
+       |             ^
+/tmp/sdks/iPhoneOS16.5.sdk/System/Library/Frameworks/UIKit.framework/Headers/UIButton.h:162:35: note: 'contentEdgeInsets' has been explicitly marked deprecated here
+  162 | @property(nonatomic) UIEdgeInsets contentEdgeInsets API_DEPRECATED("This property is ignored when using UIButtonConfiguration", ios(2.0,15.0), tvos(2.0,15.0)) UI_APPEARANCE_SELECTOR; // default is UIEdgeInsetsZero. On tvOS 10 or later, default is nonzero except for custom buttons.
+      |                                   ^
+Sources/LCNPSourceBox.m:17333:28: warning: 'contentEdgeInsets' is deprecated: first deprecated in iOS 15.0 - This property is ignored when using UIButtonConfiguration [-Wdeprecated-declarations]
+ 17333 |                     button.contentEdgeInsets = UIEdgeInsetsMake(0, 4, 0, 4);
+       |                            ^
+/tmp/sdks/iPhoneOS16.5.sdk/System/Library/Frameworks/UIKit.framework/Headers/UIButton.h:162:35: note: 'contentEdgeInsets' has been explicitly marked deprecated here
+  162 | @property(nonatomic) UIEdgeInsets contentEdgeInsets API_DEPRECATED("This property is ignored when using UIButtonConfiguration", ios(2.0,15.0), tvos(2.0,15.0)) UI_APPEARANCE_SELECTOR; // default is UIEdgeInsetsZero. On tvOS 10 or later, default is nonzero except for custom buttons.
+      |                                   ^
+Sources/LCNPSourceBox.m:17932:16: warning: 'contentEdgeInsets' is deprecated: first deprecated in iOS 15.0 - This property is ignored when using UIButtonConfiguration [-Wdeprecated-declarations]
+ 17932 |         button.contentEdgeInsets = UIEdgeInsetsMake(0, 16, 0, 16);
+       |                ^
+/tmp/sdks/iPhoneOS16.5.sdk/System/Library/Frameworks/UIKit.framework/Headers/UIButton.h:162:35: note: 'contentEdgeInsets' has been explicitly marked deprecated here
+  162 | @property(nonatomic) UIEdgeInsets contentEdgeInsets API_DEPRECATED("This property is ignored when using UIButtonConfiguration", ios(2.0,15.0), tvos(2.0,15.0)) UI_APPEARANCE_SELECTOR; // default is UIEdgeInsetsZero. On tvOS 10 or later, default is nonzero except for custom buttons.
+      |                                   ^
+Sources/LCNPSourceBox.m:18146:11: warning: 'contentEdgeInsets' is deprecated: first deprecated in iOS 15.0 - This property is ignored when using UIButtonConfiguration [-Wdeprecated-declarations]
+ 18146 |     paste.contentEdgeInsets = UIEdgeInsetsMake(0, 16, 0, 16);
+       |           ^
+/tmp/sdks/iPhoneOS16.5.sdk/System/Library/Frameworks/UIKit.framework/Headers/UIButton.h:162:35: note: 'contentEdgeInsets' has been explicitly marked deprecated here
+  162 | @property(nonatomic) UIEdgeInsets contentEdgeInsets API_DEPRECATED("This property is ignored when using UIButtonConfiguration", ios(2.0,15.0), tvos(2.0,15.0)) UI_APPEARANCE_SELECTOR; // default is UIEdgeInsetsZero. On tvOS 10 or later, default is nonzero except for custom buttons.
+      |                                   ^
+Sources/LCNPSourceBox.m:18169:14: warning: 'contentEdgeInsets' is deprecated: first deprecated in iOS 15.0 - This property is ignored when using UIButtonConfiguration [-Wdeprecated-declarations]
+ 18169 |     saveOnly.contentEdgeInsets = UIEdgeInsetsMake(0, 16, 0, 16);
+       |              ^
+/tmp/sdks/iPhoneOS16.5.sdk/System/Library/Frameworks/UIKit.framework/Headers/UIButton.h:162:35: note: 'contentEdgeInsets' has been explicitly marked deprecated here
+  162 | @property(nonatomic) UIEdgeInsets contentEdgeInsets API_DEPRECATED("This property is ignored when using UIButtonConfiguration", ios(2.0,15.0), tvos(2.0,15.0)) UI_APPEARANCE_SELECTOR; // default is UIEdgeInsetsZero. On tvOS 10 or later, default is nonzero except for custom buttons.
+      |                                   ^
+Sources/LCNPSourceBox.m:18184:13: warning: 'contentEdgeInsets' is deprecated: first deprecated in iOS 15.0 - This property is ignored when using UIButtonConfiguration [-Wdeprecated-declarations]
+ 18184 |         pay.contentEdgeInsets = UIEdgeInsetsMake(0, 16, 0, 16);
+       |             ^
+/tmp/sdks/iPhoneOS16.5.sdk/System/Library/Frameworks/UIKit.framework/Headers/UIButton.h:162:35: note: 'contentEdgeInsets' has been explicitly marked deprecated here
+  162 | @property(nonatomic) UIEdgeInsets contentEdgeInsets API_DEPRECATED("This property is ignored when using UIButtonConfiguration", ios(2.0,15.0), tvos(2.0,15.0)) UI_APPEARANCE_SELECTOR; // default is UIEdgeInsetsZero. On tvOS 10 or later, default is nonzero except for custom buttons.
+      |                                   ^
+Sources/LCNPSourceBox.m:18362:11: warning: 'contentEdgeInsets' is deprecated: first deprecated in iOS 15.0 - This property is ignored when using UIButtonConfiguration [-Wdeprecated-declarations]
+ 18362 |     paste.contentEdgeInsets = UIEdgeInsetsMake(0, 16, 0, 16);
+       |           ^
+/tmp/sdks/iPhoneOS16.5.sdk/System/Library/Frameworks/UIKit.framework/Headers/UIButton.h:162:35: note: 'contentEdgeInsets' has been explicitly marked deprecated here
+  162 | @property(nonatomic) UIEdgeInsets contentEdgeInsets API_DEPRECATED("This property is ignored when using UIButtonConfiguration", ios(2.0,15.0), tvos(2.0,15.0)) UI_APPEARANCE_SELECTOR; // default is UIEdgeInsetsZero. On tvOS 10 or later, default is nonzero except for custom buttons.
+      |                                   ^
+Sources/LCNPSourceBox.m:18928:10: warning: 'contentEdgeInsets' is deprecated: first deprecated in iOS 15.0 - This property is ignored when using UIButtonConfiguration [-Wdeprecated-declarations]
+ 18928 |     sort.contentEdgeInsets = UIEdgeInsetsMake(0, 10, 0, 10);
+       |          ^
+/tmp/sdks/iPhoneOS16.5.sdk/System/Library/Frameworks/UIKit.framework/Headers/UIButton.h:162:35: note: 'contentEdgeInsets' has been explicitly marked deprecated here
+  162 | @property(nonatomic) UIEdgeInsets contentEdgeInsets API_DEPRECATED("This property is ignored when using UIButtonConfiguration", ios(2.0,15.0), tvos(2.0,15.0)) UI_APPEARANCE_SELECTOR; // default is UIEdgeInsetsZero. On tvOS 10 or later, default is nonzero except for custom buttons.
+      |                                   ^
+Sources/LCNPSourceBox.m:19142:15: warning: 'contentEdgeInsets' is deprecated: first deprecated in iOS 15.0 - This property is ignored when using UIButtonConfiguration [-Wdeprecated-declarations]
+ 19142 |         clear.contentEdgeInsets = UIEdgeInsetsMake(0, 8, 0, 8);
+       |               ^
+/tmp/sdks/iPhoneOS16.5.sdk/System/Library/Frameworks/UIKit.framework/Headers/UIButton.h:162:35: note: 'contentEdgeInsets' has been explicitly marked deprecated here
+  162 | @property(nonatomic) UIEdgeInsets contentEdgeInsets API_DEPRECATED("This property is ignored when using UIButtonConfiguration", ios(2.0,15.0), tvos(2.0,15.0)) UI_APPEARANCE_SELECTOR; // default is UIEdgeInsetsZero. On tvOS 10 or later, default is nonzero except for custom buttons.
+      |                                   ^
+Sources/LCNPSourceBox.m:19158:16: warning: 'contentEdgeInsets' is deprecated: first deprecated in iOS 15.0 - This property is ignored when using UIButtonConfiguration [-Wdeprecated-declarations]
+ 19158 |         detail.contentEdgeInsets = UIEdgeInsetsMake(0, 6, 0, 6);
+       |                ^
+/tmp/sdks/iPhoneOS16.5.sdk/System/Library/Frameworks/UIKit.framework/Headers/UIButton.h:162:35: note: 'contentEdgeInsets' has been explicitly marked deprecated here
+  162 | @property(nonatomic) UIEdgeInsets contentEdgeInsets API_DEPRECATED("This property is ignored when using UIButtonConfiguration", ios(2.0,15.0), tvos(2.0,15.0)) UI_APPEARANCE_SELECTOR; // default is UIEdgeInsetsZero. On tvOS 10 or later, default is nonzero except for custom buttons.
+      |                                   ^
+Sources/LCNPSourceBox.m:19170:15: warning: 'contentEdgeInsets' is deprecated: first deprecated in iOS 15.0 - This property is ignored when using UIButtonConfiguration [-Wdeprecated-declarations]
+ 19170 |         retry.contentEdgeInsets = UIEdgeInsetsMake(0, 6, 0, 6);
+       |               ^
+/tmp/sdks/iPhoneOS16.5.sdk/System/Library/Frameworks/UIKit.framework/Headers/UIButton.h:162:35: note: 'contentEdgeInsets' has been explicitly marked deprecated here
+  162 | @property(nonatomic) UIEdgeInsets contentEdgeInsets API_DEPRECATED("This property is ignored when using UIButtonConfiguration", ios(2.0,15.0), tvos(2.0,15.0)) UI_APPEARANCE_SELECTOR; // default is UIEdgeInsetsZero. On tvOS 10 or later, default is nonzero except for custom buttons.
+      |                                   ^
+20 warnings generated.
+== link ==
+LC_LOAD_DYLIB (15):
+  /System/Library/Frameworks/UIKit.framework/UIKit
+  /System/Library/Frameworks/Foundation.framework/Foundation
+  /System/Library/Frameworks/CoreFoundation.framework/CoreFoundation
+  /usr/lib/libobjc.A.dylib
+  /System/Library/Frameworks/CoreGraphics.framework/CoreGraphics
+  /System/Library/Frameworks/QuartzCore.framework/QuartzCore
+  /System/Library/Frameworks/UniformTypeIdentifiers.framework/UniformTypeIdentifiers
+  /System/Library/Frameworks/LocalAuthentication.framework/LocalAuthentication
+  /System/Library/Frameworks/AVFoundation.framework/AVFoundation
+  /System/Library/Frameworks/AVFAudio.framework/AVFAudio
+  /System/Library/Frameworks/AVKit.framework/AVKit
+  /System/Library/Frameworks/ImageIO.framework/ImageIO
+  /System/Library/Frameworks/PhotosUI.framework/PhotosUI
+  /usr/lib/libSystem.B.dylib
+  /usr/lib/libz.1.dylib
+undefined: bound=418 flat=0
+OK: 所有未定义符号都绑定到了 LC_LOAD_DYLIB
+== strip ==
+strip: dist/LC-iOSNative_v1.4.7.24.dylib: file format not recognized
+total 1712
+-rwxr-xr-x 1 runner runner 1779280 Dec 26 13:33 LC-iOSNative_v1.4.7.24.dylib
+dist/LC-iOSNative_v1.4.7.24.dylib: Mach-O 64-bit arm64 dynamically linked shared library, flags:<NOUNDEFS|DYLDLINK|TWOLEVEL|NO_REEXPORTED_DYLIBS>

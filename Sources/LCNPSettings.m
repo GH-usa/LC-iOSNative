@@ -1,0 +1,11227 @@
+// LCNPSettings.m
+// LC原生插件（LC-iOSNative）v1.2
+// 功能开关 + 设置/源/模块三页。风格照 iOS 原生（系统设置式分组列表、系统字体、
+// SF Symbols），不照抄 LC 界面。全部防御性：读不到 LC 数据给中文空状态，绝不闪退。
+
+#import "LCNPSettings.h"
+#import "LCNPDesktop.h"
+#import "LCNPFloatingBall.h"
+#import "LCNPDataPages.h"
+#import "LCNPGuest.h"
+#import <objc/message.h>
+#import <dlfcn.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#import <PhotosUI/PhotosUI.h>
+#import <ImageIO/ImageIO.h>
+#import <CommonCrypto/CommonDigest.h>
+#import <sys/stat.h>
+
+static NSString *const LCNPRepoURLString = @"https://github.com/boshao1996/LC-iOSNative";
+static NSString *const LCNPSanHeYiRepoURLString = @"https://github.com/boshao1996/LC-SanHeYi";
+static NSString *const LCNPUpdateRepo = @"boshao1996/LC-iOSNative";
+
+/// 更新弹窗标题居中：系统标题标签不跟随富文本段落的居中
+/// （有正文时靠左），在弹窗视图树里找到标题标签强制居中，
+/// 正文左对齐不变。找不到就什么都不做，照常弹出。
+static void LCNPSettingsCenterAlertTitleLabel(UIView *view,
+                                              NSString *title) {
+    if (view == nil || title.length == 0) return;
+    if ([view isKindOfClass:[UILabel class]] &&
+        [((UILabel *)view).text isEqualToString:title]) {
+        ((UILabel *)view).textAlignment = NSTextAlignmentCenter;
+    }
+    for (UIView *subview in view.subviews) {
+        LCNPSettingsCenterAlertTitleLabel(subview, title);
+    }
+}
+
+#pragma mark - 功能开关
+
+@interface LCNPSettings ()
++ (NSURL *)customWallpaperFileURL;
++ (NSURL *)customWallpaperGIFFileURL;
+/// 是否已设置自定义背景图片：只查文件大小/旧存值长度，
+/// 不把整张图读进内存（设置页每行配置都要问一次）。
++ (BOOL)hasCustomWallpaper;
+@end
+
+/// 弹窗别太透：系统毛玻璃底上叠一层半实底色，字看得清，
+/// 仍保留一点透感。找不到毛玻璃层就什么都不做。
+static void LCNPStabilizeAlertBackground(UIView *view) {
+    if (view == nil) return;
+    if ([view isKindOfClass:[UIVisualEffectView class]]) {
+        UIView *content = ((UIVisualEffectView *)view).contentView;
+        if ([content viewWithTag:9103] == nil) {
+            UIView *overlay = [[UIView alloc] initWithFrame:content.bounds];
+            overlay.tag = 9103;
+            overlay.backgroundColor = [[UIColor systemBackgroundColor]
+                colorWithAlphaComponent:0.55];
+            overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth |
+                UIViewAutoresizingFlexibleHeight;
+            overlay.userInteractionEnabled = NO;
+            [content insertSubview:overlay atIndex:0];
+        }
+        return;
+    }
+    for (UIView *subview in view.subviews) {
+        LCNPStabilizeAlertBackground(subview);
+    }
+}
+
+@implementation LCNPSettings
+
++ (BOOL)boolForKey:(NSString *)key defaultValue:(BOOL)defaultValue {
+    @try {
+        id value = [[LCNPEnv pluginDefaults]
+            objectForKey:[LCNPDefaultsPrefix stringByAppendingString:key]];
+        if ([value isKindOfClass:[NSNumber class]]) {
+            return [(NSNumber *)value boolValue]; // 已选过 = 尊重存值
+        }
+        return defaultValue; // 没存过 = 用该开关自己的默认
+    } @catch (NSException *exception) {
+        return defaultValue;
+    }
+}
+
++ (BOOL)boolForKey:(NSString *)key {
+    return [self boolForKey:key defaultValue:YES];
+}
+
++ (void)setBool:(BOOL)value forKey:(NSString *)key {
+    @try {
+        NSUserDefaults *defaults = [LCNPEnv pluginDefaults];
+        [defaults setBool:value
+                   forKey:[LCNPDefaultsPrefix stringByAppendingString:key]];
+        [defaults synchronize];
+    } @catch (NSException *exception) {
+        // 存不下也不崩，下次仍按默认开。
+    }
+}
+
++ (BOOL)launchAnimationEnabled { return [self boolForKey:@"module.launchAnimation"]; }
+// 悬浮球未选过时默认开启；用户已手动关过则尊重存值。
++ (BOOL)floatingBallEnabled {
+    return [self boolForKey:@"module.floatingBall" defaultValue:YES];
+}
++ (BOOL)dockEnabled { return [self boolForKey:@"module.dock"]; }
++ (BOOL)searchEnabled { return [self boolForKey:@"module.search"]; }
++ (BOOL)backgroundKeepAliveEnabled {
+    return [self boolForKey:@"module.backgroundKeepAlive" defaultValue:YES];
+}
+// 三合一同款判定，时长改选项：无限（默认）/15/30 分钟/1/2/4 小时；
+// 最小化省电保护默认开。已选过尊重存值。
++ (CGFloat)backgroundKeepAliveMinutes {
+    return [self doubleForKey:@"module.backgroundKeepAliveMinutes"
+                 defaultValue:0 min:0 max:240];
+}
++ (BOOL)backgroundKeepAlivePowerSaveEnabled {
+    return [self boolForKey:@"module.backgroundKeepAlivePowerSave"
+               defaultValue:YES];
+}
++ (BOOL)cardSmartTintEnabled {
+    return [self boolForKey:@"appearance.cardSmartTint" defaultValue:YES];
+}
+
++ (void)setLaunchAnimationEnabled:(BOOL)enabled { [self setBool:enabled forKey:@"module.launchAnimation"]; }
++ (void)setFloatingBallEnabled:(BOOL)enabled { [self setBool:enabled forKey:@"module.floatingBall"]; }
+
++ (CGFloat)doubleForKey:(NSString *)key
+           defaultValue:(CGFloat)defaultValue
+                    min:(CGFloat)minValue
+                    max:(CGFloat)maxValue {
+    @try {
+        id value = [[LCNPEnv pluginDefaults]
+            objectForKey:[LCNPDefaultsPrefix stringByAppendingString:key]];
+        if ([value isKindOfClass:[NSNumber class]]) {
+            return LCNPClamp([value doubleValue], minValue, maxValue);
+        }
+        return defaultValue;
+    } @catch (NSException *exception) {
+        return defaultValue;
+    }
+}
++ (void)setDouble:(CGFloat)value forKey:(NSString *)key {
+    @try {
+        NSUserDefaults *defaults = [LCNPEnv pluginDefaults];
+        [defaults setObject:@(value)
+                     forKey:[LCNPDefaultsPrefix stringByAppendingString:key]];
+        [defaults synchronize];
+    } @catch (NSException *exception) {
+    }
+}
+// 旧悬浮球设置键原样恢复，用户以前调过的大小/透明度等继续生效。
++ (CGFloat)floatingBallDiameter {
+    // 默认 60，单击展开的竖列图标跟随此大小与球同大；范围 36–72。
+    // 旧默认 72/44 的存值一次性迁到 60（之后手动调回旧值不再迁）；
+    // 其他已手动调过的大小尊重存值。
+    @try {
+        NSUserDefaults *defaults = [LCNPEnv pluginDefaults];
+        NSString *key = [LCNPDefaultsPrefix
+            stringByAppendingString:@"floatingBall.diameter"];
+        NSString *migratedKey = [LCNPDefaultsPrefix
+            stringByAppendingString:@"floatingBall.diameter60Migrated"];
+        if (![defaults boolForKey:migratedKey]) {
+            [defaults setBool:YES forKey:migratedKey];
+            id stored = [defaults objectForKey:key];
+            if ([stored isKindOfClass:[NSNumber class]] &&
+                (fabs([stored doubleValue] - 72.0) < 0.5 ||
+                 fabs([stored doubleValue] - 44.0) < 0.5)) {
+                [defaults setObject:@60.0 forKey:key];
+                [defaults synchronize];
+                return 60.0;
+            }
+            [defaults synchronize];
+        }
+    } @catch (NSException *exception) {
+    }
+    return [self doubleForKey:@"floatingBall.diameter"
+                 defaultValue:60.0 min:36.0 max:72.0];
+}
++ (CGFloat)floatingBallOpacity {
+    // 默认 80%，选项 30%/50%/80%/100%，范围 30%–100%；
+    // 旧默认 54%/72% 的存值一次性迁到 80%（72% 已无此选项，
+    // 之后手动选其他档位不再迁），其他已选过的不透明度尊重存值。
+    @try {
+        NSUserDefaults *defaults = [LCNPEnv pluginDefaults];
+        NSString *key = [LCNPDefaultsPrefix
+            stringByAppendingString:@"floatingBall.opacity"];
+        NSString *migratedKey = [LCNPDefaultsPrefix
+            stringByAppendingString:@"floatingBall.opacity80Migrated"];
+        if (![defaults boolForKey:migratedKey]) {
+            [defaults setBool:YES forKey:migratedKey];
+            id stored = [defaults objectForKey:key];
+            if ([stored isKindOfClass:[NSNumber class]] &&
+                (fabs([stored doubleValue] - 0.54) < 0.005 ||
+                 fabs([stored doubleValue] - 0.72) < 0.005)) {
+                [defaults setObject:@0.80 forKey:key];
+                [defaults synchronize];
+                return 0.80;
+            }
+            [defaults synchronize];
+        }
+    } @catch (NSException *exception) {
+    }
+    return [self doubleForKey:@"floatingBall.opacity"
+                 defaultValue:0.80 min:0.30 max:1.0];
+}
++ (BOOL)floatingBallIdleHideEnabled {
+    // 沿用旧闲置淡化开关的存值：以前关过闲置的仍关，默认开。
+    return [self boolForKey:@"floatingBall.idleFadeEnabled"];
+}
++ (NSTimeInterval)floatingBallIdleHideDelay {
+    // 沿用旧淡化等待秒数作直接隐藏等待：未选过默认 10 秒，已选过尊重存值。
+    return [self doubleForKey:@"floatingBall.idleFadeDelay"
+                 defaultValue:10.0 min:1.0 max:10.0];
+}
++ (BOOL)floatingBallEdgeSnapEnabled {
+    return [self boolForKey:@"floatingBall.edgeSnapEnabled"];
+}
++ (NSTimeInterval)floatingBallEdgeSnapDelay {
+    // 未选过默认停 5 秒贴边吸附；已选过尊重存值，不覆盖。
+    return [self doubleForKey:@"floatingBall.edgeSnapDelay"
+                 defaultValue:5.0 min:1.0 max:10.0];
+}
++ (BOOL)floatingBallRedDotBlinkEnabled {
+    return [self boolForKey:@"floatingBall.redDotBlinkEnabled"];
+}
++ (void)setFloatingBallDiameter:(CGFloat)diameter {
+    [self setDouble:LCNPClamp(diameter, 36.0, 72.0)
+             forKey:@"floatingBall.diameter"];
+}
++ (void)setFloatingBallOpacity:(CGFloat)opacity {
+    [self setDouble:LCNPClamp(opacity, 0.30, 1.0)
+             forKey:@"floatingBall.opacity"];
+}
++ (void)setFloatingBallIdleHideEnabled:(BOOL)enabled {
+    [self setBool:enabled forKey:@"floatingBall.idleFadeEnabled"];
+}
++ (void)setFloatingBallIdleHideDelay:(NSTimeInterval)delay {
+    [self setDouble:LCNPClamp(delay, 1.0, 10.0)
+             forKey:@"floatingBall.idleFadeDelay"];
+}
++ (void)setFloatingBallEdgeSnapEnabled:(BOOL)enabled {
+    [self setBool:enabled forKey:@"floatingBall.edgeSnapEnabled"];
+}
++ (void)setFloatingBallEdgeSnapDelay:(NSTimeInterval)delay {
+    [self setDouble:LCNPClamp(delay, 1.0, 10.0)
+             forKey:@"floatingBall.edgeSnapDelay"];
+}
++ (void)setFloatingBallRedDotBlinkEnabled:(BOOL)enabled {
+    [self setBool:enabled forKey:@"floatingBall.redDotBlinkEnabled"];
+}
++ (void)setDockEnabled:(BOOL)enabled { [self setBool:enabled forKey:@"module.dock"]; }
++ (void)setSearchEnabled:(BOOL)enabled { [self setBool:enabled forKey:@"module.search"]; }
++ (void)setBackgroundKeepAliveEnabled:(BOOL)enabled {
+    [self setBool:enabled forKey:@"module.backgroundKeepAlive"];
+}
++ (void)setBackgroundKeepAliveMinutes:(CGFloat)minutes {
+    [self setDouble:LCNPClamp(round(minutes), 0, 240)
+             forKey:@"module.backgroundKeepAliveMinutes"];
+}
++ (void)setBackgroundKeepAlivePowerSaveEnabled:(BOOL)enabled {
+    [self setBool:enabled forKey:@"module.backgroundKeepAlivePowerSave"];
+}
++ (void)setCardSmartTintEnabled:(BOOL)enabled {
+    [self setBool:enabled forKey:@"appearance.cardSmartTint"];
+}
++ (CGFloat)wallpaperOpacity {
+    return [self doubleForKey:@"wallpaper.opacity"
+                 defaultValue:1.0 min:0.2 max:1.0];
+}
++ (void)setWallpaperOpacity:(CGFloat)opacity {
+    [self setDouble:LCNPClamp(opacity, 0.2, 1.0)
+             forKey:@"wallpaper.opacity"];
+}
+// 布局模式内存缓存：选完立即以缓存为准重建桌面，不等 defaults
+// 跨 suite 同步（宿主 appGroup 与 standard 可能读到旧值，表现为选了无效）。
+static NSInteger LCNPDesktopLayoutModeCache = -1;
+// 未选过布局时的默认：极简图标桌面。只在两个 defaults 都没有有效存值时使用，
+// 不写回存值，避免把默认误记成用户已选择；已有选择始终优先、不覆盖。
+static const LCNPDesktopLayoutMode LCNPDefaultDesktopLayoutMode =
+    LCNPDesktopLayoutModeNative;
+// 已删的二次元游戏卡片(2)/横向游戏封面(3)/大型海报展示(4)/横幅磁贴(5)/
+// 聚合文件夹(6)/精选混合桌面(7)/原版列表(8)旧存值统一迁移到 iOS 桌面网格。
+static BOOL LCNPDesktopLayoutModeIsValid(NSInteger mode) {
+    return mode == LCNPDesktopLayoutModeNative ||
+           mode == LCNPDesktopLayoutModeSanHeYiGrid;
+}
+static BOOL LCNPDesktopLayoutModeIsDeleted(NSInteger mode) {
+    return mode >= 2 && mode <= 8;
+}
+static LCNPDesktopLayoutMode LCNPDesktopLayoutModeNormalized(NSInteger mode) {
+    if (LCNPDesktopLayoutModeIsDeleted(mode)) {
+        return LCNPDesktopLayoutModeSanHeYiGrid;
+    }
+    return LCNPDesktopLayoutModeIsValid(mode)
+        ? (LCNPDesktopLayoutMode)mode : LCNPDefaultDesktopLayoutMode;
+}
++ (LCNPDesktopLayoutMode)desktopLayoutMode {
+    if (LCNPDesktopLayoutModeCache >= 0) {
+        LCNPDesktopLayoutMode cached =
+            LCNPDesktopLayoutModeNormalized(LCNPDesktopLayoutModeCache);
+        if (cached != (LCNPDesktopLayoutMode)LCNPDesktopLayoutModeCache) {
+            [self setDesktopLayoutMode:cached];
+        }
+        return cached;
+    }
+    @try {
+        NSString *key = [LCNPDefaultsPrefix
+            stringByAppendingString:@"desktop.layoutMode"];
+        for (NSUserDefaults *defaults in
+             @[[LCNPEnv pluginDefaults],
+               [NSUserDefaults standardUserDefaults]]) {
+            id value = [defaults objectForKey:key];
+            if ([value isKindOfClass:[NSNumber class]]) {
+                NSInteger mode = [value integerValue];
+                if (LCNPDesktopLayoutModeIsValid(mode) ||
+                    LCNPDesktopLayoutModeIsDeleted(mode)) {
+                    LCNPDesktopLayoutMode normalized =
+                        LCNPDesktopLayoutModeNormalized(mode);
+                    if (normalized != (LCNPDesktopLayoutMode)mode) {
+                        // 双写回迁移后的值，下次启动不再读到已删布局。
+                        [self setDesktopLayoutMode:normalized];
+                    } else {
+                        LCNPDesktopLayoutModeCache = normalized;
+                    }
+                    return normalized;
+                }
+            }
+        }
+    } @catch (NSException *exception) {}
+    // 两个 defaults 都没有有效存值 = 未选过：默认极简图标桌面，只缓存不落盘。
+    LCNPDesktopLayoutModeCache = LCNPDefaultDesktopLayoutMode;
+    return LCNPDefaultDesktopLayoutMode;
+}
++ (void)setDesktopLayoutMode:(LCNPDesktopLayoutMode)mode {
+    LCNPDesktopLayoutMode valid = LCNPDesktopLayoutModeNormalized(mode);
+    LCNPDesktopLayoutModeCache = valid;
+    @try {
+        NSString *key = [LCNPDefaultsPrefix
+            stringByAppendingString:@"desktop.layoutMode"];
+        // 双写：appGroup 与 standard 都存，任一读路径都拿到新值。
+        for (NSUserDefaults *defaults in
+             @[[LCNPEnv pluginDefaults],
+               [NSUserDefaults standardUserDefaults]]) {
+            [defaults setInteger:valid forKey:key];
+            [defaults synchronize];
+        }
+    } @catch (NSException *exception) {}
+}
+static NSInteger LCNPDesktopLayoutDensityCache = -1;
+// 已删的超紧凑旧存值 3 统一迁移到紧凑；其余无效值回落默认舒适。
+static NSInteger LCNPDesktopLayoutDensityNormalized(NSInteger density) {
+    if (density == 3) return 2;
+    return (density >= 0 && density <= 2) ? density : 1;
+}
++ (NSInteger)desktopLayoutDensity {
+    if (LCNPDesktopLayoutDensityCache >= 0) {
+        NSInteger cached =
+            LCNPDesktopLayoutDensityNormalized(LCNPDesktopLayoutDensityCache);
+        if (cached != LCNPDesktopLayoutDensityCache) {
+            [self setDesktopLayoutDensity:cached];
+        }
+        return cached;
+    }
+    @try {
+        NSString *key = [LCNPDefaultsPrefix
+            stringByAppendingString:@"desktop.layoutDensity"];
+        for (NSUserDefaults *defaults in
+             @[[LCNPEnv pluginDefaults],
+               [NSUserDefaults standardUserDefaults]]) {
+            id value = [defaults objectForKey:key];
+            if ([value isKindOfClass:[NSNumber class]]) {
+                NSInteger density = [value integerValue];
+                if (density >= 0 && density <= 3) {
+                    NSInteger normalized =
+                        LCNPDesktopLayoutDensityNormalized(density);
+                    if (normalized != density) {
+                        // 双写回迁移后的值，下次启动不再读到已删密度。
+                        [self setDesktopLayoutDensity:normalized];
+                    } else {
+                        LCNPDesktopLayoutDensityCache = normalized;
+                    }
+                    return normalized;
+                }
+            }
+        }
+    } @catch (NSException *exception) {}
+    // 两个 defaults 都没有有效存值 = 未选过：默认舒适，只缓存不落盘，
+    // 避免把未选误记成已选；已保存的选择在上面优先返回，不覆盖。
+    LCNPDesktopLayoutDensityCache = 1;
+    return 1;
+}
++ (void)setDesktopLayoutDensity:(NSInteger)density {
+    NSInteger valid = LCNPDesktopLayoutDensityNormalized(density);
+    LCNPDesktopLayoutDensityCache = valid;
+    @try {
+        NSString *key = [LCNPDefaultsPrefix
+            stringByAppendingString:@"desktop.layoutDensity"];
+        for (NSUserDefaults *defaults in
+             @[[LCNPEnv pluginDefaults],
+               [NSUserDefaults standardUserDefaults]]) {
+            [defaults setInteger:valid forKey:key];
+            [defaults synchronize];
+        }
+    } @catch (NSException *exception) {}
+}
++ (NSString *)nameForDesktopLayoutDensity:(NSInteger)density {
+    switch (LCNPDesktopLayoutDensityNormalized(density)) {
+        case 1: return @"舒适";
+        case 2: return @"紧凑";
+        default: return @"标准";
+    }
+}
++ (CGFloat)desktopLayoutDensityFactor {
+    switch ([self desktopLayoutDensity]) {
+        case 1: return 1.12;
+        case 2: return 0.88;
+        default: return 1.0;
+    }
+}
++ (NSString *)nameForDesktopLayoutMode:(LCNPDesktopLayoutMode)mode {
+    switch (LCNPDesktopLayoutModeNormalized(mode)) {
+        case LCNPDesktopLayoutModeSanHeYiGrid: return @"iOS 桌面网格";
+        case LCNPDesktopLayoutModeNative:
+        default: return @"极简图标桌面";
+    }
+}
+
+#pragma mark 内置风景主题
+
+static UIColor *LCNPThemeColor(CGFloat r, CGFloat g, CGFloat b) {
+    return [UIColor colorWithRed:r / 255.0 green:g / 255.0
+                            blue:b / 255.0 alpha:1.0];
+}
+
++ (NSArray<NSDictionary *> *)wallpaperThemes {
+    // 九套主题（程序绘制）：八套风景（天空渐变+光斑+剪影层次）+ 一套极简渐变。
+    static NSArray<NSDictionary *> *themes = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        themes = @[
+            @{@"id": @"sunsetSea", @"name": @"日落海边", @"colors": @[
+                LCNPThemeColor(72, 42, 118), LCNPThemeColor(214, 84, 96),
+                LCNPThemeColor(252, 170, 92)]},
+            @{@"id": @"starrySnowMountain", @"name": @"星空雪山", @"colors": @[
+                LCNPThemeColor(6, 12, 44), LCNPThemeColor(22, 44, 96),
+                LCNPThemeColor(72, 110, 168)]},
+            @{@"id": @"forestDawn", @"name": @"森林晨光", @"colors": @[
+                LCNPThemeColor(16, 66, 84), LCNPThemeColor(52, 138, 122),
+                LCNPThemeColor(196, 226, 168)]},
+            @{@"id": @"auroraLake", @"name": @"极光湖面", @"colors": @[
+                LCNPThemeColor(4, 14, 38), LCNPThemeColor(10, 42, 78),
+                LCNPThemeColor(18, 92, 96)]},
+            @{@"id": @"beachDay", @"name": @"晴空海滩", @"colors": @[
+                LCNPThemeColor(52, 140, 232), LCNPThemeColor(120, 200, 244),
+                LCNPThemeColor(214, 242, 250)]},
+            @{@"id": @"sakuraBloom", @"name": @"樱花春日", @"colors": @[
+                LCNPThemeColor(126, 168, 232), LCNPThemeColor(246, 184, 210),
+                LCNPThemeColor(255, 232, 238)]},
+            @{@"id": @"tropicalIsland", @"name": @"热带海岛", @"colors": @[
+                LCNPThemeColor(36, 150, 214), LCNPThemeColor(80, 214, 220),
+                LCNPThemeColor(255, 238, 190)]},
+            @{@"id": @"mapleAutumn", @"name": @"红枫秋日", @"colors": @[
+                LCNPThemeColor(92, 54, 112), LCNPThemeColor(226, 104, 62),
+                LCNPThemeColor(252, 190, 104)]},
+            @{@"id": @"minimalGradient", @"name": @"极简渐变", @"colors": @[
+                LCNPThemeColor(32, 48, 110), LCNPThemeColor(86, 96, 205),
+                LCNPThemeColor(46, 178, 190)]},
+        ];
+    });
+    return themes;
+}
+
+/// 旧八套纯色/渐变主题 id 映射到最接近的风景主题。
+static NSString *LCNPMappedWallpaperThemeID(NSString *themeID) {
+    static NSDictionary<NSString *, NSString *> *legacy = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        legacy = @{
+            @"deepBlue": @"auroraLake",
+            @"purpleSunset": @"sunsetSea",
+            @"tealGreen": @"forestDawn",
+            @"warmOrange": @"mapleAutumn",
+            @"desertDunes": @"sakuraBloom",
+            @"animeSky": @"tropicalIsland",
+            @"cityNight": @"mapleAutumn",
+            @"pinkPurple": @"sunsetSea",
+            @"aurora": @"auroraLake",
+            @"pureBlack": @"starrySnowMountain",
+            @"pureWhite": @"beachDay",
+            @"nebulaSpace": @"minimalGradient",
+        };
+    });
+    return legacy[themeID] ?: themeID;
+}
+
+#pragma mark 风景主题程序绘制
+
+static void LCNPDrawSkyGradient(CGContextRef ctx, CGRect rect,
+                                NSArray<UIColor *> *colors) {
+    NSMutableArray *cg = [NSMutableArray array];
+    for (UIColor *c in colors) [cg addObject:(id)c.CGColor];
+    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+    CGFloat locations[] = {0.0, 0.55, 1.0};
+    CGGradientRef gradient = CGGradientCreateWithColors(
+        space, (__bridge CFArrayRef)cg, locations);
+    CGContextDrawLinearGradient(ctx, gradient,
+        CGPointMake(CGRectGetMidX(rect), CGRectGetMinY(rect)),
+        CGPointMake(CGRectGetMidX(rect), CGRectGetMaxY(rect)), 0);
+    CGGradientRelease(gradient);
+    CGColorSpaceRelease(space);
+}
+
+static void LCNPDrawGlow(CGContextRef ctx, CGPoint center, CGFloat radius,
+                         UIColor *color) {
+    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+    NSArray *cg = @[(id)[color colorWithAlphaComponent:0.85].CGColor,
+                    (id)[color colorWithAlphaComponent:0.0].CGColor];
+    CGFloat locations[] = {0.0, 1.0};
+    CGGradientRef gradient = CGGradientCreateWithColors(
+        space, (__bridge CFArrayRef)cg, locations);
+    CGContextDrawRadialGradient(ctx, gradient, center, 0, center, radius, 0);
+    CGGradientRelease(gradient);
+    CGColorSpaceRelease(space);
+}
+
+static void LCNPDrawDisc(CGContextRef ctx, CGPoint center, CGFloat radius,
+                         UIColor *color) {
+    CGContextSetFillColorWithColor(ctx, color.CGColor);
+    CGContextFillEllipseInRect(ctx, CGRectMake(center.x - radius,
+        center.y - radius, radius * 2, radius * 2));
+}
+
+/// 确定性星点（同主题每次绘制一致）。
+static void LCNPDrawStars(CGContextRef ctx, CGFloat w, CGFloat h,
+                          NSInteger count, uint32_t seed, CGFloat maxY) {
+    uint32_t state = seed;
+    for (NSInteger i = 0; i < count; i++) {
+        state = state * 1664525u + 1013904223u;
+        CGFloat x = (state >> 8) % 1000 / 1000.0 * w;
+        state = state * 1664525u + 1013904223u;
+        CGFloat y = (state >> 8) % 1000 / 1000.0 * h * maxY;
+        state = state * 1664525u + 1013904223u;
+        CGFloat r = 0.6 + (state >> 8) % 100 / 100.0 * 1.3;
+        CGFloat alpha = 0.35 + (state >> 16) % 100 / 100.0 * 0.65;
+        LCNPDrawDisc(ctx, CGPointMake(x, y), r,
+            [UIColor colorWithWhite:1.0 alpha:alpha]);
+    }
+}
+
+/// 山脊剪影：分数坐标点列平滑连线，填到画布底。
+static void LCNPDrawRidge(CGContextRef ctx, CGFloat w, CGFloat h,
+                          const CGFloat *points, NSInteger count,
+                          UIColor *color) {
+    UIBezierPath *path = [UIBezierPath bezierPath];
+    [path moveToPoint:CGPointMake(0, h)];
+    [path addLineToPoint:CGPointMake(points[0] * w, points[1] * h)];
+    for (NSInteger i = 1; i < count; i++) {
+        CGPoint prev = CGPointMake(points[(i - 1) * 2] * w,
+                                   points[(i - 1) * 2 + 1] * h);
+        CGPoint cur = CGPointMake(points[i * 2] * w, points[i * 2 + 1] * h);
+        CGPoint mid = CGPointMake((prev.x + cur.x) / 2, (prev.y + cur.y) / 2);
+        [path addQuadCurveToPoint:mid controlPoint:prev];
+        if (i == count - 1) [path addLineToPoint:cur];
+    }
+    [path addLineToPoint:CGPointMake(w, h)];
+    [path closePath];
+    CGContextSetFillColorWithColor(ctx, color.CGColor);
+    [path fill];
+}
+
+/// 一排松树剪影（三角叠层+树干），沿基线分数高度排布。
+static void LCNPDrawPines(CGContextRef ctx, CGFloat w, CGFloat h,
+                          CGFloat baseY, CGFloat treeH, NSInteger count,
+                          uint32_t seed, UIColor *color) {
+    uint32_t state = seed;
+    CGContextSetFillColorWithColor(ctx, color.CGColor);
+    for (NSInteger i = 0; i < count; i++) {
+        state = state * 1664525u + 1013904223u;
+        CGFloat x = (i + 0.15 + (state >> 8) % 70 / 100.0) / count * w;
+        state = state * 1664525u + 1013904223u;
+        CGFloat th = treeH * h * (0.7 + (state >> 8) % 60 / 100.0);
+        CGFloat tw = th * 0.42;
+        CGFloat y = baseY * h;
+        for (NSInteger tier = 0; tier < 3; tier++) {
+            CGFloat ty = y - th * (0.25 + tier * 0.28);
+            CGFloat half = tw / 2 * (1.0 - tier * 0.24);
+            UIBezierPath *tri = [UIBezierPath bezierPath];
+            [tri moveToPoint:CGPointMake(x, ty - th * 0.34)];
+            [tri addLineToPoint:CGPointMake(x - half, ty)];
+            [tri addLineToPoint:CGPointMake(x + half, ty)];
+            [tri closePath];
+            [tri fill];
+        }
+        CGContextFillRect(ctx, CGRectMake(x - th * 0.03, y - th * 0.28,
+                                          th * 0.06, th * 0.28));
+    }
+}
+
+static void LCNPDrawCloud(CGContextRef ctx, CGPoint center, CGFloat scale,
+                          UIColor *color) {
+    CGContextSetFillColorWithColor(ctx, color.CGColor);
+    const CGFloat blobs[][3] = {{0, 0, 1.0}, {-0.9, 0.18, 0.68},
+                                {0.9, 0.16, 0.72}, {0.35, -0.28, 0.62}};
+    for (NSInteger i = 0; i < 4; i++) {
+        CGFloat r = scale * blobs[i][2];
+        CGContextFillEllipseInRect(ctx, CGRectMake(
+            center.x + blobs[i][0] * scale - r,
+            center.y + blobs[i][1] * scale - r * 0.55, r * 2, r * 1.1));
+    }
+}
+
+/// 水面反光横纹（太阳/极光倒影）。
+static void LCNPDrawReflection(CGContextRef ctx, CGFloat w, CGFloat h,
+                               CGFloat centerX, CGFloat topY,
+                               UIColor *color, uint32_t seed) {
+    uint32_t state = seed;
+    for (NSInteger i = 0; i < 26; i++) {
+        CGFloat t = i / 26.0;
+        CGFloat y = topY * h + t * (1.0 - topY) * h * 0.92;
+        state = state * 1664525u + 1013904223u;
+        CGFloat jitter = ((state >> 8) % 100 / 100.0 - 0.5) * w * 0.10;
+        CGFloat len = w * (0.05 + t * 0.20) *
+            (0.6 + (state >> 16) % 70 / 100.0);
+        CGContextSetFillColorWithColor(ctx,
+            [color colorWithAlphaComponent:0.34 * (1.0 - t * 0.65)].CGColor);
+        CGFloat thickness = MAX(1.2, h * 0.004);
+        UIBezierPath *streak = [UIBezierPath
+            bezierPathWithRoundedRect:CGRectMake(
+                centerX * w + jitter - len / 2, y, len, thickness)
+                         cornerRadius:thickness / 2];
+        [streak fill];
+    }
+}
+
+/// 动漫风飞鸟：两道小弧。
+static void LCNPDrawBirds(CGContextRef ctx, CGFloat w, CGFloat h,
+                          UIColor *color) {
+    const CGFloat birds[][3] = {{0.24, 0.24, 1.0}, {0.36, 0.19, 0.75},
+                                {0.62, 0.30, 0.85}, {0.72, 0.24, 0.6}};
+    CGContextSetStrokeColorWithColor(ctx, color.CGColor);
+    CGContextSetLineCap(ctx, kCGLineCapRound);
+    for (NSInteger i = 0; i < 4; i++) {
+        CGFloat cx = birds[i][0] * w, cy = birds[i][1] * h;
+        CGFloat s = w * 0.035 * birds[i][2];
+        CGContextSetLineWidth(ctx, MAX(1.4, w * 0.005 * birds[i][2]));
+        UIBezierPath *bird = [UIBezierPath bezierPath];
+        [bird moveToPoint:CGPointMake(cx - s, cy)];
+        [bird addQuadCurveToPoint:CGPointMake(cx, cy - s * 0.35)
+                     controlPoint:CGPointMake(cx - s * 0.5, cy - s * 0.55)];
+        [bird addQuadCurveToPoint:CGPointMake(cx + s, cy)
+                     controlPoint:CGPointMake(cx + s * 0.5, cy - s * 0.55)];
+        [bird stroke];
+    }
+}
+
+static void LCNPDrawScenery(CGContextRef ctx, NSString *themeID,
+                            NSArray<UIColor *> *sky, CGSize size) {
+    CGFloat w = size.width, h = size.height;
+    CGRect rect = CGRectMake(0, 0, w, h);
+    LCNPDrawSkyGradient(ctx, rect, sky);
+    if ([themeID isEqualToString:@"sunsetSea"]) {
+        LCNPDrawGlow(ctx, CGPointMake(w * 0.5, h * 0.62), w * 0.55,
+                     LCNPThemeColor(255, 170, 90));
+        LCNPDrawDisc(ctx, CGPointMake(w * 0.5, h * 0.62), w * 0.11,
+                     LCNPThemeColor(255, 224, 160));
+        // 海面
+        CGContextSetFillColorWithColor(ctx,
+            [LCNPThemeColor(70, 52, 118) colorWithAlphaComponent:0.88].CGColor);
+        CGContextFillRect(ctx, CGRectMake(0, h * 0.66, w, h * 0.34));
+        LCNPDrawReflection(ctx, w, h, 0.5, 0.68,
+                           LCNPThemeColor(255, 180, 100), 71);
+        const CGFloat headland[] = {0, 0.60, 0.16, 0.63, 0.30, 0.68, 0.38, 0.72};
+        LCNPDrawRidge(ctx, w, h, headland, 4, LCNPThemeColor(38, 28, 70));
+        const CGFloat shore[] = {0.72, 0.94, 0.86, 0.90, 1.0, 0.88};
+        LCNPDrawRidge(ctx, w, h, shore, 3, LCNPThemeColor(26, 20, 54));
+    } else if ([themeID isEqualToString:@"starrySnowMountain"]) {
+        LCNPDrawStars(ctx, w, h, 150, 12345, 0.62);
+        LCNPDrawGlow(ctx, CGPointMake(w * 0.78, h * 0.16), w * 0.30,
+                     LCNPThemeColor(200, 220, 255));
+        LCNPDrawDisc(ctx, CGPointMake(w * 0.78, h * 0.16), w * 0.055,
+                     LCNPThemeColor(238, 244, 255));
+        const CGFloat far[] = {0, 0.58, 0.20, 0.40, 0.38, 0.55, 0.55, 0.36,
+                               0.74, 0.52, 0.90, 0.42, 1.0, 0.54};
+        LCNPDrawRidge(ctx, w, h, far, 7, LCNPThemeColor(52, 78, 128));
+        // 雪顶
+        const CGFloat peaks[][2] = {{0.20, 0.40}, {0.55, 0.36}, {0.90, 0.42}};
+        for (NSInteger i = 0; i < 3; i++) {
+            CGFloat px = peaks[i][0] * w, py = peaks[i][1] * h;
+            UIBezierPath *cap = [UIBezierPath bezierPath];
+            [cap moveToPoint:CGPointMake(px, py)];
+            [cap addLineToPoint:CGPointMake(px - w * 0.055, py + h * 0.055)];
+            [cap addLineToPoint:CGPointMake(px - w * 0.018, py + h * 0.038)];
+            [cap addLineToPoint:CGPointMake(px + w * 0.012, py + h * 0.058)];
+            [cap addLineToPoint:CGPointMake(px + w * 0.055, py + h * 0.052)];
+            [cap closePath];
+            CGContextSetFillColorWithColor(ctx,
+                [UIColor colorWithWhite:0.96 alpha:0.95].CGColor);
+            [cap fill];
+        }
+        const CGFloat near[] = {0, 0.80, 0.24, 0.66, 0.46, 0.78, 0.68, 0.64,
+                                0.86, 0.76, 1.0, 0.70};
+        LCNPDrawRidge(ctx, w, h, near, 6, LCNPThemeColor(14, 26, 58));
+        LCNPDrawPines(ctx, w, h, 0.99, 0.10, 14, 999,
+                      LCNPThemeColor(6, 14, 34));
+    } else if ([themeID isEqualToString:@"forestDawn"]) {
+        LCNPDrawGlow(ctx, CGPointMake(w * 0.30, h * 0.40), w * 0.55,
+                     LCNPThemeColor(255, 226, 150));
+        LCNPDrawDisc(ctx, CGPointMake(w * 0.30, h * 0.40), w * 0.07,
+                     LCNPThemeColor(255, 244, 200));
+        const CGFloat far[] = {0, 0.56, 0.28, 0.47, 0.55, 0.55, 0.80, 0.46,
+                               1.0, 0.54};
+        LCNPDrawRidge(ctx, w, h, far, 5,
+            [LCNPThemeColor(44, 110, 104) colorWithAlphaComponent:0.75]);
+        // 晨雾带
+        CGContextSetFillColorWithColor(ctx,
+            [UIColor colorWithWhite:1.0 alpha:0.20].CGColor);
+        CGContextFillRect(ctx, CGRectMake(0, h * 0.56, w, h * 0.07));
+        const CGFloat mid[] = {0, 0.70, 0.30, 0.60, 0.58, 0.69, 0.84, 0.60,
+                               1.0, 0.67};
+        LCNPDrawRidge(ctx, w, h, mid, 5, LCNPThemeColor(24, 78, 72));
+        CGContextSetFillColorWithColor(ctx,
+            [UIColor colorWithWhite:1.0 alpha:0.13].CGColor);
+        CGContextFillRect(ctx, CGRectMake(0, h * 0.70, w, h * 0.06));
+        const CGFloat near[] = {0, 0.88, 0.34, 0.78, 0.66, 0.87, 1.0, 0.80};
+        LCNPDrawRidge(ctx, w, h, near, 4, LCNPThemeColor(10, 44, 44));
+        LCNPDrawPines(ctx, w, h, 0.86, 0.13, 11, 4242,
+                      LCNPThemeColor(8, 38, 38));
+        LCNPDrawPines(ctx, w, h, 1.0, 0.16, 9, 777,
+                      LCNPThemeColor(5, 28, 30));
+    } else if ([themeID isEqualToString:@"auroraLake"]) {
+        LCNPDrawStars(ctx, w, h, 170, 54321, 0.58);
+        // 极光光带：三层半透明波浪带
+        const CGFloat bands[][4] = {
+            {0.16, 0.30, 0.10, 0.42}, {0.24, 0.38, 0.16, 0.34},
+            {0.32, 0.46, 0.24, 0.26}};
+        NSArray<UIColor *> *bandColors = @[
+            LCNPThemeColor(70, 255, 180), LCNPThemeColor(60, 220, 220),
+            LCNPThemeColor(150, 110, 255)];
+        for (NSInteger i = 0; i < 3; i++) {
+            UIBezierPath *band = [UIBezierPath bezierPath];
+            [band moveToPoint:CGPointMake(-w * 0.05, h * bands[i][0])];
+            [band addCurveToPoint:CGPointMake(w * 1.05, h * bands[i][1])
+                    controlPoint1:CGPointMake(w * 0.32, h * bands[i][2])
+                    controlPoint2:CGPointMake(w * 0.68, h * bands[i][3])];
+            [band addLineToPoint:CGPointMake(w * 1.05, h * (bands[i][1] + 0.13))];
+            [band addCurveToPoint:CGPointMake(-w * 0.05, h * (bands[i][0] + 0.13))
+                    controlPoint1:CGPointMake(w * 0.68, h * (bands[i][3] + 0.13))
+                    controlPoint2:CGPointMake(w * 0.32, h * (bands[i][2] + 0.13))];
+            [band closePath];
+            CGContextSetFillColorWithColor(ctx,
+                [bandColors[i] colorWithAlphaComponent:0.20].CGColor);
+            [band fill];
+        }
+        const CGFloat hills[] = {0, 0.62, 0.26, 0.54, 0.52, 0.61, 0.78, 0.53,
+                                 1.0, 0.60};
+        LCNPDrawRidge(ctx, w, h, hills, 5, LCNPThemeColor(10, 30, 54));
+        // 湖面 + 极光倒影
+        CGContextSetFillColorWithColor(ctx,
+            [LCNPThemeColor(8, 34, 66) colorWithAlphaComponent:0.92].CGColor);
+        CGContextFillRect(ctx, CGRectMake(0, h * 0.74, w, h * 0.26));
+        LCNPDrawReflection(ctx, w, h, 0.5, 0.76,
+                           LCNPThemeColor(80, 240, 190), 314);
+        LCNPDrawPines(ctx, w, h, 0.76, 0.09, 13, 2024,
+                      LCNPThemeColor(5, 20, 40));
+    } else if ([themeID isEqualToString:@"beachDay"]) {
+        LCNPDrawGlow(ctx, CGPointMake(w * 0.80, h * 0.15), w * 0.42,
+                     LCNPThemeColor(255, 240, 180));
+        LCNPDrawDisc(ctx, CGPointMake(w * 0.80, h * 0.15), w * 0.065,
+                     LCNPThemeColor(255, 250, 214));
+        LCNPDrawCloud(ctx, CGPointMake(w * 0.26, h * 0.16), w * 0.11,
+                      [UIColor colorWithWhite:1.0 alpha:0.92]);
+        LCNPDrawCloud(ctx, CGPointMake(w * 0.58, h * 0.30), w * 0.08,
+                      [UIColor colorWithWhite:1.0 alpha:0.80]);
+        LCNPDrawCloud(ctx, CGPointMake(w * 0.14, h * 0.38), w * 0.07,
+                      [UIColor colorWithWhite:1.0 alpha:0.70]);
+        // 海
+        CGContextSetFillColorWithColor(ctx, LCNPThemeColor(24, 168, 196).CGColor);
+        CGContextFillRect(ctx, CGRectMake(0, h * 0.56, w, h * 0.30));
+        LCNPDrawReflection(ctx, w, h, 0.80, 0.58,
+                           [UIColor whiteColor], 88);
+        // 沙滩弧线 + 浪花边
+        const CGFloat sand[] = {0, 0.90, 0.34, 0.82, 0.68, 0.86, 1.0, 0.80};
+        LCNPDrawRidge(ctx, w, h, sand, 4, LCNPThemeColor(248, 226, 170));
+        const CGFloat foam[] = {0, 0.885, 0.34, 0.805, 0.68, 0.845, 1.0, 0.785};
+        LCNPDrawRidge(ctx, w, h, foam, 4,
+            [UIColor colorWithWhite:1.0 alpha:0.55]);
+        const CGFloat sandTop[] = {0, 0.905, 0.34, 0.825, 0.68, 0.865, 1.0, 0.805};
+        LCNPDrawRidge(ctx, w, h, sandTop, 4, LCNPThemeColor(250, 232, 182));
+    } else if ([themeID isEqualToString:@"sakuraBloom"]) {
+        LCNPDrawGlow(ctx, CGPointMake(w * 0.78, h * 0.16), w * 0.42,
+                     LCNPThemeColor(255, 226, 190));
+        LCNPDrawDisc(ctx, CGPointMake(w * 0.78, h * 0.16), w * 0.058,
+                     LCNPThemeColor(255, 248, 220));
+        LCNPDrawCloud(ctx, CGPointMake(w * 0.24, h * 0.18), w * 0.10,
+                      [UIColor colorWithWhite:1.0 alpha:0.82]);
+        // 远山与草地
+        const CGFloat far[] = {0, 0.68, 0.30, 0.54, 0.56, 0.66, 0.82, 0.56, 1.0, 0.66};
+        LCNPDrawRidge(ctx, w, h, far, 5,
+            [LCNPThemeColor(138, 154, 205) colorWithAlphaComponent:0.72]);
+        const CGFloat ground[] = {0, 0.92, 0.36, 0.80, 0.72, 0.89, 1.0, 0.84};
+        LCNPDrawRidge(ctx, w, h, ground, 4, LCNPThemeColor(104, 184, 132));
+        // 两侧樱花树冠与树干
+        const CGFloat trees[][3] = {{0.14, 0.66, 0.20}, {0.88, 0.62, 0.23}, {0.68, 0.78, 0.14}};
+        for (NSInteger i = 0; i < 3; i++) {
+            CGFloat tx = trees[i][0] * w, ty = trees[i][1] * h, tr = trees[i][2] * w;
+            UIBezierPath *trunk = [UIBezierPath bezierPath];
+            [trunk moveToPoint:CGPointMake(tx, h)];
+            [trunk addQuadCurveToPoint:CGPointMake(tx, ty + tr * 0.35)
+                         controlPoint:CGPointMake(tx + w * 0.025, h * 0.86)];
+            trunk.lineWidth = MAX(5.0, w * 0.018);
+            CGContextSetStrokeColorWithColor(ctx, LCNPThemeColor(92, 58, 62).CGColor);
+            [trunk stroke];
+            const CGFloat blobs[][3] = {{0,0,1},{-0.62,0.18,0.72},{0.62,0.16,0.76},{-0.28,-0.42,0.68},{0.34,-0.40,0.70}};
+            for (NSInteger j = 0; j < 5; j++) {
+                LCNPDrawDisc(ctx, CGPointMake(tx + blobs[j][0] * tr, ty + blobs[j][1] * tr),
+                             tr * blobs[j][2],
+                    [LCNPThemeColor(j % 2 ? 255 : 248, j % 2 ? 196 : 172, j % 2 ? 218 : 205)
+                        colorWithAlphaComponent:0.94]);
+            }
+        }
+        // 飘落花瓣
+        uint32_t state = 24680;
+        for (NSInteger i = 0; i < 64; i++) {
+            state = state * 1664525u + 1013904223u;
+            CGFloat x = (state >> 8) % 1000 / 1000.0 * w;
+            state = state * 1664525u + 1013904223u;
+            CGFloat y = (0.18 + (state >> 8) % 1000 / 1000.0 * 0.76) * h;
+            state = state * 1664525u + 1013904223u;
+            CGFloat r = MAX(1.6, w * (0.004 + (state >> 8) % 60 / 10000.0));
+            LCNPDrawDisc(ctx, CGPointMake(x, y), r,
+                [LCNPThemeColor(255, 174, 205) colorWithAlphaComponent:0.88]);
+        }
+    } else if ([themeID isEqualToString:@"tropicalIsland"]) {
+        LCNPDrawGlow(ctx, CGPointMake(w * 0.18, h * 0.15), w * 0.42,
+                     LCNPThemeColor(255, 240, 180));
+        LCNPDrawDisc(ctx, CGPointMake(w * 0.18, h * 0.15), w * 0.062,
+                     LCNPThemeColor(255, 250, 214));
+        LCNPDrawCloud(ctx, CGPointMake(w * 0.72, h * 0.18), w * 0.11,
+                      [UIColor colorWithWhite:1.0 alpha:0.92]);
+        LCNPDrawCloud(ctx, CGPointMake(w * 0.42, h * 0.32), w * 0.075,
+                      [UIColor colorWithWhite:1.0 alpha:0.78]);
+        LCNPDrawBirds(ctx, w, h,
+                      [LCNPThemeColor(28, 92, 128) colorWithAlphaComponent:0.75]);
+        // 环礁海水
+        CGContextSetFillColorWithColor(ctx, LCNPThemeColor(24, 178, 196).CGColor);
+        CGContextFillRect(ctx, CGRectMake(0, h * 0.58, w, h * 0.42));
+        CGContextSetFillColorWithColor(ctx,
+            [LCNPThemeColor(112, 230, 220) colorWithAlphaComponent:0.72].CGColor);
+        CGContextFillEllipseInRect(ctx, CGRectMake(-w * 0.12, h * 0.68, w * 1.24, h * 0.30));
+        // 中央海岛：沙洲 + 绿丘
+        CGContextSetFillColorWithColor(ctx, LCNPThemeColor(250, 228, 172).CGColor);
+        CGContextFillEllipseInRect(ctx, CGRectMake(w * 0.13, h * 0.72, w * 0.74, h * 0.20));
+        const CGFloat hill[] = {0.20, 0.82, 0.38, 0.62, 0.56, 0.58, 0.72, 0.68, 0.84, 0.82};
+        // Ridge 填至画布底，海岛下半部由沙洲椭圆在上层视觉收束；先画绿丘再补沙边。
+        LCNPDrawRidge(ctx, w, h, hill, 5, LCNPThemeColor(42, 164, 104));
+        CGContextSetFillColorWithColor(ctx, LCNPThemeColor(252, 234, 184).CGColor);
+        CGContextFillEllipseInRect(ctx, CGRectMake(w * 0.10, h * 0.82, w * 0.80, h * 0.15));
+        // 棕榈树：弯干 + 羽叶
+        const CGFloat palms[][3] = {{0.34, 0.84, 0.30}, {0.62, 0.86, 0.36}, {0.76, 0.88, 0.24}};
+        for (NSInteger i = 0; i < 3; i++) {
+            CGFloat bx = palms[i][0] * w, by = palms[i][1] * h;
+            CGFloat topX = bx + w * 0.055, topY = by - palms[i][2] * h;
+            UIBezierPath *trunk = [UIBezierPath bezierPath];
+            [trunk moveToPoint:CGPointMake(bx, by)];
+            [trunk addQuadCurveToPoint:CGPointMake(topX, topY)
+                         controlPoint:CGPointMake(bx - w * 0.01, (by + topY) / 2)];
+            trunk.lineWidth = MAX(4.0, w * 0.014);
+            CGContextSetStrokeColorWithColor(ctx, LCNPThemeColor(116, 78, 52).CGColor);
+            [trunk stroke];
+            for (NSInteger j = 0; j < 7; j++) {
+                CGFloat ang = (-165.0 + j * 27.0) * M_PI / 180.0;
+                CGFloat len = w * (0.15 + (j % 3) * 0.018);
+                UIBezierPath *leaf = [UIBezierPath bezierPath];
+                [leaf moveToPoint:CGPointMake(topX, topY)];
+                [leaf addQuadCurveToPoint:CGPointMake(topX + cos(ang) * len,
+                                                      topY + sin(ang) * len * 0.72 + h * 0.035)
+                             controlPoint:CGPointMake(topX + cos(ang) * len * 0.55,
+                                                      topY + sin(ang) * len * 0.62 - h * 0.025)];
+                leaf.lineWidth = MAX(3.0, w * 0.010);
+                CGContextSetStrokeColorWithColor(ctx, LCNPThemeColor(24, 148, 92).CGColor);
+                [leaf stroke];
+            }
+        }
+    } else if ([themeID isEqualToString:@"mapleAutumn"]) {
+        LCNPDrawGlow(ctx, CGPointMake(w * 0.24, h * 0.28), w * 0.52,
+                     LCNPThemeColor(255, 184, 104));
+        LCNPDrawDisc(ctx, CGPointMake(w * 0.24, h * 0.28), w * 0.075,
+                     LCNPThemeColor(255, 238, 190));
+        const CGFloat far[] = {0, 0.64, 0.28, 0.50, 0.54, 0.62, 0.80, 0.50, 1.0, 0.62};
+        LCNPDrawRidge(ctx, w, h, far, 5,
+            [LCNPThemeColor(126, 72, 96) colorWithAlphaComponent:0.82]);
+        const CGFloat mid[] = {0, 0.80, 0.34, 0.66, 0.66, 0.78, 1.0, 0.70};
+        LCNPDrawRidge(ctx, w, h, mid, 4, LCNPThemeColor(150, 66, 52));
+        const CGFloat near[] = {0, 0.96, 0.42, 0.84, 0.78, 0.94, 1.0, 0.88};
+        LCNPDrawRidge(ctx, w, h, near, 4, LCNPThemeColor(104, 42, 44));
+        // 红枫树冠
+        const CGFloat trees[][3] = {{0.16, 0.74, 0.19}, {0.86, 0.70, 0.22}, {0.62, 0.84, 0.14}};
+        NSArray<UIColor *> *leafColors = @[LCNPThemeColor(214, 62, 48),
+            LCNPThemeColor(238, 112, 42), LCNPThemeColor(252, 164, 58)];
+        for (NSInteger i = 0; i < 3; i++) {
+            CGFloat tx = trees[i][0] * w, ty = trees[i][1] * h, tr = trees[i][2] * w;
+            UIBezierPath *trunk = [UIBezierPath bezierPath];
+            [trunk moveToPoint:CGPointMake(tx, h)];
+            [trunk addQuadCurveToPoint:CGPointMake(tx, ty + tr * 0.3)
+                         controlPoint:CGPointMake(tx - w * 0.02, h * 0.90)];
+            trunk.lineWidth = MAX(5.0, w * 0.017);
+            CGContextSetStrokeColorWithColor(ctx, LCNPThemeColor(70, 38, 40).CGColor);
+            [trunk stroke];
+            const CGFloat blobs[][3] = {{0,0,1},{-0.64,0.18,0.72},{0.64,0.16,0.76},{-0.28,-0.44,0.68},{0.36,-0.42,0.70}};
+            for (NSInteger j = 0; j < 5; j++) {
+                LCNPDrawDisc(ctx, CGPointMake(tx + blobs[j][0] * tr, ty + blobs[j][1] * tr),
+                             tr * blobs[j][2],
+                    [leafColors[(i + j) % 3] colorWithAlphaComponent:0.95]);
+            }
+        }
+        // 飘落枫叶点
+        uint32_t state = 97531;
+        for (NSInteger i = 0; i < 58; i++) {
+            state = state * 1664525u + 1013904223u;
+            CGFloat x = (state >> 8) % 1000 / 1000.0 * w;
+            state = state * 1664525u + 1013904223u;
+            CGFloat y = (0.30 + (state >> 8) % 1000 / 1000.0 * 0.66) * h;
+            state = state * 1664525u + 1013904223u;
+            CGFloat r = MAX(1.6, w * (0.004 + (state >> 8) % 55 / 10000.0));
+            LCNPDrawDisc(ctx, CGPointMake(x, y), r,
+                [leafColors[i % 3] colorWithAlphaComponent:0.88]);
+        }
+    } else { // minimalGradient：只留渐变 + 两团柔光，无图形元素。
+        LCNPDrawGlow(ctx, CGPointMake(w * 0.18, h * 0.16), w * 0.75,
+                     LCNPThemeColor(110, 160, 255));
+        LCNPDrawGlow(ctx, CGPointMake(w * 0.88, h * 0.86), w * 0.70,
+                     LCNPThemeColor(70, 210, 200));
+    }
+}
+
+static NSString *LCNPWallpaperThemeCache = nil;
+static BOOL LCNPWallpaperThemeCacheLoaded = NO;
+
++ (NSDictionary *)wallpaperThemeForID:(NSString *)themeID {
+    if (themeID.length == 0) return nil;
+    themeID = LCNPMappedWallpaperThemeID(themeID);
+    for (NSDictionary *theme in [self wallpaperThemes]) {
+        if ([theme[@"id"] isEqualToString:themeID]) return theme;
+    }
+    return nil;
+}
+
++ (NSString *)selectedWallpaperThemeID {
+    if (LCNPWallpaperThemeCacheLoaded) {
+        return LCNPWallpaperThemeCache;
+    }
+    NSString *found = nil;
+    @try {
+        NSString *key = [LCNPDefaultsPrefix
+            stringByAppendingString:@"wallpaper.themeID"];
+        for (NSUserDefaults *defaults in
+             @[[LCNPEnv pluginDefaults],
+               [NSUserDefaults standardUserDefaults]]) {
+            id value = [defaults objectForKey:key];
+            if ([value isKindOfClass:[NSString class]] &&
+                [self wallpaperThemeForID:(NSString *)value] != nil) {
+                found = LCNPMappedWallpaperThemeID((NSString *)value);
+                break;
+            }
+        }
+    } @catch (NSException *exception) {}
+    LCNPWallpaperThemeCache = [found copy];
+    LCNPWallpaperThemeCacheLoaded = YES;
+    return found;
+}
+
++ (void)setSelectedWallpaperThemeID:(NSString *)themeID {
+    NSString *mapped = LCNPMappedWallpaperThemeID(themeID);
+    NSString *valid = [self wallpaperThemeForID:mapped] != nil
+        ? mapped : nil;
+    LCNPWallpaperThemeCache = [valid copy];
+    LCNPWallpaperThemeCacheLoaded = YES;
+    @try {
+        NSString *key = [LCNPDefaultsPrefix
+            stringByAppendingString:@"wallpaper.themeID"];
+        // 双写：appGroup 与 standard 都存，任一读路径都拿到新值。
+        for (NSUserDefaults *defaults in
+             @[[LCNPEnv pluginDefaults],
+               [NSUserDefaults standardUserDefaults]]) {
+            if (valid.length > 0) {
+                [defaults setObject:valid forKey:key];
+            } else {
+                [defaults removeObjectForKey:key];
+            }
+            [defaults synchronize];
+        }
+    } @catch (NSException *exception) {}
+}
+
++ (NSString *)selectedWallpaperThemeName {
+    return [self wallpaperThemeForID:[self selectedWallpaperThemeID]][@"name"];
+}
+
++ (NSArray<UIColor *> *)selectedWallpaperThemeColors {
+    return [self wallpaperThemeForID:[self selectedWallpaperThemeID]][@"colors"];
+}
+
++ (UIColor *)selectedWallpaperThemeAccentColor {
+    NSArray<UIColor *> *colors = [self selectedWallpaperThemeColors];
+    if (colors.count == 0) return nil;
+    // 渐变三色取中间色作代表：最接近主题整体色调。
+    return colors[colors.count / 2];
+}
+
+/// 程序绘制的风景主题图（按 id+尺寸缓存，预览与桌面共用）。
++ (UIImage *)wallpaperThemeImageForID:(NSString *)themeID size:(CGSize)size {
+    NSDictionary *theme = [self wallpaperThemeForID:themeID];
+    if (theme == nil || size.width < 8 || size.height < 8) return nil;
+    static NSMutableDictionary<NSString *, UIImage *> *cache = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{ cache = [NSMutableDictionary dictionary]; });
+    NSString *key = [NSString stringWithFormat:@"%@-%.0fx%.0f",
+                     theme[@"id"], size.width, size.height];
+    UIImage *cached = cache[key];
+    if (cached != nil) return cached;
+    UIGraphicsImageRendererFormat *format =
+        [UIGraphicsImageRendererFormat defaultFormat];
+    format.scale = MIN(2.0, [UIScreen mainScreen].scale);
+    format.opaque = YES;
+    UIGraphicsImageRenderer *renderer =
+        [[UIGraphicsImageRenderer alloc] initWithSize:size format:format];
+    NSString *sceneID = theme[@"id"];
+    NSArray<UIColor *> *sky = theme[@"colors"];
+    UIImage *image = [renderer imageWithActions:
+        ^(UIGraphicsImageRendererContext *ctx) {
+            LCNPDrawScenery(ctx.CGContext, sceneID, sky, size);
+        }];
+    if (cache.count > 24) [cache removeAllObjects];
+    if (image != nil) cache[key] = image;
+    return image;
+}
+
++ (UIImage *)selectedWallpaperThemeImageWithSize:(CGSize)size {
+    return [self wallpaperThemeImageForID:[self selectedWallpaperThemeID]
+                                     size:size];
+}
+
++ (NSURL *)customWallpaperFileURL {
+    @try {
+        // 优先应用组容器：宿主与经典客体看到同一份；取不到退回 Documents。
+        NSString *groupID = LCNPStringFromObject(
+            LCNPCallObjectClassMethod(@"LCSharedUtils", @"appGroupID"));
+        NSURL *base = nil;
+        if (groupID.length > 0) {
+            base = [[NSFileManager defaultManager]
+                containerURLForSecurityApplicationGroupIdentifier:groupID];
+        }
+        if (base == nil) {
+            base = [[[NSFileManager defaultManager]
+                URLsForDirectory:NSDocumentDirectory
+                       inDomains:NSUserDomainMask] firstObject];
+        }
+        if (base == nil) return nil;
+        NSURL *directory = [base URLByAppendingPathComponent:@"LC-iOSNative"
+                                                 isDirectory:YES];
+        [[NSFileManager defaultManager] createDirectoryAtURL:directory
+                                 withIntermediateDirectories:YES
+                                                  attributes:nil
+                                                       error:NULL];
+        return [directory URLByAppendingPathComponent:@"wallpaper.jpg"];
+    } @catch (NSException *exception) {
+        return nil;
+    }
+}
++ (NSURL *)customWallpaperGIFFileURL {
+    NSURL *jpg = [self customWallpaperFileURL];
+    if (jpg == nil) return nil;
+    return [[jpg URLByDeletingPathExtension]
+        URLByAppendingPathExtension:@"gif"];
+}
+
++ (BOOL)isGIFData:(NSData *)data {
+    if (data.length < 6) return NO;
+    const unsigned char *bytes = data.bytes;
+    return memcmp(bytes, "GIF87a", 6) == 0 ||
+        memcmp(bytes, "GIF89a", 6) == 0;
+}
+
++ (BOOL)isAnimatedGIFData:(NSData *)data {
+    @try {
+        if (![self isGIFData:data]) return NO;
+        CGImageSourceRef source = CGImageSourceCreateWithData(
+            (__bridge CFDataRef)data, NULL);
+        if (source == NULL) return NO;
+        size_t count = CGImageSourceGetCount(source);
+        CFRelease(source);
+        return count > 1;
+    } @catch (NSException *exception) { return NO; }
+}
+
++ (UIImage *)wallpaperImageFromData:(NSData *)data
+                        maxLongEdge:(CGFloat)maxLongEdge {
+    @try {
+        if (data.length == 0) return nil;
+        CGFloat cap = maxLongEdge > 0 ? maxLongEdge : 1600.0;
+        if (![self isAnimatedGIFData:data]) {
+            UIImage *image = [UIImage imageWithData:data];
+            if (image == nil || image.size.width <= 0 ||
+                image.size.height <= 0) return nil;
+            CGFloat longest = MAX(image.size.width, image.size.height);
+            if (longest <= cap) return image;
+            CGFloat scale = cap / longest;
+            CGSize size = CGSizeMake(MAX(1.0, floor(image.size.width * scale)),
+                                     MAX(1.0, floor(image.size.height * scale)));
+            UIGraphicsImageRendererFormat *format =
+                [UIGraphicsImageRendererFormat defaultFormat];
+            format.scale = 1.0;
+            format.opaque = YES;
+            UIGraphicsImageRenderer *renderer =
+                [[UIGraphicsImageRenderer alloc] initWithSize:size
+                                                       format:format];
+            return [renderer imageWithActions:
+                ^(UIGraphicsImageRendererContext *ctx) {
+                    [image drawInRect:CGRectMake(0, 0, size.width, size.height)];
+                }];
+        }
+        // 动态 GIF：逐帧解码成动画图。帧数与长边双封顶，
+        // 动画图全部帧常驻内存，不封顶大 GIF 会爆内存被系统杀。
+        CGImageSourceRef source = CGImageSourceCreateWithData(
+            (__bridge CFDataRef)data, NULL);
+        if (source == NULL) return nil;
+        size_t count = CGImageSourceGetCount(source);
+        const size_t maxFrames = 90;
+        size_t step = count > maxFrames
+            ? (count + maxFrames - 1) / maxFrames : 1;
+        CGFloat gifCap = MIN(cap, 1200.0);
+        NSDictionary *thumbOptions = @{
+            (id)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+            (id)kCGImageSourceCreateThumbnailWithTransform: @YES,
+            (id)kCGImageSourceThumbnailMaxPixelSize: @(gifCap),
+        };
+        NSMutableArray<UIImage *> *frames = [NSMutableArray array];
+        NSTimeInterval duration = 0;
+        for (size_t i = 0; i < count; i++) {
+            NSDictionary *props = (__bridge_transfer NSDictionary *)
+                CGImageSourceCopyPropertiesAtIndex(source, i, NULL);
+            NSDictionary *gifProps =
+                props[(id)kCGImagePropertyGIFDictionary];
+            NSNumber *delay = gifProps[
+                (id)kCGImagePropertyGIFUnclampedDelayTime];
+            if (delay == nil) {
+                delay = gifProps[(id)kCGImagePropertyGIFDelayTime];
+            }
+            NSTimeInterval frameDelay = delay.doubleValue;
+            if (frameDelay <= 0) frameDelay = 0.1;
+            duration += frameDelay;
+            if (i % step != 0) continue;
+            CGImageRef cgImage = CGImageSourceCreateThumbnailAtIndex(
+                source, i, (__bridge CFDictionaryRef)thumbOptions);
+            if (cgImage == NULL) continue;
+            [frames addObject:[UIImage imageWithCGImage:cgImage]];
+            CGImageRelease(cgImage);
+        }
+        CFRelease(source);
+        if (frames.count == 0) return nil;
+        if (frames.count == 1) return frames.firstObject;
+        if (duration < frames.count * 0.02) {
+            duration = frames.count * 0.02;
+        }
+        return [UIImage animatedImageWithImages:frames duration:duration];
+    } @catch (NSException *exception) { return nil; }
+}
+
++ (BOOL)hasCustomWallpaper {
+    @try {
+        for (NSURL *fileURL in @[[self customWallpaperGIFFileURL] ?: [NSNull null],
+                                 [self customWallpaperFileURL] ?: [NSNull null]]) {
+            if (![fileURL isKindOfClass:[NSURL class]]) continue;
+            NSDictionary *attributes = [[NSFileManager defaultManager]
+                attributesOfItemAtPath:fileURL.path error:NULL];
+            if ([attributes[NSFileSize] unsignedLongLongValue] > 0) {
+                return YES;
+            }
+        }
+        // 旧版塞在 defaults 里的图片也算已设置（迁移在读图时做）。
+        id legacy = [[LCNPEnv pluginDefaults] objectForKey:
+            [LCNPDefaultsPrefix
+                stringByAppendingString:@"wallpaper.imageData"]];
+        return [legacy isKindOfClass:[NSData class]] &&
+            [(NSData *)legacy length] > 0;
+    } @catch (NSException *exception) {
+        return NO;
+    }
+}
++ (NSData *)customWallpaperData {
+    @try {
+        // GIF 与静态图只应有一份；两份都在时取较新的一份。
+        NSURL *bestURL = nil;
+        NSDate *bestDate = nil;
+        for (NSURL *fileURL in @[[self customWallpaperGIFFileURL] ?: [NSNull null],
+                                 [self customWallpaperFileURL] ?: [NSNull null]]) {
+            if (![fileURL isKindOfClass:[NSURL class]]) continue;
+            NSDictionary *attributes = [[NSFileManager defaultManager]
+                attributesOfItemAtPath:fileURL.path error:NULL];
+            if ([attributes[NSFileSize] unsignedLongLongValue] == 0) continue;
+            NSDate *modified = attributes[NSFileModificationDate];
+            if (bestURL == nil || [modified compare:bestDate] == NSOrderedDescending) {
+                bestURL = fileURL;
+                bestDate = modified;
+            }
+        }
+        NSData *data = bestURL != nil
+            ? [NSData dataWithContentsOfURL:bestURL] : nil;
+        if ([data isKindOfClass:[NSData class]] && data.length > 0) {
+            return data;
+        }
+        // 旧版把图片塞在 defaults：读到就迁到文件并清掉旧键。
+        // 大图塞 defaults 时 synchronize 可能静默失败，是背景选了不生效的根因之一。
+        NSUserDefaults *defaults = [LCNPEnv pluginDefaults];
+        NSString *key = [LCNPDefaultsPrefix
+            stringByAppendingString:@"wallpaper.imageData"];
+        id legacy = [defaults objectForKey:key];
+        if ([legacy isKindOfClass:[NSData class]] &&
+            [(NSData *)legacy length] > 0) {
+            if ([self setCustomWallpaperData:(NSData *)legacy]) {
+                [defaults removeObjectForKey:key];
+                [defaults synchronize];
+            }
+            return (NSData *)legacy;
+        }
+        return nil;
+    } @catch (NSException *exception) { return nil; }
+}
++ (BOOL)setCustomWallpaperData:(NSData *)data {
+    @try {
+        NSURL *jpgURL = [self customWallpaperFileURL];
+        NSURL *gifURL = [self customWallpaperGIFFileURL];
+        if (jpgURL == nil || gifURL == nil) return NO;
+        NSFileManager *fileManager = [NSFileManager defaultManager];
+        if (data.length == 0) {
+            // 旧版 defaults 里的图片一并清掉，否则文件删了旧图
+            // 又被 customWallpaperData 读回来、恢复默认像没生效。
+            NSUserDefaults *defaults = [LCNPEnv pluginDefaults];
+            [defaults removeObjectForKey:[LCNPDefaultsPrefix
+                stringByAppendingString:@"wallpaper.imageData"]];
+            [defaults synchronize];
+            for (NSURL *fileURL in @[jpgURL, gifURL]) {
+                if ([fileManager fileExistsAtPath:fileURL.path] &&
+                    ![fileManager removeItemAtURL:fileURL error:NULL]) {
+                    return NO;
+                }
+            }
+            return ![fileManager fileExistsAtPath:jpgURL.path] &&
+                ![fileManager fileExistsAtPath:gifURL.path];
+        }
+        BOOL isGIF = [self isGIFData:data];
+        NSURL *targetURL = isGIF ? gifURL : jpgURL;
+        NSURL *otherURL = isGIF ? jpgURL : gifURL;
+        NSError *error = nil;
+        if (![data writeToURL:targetURL
+                      options:NSDataWritingAtomic
+                        error:&error]) {
+            return NO;
+        }
+        // 回读校验长度，写坏了当场报失败，不假装已设置。
+        NSData *verify = [NSData dataWithContentsOfURL:targetURL];
+        if (verify.length != data.length) return NO;
+        // 新图落盘后再删另一格式，桌面只认一份。
+        if ([fileManager fileExistsAtPath:otherURL.path]) {
+            [fileManager removeItemAtURL:otherURL error:NULL];
+        }
+        return YES;
+    } @catch (NSException *exception) { return NO; }
+}
+
+@end
+
+#pragma mark - 通用小工具
+
+static UITableViewCell *LCNPCell(UITableView *tableView, NSString *identifier,
+                                 UITableViewCellStyle style) {
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:identifier];
+    if (cell == nil) {
+        cell = [[UITableViewCell alloc] initWithStyle:style
+                                      reuseIdentifier:identifier];
+    }
+    cell.textLabel.font = [UIFont systemFontOfSize:16.0];
+    cell.detailTextLabel.font = [UIFont systemFontOfSize:13.0];
+    cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+    cell.detailTextLabel.numberOfLines = 2;
+    return cell;
+}
+
+static void LCNPShowAlert(UIViewController *presenter, NSString *title,
+                          NSString *message) {
+    if (presenter == nil || presenter.presentedViewController != nil) {
+        return;
+    }
+    UIAlertController *alert =
+        [UIAlertController alertControllerWithTitle:title
+                                            message:message
+                                     preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"好"
+                                              style:UIAlertActionStyleDefault
+                                            handler:nil]];
+    [presenter presentViewController:alert animated:YES completion:nil];
+}
+
+#pragma mark - iOS 原生风通用件（大标题 / 彩色图标方块 / 列表配置）
+
+/// iOS 设置式彩色图标方块：29pt 圆角方底 + 白色 SF Symbol，带缓存。
+static UIImage *LCNPSymbolSquareImage(NSString *symbol, UIColor *color) {
+    static NSMutableDictionary<NSString *, UIImage *> *cache = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        cache = [NSMutableDictionary dictionary];
+    });
+    NSString *key = [NSString stringWithFormat:@"%@|%@", symbol,
+                     color.description ?: @""];
+    UIImage *cached = cache[key];
+    if (cached != nil) {
+        return cached;
+    }
+    CGSize size = CGSizeMake(29.0, 29.0);
+    UIGraphicsImageRenderer *renderer =
+        [[UIGraphicsImageRenderer alloc] initWithSize:size];
+    UIImage *image = [renderer imageWithActions:
+        ^(UIGraphicsImageRendererContext *context) {
+        UIBezierPath *path = [UIBezierPath bezierPathWithRoundedRect:
+            CGRectMake(0.0, 0.0, size.width, size.height) cornerRadius:6.5];
+        [(color ?: [UIColor systemBlueColor]) setFill];
+        [path fill];
+        UIImageSymbolConfiguration *configuration =
+            [UIImageSymbolConfiguration
+                configurationWithPointSize:16.0
+                                    weight:UIImageSymbolWeightMedium];
+        UIImage *symbolImage = [[UIImage systemImageNamed:symbol
+                                        withConfiguration:configuration]
+            imageWithTintColor:[UIColor whiteColor]
+                 renderingMode:UIImageRenderingModeAlwaysOriginal];
+        if (symbolImage != nil) {
+            CGSize symbolSize = symbolImage.size;
+            [symbolImage drawInRect:CGRectMake(
+                (size.width - symbolSize.width) / 2.0,
+                (size.height - symbolSize.height) / 2.0,
+                symbolSize.width, symbolSize.height)];
+        }
+
+    }];
+    if (image != nil) {
+        cache[key] = image;
+    }
+    return image;
+}
+
+/// 用系统列表配置排版一行（图标 29pt、标题 17、副标题 15 次级色），
+/// 间距/字号/分隔线都走系统默认，不自创配色。
+static void LCNPConfigureNativeCell(UITableViewCell *cell, UIImage *image,
+                                    NSString *title, NSString *subtitle) {
+    @try {
+        UIListContentConfiguration *configuration =
+            [cell defaultContentConfiguration];
+        configuration.image = image;
+        configuration.imageProperties.maximumSize = CGSizeMake(29.0, 29.0);
+        configuration.imageProperties.reservedLayoutSize =
+            CGSizeMake(29.0, 29.0);
+        configuration.imageProperties.cornerRadius = 6.5;
+        configuration.imageToTextPadding = 12.0;
+        configuration.text = title;
+        configuration.textProperties.font = [UIFont systemFontOfSize:17.0];
+        configuration.textProperties.color = [UIColor labelColor];
+        configuration.secondaryText = subtitle.length > 0 ? subtitle : nil;
+        configuration.secondaryTextProperties.font =
+            [UIFont systemFontOfSize:15.0];
+        configuration.secondaryTextProperties.color =
+            [UIColor secondaryLabelColor];
+        configuration.secondaryTextProperties.numberOfLines = 2;
+        configuration.directionalLayoutMargins =
+            NSDirectionalEdgeInsetsMake(10.0, 16.0, 10.0, 16.0);
+        cell.contentConfiguration = configuration;
+        // 设置卡片走清透玻璃口径：高透明底 + 细亮边，不用灰蒙蒙实底；
+        // 分组圆角/分隔线仍由系统 insetGrouped 负责，保证可读。
+        cell.backgroundColor = [UIColor colorWithDynamicProvider:
+            ^UIColor *(UITraitCollection *traits) {
+            return traits.userInterfaceStyle == UIUserInterfaceStyleDark
+                ? [UIColor colorWithWhite:1.0 alpha:0.14]
+                : [UIColor colorWithWhite:1.0 alpha:0.62];
+        }];
+    } @catch (NSException *exception) {
+        cell.textLabel.text = title;
+        cell.detailTextLabel.text = subtitle;
+        cell.imageView.image = image;
+    }
+}
+
+/// 大标题页眉（页面是子 VC、没有导航栏，用 tableHeaderView 还原 iOS 大标题排版）。
+/// 三页统一的原生列表外观：系统分组背景、内嵌分组、分隔线对齐文字。
+static void LCNPApplyNativeTableStyle(UITableViewController *controller,
+                                      NSString *title, NSString *subtitle) {
+    controller.title = title;
+    controller.tableView.backgroundColor =
+        [UIColor systemGroupedBackgroundColor];
+    controller.tableView.separatorInset = UIEdgeInsetsMake(0.0, 57.0, 0.0, 0.0);
+    controller.tableView.rowHeight = UITableViewAutomaticDimension;
+    controller.tableView.estimatedRowHeight = 52.0;
+    // 导航栈原生标题：设置根页大标题，源/模块子页小标题+系统返回。
+    controller.tableView.tableHeaderView = nil;
+    controller.navigationItem.largeTitleDisplayMode =
+        ([title isEqualToString:@"设置"] || [title isEqualToString:@"源"] || [title isEqualToString:@"模块"])
+            ? UINavigationItemLargeTitleDisplayModeAlways
+            : UINavigationItemLargeTitleDisplayModeNever;
+    controller.tableView.sectionHeaderTopPadding = 18.0;
+    (void)subtitle;
+}
+
+#pragma mark - 插件更新下载（进度）
+
+/// 更新进度内容：文字与转圈同排，转圈紧跟在百分比后面，
+/// 不再把转圈叠在弹窗底部压住进度文字。
+@interface LCNPUpdateProgressViewController : UIViewController
+@property (nonatomic, copy) NSString *text;
+@property (nonatomic, strong) UILabel *label;
+- (instancetype)initWithText:(NSString *)text;
+@end
+
+@implementation LCNPUpdateProgressViewController
+- (instancetype)initWithText:(NSString *)text {
+    self = [super initWithNibName:nil bundle:nil];
+    if (self) {
+        _text = [text copy];
+        self.preferredContentSize = CGSizeMake(260.0, 48.0);
+    }
+    return self;
+}
+- (void)setText:(NSString *)text {
+    _text = [text copy];
+    self.label.text = text;
+}
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = [UIColor clearColor];
+    UILabel *label = [[UILabel alloc] init];
+    label.text = self.text;
+    label.font = [UIFont systemFontOfSize:15.0];
+    label.textColor = [UIColor secondaryLabelColor];
+    label.numberOfLines = 0;
+    label.translatesAutoresizingMaskIntoConstraints = NO;
+    [label setContentHuggingPriority:UILayoutPriorityRequired
+                             forAxis:UILayoutConstraintAxisHorizontal];
+    [label setContentCompressionResistancePriority:UILayoutPriorityDefaultLow
+                                          forAxis:UILayoutConstraintAxisHorizontal];
+    UIActivityIndicatorView *spinner = [[UIActivityIndicatorView alloc]
+        initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
+    spinner.translatesAutoresizingMaskIntoConstraints = NO;
+    [spinner setContentHuggingPriority:UILayoutPriorityRequired
+                               forAxis:UILayoutConstraintAxisHorizontal];
+    [spinner startAnimating];
+    [self.view addSubview:label];
+    [self.view addSubview:spinner];
+    [NSLayoutConstraint activateConstraints:@[
+        [label.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [label.topAnchor constraintEqualToAnchor:self.view.topAnchor
+                                        constant:4.0],
+        [label.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor
+                                           constant:-4.0],
+        [spinner.leadingAnchor constraintEqualToAnchor:label.trailingAnchor
+                                              constant:8.0],
+        [spinner.trailingAnchor
+            constraintLessThanOrEqualToAnchor:self.view.trailingAnchor],
+        [spinner.centerYAnchor constraintEqualToAnchor:label.centerYAnchor],
+    ]];
+    self.label = label;
+}
+@end
+
+@interface LCNPUpdateDownloadDelegate : NSObject <NSURLSessionDownloadDelegate>
+@property (nonatomic, copy) void (^progress)(int64_t received, int64_t expected);
+@property (nonatomic, copy) void (^completion)(NSData *_Nullable data,
+    NSInteger status, NSError *_Nullable error);
+@end
+
+@implementation LCNPUpdateDownloadDelegate
+- (void)URLSession:(NSURLSession *)session
+      downloadTask:(NSURLSessionDownloadTask *)downloadTask
+      didWriteData:(int64_t)bytesWritten
+ totalBytesWritten:(int64_t)totalBytesWritten
+totalBytesExpectedToWrite:(int64_t)totalBytesExpectedToWrite {
+    if (self.progress != nil) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.progress(totalBytesWritten, totalBytesExpectedToWrite);
+        });
+    }
+}
+- (void)URLSession:(NSURLSession *)session
+      downloadTask:(NSURLSessionDownloadTask *)downloadTask
+didFinishDownloadingToURL:(NSURL *)location {
+    NSData *data = [NSData dataWithContentsOfURL:location];
+    NSInteger status = [downloadTask.response
+        isKindOfClass:[NSHTTPURLResponse class]]
+        ? ((NSHTTPURLResponse *)downloadTask.response).statusCode : 0;
+    if (self.completion != nil) self.completion(data, status, nil);
+}
+- (void)URLSession:(NSURLSession *)session
+              task:(NSURLSessionTask *)task
+didCompleteWithError:(NSError *)error {
+    if (error != nil && self.completion != nil) {
+        NSInteger status = [task.response
+            isKindOfClass:[NSHTTPURLResponse class]]
+            ? ((NSHTTPURLResponse *)task.response).statusCode : 0;
+        self.completion(nil, status, error);
+    }
+}
+@end
+
+#pragma mark - 设置页
+
+@interface LCNPNativeSettingsViewController : UITableViewController
+@end
+
+/// 自定义背景页：风景主题网格 + 相册选图 + 恢复默认。
+@interface LCNPWallpaperThemeViewController : UITableViewController
+@end
+
+@interface LCNPSettingsViewController ()
+@property (nonatomic, assign) BOOL checkingUpdate;
+@property (nonatomic, assign) BOOL installingUpdate;
+@property (nonatomic, strong) NSDictionary *latestUpdateInfo;
+@property (nonatomic, strong) NSDictionary *previousUpdateInfo;
+@property (nonatomic, strong) NSURLSession *updateDownloadSession;
+@property (nonatomic, assign) BOOL previousUpdateFetchAttempted;
+/// 桌面自动检测时承接更新弹窗的桌面控制器（设置页未上屏时用）。
+@property (nonatomic, weak) UIViewController *updatePresenter;
+/// 自动检测发现新版但桌面正被更新内容弹窗等占用时，待弹窗标记。
+@property (nonatomic, assign) BOOL pendingAutoUpdateAlert;
+@property (nonatomic, assign) NSUInteger pendingAutoUpdateAlertAttempts;
+- (NSArray<NSString *> *)updateRows;
+- (BOOL)autoCheckUpdateEnabled;
+- (NSString *)skippedUpdateVersion;
+- (void)checkPluginUpdateManual:(BOOL)manual;
+- (void)presentPluginUpdateAlert;
+- (void)presentPendingAutoUpdateAlertWhenAvailable;
+- (UIViewController *)lcnp_effectiveUpdatePresenter;
+- (void)lcnp_reloadUpdateTableIfLoaded;
+@end
+
+@implementation LCNPSettingsViewController
+
+- (instancetype)init {
+    return [super initWithStyle:UITableViewStyleInsetGrouped];
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    LCNPApplyNativeTableStyle(self, @"设置", @"LC原生插件");
+    [self lcnp_installEdgeSwipeBackWithTarget:self
+                                       action:@selector(handleBackToDesktop)];
+    UIBarButtonItem *back = [[UIBarButtonItem alloc]
+        initWithTitle:@"桌面" style:UIBarButtonItemStylePlain
+               target:self action:@selector(handleBackToDesktop)];
+    back.image = [UIImage systemImageNamed:@"chevron.backward"];
+
+    self.navigationItem.leftBarButtonItem = back;
+    // 自动检查更新改到桌面默认打开时触发（见
+    // lcnp_autoCheckPluginUpdateFromViewController:），
+    // 打开设置不再触发；手动检查始终可用。
+    [self refreshPreviousUpdateInfo];
+}
+
+- (void)handleBackToDesktop {
+    if (self.onBackToDesktop != nil) self.onBackToDesktop();
+}
+
+- (void)lcnp_refreshPage {
+    [self.tableView reloadData];
+}
+
+- (void)lcnp_reloadUpdateTableIfLoaded {
+    // 桌面自动检测时设置页可能还没加载：别为刷新一行
+    // 把设置页整页拉起来（还会连带拉上一版本信息）。
+    if ([self isViewLoaded]) [self.tableView reloadData];
+}
+
+- (UIViewController *)lcnp_effectiveUpdatePresenter {
+    BOOL settingsVisible = [self isViewLoaded] &&
+        self.view.window != nil && !self.view.window.hidden &&
+        !self.view.hidden && !self.navigationController.view.hidden;
+    if (settingsVisible) return self;
+    return self.updatePresenter ?: self;
+}
+
+/// 设置页未上屏（桌面自动检测）时，更新弹窗/进度/失败提示
+/// 改从桌面呈现；设置页上屏时照常从设置页呈现。
+- (void)presentViewController:(UIViewController *)viewControllerToPresent
+                     animated:(BOOL)flag
+                   completion:(void (^)(void))completion {
+    UIViewController *presenter = [self lcnp_effectiveUpdatePresenter];
+    if (presenter != self) {
+        [presenter presentViewController:viewControllerToPresent
+                                animated:flag completion:completion];
+        return;
+    }
+    [super presentViewController:viewControllerToPresent
+                        animated:flag completion:completion];
+}
+
++ (BOOL)lcnp_autoCheckUpdateEnabled {
+    // 更新入口已整体移除，自动检查一并停用，避免桌面打开时弹更新提示。
+    return NO;
+    id value = [[LCNPEnv pluginDefaults] objectForKey:
+        [LCNPDefaultsPrefix stringByAppendingString:@"update.autoCheck"]];
+    return [value isKindOfClass:[NSNumber class]] ? [value boolValue] : YES;
+}
+
+- (void)lcnp_autoCheckPluginUpdateFromViewController:
+    (UIViewController *)presenter {
+    if (presenter == nil) return;
+    self.updatePresenter = presenter;
+    // 只开启自动检测时才查；关着不查，也不占用本进程机会，
+    // 之后打开开关回桌面仍可触发。
+    if (![self autoCheckUpdateEnabled]) return;
+    static BOOL autoCheckedUpdate = NO;
+    if (autoCheckedUpdate) return;
+    autoCheckedUpdate = YES;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+        (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf == nil) return;
+        // 延迟期间关掉开关就不查了。
+        if (![strongSelf autoCheckUpdateEnabled]) return;
+        [strongSelf checkPluginUpdateManual:NO];
+    });
+}
+
+#pragma mark 数据
+
+- (NSArray<NSDictionary *> *)switchRows {
+    return @[
+        @{@"title": @"进应用动画", @"detail": @"关掉直接打开",
+          @"key": @"launchAnimation", @"symbol": @"arrow.up.left.and.arrow.down.right",
+          @"color": [UIColor systemPurpleColor]},
+        @{@"title": @"Dock", @"detail": @"桌面底部玻璃 Dock", @"key": @"dock",
+          @"symbol": @"dock.rectangle", @"color": [UIColor systemTealColor]},
+        @{@"title": @"搜索", @"detail": @"桌面搜索入口", @"key": @"search",
+          @"symbol": @"magnifyingglass", @"color": [UIColor systemGrayColor]},
+    ];
+}
+
+- (BOOL)valueForSwitchKey:(NSString *)key {
+    if ([key isEqualToString:@"launchAnimation"]) return [LCNPSettings launchAnimationEnabled];
+    if ([key isEqualToString:@"dock"]) return [LCNPSettings dockEnabled];
+    return [LCNPSettings searchEnabled];
+}
+
+- (void)handleSwitch:(UISwitch *)sender {
+    @try {
+        NSString *key = [self switchRows][sender.tag][@"key"];
+        BOOL enabled = sender.isOn;
+        if ([key isEqualToString:@"launchAnimation"]) {
+            [LCNPSettings setLaunchAnimationEnabled:enabled];
+        } else if ([key isEqualToString:@"dock"]) {
+            [LCNPSettings setDockEnabled:enabled];
+        } else if ([key isEqualToString:@"search"]) {
+            [LCNPSettings setSearchEnabled:enabled];
+        }
+        // 即时生效：Dock/搜索马上刷新。
+        [[LCNPDesktopManager sharedManager] applyModuleSettings];
+    } @catch (NSException *exception) {
+        // 开关异常不崩，界面下次进来按存的值显示。
+    }
+}
+
+- (void)handleCardSmartTintSwitch:(UISwitch *)sender {
+    [LCNPSettings setCardSmartTintEnabled:sender.isOn];
+    // 即时生效：桌面按新口径重建卡片染色。
+    [[LCNPDesktopManager sharedManager] applyModuleSettings];
+}
+
+#pragma mark 表格
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
+    return 2;
+}
+
+- (NSString *)tableView:(UITableView *)tableView
+titleForHeaderInSection:(NSInteger)section {
+    if (section == 0) return @"功能开关";
+    if (section == 1) return @"外观";
+    if (section == 2) return @"更新";
+    return @"关于";
+}
+
+- (NSString *)tableView:(UITableView *)tableView
+titleForFooterInSection:(NSInteger)section {
+    if (section == 0) {
+        return @"开关即时生效。";
+    }
+    return nil;
+}
+
+- (NSInteger)tableView:(UITableView *)tableView
+ numberOfRowsInSection:(NSInteger)section {
+    if (section == 0) {
+        // 悬浮球入口 + 后台保活入口（三合一设置页）+ 功能开关
+        // + 隐藏应用说明 + 原生设置入口。原保活单开关已去掉。
+        return 3 + (NSInteger)[self switchRows].count + 2;
+    }
+    if (section == 1) return 6;
+    if (section == 2) return (NSInteger)[self updateRows].count;
+    return 3;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView
+         cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    UITableViewCell *cell = LCNPCell(tableView, @"LCNPSettingsCell",
+                                     UITableViewCellStyleSubtitle);
+    cell.accessoryView = nil;
+    cell.accessoryType = UITableViewCellAccessoryNone;
+    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+    if (indexPath.section == 0) {
+        // 首行「LC 原生界面」，其后悬浮球/保活/开关行。
+        if (indexPath.row == 0) {
+            LCNPConfigureNativeCell(cell,
+                LCNPSymbolSquareImage(@"iphone", [UIColor systemTealColor]),
+                @"LC 原生界面", @"隐藏插件桌面，点浮动「桌面」按钮可回来");
+            return cell;
+        }
+        if (indexPath.row == 1) {
+            LCNPConfigureNativeCell(cell,
+                LCNPSymbolSquareImage(@"circle.circle.fill", [UIColor systemOrangeColor]),
+                @"悬浮球", @"单击竖列、双击切换卡、长按关闭全部");
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            return cell;
+        }
+        if (indexPath.row == 2) {
+            // 三合一保活设置入口：功能开关/时长/省电保护都在子页。
+            LCNPConfigureNativeCell(cell,
+                LCNPSymbolSquareImage(@"bolt.heart.fill",
+                    [UIColor systemGreenColor]),
+                @"后台保活",
+                [LCNPSettings backgroundKeepAliveEnabled]
+                    ? @"已开，点按设置时长与省电保护"
+                    : @"已关，点按设置");
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            return cell;
+        }
+        if (indexPath.row == 3 + (NSInteger)[self switchRows].count) {
+            LCNPConfigureNativeCell(cell,
+                LCNPSymbolSquareImage(@"eye.slash.fill",
+                    [UIColor systemGrayColor]),
+                @"隐藏应用", @"长按隐藏、双击数量行解锁的说明");
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            return cell;
+        }
+        if (indexPath.row == 4 + (NSInteger)[self switchRows].count) {
+            LCNPConfigureNativeCell(cell,
+                LCNPSymbolSquareImage(@"gearshape.2.fill",
+                    [UIColor systemBlueColor]),
+                @"原生设置",
+                @"多任务、外观、杂项");
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            return cell;
+        }
+        NSDictionary *row =
+            [self switchRows][indexPath.row - 3];
+        LCNPConfigureNativeCell(cell,
+            LCNPSymbolSquareImage(row[@"symbol"], row[@"color"]),
+            row[@"title"], row[@"detail"]);
+        UISwitch *toggle = [[UISwitch alloc] init];
+        toggle.tag = indexPath.row - 3;
+        toggle.on = [self valueForSwitchKey:row[@"key"]];
+        [toggle addTarget:self action:@selector(handleSwitch:)
+            forControlEvents:UIControlEventValueChanged];
+        cell.accessoryView = toggle;
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        return cell;
+    }
+    if (indexPath.section == 1) {
+        if (indexPath.row == 0) {
+            LCNPConfigureNativeCell(cell,
+                LCNPSymbolSquareImage(@"moon.stars.fill", [UIColor systemIndigoColor]),
+                @"日夜间模式",
+                LCNPAppearanceModeName(LCNPAppearanceModeCurrent()));
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        } else if (indexPath.row == 1) {
+            LCNPConfigureNativeCell(cell,
+                LCNPSymbolSquareImage(@"square.grid.2x2.fill", [UIColor systemBlueColor]),
+                @"桌面布局",
+                [LCNPSettings nameForDesktopLayoutMode:[LCNPSettings desktopLayoutMode]]);
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        } else if (indexPath.row == 2) {
+            LCNPConfigureNativeCell(cell,
+                LCNPSymbolSquareImage(@"rectangle.grid.1x2.fill", [UIColor systemIndigoColor]),
+                @"布局密度",
+                [LCNPSettings nameForDesktopLayoutDensity:
+                    [LCNPSettings desktopLayoutDensity]]);
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        } else if (indexPath.row == 3) {
+            NSString *themeName = [LCNPSettings selectedWallpaperThemeName];
+            LCNPConfigureNativeCell(cell,
+                LCNPSymbolSquareImage(@"photo.fill", [UIColor systemPinkColor]),
+                @"自定义背景",
+                [LCNPSettings hasCustomWallpaper]
+                    ? @"已设置图片，点按更换主题或图片"
+                    : (themeName.length > 0
+                        ? [NSString stringWithFormat:@"主题 · %@", themeName]
+                        : @"选风景主题，或从相册选择图片"));
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        } else if (indexPath.row == 4) {
+            LCNPConfigureNativeCell(cell,
+                LCNPSymbolSquareImage(@"paintpalette.fill", [UIColor systemPurpleColor]),
+                @"卡片智能取色",
+                @"网格卡片按应用图标主色染色，极简图标桌面不受影响");
+            UISwitch *toggle = [[UISwitch alloc] init];
+            toggle.on = [LCNPSettings cardSmartTintEnabled];
+            [toggle addTarget:self action:@selector(handleCardSmartTintSwitch:)
+                forControlEvents:UIControlEventValueChanged];
+            cell.accessoryView = toggle;
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        } else if (indexPath.row == 5) {
+            LCNPConfigureNativeCell(cell,
+                LCNPSymbolSquareImage(@"arrow.counterclockwise", [UIColor systemGrayColor]),
+                @"恢复默认背景", @"清除自定义图片与主题");
+            if (![LCNPSettings hasCustomWallpaper] &&
+                [LCNPSettings selectedWallpaperThemeID].length == 0) {
+                cell.selectionStyle = UITableViewCellSelectionStyleNone;
+            }
+        }
+        return cell;
+    }
+    if (indexPath.section == 2) {
+        NSString *kind = [self updateRows][indexPath.row];
+        if ([kind isEqualToString:@"check"]) {
+            NSString *detail = @"检查 LC-iOSNative 是否有新版本";
+            if (self.checkingUpdate) {
+                detail = @"正在检查…";
+            } else if ([self.latestUpdateInfo[@"isNewer"] boolValue]) {
+                detail = [NSString stringWithFormat:@"发现新版本 v%@，点按查看",
+                    self.latestUpdateInfo[@"version"] ?: @""];
+            }
+            LCNPConfigureNativeCell(cell,
+                LCNPSymbolSquareImage(@"arrow.down.circle.fill",
+                    [UIColor systemGreenColor]),
+                @"检查更新", detail);
+            if (self.checkingUpdate) {
+                UIActivityIndicatorView *spinner = [[UIActivityIndicatorView alloc]
+                    initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
+                [spinner startAnimating];
+                cell.accessoryView = spinner;
+                cell.selectionStyle = UITableViewCellSelectionStyleNone;
+            }
+        } else if ([kind isEqualToString:@"auto"]) {
+            LCNPConfigureNativeCell(cell,
+                LCNPSymbolSquareImage(@"arrow.triangle.2.circlepath",
+                    [UIColor systemBlueColor]),
+                @"自动检查更新", @"打开桌面时自动检查，有新版弹窗提醒");
+            UISwitch *toggle = [[UISwitch alloc] init];
+            toggle.on = [self autoCheckUpdateEnabled];
+            [toggle addTarget:self action:@selector(handleAutoCheckSwitch:)
+                forControlEvents:UIControlEventValueChanged];
+            cell.accessoryView = toggle;
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        } else if ([kind isEqualToString:@"unskip"]) {
+            LCNPConfigureNativeCell(cell,
+                LCNPSymbolSquareImage(@"bell.fill",
+                    [UIColor systemOrangeColor]),
+                @"取消跳过此版本",
+                [NSString stringWithFormat:@"已跳过 v%@，取消后重新提醒",
+                    [self skippedUpdateVersion] ?: @""]);
+        } else if ([kind isEqualToString:@"restore"]) {
+            NSString *version = self.previousUpdateInfo[@"version"];
+            LCNPConfigureNativeCell(cell,
+                LCNPSymbolSquareImage(@"clock.arrow.circlepath",
+                    [UIColor systemIndigoColor]),
+                version.length > 0
+                    ? [NSString stringWithFormat:@"恢复上一版本(v%@)", version]
+                    : @"恢复上一版本",
+                @"下载上一正式版替换并签名，当前版本自动备份");
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        } else if ([kind isEqualToString:@"notes"]) {
+            LCNPConfigureNativeCell(cell,
+                LCNPSymbolSquareImage(@"doc.text.fill",
+                    [UIColor systemBlueColor]),
+                @"查看完整更新说明",
+                [NSString stringWithFormat:@"LC-iOSNative_v%@ 更新内容",
+                    self.latestUpdateInfo[@"version"] ?: @""]);
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        } else if ([kind isEqualToString:@"version"]) {
+            LCNPConfigureNativeCell(cell,
+                LCNPSymbolSquareImage(@"info.circle.fill",
+                    [UIColor systemBlueColor]),
+                @"当前版本", [@"v" stringByAppendingString:LCNPVersion]);
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        } else if ([kind isEqualToString:@"sanheyi"]) {
+            LCNPConfigureNativeCell(cell,
+                LCNPSymbolSquareImage(@"link", [UIColor systemPurpleColor]),
+                @"LC-SanHeYi（三合一）",
+                @"二次元主题+微珠悬浮菜单+软件源更新三合一 · github.com/boshao1996/LC-SanHeYi");
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        } else {
+            LCNPConfigureNativeCell(cell,
+                LCNPSymbolSquareImage(@"link", [UIColor systemIndigoColor]),
+                @"仓库地址", LCNPRepoURLString);
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        }
+        return cell;
+    }
+    if (indexPath.row == 0) {
+        LCNPConfigureNativeCell(cell,
+            LCNPSymbolSquareImage(@"arrow.uturn.backward.circle.fill",
+                [UIColor systemOrangeColor]),
+            @"LC 原生界面", @"隐藏插件桌面，点浮动「桌面」按钮可回来");
+    } else if (indexPath.row == 1) {
+        LCNPConfigureNativeCell(cell,
+            LCNPSymbolSquareImage(@"app.badge.fill",
+                [UIColor systemTealColor]),
+            @"LC-iOSNative",
+            [NSString stringWithFormat:
+                @"v%@ · 照 iOS 原生效果的桌面、进应用与关闭应用",
+                LCNPVersion]);
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    } else {
+        // 版权行照 LC三合一：c 图标 + 反馈Bug联系VX，微信号红字，
+        // 点按复制微信号并打开微信。
+        LCNPConfigureNativeCell(cell,
+            LCNPSymbolSquareImage(@"c.circle.fill",
+                [UIColor secondaryLabelColor]),
+            @"反馈Bug联系VX:BoShao_Btc", nil);
+        UIListContentConfiguration *configuration =
+            (UIListContentConfiguration *)cell.contentConfiguration;
+        if ([configuration isKindOfClass:[UIListContentConfiguration class]]) {
+            NSMutableAttributedString *text = [[NSMutableAttributedString alloc]
+                initWithString:@"反馈Bug联系VX:BoShao_Btc"
+                    attributes:@{NSForegroundColorAttributeName:
+                        [UIColor labelColor],
+                        NSFontAttributeName:
+                        [UIFont systemFontOfSize:17.0]}];
+            [text addAttribute:NSForegroundColorAttributeName
+                         value:[UIColor colorWithRed:224.0/255.0
+                                               green:49.0/255.0
+                                                blue:49.0/255.0 alpha:1.0]
+                         range:NSMakeRange(@"反馈Bug联系VX:".length,
+                                           @"BoShao_Btc".length)];
+            configuration.attributedText = text;
+            configuration.text = nil;
+            cell.contentConfiguration = configuration;
+        }
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    }
+    return cell;
+}
+
+- (void)tableView:(UITableView *)tableView
+didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    @try {
+        if (indexPath.section == 0) {
+            if (indexPath.row == 0) {
+                [[LCNPDesktopManager sharedManager] hideDesktopToNativeInterface];
+            } else if (indexPath.row == 1 && self.onOpenFloatingBall != nil) {
+                self.onOpenFloatingBall();
+            } else if (indexPath.row == 2) {
+                LCNPKeepAliveSettingsViewController *keepAlive =
+                    [[LCNPKeepAliveSettingsViewController alloc] init];
+                [self.navigationController pushViewController:keepAlive
+                                                     animated:YES];
+            } else if (indexPath.row == 3
+                       + (NSInteger)[self switchRows].count) {
+                LCNPShowAlert(self, @"隐藏应用",
+                    @"长按桌面应用，点「隐藏应用」即可隐藏并锁定，"
+                    @"桌面、Dock、搜索和文件夹里都不再显示。\n\n"
+                    @"要找回来：双击搜索框下方的小房子和应用数量行，"
+                    @"验证后隐藏的应用会临时显示；长按其中一个，"
+                    @"点「解锁隐藏应用」只恢复这一个，其他隐藏应用仍保持隐藏。\n\n"
+                    @"想完全不露入口，可到「功能开关 → 原生设置 → 杂项」"
+                    @"打开「严格隐藏模式」。");
+            } else if (indexPath.row == 4
+                       + (NSInteger)[self switchRows].count) {
+                LCNPNativeSettingsViewController *native =
+                    [[LCNPNativeSettingsViewController alloc] init];
+                [self.navigationController pushViewController:native
+                                                     animated:YES];
+            }
+            return;
+        }
+        if (indexPath.section == 1 && indexPath.row == 0) {
+            UIAlertController *sheet = [UIAlertController
+                alertControllerWithTitle:@"日夜间模式"
+                                 message:@"只作用于插件桌面与界面，不改应用本身"
+                          preferredStyle:UIAlertControllerStyleActionSheet];
+            __weak typeof(self) weakSelf = self;
+            for (NSNumber *value in @[@(LCNPAppearanceModeSystem),
+                                      @(LCNPAppearanceModeLight),
+                                      @(LCNPAppearanceModeDark)]) {
+                LCNPAppearanceMode mode =
+                    (LCNPAppearanceMode)value.integerValue;
+                NSString *title = LCNPAppearanceModeName(mode);
+                if (LCNPAppearanceModeCurrent() == mode) {
+                    title = [@"✓ " stringByAppendingString:title];
+                }
+                [sheet addAction:[UIAlertAction actionWithTitle:title
+                    style:UIAlertActionStyleDefault
+                    handler:^(UIAlertAction *action) {
+                        // 即时生效：全部插件窗口 + 桌面壁纸压暗一起切。
+                        LCNPSetAppearanceMode(mode);
+                        [[LCNPDesktopManager sharedManager]
+                            applyModuleSettings];
+                        [weakSelf.tableView reloadData];
+                    }]];
+            }
+            [sheet addAction:[UIAlertAction actionWithTitle:@"取消"
+                style:UIAlertActionStyleCancel handler:nil]];
+            sheet.popoverPresentationController.sourceView = tableView;
+            sheet.popoverPresentationController.sourceRect =
+                [tableView rectForRowAtIndexPath:indexPath];
+            [self presentViewController:sheet animated:YES completion:nil];
+            return;
+        }
+        if (indexPath.section == 1 && indexPath.row == 1) {
+            UIAlertController *sheet = [UIAlertController
+                alertControllerWithTitle:@"桌面布局" message:nil
+                          preferredStyle:UIAlertControllerStyleActionSheet];
+            __weak typeof(self) weakSelf = self;
+            // 菜单只留两套：iOS 桌面网格、极简图标桌面。
+            for (NSNumber *value in @[@(LCNPDesktopLayoutModeSanHeYiGrid),
+                                      @(LCNPDesktopLayoutModeNative)]) {
+                LCNPDesktopLayoutMode mode = (LCNPDesktopLayoutMode)value.integerValue;
+                NSString *title = [LCNPSettings nameForDesktopLayoutMode:mode];
+                if ([LCNPSettings desktopLayoutMode] == mode) {
+                    title = [@"✓ " stringByAppendingString:title];
+                }
+                [sheet addAction:[UIAlertAction actionWithTitle:title
+                    style:UIAlertActionStyleDefault
+                    handler:^(UIAlertAction *action) {
+                        [LCNPSettings setDesktopLayoutMode:mode];
+                        [[LCNPDesktopManager sharedManager] applyModuleSettings];
+                        [weakSelf.tableView reloadData];
+                    }]];
+            }
+            [sheet addAction:[UIAlertAction actionWithTitle:@"取消"
+                style:UIAlertActionStyleCancel handler:nil]];
+            sheet.popoverPresentationController.sourceView = tableView;
+            sheet.popoverPresentationController.sourceRect =
+                [tableView rectForRowAtIndexPath:indexPath];
+            [self presentViewController:sheet animated:YES completion:nil];
+            return;
+        }
+        if (indexPath.section == 1 && indexPath.row == 2) {
+            UIAlertController *sheet = [UIAlertController
+                alertControllerWithTitle:@"布局密度" message:@"紧凑档一屏放更多，桌面下方空位会被利用起来"
+                          preferredStyle:UIAlertControllerStyleActionSheet];
+            __weak typeof(self) weakSelf = self;
+            for (NSNumber *value in @[@1, @0, @2]) {
+                NSInteger density = value.integerValue;
+                NSString *title = [LCNPSettings nameForDesktopLayoutDensity:density];
+                if ([LCNPSettings desktopLayoutDensity] == density) {
+                    title = [@"✓ " stringByAppendingString:title];
+                }
+                [sheet addAction:[UIAlertAction actionWithTitle:title
+                    style:UIAlertActionStyleDefault
+                    handler:^(UIAlertAction *action) {
+                        [LCNPSettings setDesktopLayoutDensity:density];
+                        [[LCNPDesktopManager sharedManager] applyModuleSettings];
+                        [weakSelf.tableView reloadData];
+                    }]];
+            }
+            [sheet addAction:[UIAlertAction actionWithTitle:@"取消"
+                style:UIAlertActionStyleCancel handler:nil]];
+            sheet.popoverPresentationController.sourceView = tableView;
+            sheet.popoverPresentationController.sourceRect =
+                [tableView rectForRowAtIndexPath:indexPath];
+            [self presentViewController:sheet animated:YES completion:nil];
+            return;
+        }
+        if (indexPath.section == 1 && indexPath.row == 3) {
+            LCNPWallpaperThemeViewController *themes =
+                [[LCNPWallpaperThemeViewController alloc] init];
+            [self.navigationController pushViewController:themes
+                                                 animated:YES];
+            return;
+        }
+        if (indexPath.section == 1 && indexPath.row == 5) {
+            if (![LCNPSettings hasCustomWallpaper] &&
+                [LCNPSettings selectedWallpaperThemeID].length == 0) return;
+            if ([LCNPSettings setCustomWallpaperData:nil]) {
+                [LCNPSettings setSelectedWallpaperThemeID:nil];
+                [[LCNPDesktopManager sharedManager] applyModuleSettings];
+                [self.tableView reloadData];
+            } else {
+                LCNPShowAlert(self, @"恢复失败", @"清除自定义背景失败，请重试。");
+            }
+            return;
+        }
+        if (indexPath.section == 2) {
+            NSString *kind = [self updateRows][indexPath.row];
+            if ([kind isEqualToString:@"check"]) {
+                if ([self.latestUpdateInfo[@"isNewer"] boolValue] &&
+                    !self.checkingUpdate) {
+                    [self presentPluginUpdateAlert];
+                } else {
+                    [self checkPluginUpdateManual:YES];
+                }
+            } else if ([kind isEqualToString:@"unskip"]) {
+                [self setSkippedUpdateVersion:nil];
+                [self.tableView reloadData];
+            } else if ([kind isEqualToString:@"restore"]) {
+                [self presentRestorePreviousVersion];
+            } else if ([kind isEqualToString:@"notes"]) {
+                [self presentFullUpdateNotes];
+            } else if ([kind isEqualToString:@"repo"] ||
+                       [kind isEqualToString:@"sanheyi"]) {
+                NSURL *url = [NSURL URLWithString:
+                    [kind isEqualToString:@"sanheyi"]
+                        ? LCNPSanHeYiRepoURLString : LCNPRepoURLString];
+                __weak typeof(self) weakSelf = self;
+                [[UIApplication sharedApplication] openURL:url options:@{}
+                    completionHandler:^(BOOL opened) {
+                        if (!opened) {
+                            LCNPShowAlert(weakSelf, @"打不开仓库",
+                                @"暂时打不开 GitHub 仓库，请检查网络后重试。");
+                        }
+                    }];
+            }
+            return;
+        }
+        if (indexPath.section == 3 && indexPath.row == 0) {
+            [[LCNPDesktopManager sharedManager] hideDesktopToNativeInterface];
+            return;
+        }
+        if (indexPath.section == 3 && indexPath.row == 2) {
+            [UIPasteboard generalPasteboard].string = @"BoShao_Btc";
+            NSURL *url = [NSURL URLWithString:@"weixin://"];
+            BOOL canOpen = url != nil &&
+                [[UIApplication sharedApplication] canOpenURL:url];
+            UIAlertController *alert = [UIAlertController
+                alertControllerWithTitle:@"已复制微信号"
+                    message:canOpen
+                        ? @"BoShao_Btc，正在打开微信，添加朋友粘贴搜索"
+                        : @"BoShao_Btc"
+                    preferredStyle:UIAlertControllerStyleAlert];
+            [alert addAction:[UIAlertAction actionWithTitle:@"好"
+                style:UIAlertActionStyleDefault handler:nil]];
+            [self presentViewController:alert animated:YES completion:nil];
+            if (canOpen) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                    (int64_t)(0.8 * NSEC_PER_SEC)),
+                    dispatch_get_main_queue(), ^{
+                    [alert dismissViewControllerAnimated:YES completion:^{
+                        [[UIApplication sharedApplication] openURL:url
+                            options:@{} completionHandler:nil];
+                    }];
+                });
+            }
+            return;
+        }
+    } @catch (NSException *exception) {
+        LCNPShowAlert(self, @"操作失败", @"刚才的操作没完成，请重试。");
+    }
+}
+
+#pragma mark 插件检查更新（照 LC三合一口径，仓库 LC-iOSNative）
+
+- (NSArray<NSString *> *)updateRows {
+    NSMutableArray<NSString *> *rows =
+        [NSMutableArray arrayWithObjects:@"check", @"auto", nil];
+    if ([self skippedUpdateVersion].length > 0) [rows addObject:@"unskip"];
+    [rows addObject:@"restore"];
+    [rows addObject:@"version"];
+    [rows addObject:@"repo"];
+    [rows addObject:@"sanheyi"];
+    if ([self.latestUpdateInfo[@"isNewer"] boolValue] &&
+        [self.latestUpdateInfo[@"notes"] length] > 0) {
+        [rows addObject:@"notes"];
+    }
+    return rows;
+}
+
+- (BOOL)autoCheckUpdateEnabled {
+    return [[self class] lcnp_autoCheckUpdateEnabled];
+}
+- (void)handleAutoCheckSwitch:(UISwitch *)sender {
+    NSUserDefaults *defaults = [LCNPEnv pluginDefaults];
+    [defaults setBool:sender.isOn forKey:
+        [LCNPDefaultsPrefix stringByAppendingString:@"update.autoCheck"]];
+    [defaults synchronize];
+}
+- (NSString *)skippedUpdateVersion {
+    NSString *version = [[LCNPEnv pluginDefaults] stringForKey:
+        [LCNPDefaultsPrefix
+            stringByAppendingString:@"update.skippedVersion"]];
+    return version.length > 0 ? version : nil;
+}
+- (void)setSkippedUpdateVersion:(NSString *)version {
+    NSUserDefaults *defaults = [LCNPEnv pluginDefaults];
+    NSString *key = [LCNPDefaultsPrefix
+        stringByAppendingString:@"update.skippedVersion"];
+    if (version.length > 0) [defaults setObject:version forKey:key];
+    else [defaults removeObjectForKey:key];
+    [defaults synchronize];
+}
+
+- (NSMutableURLRequest *)updateRequestForURL:(NSURL *)url
+                                      accept:(NSString *)accept {
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
+    request.timeoutInterval = 25.0;
+    request.cachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+    [request setValue:[NSString stringWithFormat:@"LC-iOSNative/%@",
+        LCNPVersion] forHTTPHeaderField:@"User-Agent"];
+    [request setValue:accept ?: @"application/vnd.github+json"
+        forHTTPHeaderField:@"Accept"];
+    [request setValue:@"2022-11-28"
+        forHTTPHeaderField:@"X-GitHub-Api-Version"];
+    [request setValue:nil forHTTPHeaderField:@"Authorization"];
+    return request;
+}
+
+- (NSString *)stripUpdateTag:(NSString *)tag {
+    NSString *version = tag ?: @"";
+    if ([version hasPrefix:@"v"] || [version hasPrefix:@"V"]) {
+        version = [version substringFromIndex:1];
+    }
+    return version;
+}
+
+- (NSDictionary *)updateInfoFromReleaseJSON:(NSDictionary *)json {
+    if (![json isKindOfClass:[NSDictionary class]]) return nil;
+    NSString *tag = LCNPStringFromObject(json[@"tag_name"]);
+    if (tag.length == 0) return nil;
+    NSString *version = [self stripUpdateTag:tag];
+    NSMutableArray<NSDictionary *> *dylibs = [NSMutableArray array];
+    for (NSDictionary *asset in
+         [json[@"assets"] isKindOfClass:[NSArray class]]
+             ? json[@"assets"] : @[]) {
+        if ([asset isKindOfClass:[NSDictionary class]] &&
+            [LCNPStringFromObject(asset[@"name"]).lowercaseString
+                hasSuffix:@".dylib"]) {
+            [dylibs addObject:asset];
+        }
+    }
+    NSDictionary *chosen = nil;
+    NSString *preferred =
+        [NSString stringWithFormat:@"LC-iOSNative_v%@.dylib", version];
+    for (NSDictionary *asset in dylibs) {
+        NSString *name = LCNPStringFromObject(asset[@"name"]);
+        if ([name isEqualToString:preferred]) { chosen = asset; break; }
+        if (chosen == nil && [name hasPrefix:@"LC-iOSNative"]) {
+            chosen = asset;
+        }
+    }
+    if (chosen == nil && dylibs.count == 1) chosen = dylibs.firstObject;
+    if (chosen == nil) return nil;
+    NSMutableDictionary *info = [NSMutableDictionary dictionary];
+    info[@"version"] = version;
+    info[@"tag"] = tag;
+    info[@"notes"] = LCNPStringFromObject(json[@"body"]) ?: @"";
+    info[@"htmlURL"] = LCNPStringFromObject(json[@"html_url"]) ?: @"";
+    info[@"downloadURL"] =
+        LCNPStringFromObject(chosen[@"browser_download_url"]) ?: @"";
+    info[@"apiURL"] = LCNPStringFromObject(chosen[@"url"]) ?: @"";
+    if ([chosen[@"size"] isKindOfClass:[NSNumber class]]) {
+        info[@"size"] = chosen[@"size"];
+    }
+    NSString *digest = LCNPStringFromObject(chosen[@"digest"]);
+    // digest 前缀大小写不敏感；值必须是 64 位十六进制才认，
+    // 否则不写 sha256，安装时按无校验值拒绝（见 installUpdateInfo）。
+    if ([digest.lowercaseString hasPrefix:@"sha256:"]) {
+        NSString *hex = [[digest substringFromIndex:@"sha256:".length]
+            lowercaseString];
+        NSCharacterSet *nonHex = [[NSCharacterSet
+            characterSetWithCharactersInString:@"0123456789abcdef"]
+            invertedSet];
+        if (hex.length == 64 &&
+            [hex rangeOfCharacterFromSet:nonHex].location == NSNotFound) {
+            info[@"sha256"] = hex;
+        }
+    }
+    info[@"isNewer"] = @(LCNPVersionIsNewer(version, LCNPVersion));
+    return info;
+}
+
+/// 直连 api.github.com 遇 TLS/网络错误（代理或直连被掐时常见，
+/// 报错「TLS 错误导致安全连接失败」）不直接判失败：依次换
+/// 下载同款 GitHub 镜像前缀重试同一 API 地址，镜像返回的仍是
+/// GitHub 原始 JSON（含 digest 校验值）。全部失败才把错误
+/// 交回调用方，再走网页备用通道。
+- (void)fetchUpdateJSON:(NSURL *)url
+            mirrorIndex:(NSInteger)mirrorIndex
+             completion:(void (^)(id json, NSInteger status,
+                                   NSError *error))completion {
+    NSArray<NSString *> *prefixes = @[@"https://gh-proxy.com/",
+                                      @"https://ghfast.top/",
+                                      @"https://mirror.ghproxy.com/"];
+    NSURL *attemptURL = url;
+    if (mirrorIndex >= 0 && mirrorIndex < (NSInteger)prefixes.count) {
+        attemptURL = [NSURL URLWithString:
+            [prefixes[mirrorIndex] stringByAppendingString:
+                url.absoluteString ?: @""]];
+    }
+    NSMutableURLRequest *request =
+        [self updateRequestForURL:attemptURL accept:nil];
+    if (mirrorIndex >= 0) request.timeoutInterval = 15.0;
+    __weak typeof(self) weakSelf = self;
+    [[[NSURLSession sharedSession] dataTaskWithRequest:request
+        completionHandler:^(NSData *data, NSURLResponse *response,
+                            NSError *error) {
+        NSInteger status = [response isKindOfClass:[NSHTTPURLResponse class]]
+            ? ((NSHTTPURLResponse *)response).statusCode : 0;
+        id json = nil;
+        if (data.length > 0) {
+            json = [NSJSONSerialization JSONObjectWithData:data
+                options:0 error:NULL];
+        }
+        // 传输层错误（TLS/断连/超时）或镜像回了非 JSON 时换下一镜像；
+        // HTTP 状态码（403/429/404 等）是 GitHub 的真实答复，交回调用方。
+        if ((error != nil || (json == nil && status != 404)) &&
+            mirrorIndex + 1 < (NSInteger)prefixes.count) {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (strongSelf != nil) {
+                [strongSelf fetchUpdateJSON:url
+                                mirrorIndex:mirrorIndex + 1
+                                 completion:completion];
+                return;
+            }
+        }
+        completion(json, status, error);
+    }] resume];
+}
+
+- (void)fetchUpdateJSON:(NSURL *)url
+             completion:(void (^)(id json, NSInteger status,
+                                   NSError *error))completion {
+    [self fetchUpdateJSON:url mirrorIndex:-1 completion:completion];
+}
+
+/// API 403/429 备用通道：网页 releases/latest 跳转取 tag，
+/// expanded_assets 解析 dylib 下载链接与 sha256，照三合一。
+- (void)fetchWebFallbackUpdateInfo:
+    (void (^)(NSDictionary *info, NSString *errorMessage))completion {
+    NSString *latest = [NSString stringWithFormat:
+        @"https://github.com/%@/releases/latest?t=%lld", LCNPUpdateRepo,
+        (long long)[NSDate date].timeIntervalSince1970];
+    NSURLRequest *request = [self updateRequestForURL:
+        [NSURL URLWithString:latest] accept:@"text/html"];
+    __weak typeof(self) weakSelf = self;
+    [[[NSURLSession sharedSession] dataTaskWithRequest:request
+        completionHandler:^(NSData *data, NSURLResponse *response,
+                            NSError *error) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        NSString *tag = response.URL.lastPathComponent;
+        NSString *version = [strongSelf stripUpdateTag:tag];
+        NSRegularExpression *versionRegex = [NSRegularExpression
+            regularExpressionWithPattern:@"^[0-9]{1,9}(\\.[0-9]{1,9}){0,2}$"
+            options:0 error:NULL];
+        BOOL versionOK = version.length > 0 &&
+            [versionRegex numberOfMatchesInString:version options:0
+                range:NSMakeRange(0, version.length)] > 0;
+        if (strongSelf == nil || error != nil || tag.length == 0 ||
+            [tag isEqualToString:@"latest"] || !versionOK) {
+            completion(nil, @"连不上 GitHub（直连与备用通道都失败），请检查网络或代理后重试。");
+            return;
+        }
+        NSString *assetsURL = [NSString stringWithFormat:
+            @"https://github.com/%@/releases/expanded_assets/%@",
+            LCNPUpdateRepo,
+            [tag stringByAddingPercentEncodingWithAllowedCharacters:
+                [NSCharacterSet URLPathAllowedCharacterSet]]];
+        NSURLRequest *assetsRequest = [strongSelf updateRequestForURL:
+            [NSURL URLWithString:assetsURL] accept:@"text/html"];
+        [[[NSURLSession sharedSession] dataTaskWithRequest:assetsRequest
+            completionHandler:^(NSData *assetsData,
+                                NSURLResponse *assetsResponse,
+                                NSError *assetsError) {
+            NSString *html = assetsData.length > 0
+                ? [[NSString alloc] initWithData:assetsData
+                    encoding:NSUTF8StringEncoding] : nil;
+            NSString *download = nil;
+            NSString *digest = nil;
+            if (html.length > 0) {
+                NSString *escapedRepo = [NSRegularExpression
+                    escapedPatternForString:LCNPUpdateRepo];
+                NSString *pattern = [NSString stringWithFormat:
+                    @"href=\"(/%@/releases/download/[^\"]+\\.dylib)\"",
+                    escapedRepo];
+                NSRegularExpression *linkRegex = [NSRegularExpression
+                    regularExpressionWithPattern:pattern options:0 error:NULL];
+                NSArray<NSTextCheckingResult *> *matches = [linkRegex
+                    matchesInString:html options:0
+                    range:NSMakeRange(0, html.length)];
+                NSString *preferred = [NSString stringWithFormat:
+                    @"LC-iOSNative_v%@.dylib", version];
+                NSRange chosenRange = NSMakeRange(NSNotFound, 0);
+                for (NSTextCheckingResult *match in matches) {
+                    if (match.numberOfRanges < 2) continue;
+                    NSString *path =
+                        [html substringWithRange:[match rangeAtIndex:1]];
+                    if (download.length == 0 ||
+                        [path.lastPathComponent isEqualToString:preferred] ||
+                        ([path.lastPathComponent
+                            hasPrefix:@"LC-iOSNative"] &&
+                         ![download.lastPathComponent
+                            hasPrefix:@"LC-iOSNative"])) {
+                        download = [@"https://github.com"
+                            stringByAppendingString:path];
+                        chosenRange = match.range;
+                        if ([path.lastPathComponent
+                                isEqualToString:preferred]) break;
+                    }
+                }
+                if (download.length > 0 &&
+                    chosenRange.location != NSNotFound) {
+                    NSUInteger from = chosenRange.location;
+                    NSUInteger length = MIN((NSUInteger)4000,
+                                            html.length - from);
+                    NSRegularExpression *shaRegex = [NSRegularExpression
+                        regularExpressionWithPattern:
+                            @"sha256:([0-9a-fA-F]{64})"
+                        options:0 error:NULL];
+                    NSTextCheckingResult *shaMatch = [shaRegex
+                        firstMatchInString:html options:0
+                        range:NSMakeRange(from, length)];
+                    if (shaMatch != nil && shaMatch.numberOfRanges > 1) {
+                        digest = [[html substringWithRange:
+                            [shaMatch rangeAtIndex:1]] lowercaseString];
+                    }
+                }
+            }
+            if (assetsError != nil || download.length == 0 ||
+                digest.length != 64) {
+                completion(nil,
+                    @"连不上 GitHub（备用通道未取到安装包信息），请检查网络或代理后重试。");
+                return;
+            }
+            completion(@{
+                @"version": version,
+                @"tag": tag,
+                @"notes": @"（备用通道获取，未包含更新说明）",
+                @"downloadURL": download,
+                @"sha256": digest,
+                @"htmlURL": [NSString stringWithFormat:
+                    @"https://github.com/%@/releases/tag/%@",
+                    LCNPUpdateRepo, tag],
+                @"isNewer": @(LCNPVersionIsNewer(version, LCNPVersion)),
+            }, nil);
+        }] resume];
+    }] resume];
+}
+
+- (void)finishUpdateCheckWithInfo:(NSDictionary *)info
+                     errorMessage:(NSString *)errorMessage
+                           manual:(BOOL)manual {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        self.checkingUpdate = NO;
+        if (info != nil) self.latestUpdateInfo = info;
+        [self lcnp_reloadUpdateTableIfLoaded];
+        if (info == nil) {
+            if (manual) {
+                LCNPShowAlert(self, @"检查失败",
+                    errorMessage.length > 0 ? errorMessage
+                        : @"检查更新失败，请稍后重试。");
+            }
+            return;
+        }
+        if ([info[@"isNewer"] boolValue]) {
+            if (manual) {
+                [self presentPluginUpdateAlert];
+            } else if ([self autoCheckUpdateEnabled] &&
+                ![[self skippedUpdateVersion]
+                    isEqualToString:info[@"version"]]) {
+                // 桌面可能正弹更新内容或被客体盖住：挂待弹窗，
+                // 等桌面空出来再弹，不丢这次自动检测结果。
+                self.pendingAutoUpdateAlert = YES;
+                self.pendingAutoUpdateAlertAttempts = 0;
+                [self presentPendingAutoUpdateAlertWhenAvailable];
+            }
+        } else if (manual) {
+            LCNPShowAlert(self, @"已是最新",
+                [NSString stringWithFormat:@"当前 v%@ 已是最新。",
+                    LCNPVersion]);
+        }
+    });
+}
+
+- (void)checkPluginUpdateManual:(BOOL)manual {
+    if (self.checkingUpdate) return;
+    self.checkingUpdate = YES;
+    [self lcnp_reloadUpdateTableIfLoaded];
+    NSString *urlString = [NSString stringWithFormat:
+        @"https://api.github.com/repos/%@/releases/latest?t=%lld",
+        LCNPUpdateRepo,
+        (long long)[NSDate date].timeIntervalSince1970];
+    __weak typeof(self) weakSelf = self;
+    [self fetchUpdateJSON:[NSURL URLWithString:urlString]
+               completion:^(id json, NSInteger status, NSError *error) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf == nil) return;
+        // 限流，或直连+镜像全遇 TLS/网络错误：走网页备用通道
+        // （github.com 与 api.github.com 不是同一条连接，可能通）。
+        if (status == 403 || status == 429 || error != nil) {
+            [strongSelf fetchWebFallbackUpdateInfo:
+                ^(NSDictionary *info, NSString *message) {
+                [strongSelf finishUpdateCheckWithInfo:info
+                    errorMessage:message manual:manual];
+            }];
+            return;
+        }
+        if (status == 404) {
+            // latest 没有正式版时扫最近发布（含预发布里带本插件的）。
+            NSString *listURL = [NSString stringWithFormat:
+                @"https://api.github.com/repos/%@/releases?per_page=8",
+                LCNPUpdateRepo];
+            [strongSelf fetchUpdateJSON:[NSURL URLWithString:listURL]
+                completion:^(id list, NSInteger listStatus,
+                             NSError *listError) {
+                if (listStatus == 403 || listStatus == 429 ||
+                    listError != nil) {
+                    [strongSelf fetchWebFallbackUpdateInfo:
+                        ^(NSDictionary *info, NSString *message) {
+                        [strongSelf finishUpdateCheckWithInfo:info
+                            errorMessage:message manual:manual];
+                    }];
+                    return;
+                }
+                NSDictionary *found = nil;
+                if ([list isKindOfClass:[NSArray class]]) {
+                    for (NSDictionary *item in (NSArray *)list) {
+                        if (![item isKindOfClass:[NSDictionary class]] ||
+                            [item[@"draft"] boolValue]) continue;
+                        found = [strongSelf
+                            updateInfoFromReleaseJSON:item];
+                        if (found != nil) break;
+                    }
+                }
+                if (found != nil) {
+                    [strongSelf finishUpdateCheckWithInfo:found
+                        errorMessage:nil manual:manual];
+                } else if (manual && listStatus < 400) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        strongSelf.checkingUpdate = NO;
+                        [strongSelf lcnp_reloadUpdateTableIfLoaded];
+                        LCNPShowAlert(strongSelf, @"已是最新",
+                            [NSString stringWithFormat:
+                                @"暂无更新，当前 v%@ 已是最新正式版。",
+                                LCNPVersion]);
+                    });
+                } else {
+                    [strongSelf finishUpdateCheckWithInfo:nil
+                        errorMessage:listError.localizedDescription
+                            ?: @"没有找到该仓库的 Release。"
+                        manual:manual];
+                }
+            }];
+            return;
+        }
+        if (error != nil || status < 200 || status >= 300 ||
+            ![json isKindOfClass:[NSDictionary class]]) {
+            [strongSelf finishUpdateCheckWithInfo:nil
+                errorMessage:error.localizedDescription
+                    ?: [NSString stringWithFormat:
+                        @"检查更新失败（HTTP %ld）。", (long)status]
+                manual:manual];
+            return;
+        }
+        NSDictionary *info = [strongSelf updateInfoFromReleaseJSON:json];
+        if (info == nil) {
+            [strongSelf finishUpdateCheckWithInfo:nil
+                errorMessage:@"最新 Release 中没有 LC-iOSNative 插件。"
+                manual:manual];
+            return;
+        }
+        [strongSelf finishUpdateCheckWithInfo:info
+            errorMessage:nil manual:manual];
+    }];
+}
+
+// 在线更新说明照默认弹窗简介排版：每条「• 」圆点、句末句号。
+// limit 为 0 时不限条数（查看完整说明用），弹窗摘录仍只取前 3 条。
+- (NSString *)formattedUpdateNotes:(NSString *)notes
+                             limit:(NSUInteger)limit {
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    // GitHub 简介正文是 CRLF 换行，空行只剩一个 \r；
+    // 先统一换行并按空白+换行裁剪，否则空行会变成只有圆点的空条。
+    NSString *normalized = [[notes
+        stringByReplacingOccurrencesOfString:@"\r\n" withString:@"\n"]
+        stringByReplacingOccurrencesOfString:@"\r" withString:@"\n"];
+    for (NSString *raw in [normalized componentsSeparatedByString:@"\n"]) {
+        NSString *line = [raw stringByTrimmingCharactersInSet:
+            [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        while ([line hasPrefix:@"#"] || [line hasPrefix:@"-"] ||
+               [line hasPrefix:@"*"] || [line hasPrefix:@">"] ||
+               [line hasPrefix:@"•"]) {
+            line = [[line substringFromIndex:1]
+                stringByTrimmingCharactersInSet:
+                    [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        }
+        line = [line stringByReplacingOccurrencesOfString:@"**"
+                                               withString:@""];
+        line = [line stringByReplacingOccurrencesOfString:@"`"
+                                               withString:@""];
+        // 只剩标点的行（如孤立句号）同样跳过，不生成空圆点条。
+        NSString *contentOnly = [line stringByTrimmingCharactersInSet:
+            [NSCharacterSet characterSetWithCharactersInString:
+                @"。．.!！?？·•-—_~ \t"]];
+        if (contentOnly.length == 0 ||
+            [line isEqualToString:@"更新内容"] ||
+            [line isEqualToString:@"更新内容："]) continue;
+        if (![line hasSuffix:@"。"] && ![line hasSuffix:@"."] &&
+            ![line hasSuffix:@"！"] && ![line hasSuffix:@"!"] &&
+            ![line hasSuffix:@"？"] && ![line hasSuffix:@"?"]) {
+            line = [line stringByAppendingString:@"。"];
+        }
+        [lines addObject:[@"• " stringByAppendingString:line]];
+        if (limit > 0 && lines.count >= limit) break;
+    }
+    return [lines componentsJoinedByString:@"\n"];
+}
+
+- (NSString *)updateNotesExcerpt:(NSString *)notes {
+    return [self formattedUpdateNotes:notes limit:3];
+}
+
+// 在线更新弹窗与默认弹窗同一套格式：标题蓝色居中加粗，
+// 版本号行与「更新内容：」小标题红色，更新简介正文保持黑字
+// （labelColor 自适应深色模式），左对齐、圆点悬挂缩进。
+// UIAlertController 无公开富文本接口，走 KVC 并兜底，
+// 失败时保留纯文本标题/正文（圆点与句号已在正文里）照常弹出。
+- (void)applyUpdateAlertStyle:(UIAlertController *)alert
+                        title:(NSString *)title
+                      message:(NSString *)message {
+    @try {
+        NSMutableParagraphStyle *titleStyle =
+            [[NSMutableParagraphStyle alloc] init];
+        titleStyle.alignment = NSTextAlignmentCenter;
+        titleStyle.lineSpacing = 2.0;
+        NSMutableParagraphStyle *versionStyle =
+            [[NSMutableParagraphStyle alloc] init];
+        versionStyle.alignment = NSTextAlignmentLeft;
+        versionStyle.paragraphSpacing = 6.0;
+        NSMutableParagraphStyle *headingStyle =
+            [[NSMutableParagraphStyle alloc] init];
+        headingStyle.alignment = NSTextAlignmentLeft;
+        headingStyle.paragraphSpacing = 6.0;
+        headingStyle.paragraphSpacingBefore = 2.0;
+        NSMutableParagraphStyle *bodyStyle =
+            [[NSMutableParagraphStyle alloc] init];
+        bodyStyle.alignment = NSTextAlignmentLeft;
+        // 条目间靠段距留适当间距，不靠空行回车；
+        // 条目内换行行距收紧，段距拉开以区分条目。
+        bodyStyle.lineSpacing = 1.0;
+        bodyStyle.paragraphSpacing = 3.0;
+        bodyStyle.firstLineHeadIndent = 0.0;
+        bodyStyle.headIndent = 13.0;
+        UIFont *titleFont = [UIFont systemFontOfSize:18.0
+                                              weight:UIFontWeightSemibold];
+        UIFont *headingFont = [UIFont systemFontOfSize:15.0
+                                                weight:UIFontWeightSemibold];
+        UIFont *bodyFont = [UIFont systemFontOfSize:13.5
+                                             weight:UIFontWeightRegular];
+        NSAttributedString *attributedTitle =
+            [[NSAttributedString alloc] initWithString:title attributes:@{
+                NSFontAttributeName: titleFont,
+                NSForegroundColorAttributeName: [UIColor systemBlueColor],
+                NSParagraphStyleAttributeName: titleStyle,
+                NSKernAttributeName: @0.2,
+            }];
+        NSMutableAttributedString *attributedMessage =
+            [[NSMutableAttributedString alloc] initWithString:message
+                attributes:@{
+                    NSFontAttributeName: bodyFont,
+                    NSForegroundColorAttributeName:
+                        [UIColor secondaryLabelColor],
+                    NSParagraphStyleAttributeName: versionStyle,
+                }];
+        NSRange headingRange = [message rangeOfString:@"更新内容："];
+        if (headingRange.location != NSNotFound) {
+            // 版本号行（小标题之前）红字；「更新内容：」小标题红字保留；
+            // 更新简介正文保持黑字，不再整段红。
+            if (headingRange.location > 0) {
+                [attributedMessage addAttributes:@{
+                    NSForegroundColorAttributeName:
+                        [UIColor systemRedColor],
+                    NSParagraphStyleAttributeName: versionStyle,
+                } range:NSMakeRange(0, headingRange.location)];
+            }
+            NSRange bodyRange = NSMakeRange(NSMaxRange(headingRange),
+                message.length - NSMaxRange(headingRange));
+            if (bodyRange.length > 0) {
+                [attributedMessage addAttributes:@{
+                    NSForegroundColorAttributeName: [UIColor labelColor],
+                    NSParagraphStyleAttributeName: bodyStyle,
+                } range:bodyRange];
+            }
+            [attributedMessage addAttributes:@{
+                NSFontAttributeName: headingFont,
+                NSForegroundColorAttributeName: [UIColor systemRedColor],
+                NSParagraphStyleAttributeName: headingStyle,
+                NSKernAttributeName: @0.3,
+            } range:headingRange];
+        } else if (message.length > 0) {
+            // 无「更新内容：」小标题的弹窗（如需要重启）：
+            // 简介整段红字、左对齐，不套圆点悬挂缩进。
+            [attributedMessage addAttributes:@{
+                NSForegroundColorAttributeName: [UIColor systemRedColor],
+                NSParagraphStyleAttributeName: versionStyle,
+            } range:NSMakeRange(0, message.length)];
+        }
+        [alert setValue:attributedTitle forKey:@"attributedTitle"];
+        [alert setValue:attributedMessage forKey:@"attributedMessage"];
+        LCNPStabilizeAlertBackground(alert.view);
+    } @catch (NSException *exception) {
+    }
+}
+
+- (void)presentFullUpdateNotes {
+    NSDictionary *info = self.latestUpdateInfo;
+    if (info == nil) return;
+    NSString *body = [self formattedUpdateNotes:info[@"notes"] ?: @""
+                                          limit:0];
+    if (body.length == 0) body = @"• 该版本没有提供更新说明。";
+    NSString *title = [NSString stringWithFormat:
+        @"LC-iOSNative_v%@ 更新说明", info[@"version"] ?: @""];
+    NSString *message = [@"更新内容：\n" stringByAppendingString:body];
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:title
+            message:message preferredStyle:UIAlertControllerStyleAlert];
+    [self applyUpdateAlertStyle:alert title:title message:message];
+    [alert addAction:[UIAlertAction actionWithTitle:@"好"
+        style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)presentPendingAutoUpdateAlertWhenAvailable {
+    if (!self.pendingAutoUpdateAlert) return;
+    NSDictionary *info = self.latestUpdateInfo;
+    if (![self autoCheckUpdateEnabled] || info == nil ||
+        ![info[@"isNewer"] boolValue] ||
+        [[self skippedUpdateVersion] isEqualToString:info[@"version"]]) {
+        self.pendingAutoUpdateAlert = NO;
+        return;
+    }
+    UIViewController *presenter = [self lcnp_effectiveUpdatePresenter];
+    BOOL presenterReady = presenter != nil &&
+        presenter.view.window != nil && !presenter.view.window.hidden &&
+        presenter.view.window.isKeyWindow &&
+        presenter.presentedViewController == nil &&
+        !presenter.isBeingDismissed;
+    if (!presenterReady) {
+        // 最多等约 5 分钟（更新内容弹窗/客体盖住桌面期间），
+        // 超时放弃，下次进程打开桌面再自动检测。
+        if (++self.pendingAutoUpdateAlertAttempts > 375) {
+            self.pendingAutoUpdateAlert = NO;
+            return;
+        }
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+            (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [weakSelf presentPendingAutoUpdateAlertWhenAvailable];
+        });
+        return;
+    }
+    [self presentPluginUpdateAlert];
+}
+
+- (void)presentPluginUpdateAlert {
+    NSDictionary *info = self.latestUpdateInfo;
+    UIViewController *presenter = [self lcnp_effectiveUpdatePresenter];
+    if (info == nil || ![info[@"isNewer"] boolValue] ||
+        presenter.presentedViewController != nil) return;
+    self.pendingAutoUpdateAlert = NO;
+    NSString *excerpt = [self updateNotesExcerpt:info[@"notes"] ?: @""];
+    NSString *message = [NSString stringWithFormat:@"v%@  →  v%@",
+        LCNPVersion, info[@"version"] ?: @"?"];
+    if (excerpt.length > 0) {
+        message = [message stringByAppendingFormat:
+            @"\n\n更新内容：\n%@", excerpt];
+    }
+    NSString *title = @"插件有新版可更新";
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:title message:message
+            preferredStyle:UIAlertControllerStyleAlert];
+    [self applyUpdateAlertStyle:alert
+                          title:title message:message];
+    [alert addAction:[UIAlertAction actionWithTitle:@"稍后"
+        style:UIAlertActionStyleCancel handler:nil]];
+    __weak typeof(self) weakSelf = self;
+    NSString *skipVersion = info[@"version"];
+    [alert addAction:[UIAlertAction actionWithTitle:@"跳过此版本"
+        style:UIAlertActionStyleDefault
+        handler:^(UIAlertAction *action) {
+            [weakSelf setSkippedUpdateVersion:skipVersion];
+            [weakSelf lcnp_reloadUpdateTableIfLoaded];
+        }]];
+    if ([info[@"notes"] length] > 0) {
+        [alert addAction:[UIAlertAction
+            actionWithTitle:@"查看完整说明"
+            style:UIAlertActionStyleDefault
+            handler:^(UIAlertAction *action) {
+                [weakSelf presentFullUpdateNotes];
+            }]];
+    }
+    UIAlertAction *update = [UIAlertAction
+        actionWithTitle:@"立即更新" style:UIAlertActionStyleDefault
+        handler:^(UIAlertAction *action) {
+            [weakSelf installUpdateInfo:info restoring:NO];
+        }];
+    [alert addAction:update];
+    alert.preferredAction = update;
+    // 标题居中：呈现前后各找一次标题标签强制居中。
+    void (^centerAlertTitle)(void) = ^{
+        @try {
+            [alert.view layoutIfNeeded];
+            LCNPSettingsCenterAlertTitleLabel(alert.view, title);
+        } @catch (NSException *exception) {
+        }
+    };
+    centerAlertTitle();
+    [self presentViewController:alert animated:YES
+                     completion:centerAlertTitle];
+    dispatch_async(dispatch_get_main_queue(), centerAlertTitle);
+}
+
+- (void)refreshPreviousUpdateInfo {
+    if (self.previousUpdateInfo != nil ||
+        self.previousUpdateFetchAttempted) return;
+    self.previousUpdateFetchAttempted = YES;
+    NSString *urlString = [NSString stringWithFormat:
+        @"https://api.github.com/repos/%@/releases?per_page=20",
+        LCNPUpdateRepo];
+    __weak typeof(self) weakSelf = self;
+    [self fetchUpdateJSON:[NSURL URLWithString:urlString]
+               completion:^(id list, NSInteger status, NSError *error) {
+        if (![list isKindOfClass:[NSArray class]]) return;
+        NSDictionary *best = nil;
+        for (NSDictionary *item in (NSArray *)list) {
+            if (![item isKindOfClass:[NSDictionary class]] ||
+                [item[@"draft"] boolValue] ||
+                [item[@"prerelease"] boolValue]) continue;
+            NSDictionary *info = [weakSelf
+                updateInfoFromReleaseJSON:item];
+            if (info == nil ||
+                !LCNPVersionIsNewer(LCNPVersion, info[@"version"])) {
+                continue;
+            }
+            if (best == nil ||
+                LCNPVersionIsNewer(info[@"version"], best[@"version"])) {
+                best = info;
+            }
+        }
+        if (best != nil) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                weakSelf.previousUpdateInfo = best;
+                [weakSelf lcnp_reloadUpdateTableIfLoaded];
+            });
+        }
+    }];
+}
+
+- (void)presentRestorePreviousVersion {
+    NSDictionary *info = self.previousUpdateInfo;
+    if (info == nil) {
+        [self refreshPreviousUpdateInfo];
+        LCNPShowAlert(self, @"恢复失败",
+            [NSString stringWithFormat:
+                @"没有可恢复的上一版本（当前 v%@ 之前没有正式版）。",
+                LCNPVersion]);
+        return;
+    }
+    NSString *title = [NSString stringWithFormat:
+        @"恢复上一版本(v%@)", info[@"version"] ?: @""];
+    NSString *message = [NSString stringWithFormat:
+        @"当前版本 v%@ 将恢复为 v%@。当前版本会自动备份到 "
+        @"Documents/LC-iOSNative 文件夹，恢复后需重启 "
+        @"LiveContainer 生效。",
+        LCNPVersion, info[@"version"] ?: @""];
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:title
+            message:message
+            preferredStyle:UIAlertControllerStyleAlert];
+    // 与更新弹窗同一套格式：标题蓝色、简介整段红色。
+    [self applyUpdateAlertStyle:alert title:title message:message];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消"
+        style:UIAlertActionStyleCancel handler:nil]];
+    __weak typeof(self) weakSelf = self;
+    UIAlertAction *restore = [UIAlertAction
+        actionWithTitle:[NSString stringWithFormat:
+            @"恢复上一版本(v%@)", info[@"version"] ?: @""]
+        style:UIAlertActionStyleDefault
+        handler:^(UIAlertAction *action) {
+            [weakSelf installUpdateInfo:info restoring:YES];
+        }];
+    [alert addAction:restore];
+    alert.preferredAction = restore;
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+#pragma mark 插件更新下载安装
+
+- (BOOL)dataIsArm64Dylib:(NSData *)data {
+    if (data.length < 32) return NO;
+    uint32_t magic = 0, cpuType = 0, fileType = 0;
+    [data getBytes:&magic range:NSMakeRange(0, 4)];
+    [data getBytes:&cpuType range:NSMakeRange(4, 4)];
+    [data getBytes:&fileType range:NSMakeRange(12, 4)];
+    // MH_MAGIC_64 / CPU_TYPE_ARM64 / MH_DYLIB（小端主机直读）。
+    return magic == 0xfeedfacf && cpuType == 0x0100000c && fileType == 6;
+}
+
+- (NSString *)sha256HexOfData:(NSData *)data {
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(data.bytes, (CC_LONG)data.length, digest);
+    NSMutableString *hex = [NSMutableString string];
+    for (NSInteger i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
+        [hex appendFormat:@"%02x", digest[i]];
+    }
+    return hex;
+}
+
+/// 更新包 SHA-256 必须是 64 位十六进制，缺失/格式不对一律不安装。
+- (BOOL)isValidUpdateSHA256:(NSString *)sha {
+    if (sha.length != 64) return NO;
+    NSCharacterSet *nonHex = [[NSCharacterSet
+        characterSetWithCharactersInString:@"0123456789abcdefABCDEF"]
+        invertedSet];
+    return [sha rangeOfCharacterFromSet:nonHex].location == NSNotFound;
+}
+
+/// 更新下载地址只认本仓库的 GitHub Release：API 资产地址
+/// （api.github.com/repos/<本仓库>/...）或网页下载地址
+/// （github.com/<本仓库>/releases/download/...）。GitHub 之后的
+/// 重定向目标不查，内容由 SHA-256 兜底校验。
+- (BOOL)isTrustedUpdateDownloadURLString:(NSString *)urlString {
+    NSURL *url = [NSURL URLWithString:urlString ?: @""];
+    if (url == nil ||
+        ![url.scheme.lowercaseString isEqualToString:@"https"]) {
+        return NO;
+    }
+    NSString *host = url.host.lowercaseString ?: @"";
+    NSString *path = url.path ?: @"";
+    if ([host isEqualToString:@"api.github.com"]) {
+        return [path hasPrefix:[NSString stringWithFormat:
+            @"/repos/%@/", LCNPUpdateRepo]];
+    }
+    if ([host isEqualToString:@"github.com"]) {
+        return [path hasPrefix:[NSString stringWithFormat:
+            @"/%@/releases/download/", LCNPUpdateRepo]];
+    }
+    return NO;
+}
+
+- (NSArray<NSURL *> *)updateTweakDirectoryURLs {
+    NSMutableArray<NSURL *> *urls = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    for (NSURL *apps in @[[LCNPEnv privateApplicationsURL] ?: [NSNull null],
+                          [LCNPEnv sharedApplicationsURL] ?: [NSNull null]]) {
+        if (![apps isKindOfClass:[NSURL class]]) continue;
+        NSURL *tweaks = [[apps URLByDeletingLastPathComponent]
+            URLByAppendingPathComponent:@"Tweaks" isDirectory:YES];
+        NSString *key = tweaks.URLByResolvingSymlinksInPath.path
+            ?: tweaks.path;
+        if (key.length > 0 && ![seen containsObject:key]) {
+            [seen addObject:key];
+            [urls addObject:tweaks];
+        }
+    }
+    return urls;
+}
+
+- (NSURL *)installedPluginURL {
+    NSFileManager *fileManager = [NSFileManager defaultManager];
+    // 先认当前进程实际加载的那份（照三合一 dladdr 口径）：扫目录
+    // 取第一份会猜错目录——私有/应用组各有一份时换掉没在用的那份，
+    // 重启后加载的还是旧的，甚至镜像同步把新版清掉、模块里消失。
+    Dl_info loadedInfo;
+    IMP selfIMP = [self methodForSelector:@selector(installedPluginURL)];
+    if (selfIMP != NULL &&
+        dladdr((const void *)selfIMP, &loadedInfo) &&
+        loadedInfo.dli_fname != NULL) {
+        NSString *loadedPath =
+            [NSString stringWithUTF8String:loadedInfo.dli_fname];
+        NSString *loadedName = loadedPath.lastPathComponent;
+        NSString *loadedBase = [loadedName hasSuffix:@".disabled"]
+            ? [loadedName substringToIndex:
+                loadedName.length - @".disabled".length]
+            : loadedName;
+        if ([loadedBase hasPrefix:@"LC-iOSNative"] &&
+            [loadedBase.lowercaseString hasSuffix:@".dylib"] &&
+            [loadedPath.lowercaseString containsString:@"/tweaks/"] &&
+            [fileManager fileExistsAtPath:loadedPath]) {
+            return [NSURL fileURLWithPath:loadedPath];
+        }
+    }
+    for (NSURL *directory in [self updateTweakDirectoryURLs]) {
+        NSArray<NSURL *> *entries = [fileManager
+            contentsOfDirectoryAtURL:directory
+          includingPropertiesForKeys:nil options:0 error:NULL];
+        NSURL *fallback = nil;
+        NSString *preferredName = [NSString stringWithFormat:
+            @"LC-iOSNative_v%@.dylib", LCNPVersion];
+        for (NSURL *entry in entries) {
+            NSString *name = entry.lastPathComponent;
+            NSString *base = [name hasSuffix:@".disabled"]
+                ? [name substringToIndex:name.length - @".disabled".length]
+                : name;
+            if (![base hasPrefix:@"LC-iOSNative"] ||
+                ![base.lowercaseString hasSuffix:@".dylib"]) continue;
+            if ([base isEqualToString:preferredName]) {
+                return entry;
+            }
+            if (fallback == nil) fallback = entry;
+        }
+        if (fallback != nil) return fallback;
+    }
+    return nil;
+}
+
+- (void)patchUpdateRPathAtURL:(NSURL *)url {
+    @try {
+        typedef void (^LCNPParseCallback)(const char *, void *, int, void *,
+                                          uint64_t);
+        typedef id (*LCNPParseFn)(const char *, BOOL, LCNPParseCallback);
+        typedef void (*LCNPPatchFn)(const char *, void *);
+        LCNPParseFn parse = (LCNPParseFn)dlsym(RTLD_DEFAULT, "LCParseMachO");
+        LCNPPatchFn patch = (LCNPPatchFn)dlsym(RTLD_DEFAULT,
+                                               "LCPatchAddRPath");
+        if (parse == NULL || patch == NULL) return;
+        parse(url.path.UTF8String, NO,
+              ^(const char *path, void *header, int fd, void *filePtr,
+                uint64_t size) {
+                  patch(path, header);
+              });
+    } @catch (NSException *exception) {
+    }
+}
+
+- (void)presentUpdateRestartPrompt:(NSString *)message {
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:@"需要重启" message:message
+            preferredStyle:UIAlertControllerStyleAlert];
+    // 与在线更新/默认弹窗同一套：标题蓝字、简介红字；
+    // 「立即重启」设为首选按钮，系统给蓝色底白字（同「立即更新」）。
+    [self applyUpdateAlertStyle:alert title:@"需要重启" message:message];
+    [alert addAction:[UIAlertAction actionWithTitle:@"稍后"
+        style:UIAlertActionStyleCancel handler:nil]];
+    __weak typeof(self) weakSelf = self;
+    UIAlertAction *restart = [UIAlertAction actionWithTitle:@"立即重启"
+        style:UIAlertActionStyleDefault
+        handler:^(UIAlertAction *action) {
+            Class shared = NSClassFromString(@"LCSharedUtils");
+            SEL launcher =
+                NSSelectorFromString(@"launchToGuestAppWithClassicMode:");
+            BOOL accepted = NO;
+            if (LCNPClassMethodSignatureMatches(shared, launcher,
+                                                "B@:Q|c@:Q")) {
+                NSUserDefaults *defaults =
+                    [NSUserDefaults standardUserDefaults];
+                [defaults setObject:@"ui" forKey:@"selected"];
+                [defaults removeObjectForKey:@"selectedContainer"];
+                [defaults removeObjectForKey:@"launchAppUrlScheme"];
+                [defaults setBool:NO forKey:@"LCOpenSideStore"];
+                [defaults synchronize];
+                @try {
+                    accepted = ((BOOL (*)(id, SEL, NSUInteger))objc_msgSend)(
+                        (id)shared, launcher, 0);
+                } @catch (NSException *exception) {
+                    accepted = NO;
+                }
+            }
+            if (!accepted) {
+                LCNPShowAlert(weakSelf, @"未能自动重启",
+                    @"请从多任务中划掉 LiveContainer 后再打开。");
+            }
+        }];
+    [alert addAction:restart];
+    alert.preferredAction = restart;
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)installUpdateInfo:(NSDictionary *)info restoring:(BOOL)restoring {
+    if (self.installingUpdate || info == nil) return;
+    NSString *downloadURL = [info[@"apiURL"] length] > 0
+        ? info[@"apiURL"] : info[@"downloadURL"];
+    if (downloadURL.length == 0) {
+        LCNPShowAlert(self, @"更新失败", @"没有可安装的版本。请先检查更新。");
+        return;
+    }
+    // 无 SHA-256 不安装：API 没给 digest 时不跳过校验，
+    // 让用户重新检查更新（或等备用通道取到 digest）再装。
+    if (![self isValidUpdateSHA256:info[@"sha256"]]) {
+        LCNPShowAlert(self, @"更新失败",
+            @"这个版本没有可用的 SHA-256 校验值，已取消安装。"
+            @"请重新检查更新后再试。");
+        return;
+    }
+    if (![self isTrustedUpdateDownloadURLString:downloadURL]) {
+        LCNPShowAlert(self, @"更新失败",
+            @"下载地址不是本仓库的 GitHub Release，已取消安装。");
+        return;
+    }
+    NSURL *destination = [self installedPluginURL];
+    if (destination == nil) {
+        LCNPShowAlert(self, @"更新失败",
+            @"未在 Tweaks 中找到 LC-iOSNative 插件。请先通过模块页导入一次。");
+        return;
+    }
+    self.installingUpdate = YES;
+    NSString *initialProgressText =
+        @"正在下载、校验并重新签名 LC-iOSNative 插件…";
+    UIAlertController *wait = [UIAlertController
+        alertControllerWithTitle:restoring
+            ? [NSString stringWithFormat:@"正在恢复上一版本(v%@)",
+                info[@"version"] ?: @""]
+            : @"正在更新 LC-iOSNative"
+            message:nil
+            preferredStyle:UIAlertControllerStyleAlert];
+    // 进度文字与转圈同排、转圈在百分比后面（见进度内容控制器）；
+    // 系统不认 contentViewController 时兜底回 message + 底部转圈，
+    // 且每条进度都保留末尾空行给转圈留位，不再压字。
+    LCNPUpdateProgressViewController *progressContent =
+        [[LCNPUpdateProgressViewController alloc]
+            initWithText:initialProgressText];
+    __block BOOL useProgressContent = NO;
+    void (^installFallbackSpinner)(void) = ^{
+        wait.message = [progressContent.text
+            stringByAppendingString:@"\n\n"];
+        UIActivityIndicatorView *spinner = [[UIActivityIndicatorView alloc]
+            initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
+        spinner.translatesAutoresizingMaskIntoConstraints = NO;
+        [spinner startAnimating];
+        [wait.view addSubview:spinner];
+        [NSLayoutConstraint activateConstraints:@[
+            [spinner.centerXAnchor
+                constraintEqualToAnchor:wait.view.centerXAnchor],
+            [spinner.bottomAnchor
+                constraintEqualToAnchor:wait.view.bottomAnchor constant:-18.0],
+        ]];
+    };
+    @try {
+        [wait setValue:progressContent forKey:@"contentViewController"];
+        useProgressContent = YES;
+    } @catch (__unused NSException *exception) {
+        installFallbackSpinner();
+    }
+    __weak typeof(self) weakSelf = self;
+    __weak UIAlertController *weakWait = wait;
+    [self presentViewController:wait animated:YES completion:^{
+        if (useProgressContent &&
+            progressContent.view.superview == nil) {
+            // KVC 没被系统采纳（内容没挂上）：切兜底，别让进度空白。
+            useProgressContent = NO;
+            installFallbackSpinner();
+        }
+        NSURLRequest *request = [weakSelf updateRequestForURL:
+            [NSURL URLWithString:downloadURL]
+            accept:[info[@"apiURL"] length] > 0
+                ? @"application/octet-stream" : @"*/*"];
+        LCNPUpdateDownloadDelegate *delegate =
+            [[LCNPUpdateDownloadDelegate alloc] init];
+        delegate.progress = ^(int64_t received, int64_t expected) {
+            UIAlertController *alert = weakWait;
+            if (alert == nil) return;
+            NSString *progressText = nil;
+            if (expected > 0 && received < expected) {
+                progressText = [NSString stringWithFormat:
+                    @"正在下载 LC-iOSNative 插件… %.0f%%",
+                    (double)received / (double)expected * 100.0];
+            } else if (expected > 0) {
+                progressText = @"正在校验并签名…";
+            } else {
+                progressText = [NSString stringWithFormat:
+                    @"正在下载 LC-iOSNative 插件… %@",
+                    [NSByteCountFormatter
+                        stringFromByteCount:received
+                        countStyle:NSByteCountFormatterCountStyleFile]];
+            }
+            if (useProgressContent) {
+                // 转圈紧跟百分比后面同排显示，不挡字。
+                progressContent.text = progressText;
+            } else {
+                alert.message = [progressText
+                    stringByAppendingString:@"\n\n"];
+            }
+        };
+        __block BOOL downloadDelivered = NO;
+        delegate.completion = ^(NSData *data, NSInteger status,
+                                NSError *error) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (downloadDelivered) return;
+                downloadDelivered = YES;
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                [strongSelf.updateDownloadSession
+                    finishTasksAndInvalidate];
+                strongSelf.updateDownloadSession = nil;
+                [wait dismissViewControllerAnimated:YES completion:^{
+                    if (strongSelf == nil) return;
+                    // installingUpdate 不在这里清：下载完还要签名+替换，
+                    // 提前清会让第二次更新/恢复并发踩同一 staging。
+                    // 失败路径逐个清，成功路径由 replacePluginWithData
+                    // 的 finishInstall 真正结束时清。
+                    if (error != nil || status >= 400 ||
+                        data.length == 0) {
+                        strongSelf.installingUpdate = NO;
+                        LCNPShowAlert(strongSelf, @"更新失败",
+                            error.localizedDescription
+                                ?: [NSString stringWithFormat:
+                                    @"下载失败（HTTP %ld）。", (long)status]);
+                        return;
+                    }
+                    if (![strongSelf dataIsArm64Dylib:data]) {
+                        strongSelf.installingUpdate = NO;
+                        LCNPShowAlert(strongSelf, @"更新失败",
+                            @"下载内容不是有效的 arm64 Mach-O 插件，"
+                            @"已取消替换。");
+                        return;
+                    }
+                    NSNumber *size = info[@"size"];
+                    if (size.longLongValue > 0 &&
+                        (int64_t)data.length != size.longLongValue) {
+                        strongSelf.installingUpdate = NO;
+                        LCNPShowAlert(strongSelf, @"更新失败",
+                            @"下载大小与 GitHub Release 声明的不一致，"
+                            @"已取消替换。");
+                        return;
+                    }
+                    NSString *expectedSHA = info[@"sha256"];
+                    if (![strongSelf isValidUpdateSHA256:expectedSHA] ||
+                        [[strongSelf sha256HexOfData:data]
+                            caseInsensitiveCompare:expectedSHA]
+                            != NSOrderedSame) {
+                        strongSelf.installingUpdate = NO;
+                        LCNPShowAlert(strongSelf, @"更新失败",
+                            @"下载内容与 GitHub Release 声明的 SHA-256 "
+                            @"不一致，已取消替换。");
+                        return;
+                    }
+                    [strongSelf replacePluginWithData:data
+                        destination:destination info:info
+                        restoring:restoring];
+                }];
+            });
+        };
+        NSURLSessionConfiguration *config =
+            [NSURLSessionConfiguration ephemeralSessionConfiguration];
+        config.timeoutIntervalForRequest = 30.0;
+        NSURLSession *session = [NSURLSession
+            sessionWithConfiguration:config delegate:delegate
+            delegateQueue:nil];
+        weakSelf.updateDownloadSession = session;
+        [[session downloadTaskWithRequest:request] resume];
+    }];
+}
+
+- (void)replacePluginWithData:(NSData *)data
+                  destination:(NSURL *)destination
+                         info:(NSDictionary *)info
+                    restoring:(BOOL)restoring {
+    NSFileManager *fileManager = [NSFileManager defaultManager];
+    struct stat statInfo;
+    if (lstat(destination.path.fileSystemRepresentation, &statInfo) != 0 ||
+        !S_ISREG(statInfo.st_mode)) {
+        self.installingUpdate = NO;
+        LCNPShowAlert(self, @"更新失败", @"原插件不是普通文件，未进行替换。");
+        return;
+    }
+    NSURL *stagingDirectory = [[destination URLByDeletingLastPathComponent]
+        URLByAppendingPathComponent:
+            [NSString stringWithFormat:@".lc-iosnative-update-%@",
+                [NSUUID UUID].UUIDString] isDirectory:YES];
+    [fileManager createDirectoryAtURL:stagingDirectory
+        withIntermediateDirectories:YES attributes:nil error:NULL];
+    NSURL *temporary = [stagingDirectory
+        URLByAppendingPathComponent:@"LC-iOSNative-update.dylib"];
+    if (![data writeToURL:temporary options:NSDataWritingAtomic
+                    error:NULL]) {
+        [fileManager removeItemAtURL:stagingDirectory error:NULL];
+        self.installingUpdate = NO;
+        LCNPShowAlert(self, @"更新失败", @"无法写入临时文件。");
+        return;
+    }
+    chmod(temporary.path.fileSystemRepresentation,
+          MAX(statInfo.st_mode & 0777, 0755));
+    [self patchUpdateRPathAtURL:temporary];
+    __weak typeof(self) weakSelf = self;
+    __block BOOL finished = NO;
+    void (^finishInstall)(BOOL) = ^(BOOL signedOK) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (strongSelf == nil || finished) return;
+            finished = YES;
+            // 旧版备份到 Documents/LC-iOSNative/ 文件夹（照三合一：
+            // 不放根目录，备份包名就是插件名带版本号）；备份失败
+            // 中止，绝不冒险替换（备份失败旧插件原样保留）。
+            NSString *documents = [NSSearchPathForDirectoriesInDomains(
+                NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
+            NSString *backupDirectory = documents.length > 0
+                ? [documents stringByAppendingPathComponent:@"LC-iOSNative"]
+                : nil;
+            NSString *backupPath = backupDirectory.length > 0
+                ? [backupDirectory stringByAppendingPathComponent:
+                    [NSString stringWithFormat:
+                        @"LC-iOSNative_v%@.dylib", LCNPVersion]]
+                : nil;
+            BOOL backupOK = backupPath.length > 0 &&
+                [fileManager createDirectoryAtPath:backupDirectory
+                       withIntermediateDirectories:YES
+                                        attributes:nil error:NULL];
+            if (backupOK) {
+                // 同版本旧备份先拷到唯一临时名再 rename 原子覆盖，
+                // 中途失败不毁已有备份。
+                NSString *backupTemp = [backupDirectory
+                    stringByAppendingPathComponent:
+                        [NSString stringWithFormat:@".lc-backup-%@.dylib",
+                            [NSUUID UUID].UUIDString]];
+                backupOK = [fileManager copyItemAtPath:destination.path
+                                                toPath:backupTemp
+                                                 error:NULL] &&
+                    rename(backupTemp.fileSystemRepresentation,
+                           backupPath.fileSystemRepresentation) == 0;
+                if (!backupOK) {
+                    [fileManager removeItemAtPath:backupTemp error:NULL];
+                }
+            }
+            if (!backupOK) {
+                [fileManager removeItemAtURL:stagingDirectory error:NULL];
+                strongSelf.installingUpdate = NO;
+                LCNPShowAlert(strongSelf, @"更新失败",
+                    @"旧版本备份失败，已取消替换，旧插件未被修改。");
+                return;
+            }
+            // 新版落盘文件名带新版本号，旧版文件核实新版就位后
+            // 才清：中途失败模块页至少还看得到旧版，不会两边都没了。
+            NSString *targetVersion = info[@"version"] ?: LCNPVersion;
+            BOOL wasDisabled =
+                [destination.lastPathComponent hasSuffix:@".disabled"];
+            NSString *targetName = [NSString stringWithFormat:
+                @"LC-iOSNative_v%@.dylib%@", targetVersion,
+                wasDisabled ? @".disabled" : @""];
+            NSURL *sourceFile = temporary;
+            BOOL sourceReady = [fileManager
+                fileExistsAtPath:temporary.path];
+            if (!signedOK) {
+                // 自动签名失败：用全新暂存文件写未签名原包，
+                // 迟到的签名即使还在写旧暂存也碰不到目标。
+                sourceFile = [stagingDirectory URLByAppendingPathComponent:
+                    [NSString stringWithFormat:@"pristine-%@.dylib",
+                        [NSUUID UUID].UUIDString]];
+                sourceReady = [data writeToURL:sourceFile
+                    options:NSDataWritingAtomic error:NULL];
+                if (sourceReady) {
+                    chmod(sourceFile.path.fileSystemRepresentation,
+                          MAX(statInfo.st_mode & 0777, 0755));
+                    [strongSelf patchUpdateRPathAtURL:sourceFile];
+                    sourceReady = [strongSelf dataIsArm64Dylib:
+                        [NSData dataWithContentsOfURL:sourceFile]];
+                }
+            }
+            // 双目录都落新版（私有 Documents/Tweaks 是原生模块页
+            // 与宿主自加载认的那份，应用组是共享客体那份）：逐目录
+            // 复制到唯一临时名再 rename 原子覆盖，绝不先删后拷；
+            // 另一目录原本没有也补齐，免得重启后模块页看不到。
+            NSMutableArray<NSURL *> *directories = [NSMutableArray array];
+            for (NSURL *directory in
+                 [strongSelf updateTweakDirectoryURLs]) {
+                if (![directories containsObject:directory]) {
+                    [directories addObject:directory];
+                }
+            }
+            NSURL *destinationDirectory =
+                [destination URLByDeletingLastPathComponent];
+            if (![directories containsObject:destinationDirectory]) {
+                [directories insertObject:destinationDirectory atIndex:0];
+            }
+            BOOL nativePlaced = NO;
+            BOOL anyPlaced = NO;
+            if (sourceReady) {
+                for (NSUInteger index = 0;
+                     index < directories.count; index++) {
+                    NSURL *directory = directories[index];
+                    [fileManager createDirectoryAtURL:directory
+                        withIntermediateDirectories:YES
+                                         attributes:nil error:NULL];
+                    NSURL *target = [directory
+                        URLByAppendingPathComponent:targetName];
+                    NSURL *tempCopy = [directory
+                        URLByAppendingPathComponent:
+                            [NSString stringWithFormat:@".lc-sync-%@-%@",
+                                [NSUUID UUID].UUIDString, targetName]];
+                    BOOL placed = [fileManager copyItemAtURL:sourceFile
+                                                       toURL:tempCopy
+                                                       error:NULL];
+                    if (placed) {
+                        chmod(tempCopy.path.fileSystemRepresentation,
+                              MAX(statInfo.st_mode & 0777, 0755));
+                        placed = rename(
+                            tempCopy.path.fileSystemRepresentation,
+                            target.path.fileSystemRepresentation) == 0;
+                    }
+                    if (!placed) {
+                        [fileManager removeItemAtURL:tempCopy error:NULL];
+                        continue;
+                    }
+                    // 落盘后核实：文件还在、是 arm64；签名成功
+                    // 还要签名校验过，才算这一份就位。
+                    BOOL verified = [fileManager
+                        fileExistsAtPath:target.path] &&
+                        [strongSelf dataIsArm64Dylib:
+                            [NSData dataWithContentsOfURL:target]];
+                    if (verified && signedOK) {
+                        BOOL (*checkSignature)(const char *) =
+                            (BOOL (*)(const char *))dlsym(
+                                RTLD_DEFAULT, "checkCodeSignature");
+                        if (checkSignature != NULL) {
+                            verified = checkSignature(
+                                target.path.fileSystemRepresentation);
+                        }
+                    }
+                    if (!verified) {
+                        [fileManager removeItemAtURL:target error:NULL];
+                        continue;
+                    }
+                    anyPlaced = YES;
+                    if (index == 0) nativePlaced = YES;
+                }
+            }
+            [fileManager removeItemAtURL:stagingDirectory error:NULL];
+            if (!anyPlaced) {
+                // 新版一份都没落稳：旧版文件没动过，原样还在。
+                strongSelf.installingUpdate = NO;
+                LCNPShowAlert(strongSelf, @"更新失败",
+                    @"替换插件文件失败，旧版本未被修改。");
+                return;
+            }
+            if (nativePlaced) {
+                // 原生目录新版已核实就位，才清两边旧版文件；
+                // 原生没落稳时旧版保留，重启至少还能加载旧版。
+                for (NSURL *directory in directories) {
+                    NSArray<NSURL *> *entries = [fileManager
+                        contentsOfDirectoryAtURL:directory
+                      includingPropertiesForKeys:nil
+                                         options:0 error:NULL];
+                    for (NSURL *entry in entries) {
+                        NSString *name = entry.lastPathComponent;
+                        NSString *base = [name hasSuffix:@".disabled"]
+                            ? [name substringToIndex:
+                                name.length - @".disabled".length]
+                            : name;
+                        if ([base hasPrefix:@"LC-iOSNative"] &&
+                            [base.lowercaseString hasSuffix:@".dylib"] &&
+                            ![name isEqualToString:targetName]) {
+                            [fileManager removeItemAtURL:entry
+                                                   error:NULL];
+                        }
+                    }
+                }
+            }
+            if (restoring) {
+                [strongSelf setSkippedUpdateVersion:LCNPVersion];
+            }
+            // 签名+替换+镜像全部结束，这时才放行下一次更新/恢复。
+            strongSelf.installingUpdate = NO;
+            NSString *version = info[@"version"] ?: @"新版本";
+            if (signedOK) {
+                [strongSelf presentUpdateRestartPrompt:
+                    [NSString stringWithFormat:
+                        restoring
+                            ? @"已恢复到 v%@ 并完成签名。请重启 "
+                              @"LiveContainer 后生效。"
+                            : @"已更新到 v%@ 并完成签名。请重启 "
+                              @"LiveContainer 后生效。", version]];
+            } else {
+                NSString *backupText = backupPath.length > 0
+                    ? [NSString stringWithFormat:
+                        @"旧版本已备份到：\n%@\n\n", backupPath] : @"";
+                LCNPShowAlert(strongSelf, @"需要手动签名",
+                    [NSString stringWithFormat:
+                        @"新版本已替换到 Tweaks，但当前环境没有自动签名。"
+                        @"\n\n%@请打开 LiveContainer → Tweaks：\n"
+                        @"1. 点击右上角签名按钮\n"
+                        @"2. 选中 %@ 完成签名\n"
+                        @"3. 完全退出并重新打开 LC\n\n"
+                        @"签名完成前，新版本不会被加载。",
+                        backupText, targetName]);
+            }
+        });
+    };
+    Class utilsClass = NSClassFromString(@"LCUtils");
+    SEL signSelector =
+        NSSelectorFromString(@"signFilesWithURLs:completionHandler:");
+    if (utilsClass == Nil ||
+        ![utilsClass respondsToSelector:signSelector]) {
+        // 旧宿主签名入口兜底（照三合一）。
+        signSelector = NSSelectorFromString(
+            @"signFilesWithZSignWithURLs:completionHandler:");
+    }
+    if (!LCNPClassMethodSignatureMatches(utilsClass, signSelector,
+                                         "@@:@@?|@@:@@|v@:@@?|v@:@@")) {
+        finishInstall(NO);
+        return;
+    }
+    __block BOOL signDelivered = NO;
+    void (^signCompletion)(BOOL, NSError *) =
+        ^(BOOL success, NSError *signError) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (signDelivered) return;
+            signDelivered = YES;
+            NSData *signedData =
+                [NSData dataWithContentsOfURL:temporary];
+            BOOL verified = success &&
+                [weakSelf dataIsArm64Dylib:signedData];
+            if (verified) {
+                BOOL (*checkSignature)(const char *) =
+                    (BOOL (*)(const char *))dlsym(RTLD_DEFAULT,
+                                                 "checkCodeSignature");
+                if (checkSignature != NULL) {
+                    verified = checkSignature(
+                        temporary.path.fileSystemRepresentation);
+                }
+            }
+            finishInstall(verified);
+        });
+    };
+    // 宿主签名永不回调时别把 installingUpdate 永久卡住：
+    // 超时按签名失败走未签名替换（signDelivered 防重复）。
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(120 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (!signDelivered) signCompletion(NO, nil);
+    });
+    @try {
+        ((id (*)(id, SEL, NSArray *, id))objc_msgSend)(
+            (id)utilsClass, signSelector, @[temporary],
+            (id)signCompletion);
+    } @catch (NSException *exception) {
+        signCompletion(NO, nil);
+    }
+}
+
+@end
+
+#pragma mark - 自定义背景页（渐变主题网格 + 相册 + 恢复默认）
+
+@interface LCNPWallpaperThemeViewController ()
+    <PHPickerViewControllerDelegate, UIDocumentPickerDelegate>
+@property (nonatomic, strong) UIView *photoLoadingView;
+@property (nonatomic, assign) BOOL photoLoading;
+@property (nonatomic, assign) BOOL photoProcessing;
+@property (nonatomic, assign) NSUInteger photoPickGeneration;
+@property (nonatomic, weak) UILabel *wallpaperOpacityValueLabel;
+- (void)showPhotoLoading:(NSString *)text;
+- (void)hidePhotoLoading;
+- (NSUInteger)beginPhotoProcessing;
+- (void)finishPickedWallpaperSaved:(BOOL)saved
+                      failureMessage:(NSString *)failureMessage;
+- (void)processPickedImage:(UIImage *)image;
+- (void)processPickedGIFData:(NSData *)data;
+@end
+
+@implementation LCNPWallpaperThemeViewController
+
+- (instancetype)init {
+    return [super initWithStyle:UITableViewStyleInsetGrouped];
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    LCNPApplyNativeTableStyle(self, @"自定义背景", nil);
+    [self lcnp_installEdgeSwipeBackWithTarget:nil action:NULL];
+}
+
+- (void)showPhotoLoading:(NSString *)text {
+    self.photoLoading = YES;
+    [self.photoLoadingView removeFromSuperview];
+    UIView *overlay = [[UIView alloc] initWithFrame:self.view.bounds];
+    overlay.autoresizingMask =
+        UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    overlay.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.18];
+    UIView *card = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 168, 104)];
+    card.center = CGPointMake(CGRectGetMidX(overlay.bounds),
+                              CGRectGetMidY(overlay.bounds));
+    card.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin |
+        UIViewAutoresizingFlexibleRightMargin |
+        UIViewAutoresizingFlexibleTopMargin |
+        UIViewAutoresizingFlexibleBottomMargin;
+    card.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
+    card.layer.cornerRadius = 18;
+    card.layer.cornerCurve = kCACornerCurveContinuous;
+    UIActivityIndicatorView *spinner = [[UIActivityIndicatorView alloc]
+        initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleLarge];
+    spinner.center = CGPointMake(84, 38);
+    [spinner startAnimating];
+    UILabel *label = [[UILabel alloc] initWithFrame:CGRectMake(8, 66, 152, 24)];
+    label.text = text;
+    label.font = [UIFont systemFontOfSize:15 weight:UIFontWeightMedium];
+    label.textColor = [UIColor labelColor];
+    label.textAlignment = NSTextAlignmentCenter;
+    [card addSubview:spinner];
+    [card addSubview:label];
+    [overlay addSubview:card];
+    [self.view addSubview:overlay];
+    self.photoLoadingView = overlay;
+    [self.view layoutIfNeeded];
+    [CATransaction flush];
+}
+
+- (void)hidePhotoLoading {
+    self.photoLoading = NO;
+    [self.photoLoadingView removeFromSuperview];
+    self.photoLoadingView = nil;
+}
+
+/// 开始一次选图处理：记代次并挂超时看门狗。回调丢失/迟到都不会
+/// 让转圈永久卡住，旧代次的迟到回调也不会覆盖新结果。
+- (NSUInteger)beginPhotoProcessing {
+    NSUInteger generation = ++self.photoPickGeneration;
+    self.photoProcessing = YES;
+    [self showPhotoLoading:@"正在处理图片…"];
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(45 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (weakSelf.photoPickGeneration != generation ||
+            !weakSelf.photoProcessing) return;
+        [weakSelf finishPickedWallpaperSaved:NO
+            failureMessage:@"读取图片超时，请重试。"];
+    });
+    return generation;
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self.tableView reloadData];
+}
+
+- (void)viewWillTransitionToSize:(CGSize)size
+       withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator {
+    [super viewWillTransitionToSize:size withTransitionCoordinator:coordinator];
+    __weak typeof(self) weakSelf = self;
+    [coordinator animateAlongsideTransition:nil
+                                 completion:^(id<UIViewControllerTransitionCoordinatorContext> context) {
+        [weakSelf.tableView reloadData];
+    }];
+}
+
+/// 网格几何：3 列九套风景（行数按主题数算），预览为竖版小壁纸比例，下方主题名。
+- (CGFloat)themeCellWidth {
+    CGFloat available = CGRectGetWidth(self.tableView.bounds) - 32.0 - 32.0;
+    return MAX(56.0, (available - 12.0 * 2.0) / 3.0);
+}
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
+    return 3;
+}
+
+- (NSString *)tableView:(UITableView *)tableView
+titleForHeaderInSection:(NSInteger)section {
+    if (section == 0) return @"主题";
+    return section == 1 ? @"自定义图片" : @"背景透明度";
+}
+
+- (NSString *)tableView:(UITableView *)tableView
+titleForFooterInSection:(NSInteger)section {
+    if (section == 0) {
+        return @"点主题立即换桌面背景并记住选择，同时清除相册图片；"
+               @"从相册选图则取消主题。恢复默认回到原渐变。";
+    }
+    if (section == 2) {
+        return @"不透明度 20%–100%，默认 100%。自定义图片与动态 GIF "
+               @"都会等比填充裁切、居中适配屏幕，不拉伸、不留边；"
+               @"横屏 / iPad 旋转后自动重新适配。";
+    }
+    return nil;
+}
+
+- (NSInteger)tableView:(UITableView *)tableView
+ numberOfRowsInSection:(NSInteger)section {
+    if (section == 0) return 1;
+    return section == 1 ? 3 : 1;
+}
+
+- (CGFloat)tableView:(UITableView *)tableView
+heightForRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (indexPath.section == 0) {
+        CGFloat cellWidth = [self themeCellWidth];
+        NSInteger rows = ([LCNPSettings wallpaperThemes].count + 2) / 3;
+        return 16.0 + rows * (cellWidth * 1.3 + 22.0)
+            + (rows - 1) * 12.0 + 8.0;
+    }
+    if (indexPath.section == 2) return 76.0;
+    return UITableViewAutomaticDimension;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView
+         cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (indexPath.section == 0) {
+        UITableViewCell *cell = LCNPCell(tableView, @"LCNPThemeGridCell",
+                                         UITableViewCellStyleDefault);
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        cell.accessoryView = nil;
+        cell.accessoryType = UITableViewCellAccessoryNone;
+        cell.textLabel.text = nil;
+        cell.detailTextLabel.text = nil;
+        for (UIView *subview in [cell.contentView.subviews copy]) {
+            [subview removeFromSuperview];
+        }
+        NSArray<NSDictionary *> *themes = [LCNPSettings wallpaperThemes];
+        NSString *selectedID = [LCNPSettings selectedWallpaperThemeID];
+        BOOL hasPhoto = [LCNPSettings hasCustomWallpaper];
+        CGFloat cellWidth = [self themeCellWidth];
+        CGFloat previewHeight = cellWidth * 1.3;
+        for (NSUInteger index = 0; index < themes.count; index++) {
+            NSDictionary *theme = themes[index];
+            NSInteger column = index % 3;
+            NSInteger row = index / 3;
+            CGFloat x = 16.0 + column * (cellWidth + 12.0);
+            CGFloat y = 16.0 + row * (previewHeight + 22.0 + 12.0);
+            BOOL selected = !hasPhoto &&
+                [theme[@"id"] isEqualToString:selectedID ?: @""];
+            UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom];
+            button.frame = CGRectMake(x, y, cellWidth, previewHeight + 22.0);
+            button.tag = (NSInteger)index;
+            button.accessibilityLabel = theme[@"name"];
+            [button addTarget:self action:@selector(handleThemeTap:)
+                forControlEvents:UIControlEventTouchUpInside];
+            UIView *preview = [[UIView alloc]
+                initWithFrame:CGRectMake(0, 0, cellWidth, previewHeight)];
+            preview.userInteractionEnabled = NO;
+            preview.layer.cornerRadius = 14.0;
+            preview.layer.cornerCurve = kCACornerCurveContinuous;
+            preview.clipsToBounds = YES;
+            preview.layer.borderWidth = selected ? 2.5 : 0.5;
+            preview.layer.borderColor = selected
+                ? [UIColor systemBlueColor].CGColor
+                : [UIColor separatorColor].CGColor;
+            UIImageView *previewImage = [[UIImageView alloc]
+                initWithFrame:preview.bounds];
+            previewImage.image = [LCNPSettings
+                wallpaperThemeImageForID:theme[@"id"] size:preview.bounds.size];
+            previewImage.contentMode = UIViewContentModeScaleAspectFill;
+            previewImage.clipsToBounds = YES;
+            [preview addSubview:previewImage];
+            [button addSubview:preview];
+            if (selected) {
+                UIImageView *check = [[UIImageView alloc] initWithImage:
+                    [UIImage systemImageNamed:@"checkmark.circle.fill"]];
+                check.tintColor = [UIColor systemBlueColor];
+                check.backgroundColor = [UIColor whiteColor];
+                check.layer.cornerRadius = 11.0;
+                check.clipsToBounds = YES;
+                check.frame = CGRectMake(cellWidth - 24.0, 4.0, 22.0, 22.0);
+                check.userInteractionEnabled = NO;
+                [button addSubview:check];
+            }
+            UILabel *name = [[UILabel alloc]
+                initWithFrame:CGRectMake(0, previewHeight + 2.0,
+                                         cellWidth, 18.0)];
+            name.text = theme[@"name"];
+            name.font = selected
+                ? [UIFont systemFontOfSize:13.0 weight:UIFontWeightSemibold]
+                : [UIFont systemFontOfSize:13.0];
+            name.textColor = selected
+                ? [UIColor systemBlueColor] : [UIColor labelColor];
+            name.textAlignment = NSTextAlignmentCenter;
+            name.userInteractionEnabled = NO;
+            [button addSubview:name];
+            [cell.contentView addSubview:button];
+        }
+        return cell;
+    }
+    if (indexPath.section == 2) {
+        UITableViewCell *cell = LCNPCell(tableView,
+            @"LCNPWallpaperOpacityCell", UITableViewCellStyleDefault);
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        cell.accessoryView = nil;
+        cell.accessoryType = UITableViewCellAccessoryNone;
+        cell.textLabel.text = nil;
+        cell.detailTextLabel.text = nil;
+        for (UIView *subview in [cell.contentView.subviews copy]) {
+            [subview removeFromSuperview];
+        }
+        UILabel *title = [[UILabel alloc] init];
+        title.translatesAutoresizingMaskIntoConstraints = NO;
+        title.text = @"不透明度";
+        title.font = [UIFont systemFontOfSize:17.0];
+        title.textColor = [UIColor labelColor];
+        UILabel *value = [[UILabel alloc] init];
+        value.translatesAutoresizingMaskIntoConstraints = NO;
+        value.text = [NSString stringWithFormat:@"%.0f%%",
+            [LCNPSettings wallpaperOpacity] * 100.0];
+        value.font = [UIFont systemFontOfSize:15.0];
+        value.textColor = [UIColor secondaryLabelColor];
+        value.textAlignment = NSTextAlignmentRight;
+        UISlider *slider = [[UISlider alloc] init];
+        slider.translatesAutoresizingMaskIntoConstraints = NO;
+        slider.minimumValue = 0.2;
+        slider.maximumValue = 1.0;
+        slider.value = [LCNPSettings wallpaperOpacity];
+        slider.continuous = YES;
+        [slider addTarget:self
+                   action:@selector(handleWallpaperOpacityChanged:)
+         forControlEvents:UIControlEventValueChanged];
+        [cell.contentView addSubview:title];
+        [cell.contentView addSubview:value];
+        [cell.contentView addSubview:slider];
+        [NSLayoutConstraint activateConstraints:@[
+            [title.leadingAnchor constraintEqualToAnchor:
+                cell.contentView.leadingAnchor constant:16.0],
+            [title.topAnchor constraintEqualToAnchor:
+                cell.contentView.topAnchor constant:10.0],
+            [value.trailingAnchor constraintEqualToAnchor:
+                cell.contentView.trailingAnchor constant:-16.0],
+            [value.centerYAnchor constraintEqualToAnchor:title.centerYAnchor],
+            [value.leadingAnchor constraintGreaterThanOrEqualToAnchor:
+                title.trailingAnchor constant:12.0],
+            [slider.leadingAnchor constraintEqualToAnchor:
+                cell.contentView.leadingAnchor constant:16.0],
+            [slider.trailingAnchor constraintEqualToAnchor:
+                cell.contentView.trailingAnchor constant:-16.0],
+            [slider.topAnchor constraintEqualToAnchor:
+                title.bottomAnchor constant:4.0],
+            [slider.bottomAnchor constraintLessThanOrEqualToAnchor:
+                cell.contentView.bottomAnchor constant:-8.0],
+        ]];
+        self.wallpaperOpacityValueLabel = value;
+        return cell;
+    }
+    UITableViewCell *cell = LCNPCell(tableView, @"LCNPThemeActionCell",
+                                     UITableViewCellStyleSubtitle);
+    cell.accessoryView = nil;
+    cell.accessoryType = UITableViewCellAccessoryNone;
+    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+    if (indexPath.row == 0) {
+        LCNPConfigureNativeCell(cell,
+            LCNPSymbolSquareImage(@"photo.on.rectangle.angled",
+                [UIColor systemPinkColor]),
+            @"从相册选择图片",
+            [LCNPSettings hasCustomWallpaper]
+                ? @"已设置图片，点按更换" : @"用自己的图片作桌面背景，支持动态 GIF");
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    } else if (indexPath.row == 1) {
+        LCNPConfigureNativeCell(cell,
+            LCNPSymbolSquareImage(@"folder",
+                [UIColor systemBlueColor]),
+            @"从文件选择 GIF",
+            @"选动态 GIF 作桌面背景");
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    } else {
+        LCNPConfigureNativeCell(cell,
+            LCNPSymbolSquareImage(@"arrow.counterclockwise",
+                [UIColor systemGrayColor]),
+            @"恢复默认背景", @"清除自定义图片与主题");
+        if (![LCNPSettings hasCustomWallpaper] &&
+            [LCNPSettings selectedWallpaperThemeID].length == 0 &&
+            [LCNPSettings wallpaperOpacity] >= 0.999) {
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        }
+    }
+    return cell;
+}
+
+- (void)handleWallpaperOpacityChanged:(UISlider *)sender {
+    CGFloat opacity = LCNPClamp(sender.value, 0.2, 1.0);
+    [LCNPSettings setWallpaperOpacity:opacity];
+    self.wallpaperOpacityValueLabel.text =
+        [NSString stringWithFormat:@"%.0f%%", opacity * 100.0];
+    [[LCNPDesktopManager sharedManager] applyWallpaperOpacity];
+}
+
+- (void)handleThemeTap:(UIButton *)sender {
+    @try {
+        NSArray<NSDictionary *> *themes = [LCNPSettings wallpaperThemes];
+        if (sender.tag < 0 || sender.tag >= (NSInteger)themes.count) return;
+        // 主题与相册图二选一：选主题先清图片，清不掉不假装已换。
+        if ([LCNPSettings hasCustomWallpaper] &&
+            ![LCNPSettings setCustomWallpaperData:nil]) {
+            LCNPShowAlert(self, @"设置失败", @"清除相册图片失败，请重试。");
+            return;
+        }
+        [LCNPSettings setSelectedWallpaperThemeID:
+            themes[sender.tag][@"id"]];
+        [[LCNPDesktopManager sharedManager] applyModuleSettings];
+        [self.tableView reloadData];
+    } @catch (NSException *exception) {
+        LCNPShowAlert(self, @"设置失败", @"设置主题时出错，请重试。");
+    }
+}
+
+- (void)tableView:(UITableView *)tableView
+didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if (indexPath.section != 1) return;
+    if (indexPath.row == 0) {
+        if (self.photoLoading) return;
+        [self showPhotoLoading:@"正在打开相册…"];
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            PHPickerConfiguration *config = [[PHPickerConfiguration alloc] init];
+            config.selectionLimit = 1;
+            config.filter = [PHPickerFilter imagesFilter];
+            config.preferredAssetRepresentationMode =
+                PHPickerConfigurationAssetRepresentationModeCompatible;
+            PHPickerViewController *picker =
+                [[PHPickerViewController alloc] initWithConfiguration:config];
+            picker.delegate = weakSelf;
+            [weakSelf presentViewController:picker animated:YES completion:^{
+                [weakSelf hidePhotoLoading];
+            }];
+        });
+        return;
+    }
+    if (indexPath.row == 1) {
+        if (self.photoLoading) return;
+        [self showPhotoLoading:@"正在打开文件…"];
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            UIDocumentPickerViewController *picker =
+                [[UIDocumentPickerViewController alloc]
+                    initForOpeningContentTypes:@[UTTypeGIF]
+                                        asCopy:YES];
+            picker.delegate = weakSelf;
+            picker.allowsMultipleSelection = NO;
+            [weakSelf presentViewController:picker animated:YES completion:^{
+                [weakSelf hidePhotoLoading];
+            }];
+        });
+        return;
+    }
+    if (![LCNPSettings hasCustomWallpaper] &&
+        [LCNPSettings selectedWallpaperThemeID].length == 0 &&
+        [LCNPSettings wallpaperOpacity] >= 0.999) return;
+    if ([LCNPSettings setCustomWallpaperData:nil]) {
+        [LCNPSettings setSelectedWallpaperThemeID:nil];
+        [LCNPSettings setWallpaperOpacity:1.0];
+        [[LCNPDesktopManager sharedManager] applyModuleSettings];
+        [self.tableView reloadData];
+    } else {
+        LCNPShowAlert(self, @"恢复失败", @"清除自定义背景失败，请重试。");
+    }
+}
+
+- (void)finishPickedWallpaperSaved:(BOOL)saved
+                      failureMessage:(NSString *)failureMessage {
+    if (!self.photoProcessing) return;
+    self.photoProcessing = NO;
+    self.photoPickGeneration++;
+    [self hidePhotoLoading];
+    if (!saved) {
+        LCNPShowAlert(self, @"设置失败", failureMessage);
+        return;
+    }
+    [LCNPSettings setSelectedWallpaperThemeID:nil];
+    [[LCNPDesktopManager sharedManager] applyModuleSettings];
+    [self.tableView reloadData];
+}
+
+- (void)processPickedGIFData:(NSData *)data {
+    NSUInteger generation = self.photoPickGeneration;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        BOOL animated = [LCNPSettings isAnimatedGIFData:data];
+        BOOL saved = animated &&
+            data.length <= 16 * 1024 * 1024 &&
+            [LCNPSettings setCustomWallpaperData:data];
+        NSString *message = !animated
+            ? @"请选择动态 GIF。"
+            : @"GIF 太大或无法保存，请换一个（16 MB 以内）。";
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (weakSelf.photoPickGeneration != generation) return;
+            [weakSelf finishPickedWallpaperSaved:saved
+                                  failureMessage:message];
+        });
+    });
+}
+
+- (void)processPickedImage:(UIImage *)image {
+    NSUInteger generation = self.photoPickGeneration;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @try {
+            CGFloat longEdge = MAX(image.size.width, image.size.height);
+            UIImage *output = image;
+            if (longEdge > 1600.0) {
+                CGFloat scale = 1600.0 / longEdge;
+                CGSize size = CGSizeMake(MAX(1.0, image.size.width * scale),
+                                         MAX(1.0, image.size.height * scale));
+                UIGraphicsImageRendererFormat *format =
+                    [UIGraphicsImageRendererFormat defaultFormat];
+                format.scale = 1.0;
+                format.opaque = YES;
+                UIGraphicsImageRenderer *renderer =
+                    [[UIGraphicsImageRenderer alloc] initWithSize:size format:format];
+                output = [renderer imageWithActions:
+                    ^(UIGraphicsImageRendererContext *context) {
+                        [image drawInRect:CGRectMake(0, 0, size.width, size.height)];
+                    }];
+            }
+            NSData *data = UIImageJPEGRepresentation(output, 0.82);
+            BOOL saved = data.length > 0 &&
+                data.length <= 8 * 1024 * 1024 &&
+                [LCNPSettings setCustomWallpaperData:data];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (weakSelf.photoPickGeneration != generation) return;
+                [weakSelf finishPickedWallpaperSaved:saved
+                    failureMessage:@"图片太大或无法保存，请换一张。"];
+            });
+        } @catch (NSException *exception) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (weakSelf.photoPickGeneration != generation) return;
+                [weakSelf finishPickedWallpaperSaved:NO
+                    failureMessage:@"设置背景时出错，请重试。"];
+            });
+        }
+    });
+}
+
+- (void)documentPicker:(UIDocumentPickerViewController *)controller
+    didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    NSURL *url = urls.firstObject;
+    if (url == nil) { [self hidePhotoLoading]; return; }
+    NSUInteger generation = [self beginPhotoProcessing];
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        BOOL scoped = [url startAccessingSecurityScopedResource];
+        NSData *data = [NSData dataWithContentsOfURL:url];
+        if (scoped) [url stopAccessingSecurityScopedResource];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (weakSelf.photoPickGeneration != generation) return;
+            if (data.length == 0) {
+                [weakSelf finishPickedWallpaperSaved:NO
+                    failureMessage:@"没有读到所选 GIF。"];
+                return;
+            }
+            [weakSelf processPickedGIFData:data];
+        });
+    });
+}
+
+- (void)documentPickerWasCancelled:
+    (UIDocumentPickerViewController *)controller {
+    [self hidePhotoLoading];
+}
+
+- (void)picker:(PHPickerViewController *)picker
+didFinishPicking:(NSArray<PHPickerResult *> *)results {
+    NSItemProvider *provider = results.firstObject.itemProvider;
+    if (provider == nil) {
+        [picker dismissViewControllerAnimated:YES completion:nil];
+        [self hidePhotoLoading];
+        return;
+    }
+    NSUInteger generation = [self beginPhotoProcessing];
+    __weak typeof(self) weakSelf = self;
+    [picker dismissViewControllerAnimated:YES completion:^{
+        // 处理可能已在关闭动画期间完成并收起转圈：只有仍在处理
+        // 才补显，绝不能在完成后把转圈重新挂上（此前卡死根源）。
+        if (weakSelf.photoProcessing &&
+            weakSelf.photoPickGeneration == generation) {
+            [weakSelf showPhotoLoading:@"正在处理图片…"];
+        }
+    }];
+    // 动态 GIF 必须拿原始数据：走 UIImage 再转 JPEG 只剩第一帧。
+    NSString *gifType = UTTypeGIF.identifier;
+    if ([provider hasItemConformingToTypeIdentifier:gifType]) {
+        [provider loadDataRepresentationForTypeIdentifier:gifType
+            completionHandler:^(NSData *data, NSError *error) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (weakSelf.photoPickGeneration != generation) return;
+                    if (data.length == 0) {
+                        [weakSelf finishPickedWallpaperSaved:NO
+                            failureMessage:@"没有读到所选 GIF。"];
+                        return;
+                    }
+                    if ([LCNPSettings isAnimatedGIFData:data]) {
+                        [weakSelf processPickedGIFData:data];
+                        return;
+                    }
+                    UIImage *image = [UIImage imageWithData:data];
+                    if (image == nil) {
+                        [weakSelf finishPickedWallpaperSaved:NO
+                            failureMessage:@"没有读到所选图片。"];
+                        return;
+                    }
+                    [weakSelf processPickedImage:image];
+                });
+            }];
+        return;
+    }
+    // 静态图优先拿原始数据自己解码，比 loadObjectOfClass:UIImage
+    // 在容器环境里更可靠；拿不到再退回 loadObject 兜底一次。
+    [provider loadDataRepresentationForTypeIdentifier:UTTypeImage.identifier
+        completionHandler:^(NSData *data, NSError *error) {
+            UIImage *image = data.length > 0
+                ? [UIImage imageWithData:data] : nil;
+            if (image != nil) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (weakSelf.photoPickGeneration != generation) return;
+                    [weakSelf processPickedImage:image];
+                });
+                return;
+            }
+            if (![provider canLoadObjectOfClass:[UIImage class]]) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (weakSelf.photoPickGeneration != generation) return;
+                    [weakSelf finishPickedWallpaperSaved:NO
+                        failureMessage:@"没有读到所选图片。"];
+                });
+                return;
+            }
+            [provider loadObjectOfClass:[UIImage class]
+                      completionHandler:^(id<NSItemProviderReading> object,
+                                          NSError *loadError) {
+                UIImage *loaded = [object isKindOfClass:[UIImage class]]
+                    ? (UIImage *)object : nil;
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (weakSelf.photoPickGeneration != generation) return;
+                    if (loaded == nil) {
+                        [weakSelf finishPickedWallpaperSaved:NO
+                            failureMessage:@"没有读到所选图片。"];
+                        return;
+                    }
+                    [weakSelf processPickedImage:loaded];
+                });
+            }];
+        }];
+}
+
+@end
+
+#pragma mark - 悬浮球设置页
+
+@interface LCNPFloatingBallSettingsViewController ()
+- (void)applyBallSettings;
+- (void)configureBallTripleSwitchCell:(UITableViewCell *)cell;
+- (void)configureBallPairCell:(UITableViewCell *)cell
+                     leftKind:(NSInteger)leftKind
+                    rightKind:(NSInteger)rightKind;
+- (void)presentBallOptionKind:(NSInteger)kind
+                   sourceView:(UIView *)sourceView
+                   sourceRect:(CGRect)sourceRect;
+@end
+
+@implementation LCNPFloatingBallSettingsViewController
+
+- (instancetype)init {
+    return [super initWithStyle:UITableViewStyleInsetGrouped];
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    LCNPApplyNativeTableStyle(self, @"悬浮球", nil);
+    [self lcnp_installEdgeSwipeBackWithTarget:nil action:NULL];
+    self.navigationItem.largeTitleDisplayMode =
+        UINavigationItemLargeTitleDisplayModeAlways;
+}
+
+- (void)lcnp_refreshPage { [self.tableView reloadData]; }
+- (void)applyBallSettings {
+    [[LCNPFloatingBallManager sharedManager] applyEnabledSetting];
+}
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 3; }
+- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
+    return @[@"开关与手势", @"大小与透明度", @"贴边、闲置与红点"][section];
+}
+- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    if (section != 2) return nil;
+    return @"闲置隐藏后摸屏幕恢复；红点闪烁为悬浮球中心红点呼吸闪烁。";
+}
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    return [@[@6, @1, @2][section] integerValue];
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView
+         cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    UITableViewCell *cell = LCNPCell(tableView, @"LCNPBallSettingsCell",
+                                     UITableViewCellStyleSubtitle);
+    cell.accessoryView = nil;
+    cell.accessoryType = UITableViewCellAccessoryNone;
+    cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    [[cell.contentView viewWithTag:9101] removeFromSuperview];
+    NSString *title = nil;
+    NSString *detail = nil;
+    UISwitch *toggle = nil;
+    if (indexPath.section == 0) {
+        NSArray *rows = @[
+            @[@"显示悬浮球", @"桌面、多任务与经典模式都显示"],
+            @[@"单击", @"展开/收起竖列（运行应用、首页、设置）"],
+            @[@"双击", @"打开应用切换卡，不展开竖列"],
+            @[@"长按", @"按住 0.5 秒关闭全部应用并回桌面"],
+            @[@"拖动", @"松手按速度吸附左/右/上/下四边"],
+            @[@"竖列", @"竖列表点击切换，点首页回桌面，点设置进设置页。长按图标或红叉关闭该应用！"],
+        ];
+        title = rows[indexPath.row][0];
+        detail = rows[indexPath.row][1];
+        if (indexPath.row == 0) {
+            toggle = [[UISwitch alloc] init];
+            toggle.tag = 100;
+            toggle.on = [LCNPSettings floatingBallEnabled];
+        }
+    }
+    // 大小/不透明度一排两列、吸附/隐藏等待一排两列：
+    // 不直接显示选项，点左右任一列弹出选择。
+    if (indexPath.section == 1) {
+        [self configureBallPairCell:cell leftKind:0 rightKind:1];
+        return cell;
+    }
+    if (indexPath.section == 2 && indexPath.row == 0) {
+        [self configureBallTripleSwitchCell:cell];
+        return cell;
+    }
+    if (indexPath.section == 2 && indexPath.row == 1) {
+        [self configureBallPairCell:cell leftKind:2 rightKind:3];
+        return cell;
+    }
+    LCNPConfigureNativeCell(cell,
+        LCNPSymbolSquareImage(@"circle.circle.fill",
+                              [UIColor systemOrangeColor]), title, detail);
+    if (toggle != nil) {
+        [toggle addTarget:self action:@selector(handleBallSwitch:)
+            forControlEvents:UIControlEventValueChanged];
+        cell.accessoryView = toggle;
+    }
+    return cell;
+}
+
+- (void)handleBallSwitch:(UISwitch *)sender {
+    switch (sender.tag) {
+        case 100: [LCNPSettings setFloatingBallEnabled:sender.isOn]; break;
+        case 300: [LCNPSettings setFloatingBallIdleHideEnabled:sender.isOn]; break;
+        case 400: [LCNPSettings setFloatingBallEdgeSnapEnabled:sender.isOn]; break;
+        default: [LCNPSettings setFloatingBallRedDotBlinkEnabled:sender.isOn]; break;
+    }
+    [self applyBallSettings];
+}
+
+
+- (void)configureBallPairCell:(UITableViewCell *)cell
+                     leftKind:(NSInteger)leftKind
+                    rightKind:(NSInteger)rightKind {
+    cell.contentConfiguration = nil;
+    cell.textLabel.hidden = YES;
+    cell.detailTextLabel.hidden = YES;
+    cell.imageView.hidden = YES;
+    cell.backgroundColor = [UIColor colorWithDynamicProvider:
+        ^UIColor *(UITraitCollection *traits) {
+        return traits.userInterfaceStyle == UIUserInterfaceStyleDark
+            ? [UIColor colorWithWhite:1.0 alpha:0.14]
+            : [UIColor colorWithWhite:1.0 alpha:0.62];
+    }];
+
+    UIView *container = [[UIView alloc] init];
+    container.tag = 9101;
+    container.translatesAutoresizingMaskIntoConstraints = NO;
+    [cell.contentView addSubview:container];
+
+    // 左右两列等宽：上标题、下当前值带箭头，点列弹出选项。
+    NSArray<NSNumber *> *kinds = @[@(leftKind), @(rightKind)];
+    NSMutableArray<UIView *> *columns = [NSMutableArray array];
+    for (NSNumber *kindNumber in kinds) {
+        NSInteger kind = kindNumber.integerValue;
+        NSString *title = kind == 0 ? @"大小"
+            : kind == 1 ? @"不透明度"
+            : kind == 2 ? @"吸附等待" : @"隐藏等待";
+        NSString *detail = kind == 0
+            ? [NSString stringWithFormat:@"%.0f",
+                [LCNPSettings floatingBallDiameter]]
+            : kind == 1
+            ? [NSString stringWithFormat:@"%.0f%%",
+                [LCNPSettings floatingBallOpacity] * 100.0]
+            : kind == 2
+            ? [NSString stringWithFormat:@"%.0f 秒",
+                [LCNPSettings floatingBallEdgeSnapDelay]]
+            : [NSString stringWithFormat:@"%.0f 秒",
+                [LCNPSettings floatingBallIdleHideDelay]];
+        NSMutableAttributedString *text = [[NSMutableAttributedString alloc]
+            initWithString:[NSString stringWithFormat:@"%@\n%@ ›",
+                title, detail]];
+        [text addAttributes:@{
+            NSFontAttributeName: [UIFont systemFontOfSize:16.0],
+            NSForegroundColorAttributeName: [UIColor labelColor],
+        } range:NSMakeRange(0, title.length)];
+        [text addAttributes:@{
+            NSFontAttributeName: [UIFont systemFontOfSize:14.0],
+            NSForegroundColorAttributeName: [UIColor secondaryLabelColor],
+        } range:NSMakeRange(title.length + 1,
+                            text.length - title.length - 1)];
+        UIButton *button = [UIButton buttonWithType:UIButtonTypeCustom];
+        button.tag = 210 + kind;
+        [button setAttributedTitle:text forState:UIControlStateNormal];
+        button.titleLabel.numberOfLines = 2;
+        button.titleLabel.textAlignment = NSTextAlignmentCenter;
+        button.accessibilityLabel =
+            [NSString stringWithFormat:@"%@，%@", title, detail];
+        [button addTarget:self action:@selector(handleBallPairTap:)
+            forControlEvents:UIControlEventTouchUpInside];
+        [columns addObject:button];
+    }
+    UIStackView *rowStack = [[UIStackView alloc]
+        initWithArrangedSubviews:columns];
+    rowStack.axis = UILayoutConstraintAxisHorizontal;
+    rowStack.alignment = UIStackViewAlignmentCenter;
+    rowStack.distribution = UIStackViewDistributionFillEqually;
+    rowStack.spacing = 8.0;
+    rowStack.translatesAutoresizingMaskIntoConstraints = NO;
+    [container addSubview:rowStack];
+    [NSLayoutConstraint activateConstraints:@[
+        [container.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor
+                                            constant:10.0],
+        [container.leadingAnchor
+            constraintEqualToAnchor:cell.contentView.leadingAnchor
+                           constant:16.0],
+        [container.trailingAnchor
+            constraintEqualToAnchor:cell.contentView.trailingAnchor
+                           constant:-16.0],
+        [container.bottomAnchor
+            constraintEqualToAnchor:cell.contentView.bottomAnchor
+                           constant:-12.0],
+        [rowStack.topAnchor constraintEqualToAnchor:container.topAnchor],
+        [rowStack.leadingAnchor constraintEqualToAnchor:container.leadingAnchor],
+        [rowStack.trailingAnchor
+            constraintEqualToAnchor:container.trailingAnchor],
+        [rowStack.bottomAnchor constraintEqualToAnchor:container.bottomAnchor],
+    ]];
+}
+
+- (void)handleBallPairTap:(UIButton *)sender {
+    [self presentBallOptionKind:sender.tag - 210
+                     sourceView:sender
+                     sourceRect:sender.bounds];
+}
+
+- (void)configureBallTripleSwitchCell:(UITableViewCell *)cell {
+    cell.contentConfiguration = nil;
+    cell.textLabel.hidden = YES;
+    cell.detailTextLabel.hidden = YES;
+    cell.imageView.hidden = YES;
+    cell.backgroundColor = [UIColor colorWithDynamicProvider:
+        ^UIColor *(UITraitCollection *traits) {
+        return traits.userInterfaceStyle == UIUserInterfaceStyleDark
+            ? [UIColor colorWithWhite:1.0 alpha:0.14]
+            : [UIColor colorWithWhite:1.0 alpha:0.62];
+    }];
+
+    UIView *container = [[UIView alloc] init];
+    container.tag = 9101;
+    container.translatesAutoresizingMaskIntoConstraints = NO;
+    [cell.contentView addSubview:container];
+
+    // 贴边吸附 / 闲置隐藏 / 红点闪烁三开关一排、等宽三列：
+    // 每列上标题下开关居中，沿用原 tag、存值与处理。
+    NSArray<NSString *> *titles = @[@"贴边吸附", @"闲置隐藏", @"红点闪烁"];
+    NSArray<NSNumber *> *tags = @[@400, @300, @500];
+    NSArray<NSNumber *> *states = @[
+        @([LCNPSettings floatingBallEdgeSnapEnabled]),
+        @([LCNPSettings floatingBallIdleHideEnabled]),
+        @([LCNPSettings floatingBallRedDotBlinkEnabled]),
+    ];
+    NSMutableArray<UIView *> *columns = [NSMutableArray array];
+    for (NSInteger i = 0; i < (NSInteger)titles.count; i++) {
+        UILabel *label = [[UILabel alloc] init];
+        label.text = titles[i];
+        label.font = [UIFont systemFontOfSize:15.0];
+        label.textColor = [UIColor labelColor];
+        label.textAlignment = NSTextAlignmentCenter;
+        label.adjustsFontSizeToFitWidth = YES;
+        label.minimumScaleFactor = 0.8;
+        UISwitch *toggle = [[UISwitch alloc] init];
+        toggle.tag = tags[i].integerValue;
+        toggle.on = states[i].boolValue;
+        toggle.accessibilityLabel = titles[i];
+        [toggle addTarget:self action:@selector(handleBallSwitch:)
+            forControlEvents:UIControlEventValueChanged];
+        UIStackView *column = [[UIStackView alloc]
+            initWithArrangedSubviews:@[label, toggle]];
+        column.axis = UILayoutConstraintAxisVertical;
+        column.alignment = UIStackViewAlignmentCenter;
+        column.spacing = 6.0;
+        [columns addObject:column];
+    }
+    UIStackView *rowStack = [[UIStackView alloc]
+        initWithArrangedSubviews:columns];
+    rowStack.axis = UILayoutConstraintAxisHorizontal;
+    rowStack.alignment = UIStackViewAlignmentCenter;
+    rowStack.distribution = UIStackViewDistributionFillEqually;
+    rowStack.spacing = 8.0;
+    rowStack.translatesAutoresizingMaskIntoConstraints = NO;
+    [container addSubview:rowStack];
+    [NSLayoutConstraint activateConstraints:@[
+        [container.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor
+                                            constant:10.0],
+        [container.leadingAnchor
+            constraintEqualToAnchor:cell.contentView.leadingAnchor
+                           constant:16.0],
+        [container.trailingAnchor
+            constraintEqualToAnchor:cell.contentView.trailingAnchor
+                           constant:-16.0],
+        [container.bottomAnchor
+            constraintEqualToAnchor:cell.contentView.bottomAnchor
+                           constant:-12.0],
+        [rowStack.topAnchor constraintEqualToAnchor:container.topAnchor],
+        [rowStack.leadingAnchor constraintEqualToAnchor:container.leadingAnchor],
+        [rowStack.trailingAnchor
+            constraintEqualToAnchor:container.trailingAnchor],
+        [rowStack.bottomAnchor constraintEqualToAnchor:container.bottomAnchor],
+    ]];
+}
+
+- (void)tableView:(UITableView *)tableView
+didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+}
+
+- (void)presentBallOptionKind:(NSInteger)kind
+                   sourceView:(UIView *)sourceView
+                   sourceRect:(CGRect)sourceRect {
+    BOOL isSize = (kind == 0);
+    BOOL isOpacity = (kind == 1);
+    BOOL isEdge = (kind == 2);
+
+    NSString *title = isSize ? @"大小"
+        : isOpacity ? @"不透明度"
+        : isEdge ? @"吸附等待" : @"隐藏等待";
+    NSArray<NSNumber *> *options = isSize
+        ? @[@36, @48, @60, @72]
+        : isOpacity ? @[@0.30, @0.50, @0.80, @1.0]
+        : isEdge ? @[@1, @3, @5, @8, @10]
+                 : @[@1, @3, @5, @8, @10];
+    CGFloat current = isSize ? [LCNPSettings floatingBallDiameter]
+        : isOpacity ? [LCNPSettings floatingBallOpacity]
+        : isEdge ? [LCNPSettings floatingBallEdgeSnapDelay]
+                 : [LCNPSettings floatingBallIdleHideDelay];
+    CGFloat tolerance = isOpacity ? 0.0051 : 0.51;
+
+    UIAlertController *sheet = [UIAlertController
+        alertControllerWithTitle:title message:nil
+                  preferredStyle:UIAlertControllerStyleActionSheet];
+    __weak typeof(self) weakSelf = self;
+    for (NSNumber *option in options) {
+        CGFloat value = option.doubleValue;
+        NSString *label = isOpacity
+            ? [NSString stringWithFormat:@"%.0f%%", value * 100.0]
+            : (isSize ? option.stringValue
+                      : [NSString stringWithFormat:@"%@秒", option.stringValue]);
+        if (fabs(current - value) < tolerance) {
+            label = [@"✓ " stringByAppendingString:label];
+        }
+        [sheet addAction:[UIAlertAction actionWithTitle:label
+            style:UIAlertActionStyleDefault
+            handler:^(UIAlertAction *action) {
+                if (isSize) {
+                    [LCNPSettings setFloatingBallDiameter:value];
+                } else if (isOpacity) {
+                    [LCNPSettings setFloatingBallOpacity:value];
+                } else if (isEdge) {
+                    [LCNPSettings setFloatingBallEdgeSnapDelay:value];
+                } else {
+                    [LCNPSettings setFloatingBallIdleHideDelay:value];
+                }
+                [weakSelf applyBallSettings];
+                [weakSelf.tableView reloadData];
+            }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消"
+        style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.sourceView = sourceView;
+    sheet.popoverPresentationController.sourceRect = sourceRect;
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+@end
+
+#pragma mark - 后台保活设置页（三合一同款）
+
+@interface LCNPKeepAliveSettingsViewController ()
+@end
+
+@implementation LCNPKeepAliveSettingsViewController
+
+- (instancetype)init {
+    return [super initWithStyle:UITableViewStyleInsetGrouped];
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    LCNPApplyNativeTableStyle(self, @"后台保活", nil);
+    [self lcnp_installEdgeSwipeBackWithTarget:nil action:NULL];
+    self.navigationItem.largeTitleDisplayMode =
+        UINavigationItemLargeTitleDisplayModeAlways;
+}
+
+- (void)lcnp_refreshPage { [self.tableView reloadData]; }
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
+    return 1;
+}
+- (NSString *)tableView:(UITableView *)tableView
+titleForHeaderInSection:(NSInteger)section {
+    return @"后台保活";
+}
+- (NSString *)tableView:(UITableView *)tableView
+titleForFooterInSection:(NSInteger)section {
+    // 三合一原说明：时长与省电保护的判定口径照搬。
+    return @"进后台播放无声音频防回收，回前台自动停播且不打断音乐。"
+           @"保活时长点按选择，到时自动停播。最小化省电保护在 LC "
+           @"本体判定：任务关完自动停保活；在 App 内（guest）保活"
+           @"由该 App 进程播放，关掉该 App 即停止。";
+}
+- (NSInteger)tableView:(UITableView *)tableView
+ numberOfRowsInSection:(NSInteger)section {
+    return 3;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView
+         cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    UITableViewCell *cell = LCNPCell(tableView, @"LCNPKeepAliveSettingsCell",
+                                     UITableViewCellStyleSubtitle);
+    cell.accessoryView = nil;
+    cell.accessoryType = UITableViewCellAccessoryNone;
+    cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    NSString *title = nil;
+    NSString *detail = nil;
+    if (indexPath.row == 0) {
+        title = @"后台保活（无声音频）";
+        detail = @"功能开关，关掉切后台会被系统回收";
+        UISwitch *toggle = [[UISwitch alloc] init];
+        toggle.tag = 100;
+        toggle.on = [LCNPSettings backgroundKeepAliveEnabled];
+        [toggle addTarget:self action:@selector(handleKeepAliveSwitch:)
+            forControlEvents:UIControlEventValueChanged];
+        cell.accessoryView = toggle;
+    } else if (indexPath.row == 1) {
+        title = @"保活时长";
+        detail = [self keepAliveDurationName:
+            [LCNPSettings backgroundKeepAliveMinutes]];
+        cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    } else {
+        title = @"最小化省电保护";
+        detail = @"LC 本体里任务关完自动停保活";
+        UISwitch *toggle = [[UISwitch alloc] init];
+        toggle.tag = 101;
+        toggle.on = [LCNPSettings backgroundKeepAlivePowerSaveEnabled];
+        [toggle addTarget:self action:@selector(handleKeepAliveSwitch:)
+            forControlEvents:UIControlEventValueChanged];
+        cell.accessoryView = toggle;
+    }
+    LCNPConfigureNativeCell(cell,
+        LCNPSymbolSquareImage(@"bolt.heart.fill",
+                              [UIColor systemGreenColor]), title, detail);
+    return cell;
+}
+
+- (void)handleKeepAliveSwitch:(UISwitch *)sender {
+    if (sender.tag == 100) {
+        [LCNPSettings setBackgroundKeepAliveEnabled:sender.isOn];
+    } else {
+        [LCNPSettings setBackgroundKeepAlivePowerSaveEnabled:sender.isOn];
+    }
+    // 三合一同款：开关/省电保护切换立刻同步（关掉立刻停播）。
+    [LCNPGuestManager syncBackgroundKeepAlive];
+}
+
+- (NSString *)keepAliveDurationName:(CGFloat)minutes {
+    if (minutes <= 0) return @"无限";
+    if (minutes == 60) return @"1 小时";
+    if (minutes == 120) return @"2 小时";
+    if (minutes == 240) return @"4 小时";
+    return [NSString stringWithFormat:@"%.0f 分钟", minutes];
+}
+
+- (void)tableView:(UITableView *)tableView
+didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if (indexPath.row != 1) return;
+    UIAlertController *sheet = [UIAlertController
+        alertControllerWithTitle:@"保活时长"
+                         message:@"进后台后保活多久，到时自动停播"
+                  preferredStyle:UIAlertControllerStyleActionSheet];
+    __weak typeof(self) weakSelf = self;
+    CGFloat current = [LCNPSettings backgroundKeepAliveMinutes];
+    for (NSNumber *value in @[@0, @15, @30, @60, @120, @240]) {
+        CGFloat minutes = value.doubleValue;
+        NSString *title = [self keepAliveDurationName:minutes];
+        if (current == minutes) {
+            title = [@"✓ " stringByAppendingString:title];
+        }
+        [sheet addAction:[UIAlertAction actionWithTitle:title
+            style:UIAlertActionStyleDefault
+            handler:^(UIAlertAction *action) {
+                [LCNPSettings setBackgroundKeepAliveMinutes:minutes];
+                [weakSelf.tableView reloadData];
+            }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消"
+        style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.sourceView = tableView;
+    sheet.popoverPresentationController.sourceRect =
+        [tableView rectForRowAtIndexPath:indexPath];
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+@end
+
+#pragma mark - 原生设置（同 defaults 逐项补齐）
+
+// 只留多任务、外观、杂项三区，全部写 LC 同一 defaults（standard
+// 或应用组，键名原样）。
+@interface LCNPNativeSettingsViewController ()
+- (NSArray<NSDictionary *> *)nativeSections;
+@end
+
+@implementation LCNPNativeSettingsViewController
+
+- (instancetype)init {
+    return [super initWithStyle:UITableViewStyleInsetGrouped];
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    LCNPApplyNativeTableStyle(self, @"原生设置", nil);
+    [self lcnp_installEdgeSwipeBackWithTarget:nil action:NULL];
+    self.navigationItem.largeTitleDisplayMode =
+        UINavigationItemLargeTitleDisplayModeNever;
+}
+
+- (NSUserDefaults *)defaultsForStore:(NSString *)store {
+    return [store isEqualToString:@"group"]
+        ? [LCNPEnv pluginDefaults]
+        : [NSUserDefaults standardUserDefaults];
+}
+- (BOOL)boolForRow:(NSDictionary *)row {
+    id value = [[self defaultsForStore:row[@"store"]]
+        objectForKey:row[@"key"]];
+    return [value isKindOfClass:[NSNumber class]]
+        ? [value boolValue] : [row[@"default"] boolValue];
+}
+- (void)setValue:(id)value forRow:(NSDictionary *)row {
+    NSUserDefaults *defaults = [self defaultsForStore:row[@"store"]];
+    if (value != nil) [defaults setObject:value forKey:row[@"key"]];
+    else [defaults removeObjectForKey:row[@"key"]];
+    [defaults synchronize];
+}
+
+- (NSDictionary *)toggleRow:(NSString *)title detail:(NSString *)detail
+                        key:(NSString *)key store:(NSString *)store
+                    default:(BOOL)defaultValue
+                     symbol:(NSString *)symbol color:(UIColor *)color {
+    return @{@"kind": @"toggle", @"title": title, @"detail": detail ?: @"",
+             @"key": key, @"store": store, @"default": @(defaultValue),
+             @"symbol": symbol, @"color": color};
+}
+- (NSArray<NSDictionary *> *)nativeSections {
+    NSMutableArray<NSDictionary *> *sections = [NSMutableArray array];
+    // 多任务（LCMultitaskSettingView 逐项）。多任务模式（虚拟窗口）、
+    // 默认以多任务模式启动、默认最大化多任务窗口、隐藏折叠 Dock
+    // 四项由插件固定：桌面/切换卡/最大化只在虚拟窗口成立、原生灰坞
+    // 由悬浮竖列替代，ensureMultitaskLaunchDefaults 会强制写回，
+    // 这里不再提供改了也会被写回的假开关入口。
+    NSMutableArray<NSDictionary *> *multitaskRows = [NSMutableArray array];
+    if ([[self defaultsForStore:@"standard"]
+            boolForKey:@"LCLaunchMultitaskMaximized"]) {
+        [multitaskRows addObject:[self toggleRow:@"单窗口模式"
+            detail:@"" key:@"LCMaxOneAppOnStage" store:@"group"
+            default:NO symbol:@"rectangle.on.rectangle"
+            color:[UIColor systemPurpleColor]]];
+    }
+    [multitaskRows addObject:[self toggleRow:@"自动结束画中画模式"
+        detail:@"" key:@"LCAutoEndPiP" store:@"group" default:NO
+        symbol:@"pip.exit" color:[UIColor systemPinkColor]]];
+    NSDictionary *skipRow = [self toggleRow:@"跳过终止提示"
+        detail:@"" key:@"LCSkipTerminatedScreen" store:@"group"
+        default:NO symbol:@"exclamationmark.triangle"
+        color:[UIColor systemOrangeColor]];
+    [multitaskRows addObject:skipRow];
+    if ([self boolForRow:skipRow]) {
+        [multitaskRows addObject:[self
+            toggleRow:@"终止后自动重新启动应用" detail:@""
+            key:@"LCRestartTerminatedApp" store:@"group" default:NO
+            symbol:@"arrow.clockwise" color:[UIColor systemGreenColor]]];
+    }
+    [multitaskRows addObject:[self toggleRow:@"底部窗口栏"
+        detail:@"" key:@"LCMultitaskBottomWindowBar" store:@"group"
+        default:NO symbol:@"dock.rectangle"
+        color:[UIColor systemTealColor]]];
+    [multitaskRows addObject:[self toggleRow:@"重定向URL到LiveContainer"
+        detail:@"" key:@"LCRedirectURLToHost" store:@"group"
+        default:NO symbol:@"link" color:[UIColor systemIndigoColor]]];
+    [multitaskRows addObject:@{
+        @"kind": @"slider", @"title": @"快捷栏宽度",
+        @"detail": @"多任务快捷栏宽度（20–120）",
+        @"key": @"LCDockWidth", @"store": @"group", @"default": @80,
+        @"min": @20, @"max": @120, @"symbol": @"sidebar.left",
+        @"color": [UIColor systemGrayColor]}];
+    [sections addObject:@{
+        @"title": @"多任务",
+        @"footer": @"通过多任务模式可以同时打开多个 App。",
+        @"rows": multitaskRows}];
+
+    [sections addObject:@{
+        @"title": @"外观",
+        @"footer": @"App 横幅的颜色随图标动态变化。",
+        @"rows": @[
+            [self toggleRow:@"动态颜色" detail:@""
+                key:@"dynamicColors" store:@"group" default:YES
+                symbol:@"paintpalette.fill"
+                color:[UIColor systemPinkColor]],
+            [self toggleRow:@"深色模式图标" detail:@"iOS 18 起生效"
+                key:@"darkModeIcon" store:@"group" default:NO
+                symbol:@"moon.fill" color:[UIColor systemIndigoColor]],
+        ]}];
+    [sections addObject:@{
+        @"title": @"杂项", @"footer": @"",
+        @"rows": @[
+            [self toggleRow:@"在App图标外加边框"
+                detail:@"在 App 图标外加 LiveContainer 图标边框"
+                key:@"LCFrameShortcutIcons" store:@"standard" default:NO
+                symbol:@"app.badge" color:[UIColor systemBlueColor]],
+            [self toggleRow:@"静默切换App"
+                detail:@"切换 App 时不确认，未保存数据会丢失"
+                key:@"LCSwitchAppWithoutAsking" store:@"standard"
+                default:NO symbol:@"arrow.left.arrow.right"
+                color:[UIColor systemOrangeColor]],
+            [self toggleRow:@"总是在当前App打开链接"
+                detail:@"打开链接时不询问，自动在当前 App 打开"
+                key:@"LCOpenWebPageWithoutAsking" store:@"standard"
+                default:NO symbol:@"safari" color:[UIColor systemTealColor]],
+            [self toggleRow:@"严格隐藏模式"
+                detail:@""
+                key:@"LCStrictHiding" store:@"group" default:NO
+                symbol:@"eye.slash.fill" color:[UIColor systemGrayColor]],
+            [self toggleRow:@"不签名新App"
+                detail:@"启用期间安装的 App 保持未签名状态"
+                key:@"LCDontSignApp" store:@"group" default:NO
+                symbol:@"signature" color:[UIColor systemRedColor]],
+        ]}];
+    [sections addObject:@{
+        @"title": @"数据",
+        @"footer": @"占用统计与清理都在插件内完成。",
+        @"rows": @[
+            @{@"kind": @"action", @"action": @"storage",
+              @"title": @"存储管理", @"detail": @"查看每个 App 占用的空间",
+              @"symbol": @"internaldrive", @"color": [UIColor systemBlueColor]},
+            @{@"kind": @"action", @"action": @"data",
+              @"title": @"数据管理", @"detail": @"清理缓存、临时文件与数据",
+              @"symbol": @"cylinder.split.1x2",
+              @"color": [UIColor systemPurpleColor]},
+        ]}];
+    return sections;
+}
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
+    return (NSInteger)[self nativeSections].count;
+}
+- (NSString *)tableView:(UITableView *)tableView
+    titleForHeaderInSection:(NSInteger)section {
+    return [self nativeSections][section][@"title"];
+}
+- (NSString *)tableView:(UITableView *)tableView
+    titleForFooterInSection:(NSInteger)section {
+    NSString *footer = [self nativeSections][section][@"footer"];
+    return footer.length > 0 ? footer : nil;
+}
+- (NSInteger)tableView:(UITableView *)tableView
+    numberOfRowsInSection:(NSInteger)section {
+    return (NSInteger)[[self nativeSections][section][@"rows"] count];
+}
+
+- (NSString *)detailForRow:(NSDictionary *)row {
+    NSString *detail = row[@"detail"] ?: @"";
+    if ([row[@"kind"] isEqualToString:@"slider"]) {
+        double value = [[self defaultsForStore:row[@"store"]]
+            objectForKey:row[@"key"]] != nil
+            ? [[self defaultsForStore:row[@"store"]]
+                doubleForKey:row[@"key"]]
+            : [row[@"default"] doubleValue];
+        return [NSString stringWithFormat:@"%.0fpx · %@", value, detail];
+    }
+    return detail;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView
+    cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    UITableViewCell *cell = LCNPCell(tableView, @"LCNPNativeSettingsCell",
+                                     UITableViewCellStyleSubtitle);
+    cell.accessoryView = nil;
+    cell.accessoryType = UITableViewCellAccessoryNone;
+    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+    NSDictionary *row =
+        [self nativeSections][indexPath.section][@"rows"][indexPath.row];
+    LCNPConfigureNativeCell(cell,
+        LCNPSymbolSquareImage(row[@"symbol"], row[@"color"]),
+        row[@"title"], [self detailForRow:row]);
+    if ([row[@"kind"] isEqualToString:@"toggle"]) {
+        UISwitch *toggle = [[UISwitch alloc] init];
+        toggle.tag = indexPath.section * 100 + indexPath.row;
+        toggle.on = [self boolForRow:row];
+        [toggle addTarget:self action:@selector(handleNativeToggle:)
+            forControlEvents:UIControlEventValueChanged];
+        cell.accessoryView = toggle;
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    } else if ([row[@"kind"] isEqualToString:@"slider"]) {
+        UISlider *slider =
+            [[UISlider alloc] initWithFrame:CGRectMake(0, 0, 140, 31)];
+        slider.minimumValue = [row[@"min"] floatValue];
+        slider.maximumValue = [row[@"max"] floatValue];
+        slider.value = [[self defaultsForStore:row[@"store"]]
+            objectForKey:row[@"key"]] != nil
+            ? [[self defaultsForStore:row[@"store"]]
+                floatForKey:row[@"key"]]
+            : [row[@"default"] floatValue];
+        slider.tag = indexPath.section * 100 + indexPath.row;
+        [slider addTarget:self action:@selector(handleNativeSlider:)
+            forControlEvents:UIControlEventValueChanged];
+        cell.accessoryView = slider;
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    } else {
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    }
+    return cell;
+}
+
+- (NSDictionary *)rowForTag:(NSInteger)tag {
+    NSArray<NSDictionary *> *sections = [self nativeSections];
+    NSInteger section = tag / 100;
+    NSInteger rowIndex = tag % 100;
+    if (section < 0 || section >= (NSInteger)sections.count) return nil;
+    NSArray<NSDictionary *> *rows = sections[section][@"rows"];
+    if (rowIndex < 0 || rowIndex >= (NSInteger)rows.count) return nil;
+    return rows[rowIndex];
+}
+
+- (void)handleNativeToggle:(UISwitch *)sender {
+    NSDictionary *row = [self rowForTag:sender.tag];
+    if (row == nil) return;
+    [self setValue:@(sender.isOn) forRow:row];
+    // 条件行（终止后重启等）随开关显隐。
+    [self.tableView reloadData];
+}
+
+- (void)handleNativeSlider:(UISlider *)sender {
+    NSDictionary *row = [self rowForTag:sender.tag];
+    if (row == nil) return;
+    [self setValue:@(sender.value) forRow:row];
+    if (!sender.tracking) [self.tableView reloadData];
+}
+
+- (void)tableView:(UITableView *)tableView
+    didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    NSArray *sections = [self nativeSections];
+    if ((NSUInteger)indexPath.section >= sections.count) return;
+    NSArray *rows = sections[(NSUInteger)indexPath.section][@"rows"];
+    if ((NSUInteger)indexPath.row >= rows.count) return;
+    NSDictionary *row = rows[(NSUInteger)indexPath.row];
+    if (![row[@"kind"] isEqualToString:@"action"]) return;
+    NSString *action = row[@"action"];
+    UIViewController *page = [action isEqualToString:@"storage"]
+        ? LCNPStoragePageCreate() : LCNPDataPageCreate();
+    if (page == nil) return;
+    UINavigationController *wrapper =
+        [[UINavigationController alloc] initWithRootViewController:page];
+    wrapper.modalPresentationStyle = UIModalPresentationFullScreen;
+    __weak UIViewController *weakSelf = self;
+    page.navigationItem.leftBarButtonItem =
+        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone
+                                                 primaryAction:[UIAction actionWithTitle:@"关闭"
+                                                                                  image:nil
+                                                                             identifier:nil
+                                                                                handler:^(__kindof UIAction *a) {
+        [weakSelf dismissViewControllerAnimated:YES completion:nil];
+    }]];
+    [self presentViewController:wrapper animated:YES completion:nil];
+}
+
+@end
+
+#pragma mark - App 更新页（原生 App Store 风）
+
+/// 商店行名称核对：只认全等——去空白/大小写后全等，或
+/// 再去掉标点符号后全等（清洗全等）。包含关系不作确证：
+/// 「果多」包含「果」、「有个果」包含「果」都不是同一份，
+/// 旧包含匹配会把同包名多份的图标/简介串成一份。
+static NSString *LCNPStoreNormalizedName(NSString *name) {
+    NSString *value = [[name ?: @""
+        componentsSeparatedByCharactersInSet:
+            [NSCharacterSet whitespaceAndNewlineCharacterSet]]
+        componentsJoinedByString:@""];
+    return value.lowercaseString;
+}
+static NSString *LCNPStoreCleanedName(NSString *name) {
+    NSString *value = LCNPStoreNormalizedName(name);
+    NSMutableCharacterSet *strip =
+        [NSMutableCharacterSet punctuationCharacterSet];
+    [strip formUnionWithCharacterSet:
+        [NSCharacterSet symbolCharacterSet]];
+    return [[value componentsSeparatedByCharactersInSet:strip]
+        componentsJoinedByString:@""];
+}
+static BOOL LCNPStoreNamesMatch(NSString *a, NSString *b) {
+    NSString *x = LCNPStoreNormalizedName(a);
+    NSString *y = LCNPStoreNormalizedName(b);
+    if (x.length == 0 || y.length == 0) return NO;
+    if ([x isEqualToString:y]) return YES;
+    NSString *cx = LCNPStoreCleanedName(a);
+    NSString *cy = LCNPStoreCleanedName(b);
+    return cx.length > 0 && [cx isEqualToString:cy];
+}
+
+static NSString *LCNPUpdateDateText(NSDate *date) {
+    if (date == nil) return @"";
+    NSCalendar *calendar = [NSCalendar currentCalendar];
+    if ([calendar isDateInToday:date]) return @"今天";
+    if ([calendar isDateInYesterday:date]) return @"昨天";
+    NSDateFormatter *formatter = [[NSDateFormatter alloc] init];
+    formatter.locale = [NSLocale localeWithLocaleIdentifier:@"zh_CN"];
+    NSInteger year = [calendar component:NSCalendarUnitYear fromDate:date];
+    NSInteger nowYear = [calendar component:NSCalendarUnitYear
+                                   fromDate:[NSDate date]];
+    formatter.dateFormat = year == nowYear ? @"M月d日" : @"yyyy年M月d日";
+    return [formatter stringFromDate:date] ?: @"";
+}
+
+static NSDate *LCNPParseSourceDate(NSString *value) {
+    if (value.length == 0) return nil;
+    static NSArray<NSDateFormatter *> *formatters = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSMutableArray *list = [NSMutableArray array];
+        for (NSString *format in @[@"yyyy-MM-dd'T'HH:mm:ssZ",
+                                   @"yyyy-MM-dd'T'HH:mm:ss",
+                                   @"yyyy-MM-dd HH:mm:ss",
+                                   @"yyyy-MM-dd", @"yyyy/MM/dd"]) {
+            NSDateFormatter *formatter = [[NSDateFormatter alloc] init];
+            formatter.locale =
+                [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+            formatter.dateFormat = format;
+            [list addObject:formatter];
+        }
+        formatters = list;
+    });
+    for (NSDateFormatter *formatter in formatters) {
+        NSDate *date = [formatter dateFromString:value];
+        if (date != nil) return date;
+    }
+    return nil;
+}
+
+@interface LCNPAppUpdateCell : UITableViewCell
+@property (nonatomic, strong) UIView *cardView;
+@property (nonatomic, strong) UIImageView *iconView;
+@property (nonatomic, strong) UILabel *nameLabel;
+@property (nonatomic, strong) UILabel *dateLabel;
+@property (nonatomic, strong) UIButton *actionButton;
+/// 原生商店式进度圈：点「更新」后原地显示下载进度，不弹框。
+@property (nonatomic, strong) UIView *progressView;
+@property (nonatomic, strong) CAShapeLayer *progressTrackLayer;
+@property (nonatomic, strong) CAShapeLayer *progressLayer;
+@property (nonatomic, strong) UIImageView *progressSymbolView;
+/// 百分比/排队小字放圈正下方居中对齐，不挡暂停图标。
+@property (nonatomic, strong) UILabel *progressPercentLabel;
+@property (nonatomic, copy) NSString *actionTitle;
+@property (nonatomic, strong) NSDictionary *downloadState;
+@property (nonatomic, strong) UILabel *descriptionLabel;
+@property (nonatomic, strong) UIButton *moreButton;
+@property (nonatomic, strong) UIView *separatorView;
+@property (nonatomic, copy) void (^onAction)(void);
+@property (nonatomic, copy) void (^onMore)(void);
+@property (nonatomic, assign) BOOL expanded;
+@property (nonatomic, assign) BOOL needsMore;
+/// 0 单行整卡 1 首行 2 中间行 3 末行：一张白卡多行，只首末圆角。
+@property (nonatomic, assign) NSInteger cardPosition;
+- (void)configureWithIcon:(UIImage *)icon
+                     name:(NSString *)name
+                     date:(NSString *)date
+              description:(NSString *)description
+              actionTitle:(NSString *)actionTitle
+            downloadState:(NSDictionary *)downloadState
+                 expanded:(BOOL)expanded
+           showsSeparator:(BOOL)showsSeparator
+             cardPosition:(NSInteger)cardPosition;
+- (void)setDownloadState:(NSDictionary *)downloadState;
++ (CGFloat)heightForName:(NSString *)name
+             description:(NSString *)description
+                expanded:(BOOL)expanded
+                   width:(CGFloat)width;
+@end
+
+@implementation LCNPAppUpdateCell
+
+- (instancetype)initWithStyle:(UITableViewCellStyle)style
+              reuseIdentifier:(NSString *)reuseIdentifier {
+    self = [super initWithStyle:style reuseIdentifier:reuseIdentifier];
+    if (self == nil) return nil;
+    self.backgroundColor = [UIColor clearColor];
+    self.contentView.backgroundColor = [UIColor clearColor];
+    self.selectionStyle = UITableViewCellSelectionStyleNone;
+
+    _cardView = [[UIView alloc] init];
+    _cardView.backgroundColor =
+        [UIColor secondarySystemGroupedBackgroundColor];
+    _cardView.layer.cornerCurve = kCACornerCurveContinuous;
+    [self.contentView addSubview:_cardView];
+
+    _iconView = [[UIImageView alloc] init];
+    _iconView.contentMode = UIViewContentModeScaleAspectFill;
+    _iconView.clipsToBounds = YES;
+    _iconView.layer.cornerRadius = 14.0;
+    _iconView.layer.cornerCurve = kCACornerCurveContinuous;
+    [_cardView addSubview:_iconView];
+
+    _nameLabel = [[UILabel alloc] init];
+    _nameLabel.font = [UIFont systemFontOfSize:18.0
+                                        weight:UIFontWeightSemibold];
+    _nameLabel.numberOfLines = 2;
+    [_cardView addSubview:_nameLabel];
+
+    _dateLabel = [[UILabel alloc] init];
+    _dateLabel.font = [UIFont systemFontOfSize:15.0];
+    _dateLabel.textColor = [UIColor secondaryLabelColor];
+    [_cardView addSubview:_dateLabel];
+
+    _actionButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    _actionButton.titleLabel.font =
+        [UIFont systemFontOfSize:15.0 weight:UIFontWeightBold];
+    _actionButton.titleLabel.adjustsFontSizeToFitWidth = YES;
+    _actionButton.titleLabel.minimumScaleFactor = 0.75;
+    _actionButton.titleLabel.numberOfLines = 1;
+    _actionButton.titleLabel.textAlignment = NSTextAlignmentCenter;
+    [_actionButton setTitleColor:[UIColor systemBlueColor]
+                        forState:UIControlStateNormal];
+    _actionButton.backgroundColor = [UIColor tertiarySystemFillColor];
+    _actionButton.layer.cornerRadius = 17.0;
+    _actionButton.layer.cornerCurve = kCACornerCurveContinuous;
+    [_actionButton addTarget:self
+                      action:@selector(actionTapped)
+            forControlEvents:UIControlEventTouchUpInside];
+    [_cardView addSubview:_actionButton];
+
+    _progressView = [[UIView alloc] init];
+    _progressView.userInteractionEnabled = NO;
+    _progressView.hidden = YES;
+    _progressTrackLayer = [CAShapeLayer layer];
+    _progressTrackLayer.fillColor = [UIColor clearColor].CGColor;
+    _progressTrackLayer.strokeColor =
+        [UIColor tertiarySystemFillColor].CGColor;
+    _progressTrackLayer.lineWidth = 2.5;
+    [_progressView.layer addSublayer:_progressTrackLayer];
+    _progressLayer = [CAShapeLayer layer];
+    _progressLayer.fillColor = [UIColor clearColor].CGColor;
+    _progressLayer.strokeColor = [UIColor systemBlueColor].CGColor;
+    _progressLayer.lineWidth = 2.5;
+    _progressLayer.lineCap = kCALineCapRound;
+    [_progressView.layer addSublayer:_progressLayer];
+    _progressSymbolView = [[UIImageView alloc] init];
+    _progressSymbolView.contentMode = UIViewContentModeScaleAspectFit;
+    _progressSymbolView.tintColor = [UIColor systemBlueColor];
+    [_progressView addSubview:_progressSymbolView];
+    _progressPercentLabel = [[UILabel alloc] init];
+    _progressPercentLabel.font = [UIFont systemFontOfSize:11.0
+                                                  weight:UIFontWeightSemibold];
+    _progressPercentLabel.textColor = [UIColor systemBlueColor];
+    _progressPercentLabel.textAlignment = NSTextAlignmentCenter;
+    _progressPercentLabel.adjustsFontSizeToFitWidth = YES;
+    _progressPercentLabel.minimumScaleFactor = 0.8;
+    _progressPercentLabel.hidden = YES;
+    _progressPercentLabel.userInteractionEnabled = NO;
+    [_cardView addSubview:_progressView];
+    [_cardView addSubview:_progressPercentLabel];
+
+    _descriptionLabel = [[UILabel alloc] init];
+    _descriptionLabel.font = [UIFont systemFontOfSize:15.0];
+    _descriptionLabel.textColor = [UIColor secondaryLabelColor];
+    _descriptionLabel.numberOfLines = 0;
+    [_cardView addSubview:_descriptionLabel];
+
+    _moreButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    _moreButton.titleLabel.font = [UIFont systemFontOfSize:15.0];
+    [_moreButton setTitleColor:[UIColor systemBlueColor]
+                      forState:UIControlStateNormal];
+    _moreButton.contentHorizontalAlignment =
+        UIControlContentHorizontalAlignmentRight;
+    [_moreButton addTarget:self
+                    action:@selector(moreTapped)
+          forControlEvents:UIControlEventTouchUpInside];
+    [_cardView addSubview:_moreButton];
+
+    _separatorView = [[UIView alloc] init];
+    _separatorView.backgroundColor = [UIColor separatorColor];
+    [_cardView addSubview:_separatorView];
+    return self;
+}
+
+- (void)prepareForReuse {
+    [super prepareForReuse];
+    self.iconView.image = nil;
+    self.nameLabel.text = nil;
+    self.dateLabel.text = nil;
+    self.descriptionLabel.text = nil;
+    [self.actionButton setTitle:nil forState:UIControlStateNormal];
+    self.actionTitle = nil;
+    [self setDownloadState:nil];
+    self.onAction = nil;
+    self.onMore = nil;
+}
+
+- (void)actionTapped {
+    if (self.onAction != nil) self.onAction();
+}
+
+- (void)moreTapped {
+    if (self.onMore != nil) self.onMore();
+}
+
+- (void)configureWithIcon:(UIImage *)icon
+                     name:(NSString *)name
+                     date:(NSString *)date
+              description:(NSString *)description
+              actionTitle:(NSString *)actionTitle
+            downloadState:(NSDictionary *)downloadState
+                 expanded:(BOOL)expanded
+           showsSeparator:(BOOL)showsSeparator
+             cardPosition:(NSInteger)cardPosition {
+    self.iconView.image = icon;
+    self.nameLabel.text = name;
+    self.dateLabel.text = date;
+    self.descriptionLabel.text = description;
+    self.actionTitle = actionTitle;
+    [self setDownloadState:downloadState];
+    self.expanded = expanded;
+    self.separatorView.hidden = !showsSeparator;
+    self.cardPosition = cardPosition;
+    CGFloat descriptionWidth = MAX(120.0,
+        CGRectGetWidth(self.bounds) - 64.0);
+    CGRect rect = [description ?: @""
+        boundingRectWithSize:CGSizeMake(descriptionWidth, 10000.0)
+                     options:NSStringDrawingUsesLineFragmentOrigin
+                  attributes:@{NSFontAttributeName:
+                      [UIFont systemFontOfSize:15.0]}
+                     context:nil];
+    self.needsMore = ceil(CGRectGetHeight(rect)) > 42.0;
+    self.moreButton.hidden = !self.needsMore;
+    [self.moreButton setTitle:expanded ? @"收起" : @"更多"
+                     forState:UIControlStateNormal];
+    [self setNeedsLayout];
+}
+
+/// 原生商店式转圈：下载/准备/暂停/安装中显进度圈+百分比
+/// （单行，安装中为估算进度），排队/限流圈+小字提示，
+/// 不再两行文字按钮。失败原地变「重试」，不弹框。
+/// 点圈仍走 onAction（下载中暂停、暂停续传、排队优先，
+/// 与源内更新胶囊同一动作）；批量入队逻辑不在此层。
+- (void)setDownloadState:(NSDictionary *)downloadState {
+    // 必须写 ivar：self.downloadState 会再次调用本 setter 无限递归，
+    // 商店一有行配置 cell 就栈溢出闪退。
+    _downloadState = downloadState;
+    id kindValue = downloadState[@"kind"];
+    NSString *kind = [kindValue isKindOfClass:[NSString class]]
+        ? kindValue : @"";
+    BOOL active = [kind isEqualToString:@"preparing"] ||
+        [kind isEqualToString:@"queued"] ||
+        [kind isEqualToString:@"downloading"] ||
+        [kind isEqualToString:@"paused"] ||
+        [kind isEqualToString:@"installing"];
+    BOOL failed = [kind isEqualToString:@"downloadFailed"] ||
+        [kind isEqualToString:@"installFailed"];
+    id progressValue = downloadState[@"progress"];
+    double progress = [progressValue isKindOfClass:[NSNumber class]]
+        ? MIN(1.0, MAX(0.0, [progressValue doubleValue])) : 0.0;
+    NSString *message = [downloadState[@"message"]
+        isKindOfClass:[NSString class]] ? downloadState[@"message"] : @"";
+    NSString *dispatchState =
+        [downloadState[@"dispatchState"] isKindOfClass:[NSString class]]
+            ? downloadState[@"dispatchState"] : @"";
+    // 主显示原生圈；文字只留百分比或排队/限流小字，单行。
+    NSString *statusTitle = nil;
+    NSString *accessibility = nil;
+    if ([kind isEqualToString:@"downloading"] ||
+        [kind isEqualToString:@"paused"] ||
+        [kind isEqualToString:@"preparing"] ||
+        [kind isEqualToString:@"installing"]) {
+        // 下载/准备/安装中圈旁必带百分比：源内已给全程
+        // 连续进度（下载 0–90%、安装 90–99%），原样显示，
+        // 不再给安装段垫 25% 地板把进度打回去重走。
+        double shown = progress;
+        // 百分比放圈正下方居中，圈内只留暂停/播放图标可点。
+        NSString *percentTitle = [NSString stringWithFormat:@"%ld%%",
+            (long)lround(shown * 100.0)];
+        if ([kind isEqualToString:@"installing"] &&
+            [dispatchState isEqualToString:@"deferred"]) {
+            percentTitle = @"等待安装";
+        } else if ([kind isEqualToString:@"installing"] &&
+            [dispatchState isEqualToString:@"pausedDispatch"]) {
+            percentTitle = @"已暂停安装";
+        }
+        self.progressPercentLabel.text = percentTitle;
+        self.progressPercentLabel.textColor = [UIColor systemBlueColor];
+        self.progressPercentLabel.hidden = NO;
+        statusTitle = nil;
+        accessibility = [kind isEqualToString:@"paused"]
+            ? [NSString stringWithFormat:@"已暂停 %@", percentTitle]
+            : ([kind isEqualToString:@"installing"]
+                ? ([dispatchState isEqualToString:@"deferred"] ||
+                   [dispatchState isEqualToString:@"pausedDispatch"]
+                      ? percentTitle
+                      : [NSString stringWithFormat:@"安装中 %@",
+                            percentTitle])
+                : [NSString stringWithFormat:@"下载中 %@", percentTitle]);
+    } else if ([kind isEqualToString:@"queued"]) {
+        self.progressPercentLabel.hidden = NO;
+        self.progressPercentLabel.textColor =
+            [UIColor secondaryLabelColor];
+        if ([message hasPrefix:@"服务器限流"]) {
+            NSString *seconds = @"";
+            NSCharacterSet *digits =
+                [NSCharacterSet decimalDigitCharacterSet];
+            NSScanner *scanner = [NSScanner scannerWithString:message];
+            [scanner scanUpToCharactersFromSet:digits intoString:NULL];
+            [scanner scanCharactersFromSet:digits intoString:&seconds];
+            self.progressPercentLabel.text = seconds.length > 0
+                ? [NSString stringWithFormat:@"限流%@秒", seconds]
+                : @"限流";
+            statusTitle = nil;
+            accessibility = seconds.length > 0
+                ? [NSString stringWithFormat:@"限流等待 %@秒", seconds]
+                : @"限流等待";
+        } else {
+            self.progressPercentLabel.text = @"排队";
+            statusTitle = nil;
+            accessibility = @"排队中";
+        }
+    }
+    self.progressView.hidden = !active;
+    if (!active) self.progressPercentLabel.hidden = YES;
+    self.actionButton.backgroundColor = active
+        ? [UIColor clearColor] : [UIColor tertiarySystemFillColor];
+    self.actionButton.titleLabel.font = active
+        ? [UIFont systemFontOfSize:13.0 weight:UIFontWeightSemibold]
+        : [UIFont systemFontOfSize:15.0 weight:UIFontWeightBold];
+    self.actionButton.titleEdgeInsets =
+        (active && statusTitle.length > 0)
+            ? UIEdgeInsetsMake(0.0, 44.0, 0.0, 0.0) : UIEdgeInsetsZero;
+    [self.actionButton setTitle:active ? statusTitle
+                                    : (failed ? @"重试" : self.actionTitle)
+                       forState:UIControlStateNormal];
+    self.actionButton.accessibilityLabel = active
+        ? accessibility
+        : (failed ? @"重试" : self.actionTitle);
+    [self.progressLayer removeAnimationForKey:@"lcnpSpin"];
+    if (!active) {
+        [self setNeedsLayout];
+        return;
+    }
+    // 排队带已下进度时圈停在该进度，不归零转圈；
+    // 一点没下才是不定转圈。
+    BOOL indeterminate = progress <= 0.0 &&
+        ([kind isEqualToString:@"queued"] ||
+         [kind isEqualToString:@"preparing"] ||
+         [kind isEqualToString:@"downloading"]);
+    double shownProgress = progress;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    self.progressLayer.strokeEnd = indeterminate
+        ? 0.25 : (CGFloat)shownProgress;
+    [CATransaction commit];
+    if (indeterminate) {
+        CABasicAnimation *spin =
+            [CABasicAnimation animationWithKeyPath:@"transform.rotation.z"];
+        spin.fromValue = @0;
+        spin.toValue = @(M_PI * 2.0);
+        spin.duration = 0.9;
+        spin.repeatCount = HUGE_VALF;
+        [self.progressLayer addAnimation:spin forKey:@"lcnpSpin"];
+    }
+    NSString *symbol = nil;
+    if ([kind isEqualToString:@"paused"] ||
+        ([kind isEqualToString:@"installing"] &&
+         ([dispatchState isEqualToString:@"deferred"] ||
+          [dispatchState isEqualToString:@"pausedDispatch"]))) {
+        // 待发送/已暂停派发点按催派发/恢复，圈内播放图标。
+        symbol = @"play.fill";
+    } else if ([kind isEqualToString:@"downloading"] ||
+        [kind isEqualToString:@"preparing"] ||
+        [kind isEqualToString:@"queued"] ||
+        [kind isEqualToString:@"installing"]) {
+        // 排队/准备/下载点按暂停；等待确认点按暂停等待。
+        symbol = @"pause.fill";
+    }
+    UIImageSymbolConfiguration *configuration =
+        [UIImageSymbolConfiguration configurationWithPointSize:14.0
+                                                        weight:UIImageSymbolWeightBold];
+    self.progressSymbolView.image = symbol.length > 0
+        ? [UIImage systemImageNamed:symbol withConfiguration:configuration]
+        : nil;
+    [self setNeedsLayout];
+}
+
++ (CGFloat)heightForName:(NSString *)name
+             description:(NSString *)description
+                expanded:(BOOL)expanded
+                   width:(CGFloat)width {
+    CGFloat cardWidth = MAX(200.0, width - 32.0);
+    CGFloat textWidth = cardWidth - 16.0 - 60.0 - 12.0 - 88.0 - 8.0;
+    CGRect nameRect = [name ?: @""
+        boundingRectWithSize:CGSizeMake(MAX(80.0, textWidth), 48.0)
+                     options:NSStringDrawingUsesLineFragmentOrigin
+                  attributes:@{NSFontAttributeName:
+                      [UIFont systemFontOfSize:18.0
+                                        weight:UIFontWeightSemibold]}
+                     context:nil];
+    CGFloat headerHeight = MAX(60.0, ceil(CGRectGetHeight(nameRect)) + 22.0);
+    CGFloat descriptionWidth = cardWidth - 32.0 - 52.0;
+    CGRect descriptionRect = [description ?: @""
+        boundingRectWithSize:CGSizeMake(MAX(120.0, descriptionWidth),
+                                        expanded ? 10000.0 : 42.0)
+                     options:NSStringDrawingUsesLineFragmentOrigin
+                  attributes:@{NSFontAttributeName:
+                      [UIFont systemFontOfSize:15.0]}
+                     context:nil];
+    CGFloat descriptionHeight =
+        MIN(expanded ? 10000.0 : 42.0, ceil(CGRectGetHeight(descriptionRect)));
+    return 16.0 + headerHeight + 10.0 + MAX(20.0, descriptionHeight) + 16.0;
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGRect bounds = self.contentView.bounds;
+    self.cardView.frame = CGRectMake(16.0, 0.0,
+        MAX(0.0, CGRectGetWidth(bounds) - 32.0), CGRectGetHeight(bounds));
+    // 一张白卡多行：只有首行上圆角、末行下圆角，中间行直角相连。
+    self.cardView.layer.cornerRadius = 24.0;
+    CACornerMask corners = 0;
+    if (self.cardPosition == 0 || self.cardPosition == 1) {
+        corners |= kCALayerMinXMinYCorner | kCALayerMaxXMinYCorner;
+    }
+    if (self.cardPosition == 0 || self.cardPosition == 3) {
+        corners |= kCALayerMinXMaxYCorner | kCALayerMaxXMaxYCorner;
+    }
+    self.cardView.layer.maskedCorners = corners;
+    self.cardView.clipsToBounds = YES;
+    CGFloat cardWidth = CGRectGetWidth(self.cardView.bounds);
+    self.iconView.frame = CGRectMake(16.0, 16.0, 60.0, 60.0);
+    // 进度圈居中、暂停/播放图标在圈中央；百分比/排队小字
+    // 放圈正下方居中对齐，不再横排圈外、不挡点按。
+    // 按钮整块 88x64 置顶吃触摸，圈和文字不吃触摸。
+    BOOL progressActive = !self.progressView.hidden;
+    self.actionButton.frame = progressActive
+        ? CGRectMake(cardWidth - 16.0 - 88.0, 12.0, 88.0, 64.0)
+        : CGRectMake(cardWidth - 16.0 - 88.0, 24.0, 88.0, 44.0);
+    CGFloat ringSize = 36.0;
+    CGFloat ringX = CGRectGetMidX(self.actionButton.frame) - ringSize / 2.0;
+    CGFloat ringY = 14.0;
+    self.progressView.frame = CGRectMake(ringX, ringY, ringSize, ringSize);
+    self.progressTrackLayer.frame = self.progressView.bounds;
+    self.progressLayer.frame = self.progressView.bounds;
+    UIBezierPath *ring = [UIBezierPath
+        bezierPathWithArcCenter:CGPointMake(ringSize / 2.0, ringSize / 2.0)
+                         radius:ringSize / 2.0 - 2.0
+                     startAngle:-M_PI_2 endAngle:M_PI * 1.5 clockwise:YES];
+    self.progressTrackLayer.path = ring.CGPath;
+    self.progressLayer.path = ring.CGPath;
+    // 暂停/播放图标恢复圈中央（12x12 居中）。
+    self.progressSymbolView.frame = CGRectMake(
+        (ringSize - 14.0) / 2.0, (ringSize - 14.0) / 2.0, 14.0, 14.0);
+    // 百分比/排队小字：圈正下方，宽度与按钮区一致居中对齐圈心。
+    self.progressPercentLabel.frame = CGRectMake(
+        CGRectGetMinX(self.actionButton.frame),
+        ringY + ringSize + 2.0, 88.0, 14.0);
+    [self.cardView bringSubviewToFront:self.progressView];
+    [self.cardView bringSubviewToFront:self.progressPercentLabel];
+    [self.cardView bringSubviewToFront:self.actionButton];
+    CGFloat nameX = 88.0;
+    CGFloat nameWidth = MAX(80.0, cardWidth - nameX - 88.0 - 24.0);
+    CGSize nameSize = [self.nameLabel sizeThatFits:
+        CGSizeMake(nameWidth, 48.0)];
+    CGFloat nameHeight = MIN(48.0, MAX(23.0, ceil(nameSize.height)));
+    self.nameLabel.frame = CGRectMake(nameX, 16.0, nameWidth, nameHeight);
+    self.dateLabel.frame =
+        CGRectMake(nameX, 16.0 + nameHeight + 1.0, nameWidth, 20.0);
+    CGFloat headerBottom = MAX(76.0, 16.0 + nameHeight + 22.0);
+    CGFloat descriptionY = headerBottom + 10.0;
+    CGFloat descriptionWidth = MAX(120.0,
+        cardWidth - 32.0 - (self.needsMore ? 52.0 : 0.0));
+    CGSize descriptionSize = [self.descriptionLabel sizeThatFits:
+        CGSizeMake(descriptionWidth, self.expanded ? 10000.0 : 42.0)];
+    CGFloat descriptionHeight = MIN(self.expanded ? 10000.0 : 42.0,
+                                    MAX(20.0, ceil(descriptionSize.height)));
+    self.descriptionLabel.frame = CGRectMake(16.0, descriptionY,
+                                             descriptionWidth,
+                                             descriptionHeight);
+    self.moreButton.frame = CGRectMake(cardWidth - 16.0 - 48.0,
+        descriptionY + descriptionHeight - 22.0, 48.0, 22.0);
+    self.separatorView.frame = CGRectMake(16.0,
+        CGRectGetHeight(bounds) - 0.5, cardWidth - 32.0, 0.5);
+}
+
+@end
+
+/// 商店页行数据计算队列（串行）：对账/读已发布源信息/组行都在
+/// 这里跑，主线程只赋值刷新；串行保证日期格式化器等共享件不并发。
+static dispatch_queue_t LCNPAppUpdatesRefreshQueue(void) {
+    static dispatch_queue_t queue = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        queue = dispatch_queue_create("LCNPAppUpdatesRefresh",
+            dispatch_queue_attr_make_with_qos_class(
+                DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
+    });
+    return queue;
+}
+
+/// 商店转交桥：直达共享源管理（同一 store），单行带
+/// updateKey/文件夹精确找条目、全部更新一次批量入队。
+/// 方法实现在 LCNPSourceBox.m 的 LCNPSourcesViewController，
+/// 这里只声明，桥实例不加载界面、只转发给共享 store。
+@interface LCNPSourcesViewController (LCNPStoreUpdateBridge)
+- (void)performUpdateActionForBundleID:(NSString *)bundleID
+                               version:(nullable NSString *)version
+                             updateKey:(nullable NSString *)updateKey
+                            folderName:(nullable NSString *)folderName
+                            completion:(nullable void (^)(
+                                NSDictionary *_Nullable state,
+                                NSString *_Nullable errorMessage))completion;
+- (nullable NSDictionary *)updateDownloadStateForBundleID:(NSString *)bundleID
+                                                  version:(nullable NSString *)version
+                                                updateKey:(nullable NSString *)updateKey
+                                               folderName:(nullable NSString *)folderName;
+- (void)enqueueAllVisibleUpdatesWithCompletion:
+    (nullable void (^)(NSInteger queued,
+                       NSString *_Nullable errorMessage))completion;
+- (void)pauseAllVisibleUpdatesWithCompletion:(nullable void (^)(NSInteger paused, NSString *_Nullable errorMessage))completion;
+- (NSDictionary *)visibleUpdateActivitySummary; // @{@"active":@n,@"paused":@n}
+/// 长按取消：jobID 从桌面安装快照（desktopInstallStatesSnapshot）
+/// 按文件夹+包名唯一匹配取得，状态字典本身不带 jobID；
+/// 实现在 SourceBox，只取消未交安装的任务。
+- (void)cancelUpdateJobID:(nullable NSString *)jobID;
+/// 长按忽略/跳过：与源页同一可见候选快照定位条目（带
+/// updateKey/文件夹精确找，认不到不动作），completion 回
+/// nil 表示已生效、回文案表示没找到。实现在 SourceBox。
+- (void)ignoreVisibleUpdateForBundleID:(NSString *)bundleID
+                               version:(nullable NSString *)version
+                             updateKey:(nullable NSString *)updateKey
+                            folderName:(nullable NSString *)folderName
+                            completion:(nullable void (^)(
+                                NSString *_Nullable errorMessage))completion;
+- (void)skipVisibleUpdateForBundleID:(NSString *)bundleID
+                             version:(nullable NSString *)version
+                           updateKey:(nullable NSString *)updateKey
+                          folderName:(nullable NSString *)folderName
+                          completion:(nullable void (^)(
+                              NSString *_Nullable errorMessage))completion;
+@end
+
+@interface LCNPAppUpdatesViewController ()
+    <UITableViewDataSource, UITableViewDelegate>
+@property (nonatomic, strong) UITableView *tableView;
+@property (nonatomic, strong) UIView *topBarView;
+@property (nonatomic, strong) NSArray<NSDictionary *> *availableRows;
+@property (nonatomic, strong) NSArray<NSDictionary *> *recentRows;
+@property (nonatomic, strong) NSMutableSet<NSString *> *expandedKeys;
+@property (nonatomic, assign) BOOL refreshing;
+@property (nonatomic, assign) BOOL didRefreshOnce;
+@property (nonatomic, copy) NSString *refreshStatusText;
+/// 点更新后源内入队完成前先原地转圈（按真实包名记）。
+@property (nonatomic, strong) NSMutableSet<NSString *> *pendingUpdateBundleIDs;
+/// 入队失败原地变「重试」，不弹框。
+@property (nonatomic, strong) NSMutableSet<NSString *> *failedUpdateBundleIDs;
+/// 失败标记时效（rowKey -> until 时间戳）：时效内失败优先于
+/// 旧的非活跃真实状态，不被它盖掉；真实任务一旦活跃
+/// （排队/下载/暂停/安装）仍以任务为准。
+@property (nonatomic, strong)
+    NSMutableDictionary<NSString *, NSNumber *> *failedUpdateUntil;
+/// pending 代次：15 秒超时兜底与迟到回调对账，旧回调
+/// 不清新一轮 pending、不把已入队的行误标失败。
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSNumber *>
+    *pendingUpdateTokens;
+@property (nonatomic, assign) NSInteger pendingUpdateSequence;
+/// 点暂停/续传的乐观状态（rowKey -> kind/progress/until）：
+/// 点按立刻变播放/暂停图标，不等快照通知，4 秒过期或
+/// 动作回调回来即清，行状态回归任务快照。
+@property (nonatomic, strong)
+    NSMutableDictionary<NSString *, NSDictionary *> *optimisticStates;
+/// 全部更新/全部暂停批量动作进行中：按钮禁用防连点，
+/// 15 秒兜底放行。标题由 visibleUpdateActivitySummary
+/// 派生（active>0 显示「全部暂停」），点按乐观翻标题。
+@property (nonatomic, assign) BOOL allUpdatesInFlight;
+@property (nonatomic, assign) NSInteger allUpdatesSequence;
+/// header「全部更新/全部暂停」按钮弱引用（tag 7101 兜底查）：
+/// 定时器/状态通知只改它标题，不整表 reload。
+@property (nonatomic, weak) UIButton *allUpdatesButton;
+/// 乐观标题覆盖：0 无 1 显示「全部暂停」2 显示「全部更新」，
+/// until 过期后回归 summary 派生，防连点且不长期脱节。
+@property (nonatomic, assign) NSInteger allUpdatesOptimisticTitle;
+@property (nonatomic, assign) NSTimeInterval allUpdatesOptimisticUntil;
+/// 安装中估算百分比/排队限流秒数本地走字：源内进度通知
+/// 只在下载时发，安装/排队阶段没通知，页面可见时 1 秒
+/// 刷新一次可见行（只查任务快照，不整表重载）。
+@property (nonatomic, strong) NSTimer *progressTickTimer;
+/// 见过安装中的行 key：状态消失（装完/失败）时整页重组行，
+/// 可用更新移出、最近更新出现；只刷进度圈永远不移行。
+@property (nonatomic, strong) NSMutableSet<NSString *> *installingRowKeys;
+/// 后台组行进行中标记与合并重跑的完成回调（只在主线程读写）。
+@property (nonatomic, assign) BOOL refreshInFlight;
+/// 商店行远程图标缓存：键带 updateKey/文件夹+iconURL，
+/// 同包名多份（抖多/果多/红果）不按包名串图标。
+@property (nonatomic, strong) NSMutableDictionary<NSString *, UIImage *>
+    *rowIconCache;
+@property (nonatomic, strong) NSMutableSet<NSString *> *rowIconLoading;
+@property (nonatomic, strong) NSMutableArray *refreshRerunCompletions;
+- (void)lcnp_refreshPageWithCompletion:(void (^)(void))completion;
+- (void)startUpdateRowsRefreshWithCompletions:(NSArray *)completions;
+- (NSDictionary *)computeUpdateRowsForInstalledApps:
+    (NSArray<LCNPAppModel *> *)installedApps;
+- (void)startUpdateRow:(NSDictionary *)row;
+- (UIImage *)iconForRow:(NSDictionary *)row app:(LCNPAppModel *)app;
+- (LCNPSourcesViewController *)sourceUpdateBridge;
+/// 非 locked 可用更新数：角标/顶栏/下拉文案统一口径。
+- (NSInteger)availableUpdateCount;
+- (NSInteger)lockedUpdateCount;
+/// 只更新 header 全部更新/全部暂停按钮标题与可用态。
+- (void)updateAllUpdatesButtonTitle;
+- (NSString *)allUpdatesButtonTitle;
+- (void)markFailedForRowKey:(NSString *)rowKey;
+- (void)clearFailedForRowKey:(NSString *)rowKey;
+- (void)openRecentRow:(NSDictionary *)row app:(LCNPAppModel *)app;
+@end
+
+@implementation LCNPAppUpdatesViewController
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    [self lcnp_installEdgeSwipeBackWithTarget:self
+                                       action:@selector(handleBack)];
+    self.view.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    self.expandedKeys = [NSMutableSet set];
+    self.pendingUpdateBundleIDs = [NSMutableSet set];
+    self.failedUpdateBundleIDs = [NSMutableSet set];
+    self.failedUpdateUntil = [NSMutableDictionary dictionary];
+    self.pendingUpdateTokens = [NSMutableDictionary dictionary];
+    self.optimisticStates = [NSMutableDictionary dictionary];
+    self.installingRowKeys = [NSMutableSet set];
+    self.availableRows = @[];
+    self.recentRows = @[];
+    self.rowIconCache = [NSMutableDictionary dictionary];
+    self.rowIconLoading = [NSMutableSet set];
+
+    self.topBarView = [[UIView alloc] initWithFrame:CGRectZero];
+    self.topBarView.backgroundColor = [UIColor clearColor];
+    [self.view addSubview:self.topBarView];
+
+    UIButton *back = [self glassCircleButtonWithSymbol:@"chevron.backward"
+                                                 label:@"返回"];
+    [back addTarget:self action:@selector(handleBack)
+   forControlEvents:UIControlEventTouchUpInside];
+    back.tag = 1;
+    [self.topBarView addSubview:back];
+    UIButton *close = [self glassCircleButtonWithSymbol:@"xmark"
+                                                  label:@"关闭"];
+    [close addTarget:self action:@selector(handleBack)
+    forControlEvents:UIControlEventTouchUpInside];
+    close.tag = 2;
+    [self.topBarView addSubview:close];
+
+    UILabel *title = [[UILabel alloc] initWithFrame:CGRectZero];
+    title.text = @"App 更新";
+    title.font = [UIFont systemFontOfSize:19.0 weight:UIFontWeightSemibold];
+    title.textColor = [UIColor labelColor];
+    title.textAlignment = NSTextAlignmentCenter;
+    title.tag = 3;
+    [self.topBarView addSubview:title];
+
+    // 商店角标：可用更新数量，与更新页同一候选口径
+    // （availableRows 只认源管理发布的更新候选）。
+    UILabel *badge = [[UILabel alloc] initWithFrame:CGRectZero];
+    badge.backgroundColor = [UIColor systemRedColor];
+    badge.textColor = [UIColor whiteColor];
+    badge.font = [UIFont systemFontOfSize:11.0 weight:UIFontWeightBold];
+    badge.textAlignment = NSTextAlignmentCenter;
+    badge.layer.cornerRadius = 9.0;
+    badge.clipsToBounds = YES;
+    badge.hidden = YES;
+    badge.tag = 4;
+    [self.topBarView addSubview:badge];
+
+    self.tableView = [[UITableView alloc] initWithFrame:CGRectZero
+                                                  style:UITableViewStylePlain];
+    self.tableView.backgroundColor = [UIColor clearColor];
+    self.tableView.separatorStyle = UITableViewCellSeparatorStyleNone;
+    self.tableView.dataSource = self;
+    self.tableView.delegate = self;
+    self.tableView.alwaysBounceVertical = YES;
+    [self.tableView registerClass:[LCNPAppUpdateCell class]
+           forCellReuseIdentifier:@"LCNPAppUpdateCell"];
+    UIRefreshControl *refresh = [[UIRefreshControl alloc] init];
+    [refresh addTarget:self action:@selector(handlePullRefresh:)
+      forControlEvents:UIControlEventValueChanged];
+    self.tableView.refreshControl = refresh;
+    [self.view addSubview:self.tableView];
+
+    [[NSNotificationCenter defaultCenter]
+        addObserver:self selector:@selector(lcnp_refreshPage)
+               name:@"LCNPSourceVersionsUpdated" object:nil];
+    // 源内下载进度变化（节流通知）：只刷新可见行进度圈，不整表重载。
+    [[NSNotificationCenter defaultCenter]
+        addObserver:self selector:@selector(sourceBoxChanged)
+               name:@"LCNPSourceBoxChanged" object:nil];
+    [self lcnp_refreshPage];
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self.progressTickTimer invalidate];
+    __weak typeof(self) weakSelf = self;
+    self.progressTickTimer = [NSTimer
+        scheduledTimerWithTimeInterval:1.0 repeats:YES
+                                 block:^(NSTimer *timer) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf == nil || !strongSelf.isViewLoaded ||
+            strongSelf.view.window == nil) return;
+        // 每秒对账全部可见行（不只已 active 的）：pending/
+        // optimistic/失败时效过期、暂停态、任务在源内被
+        // 取消/完成都要回正；只查可见行快照，不整表 reload。
+        // header 标题同步按 summary 派生，只改按钮本身。
+        [strongSelf refreshVisibleProgressCells];
+        [strongSelf updateAllUpdatesButtonTitle];
+    }];
+}
+
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    [self.progressTickTimer invalidate];
+    self.progressTickTimer = nil;
+}
+
+- (void)dealloc {
+    [_progressTickTimer invalidate];
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+
+- (UIButton *)glassCircleButtonWithSymbol:(NSString *)symbol
+                                    label:(NSString *)label {
+    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+    UIVisualEffectView *glass = LCNPCreateLiquidGlassView(22.0);
+    glass.frame = CGRectMake(0.0, 0.0, 44.0, 44.0);
+    glass.userInteractionEnabled = NO;
+    [button addSubview:glass];
+    UIImageSymbolConfiguration *configuration =
+        [UIImageSymbolConfiguration configurationWithPointSize:17.0
+                                                        weight:UIImageSymbolWeightSemibold];
+    [button setImage:[UIImage systemImageNamed:symbol
+                             withConfiguration:configuration]
+            forState:UIControlStateNormal];
+
+    // 玻璃层是子视图会盖住按钮图标：图标置顶并用深色，浅底才看得见。
+    button.tintColor = [UIColor colorWithWhite:0.15 alpha:1.0];
+    if (button.imageView != nil) {
+        [button bringSubviewToFront:button.imageView];
+    }
+    button.accessibilityLabel = label;
+    return button;
+}
+
+- (void)viewWillLayoutSubviews {
+    [super viewWillLayoutSubviews];
+    CGRect bounds = self.view.bounds;
+    CGFloat top = self.view.safeAreaInsets.top;
+    CGFloat barHeight = top + 64.0;
+    self.topBarView.frame = CGRectMake(0.0, 0.0,
+                                       CGRectGetWidth(bounds), barHeight);
+    UIButton *back = (UIButton *)[self.topBarView viewWithTag:1];
+    UIButton *close = (UIButton *)[self.topBarView viewWithTag:2];
+    UILabel *title = (UILabel *)[self.topBarView viewWithTag:3];
+    back.frame = CGRectMake(16.0, top + 10.0, 44.0, 44.0);
+    close.frame = CGRectMake(CGRectGetWidth(bounds) - 60.0,
+                             top + 10.0, 44.0, 44.0);
+    title.frame = CGRectMake(76.0, top + 10.0,
+                             CGRectGetWidth(bounds) - 152.0, 44.0);
+    UILabel *badge = (UILabel *)[self.topBarView viewWithTag:4];
+    badge.frame = CGRectMake(CGRectGetWidth(bounds) / 2.0 + 42.0,
+                             top + 12.0, 22.0, 18.0);
+    self.tableView.frame = CGRectMake(0.0, barHeight,
+                                      CGRectGetWidth(bounds),
+                                      CGRectGetHeight(bounds) - barHeight);
+}
+
+- (void)handleBack {
+    if (self.onBackToDesktop != nil) self.onBackToDesktop();
+}
+
+- (void)handlePullRefresh:(UIRefreshControl *)sender {
+    if (self.refreshing) return;
+    self.refreshing = YES;
+    self.refreshStatusText = @"正在检查更新…";
+    [self.tableView reloadData];
+    if (self.onRefreshSources == nil) {
+        self.refreshing = NO;
+        [sender endRefreshing];
+        [self lcnp_refreshPage];
+        return;
+    }
+    __weak typeof(self) weakSelf = self;
+    self.onRefreshSources(^(BOOL success, NSString *errorMessage) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf == nil) return;
+        strongSelf.refreshing = NO;
+        strongSelf.didRefreshOnce = YES;
+        // 首批结果已回来：先收转圈，组行后台算完再刷新列表
+        // 与状态文案，不让行组装拖住下拉指示器。
+        [sender endRefreshing];
+        [strongSelf lcnp_refreshPageWithCompletion:^{
+            __strong typeof(weakSelf) doneSelf = weakSelf;
+            if (doneSelf == nil) return;
+            if (!success) {
+                doneSelf.refreshStatusText = errorMessage.length > 0
+                    ? [NSString stringWithFormat:@"刷新失败：%@",
+                          errorMessage]
+                    : @"刷新失败，检查网络后重试";
+            } else if ([doneSelf availableUpdateCount] == 0) {
+                // 统一口径：可用更新只数非 locked；只有锁定
+                // 更新时不说「已是最新」，明说需解锁个数。
+                NSInteger locked = [doneSelf lockedUpdateCount];
+                NSString *base = locked > 0
+                    ? [NSString stringWithFormat:
+                          @"暂无可用更新（另有 %ld 个需解锁）",
+                          (long)locked]
+                    : @"已是最新";
+                doneSelf.refreshStatusText = errorMessage.length > 0
+                    ? [NSString stringWithFormat:@"%@（%@）",
+                          base, errorMessage]
+                    : base;
+            } else {
+                NSInteger count = [doneSelf availableUpdateCount];
+                doneSelf.refreshStatusText = errorMessage.length > 0
+                    ? [NSString stringWithFormat:@"有 %ld 个可用更新（%@）",
+                        (long)count, errorMessage]
+                    : [NSString stringWithFormat:@"有 %ld 个可用更新",
+                        (long)count];
+            }
+            [doneSelf.tableView reloadData];
+        }];
+    });
+}
+
+- (LCNPAppModel *)installedAppForRecord:(NSDictionary *)record
+                         installedApps:(NSArray<LCNPAppModel *> *)installedApps {
+    NSString *bundleId = LCNPStringFromObject(record[@"bundleId"]);
+    NSString *folderName = LCNPStringFromObject(record[@"folderName"]);
+    NSString *toVersion = LCNPStringFromObject(record[@"toVersion"]);
+    // 图标/打开目标只认准这一份：先文件夹名（唯一）；文件夹
+    // 对不上时只在同包名仅一份、或同包名+目标版本仅一份时
+    // 才认。绝不回落同包名第一份——抖多/果多/红果共用包名
+    // 不同文件夹，回落就把图标串成抖多的（真机截图）。
+    // record[@"key"] 旧口径只是 bundleId，同样不能作身份。
+    NSString *recordNameEarly =
+        LCNPStringFromObject(record[@"name"]) ?: @"";
+    if (folderName.length > 0) {
+        for (LCNPAppModel *app in installedApps) {
+            if (app.isPluginPseudoApp ||
+                ![app.folderName isEqualToString:folderName]) continue;
+            // 文件夹会被宿主复用/替换：包名、名称对不上就不是
+            // 记录那份，绝不拿它的图标顶（图标混乱主漏口）。
+            if (bundleId.length > 0 && app.bundleId.length > 0 &&
+                ![app.bundleId isEqualToString:bundleId]) continue;
+            if (recordNameEarly.length > 0 &&
+                !LCNPStoreNamesMatch(app.displayName, recordNameEarly)) {
+                continue;
+            }
+            return app;
+        }
+    }
+    if (bundleId.length == 0) return nil;
+    NSMutableArray<LCNPAppModel *> *copies = [NSMutableArray array];
+    NSMutableArray<LCNPAppModel *> *versionMatches = [NSMutableArray array];
+    for (LCNPAppModel *app in installedApps) {
+        if (app.isPluginPseudoApp ||
+            ![app.bundleId isEqualToString:bundleId]) continue;
+        [copies addObject:app];
+        if (toVersion.length > 0 &&
+            LCNPCompareVersions(app.versionString, toVersion) ==
+                NSOrderedSame) {
+            [versionMatches addObject:app];
+        }
+    }
+    // 同包名多份再核名称：版本唯一但名称对不上的是另一份
+    // （抖多/果多/红果共用包名），认了图标就串。
+    NSString *recordName = LCNPStringFromObject(record[@"name"]) ?: @"";
+    if (recordName.length > 0) {
+        NSMutableArray<LCNPAppModel *> *nameMatches =
+            [NSMutableArray array];
+        for (LCNPAppModel *app in copies) {
+            if (LCNPStoreNamesMatch(app.displayName, recordName)) {
+                [nameMatches addObject:app];
+            }
+        }
+        NSMutableArray<LCNPAppModel *> *both =
+            [NSMutableArray array];
+        for (LCNPAppModel *app in nameMatches) {
+            if ([versionMatches containsObject:app]) [both addObject:app];
+        }
+        if (both.count == 1) return both.firstObject;
+        if (nameMatches.count == 1 &&
+            (versionMatches.count == 0 ||
+             [versionMatches containsObject:nameMatches.firstObject])) {
+            return nameMatches.firstObject;
+        }
+        // 名称一份都对不上：同包名剩下的就是别的软件，
+        // 单份/版本唯一也不认，宁可占位不串图标。
+        return nil;
+    }
+    // 记录没名称：同包名多份不靠版本猜哪份。
+    if (copies.count == 1) return copies.firstObject;
+    return nil;
+}
+
+- (void)lcnp_refreshPage {
+    [self lcnp_refreshPageWithCompletion:nil];
+}
+
+/// 商店页刷新：页面先显示现有列表，对账/读已发布信息/组行挪
+/// 后台串行队列，算完回主线程赋值刷新。正在算时新请求不叠加，
+/// 合并成算完后再跑一轮（用最新已装列表），完成回调挂在后一轮
+/// 上。只读软件源已发布的更新候选，不在这里重算候选。
+- (void)lcnp_refreshPageWithCompletion:(void (^)(void))completion {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self lcnp_refreshPageWithCompletion:completion];
+        });
+        return;
+    }
+    if (!self.isViewLoaded) {
+        if (completion != nil) completion();
+        return;
+    }
+    if (self.refreshInFlight) {
+        if (self.refreshRerunCompletions == nil) {
+            self.refreshRerunCompletions = [NSMutableArray array];
+        }
+        if (completion != nil) {
+            [self.refreshRerunCompletions addObject:[completion copy]];
+        }
+        return;
+    }
+    [self startUpdateRowsRefreshWithCompletions:
+        completion != nil ? @[[completion copy]] : @[]];
+}
+
+- (void)startUpdateRowsRefreshWithCompletions:(NSArray *)completions {
+    self.refreshInFlight = YES;
+    // 已装列表在主线程拍快照，后台只读快照里的模型字段。
+    NSArray<LCNPAppModel *> *installedApps =
+        [self.installedApps copy] ?: @[];
+    dispatch_async(LCNPAppUpdatesRefreshQueue(), ^{
+        NSDictionary *result =
+            [self computeUpdateRowsForInstalledApps:installedApps];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.refreshInFlight = NO;
+            if (result[@"available"] != nil) {
+                self.availableRows = result[@"available"];
+            }
+            if (result[@"recent"] != nil) {
+                self.recentRows = result[@"recent"];
+            }
+            if (self.isViewLoaded) {
+                [self.tableView reloadData];
+                UILabel *badge =
+                    (UILabel *)[self.topBarView viewWithTag:4];
+                NSInteger count = [self availableUpdateCount];
+                badge.hidden = count <= 0;
+                badge.text = count > 99 ? @"99"
+                    : [NSString stringWithFormat:@"%ld", (long)count];
+                [self.topBarView bringSubviewToFront:badge];
+            }
+            for (void (^completion)(void) in completions) {
+                completion();
+            }
+            NSArray *rerun = self.refreshRerunCompletions;
+            self.refreshRerunCompletions = nil;
+            if (rerun != nil) {
+                if (self.refreshInFlight) {
+                    // 回调里又触发了新一轮：合并请求挂到它后面再跑。
+                    self.refreshRerunCompletions =
+                        [NSMutableArray arrayWithArray:rerun];
+                } else {
+                    [self startUpdateRowsRefreshWithCompletions:rerun];
+                }
+            }
+        });
+    });
+}
+
+- (NSDictionary *)computeUpdateRowsForInstalledApps:
+    (NSArray<LCNPAppModel *> *)installedApps {
+    // 后台队列执行：对账、读已发布源信息、遍历已装组行都在这里，
+    // 不碰界面；算到哪组算哪组，没算完的那组不回传，页面保留现有列表。
+    NSMutableDictionary *result = [NSMutableDictionary dictionary];
+    @try {
+        LCNPReconcileInstalledAppsForUpdates(installedApps);
+        NSDictionary *infos = LCNPStoredSourceAppInfos();
+        // 与更新页统一口径：只认源管理发布的更新候选（同包同源比对、
+        // 已排除忽略/跳过），不再拿任意源的最高版本自己比一遍。
+        // 同包名多份拷贝按候选指定的那份（folderName）判定，
+        // 不只按最高版本那份算，低版本拷贝的更新不漏；
+        // 同版本新 build 按版本+build 判定，不二次误滤。
+        NSMutableDictionary<NSString *, NSMutableArray<LCNPAppModel *> *>
+            *copiesByBundle = [NSMutableDictionary dictionary];
+        NSMutableSet<NSString *> *seenFolders = [NSMutableSet set];
+        for (LCNPAppModel *app in installedApps) {
+            // 文件夹代表也是真实已装应用，不因 folderMemberNames
+            // 排除，否则候选指定的那份在文件夹里就被商店漏掉；
+            // 同一文件夹只收一份防代表/成员重复。
+            if (app.isPluginPseudoApp || app.bundleId.length == 0) continue;
+            NSString *folderKey = [NSString stringWithFormat:@"%@|%@",
+                app.bundleId, app.folderName ?: @""];
+            if ([seenFolders containsObject:folderKey]) continue;
+            [seenFolders addObject:folderKey];
+            if (copiesByBundle[app.bundleId] == nil) {
+                copiesByBundle[app.bundleId] = [NSMutableArray array];
+            }
+            [copiesByBundle[app.bundleId] addObject:app];
+        }
+        // 候选按 updateKey（包名+文件夹）逐份取：同包名多份
+        // 已装各有候选，旧口径按包名遍历 infos 只剩最后一份，
+        // 更新页 5 个商店只出被覆盖后剩下的。旧发布数据没有
+        // updateKey 时按包名键兜底一份。按发布 order 排序，
+        // 与更新页行序一致。
+        NSMutableArray<NSDictionary *> *candidateInfos =
+            [NSMutableArray array];
+        NSMutableSet<NSString *> *seenCandidates = [NSMutableSet set];
+        for (NSString *infoKey in infos) {
+            NSDictionary *info = infos[infoKey];
+            if (![info isKindOfClass:[NSDictionary class]] ||
+                ![info[@"isUpdateCandidate"] boolValue]) continue;
+            NSString *updateKey =
+                LCNPStringFromObject(info[@"updateKey"]) ?: @"";
+            // 包名兼容键与 updateKey 键是同一份候选，只认
+            // updateKey 键那份，防一行出两次。
+            if (updateKey.length > 0 &&
+                ![infoKey isEqualToString:updateKey]) continue;
+            NSString *dedupeKey = updateKey.length > 0 ? updateKey
+                : [NSString stringWithFormat:@"%@|%@",
+                      LCNPStringFromObject(info[@"bundleId"]) ?: infoKey,
+                      LCNPStringFromObject(info[@"folderName"]) ?: @""];
+            if ([seenCandidates containsObject:dedupeKey]) continue;
+            [seenCandidates addObject:dedupeKey];
+            [candidateInfos addObject:info];
+        }
+        [candidateInfos sortUsingComparator:
+            ^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+            NSInteger orderA = [a[@"order"] integerValue];
+            NSInteger orderB = [b[@"order"] integerValue];
+            if (orderA != orderB) return orderA < orderB
+                ? NSOrderedAscending : NSOrderedDescending;
+            return [LCNPStringFromObject(a[@"name"]) ?: @""
+                localizedCompare:LCNPStringFromObject(b[@"name"]) ?: @""];
+        }];
+        NSMutableArray *available = [NSMutableArray array];
+        for (NSDictionary *info in candidateInfos) {
+            NSString *bundleId =
+                LCNPStringFromObject(info[@"bundleId"]) ?: @"";
+            if (bundleId.length == 0) {
+                // 旧发布数据没带 bundleId：updateKey 前段即包名。
+                NSString *updateKey =
+                    LCNPStringFromObject(info[@"updateKey"]) ?: @"";
+                NSRange sep = [updateKey rangeOfString:@"|"];
+                bundleId = sep.location != NSNotFound
+                    ? [updateKey substringToIndex:sep.location] : updateKey;
+            }
+            if (bundleId.length == 0) continue;
+            NSString *sourceVersion =
+                LCNPStringFromObject(info[@"version"]);
+            NSString *sourceBuild =
+                LCNPStringFromObject(info[@"buildVersion"]) ?: @"";
+            NSString *candidateFolder =
+                LCNPStringFromObject(info[@"folderName"]) ?: @"";
+            NSString *installedVersion =
+                LCNPStringFromObject(info[@"installedVersion"]) ?: @"";
+            LCNPAppModel *app = nil;
+            for (LCNPAppModel *copy in copiesByBundle[bundleId]) {
+                if (candidateFolder.length > 0 &&
+                    [copy.folderName isEqualToString:candidateFolder]) {
+                    app = copy;
+                    break;
+                }
+            }
+            NSArray<LCNPAppModel *> *copies =
+                copiesByBundle[bundleId] ?: @[];
+            // 候选已发布就出 行：已装拷贝一时扫不到（替换中
+            // 文件夹变了）也不漏行，商店 available 与软件源
+            // visibleUpdates 同一份候选、计数一致；图标走
+            // 条目 iconURL，动作按 updateKey/文件夹精确转交。
+            if (app == nil && copies.count == 1) {
+                app = copies.firstObject;
+            }
+            if (app == nil && installedVersion.length > 0) {
+                // 文件夹对不上时只认已装版本唯一命中的那份；
+                // 多份同版本不猜，图标走条目自身 iconURL。
+                LCNPAppModel *match = nil;
+                NSInteger matches = 0;
+                for (LCNPAppModel *copy in copies) {
+                    if (LCNPCompareVersions(copy.versionString,
+                                            installedVersion) ==
+                        NSOrderedSame) {
+                        match = copy;
+                        matches++;
+                    }
+                }
+                if (matches == 1) app = match;
+            }
+            // 绝不回落同包名第一份：暂停/继续后刷新组行，
+            // 文件夹一时对不上就把红果/果多图标串成抖多。
+            // app 为空时行照常显示，图标认条目 iconURL。
+            // 不再二次比版本过滤：候选发布时已判定更新，商店
+            // 重比会把 beta 后缀（有个果 0.2.3→0.2.3-beta，
+            // 后缀判旧）等候选滤掉，与更新页分叉。版本/来源
+            // 直接用候选发布值，与更新页同一份。
+            NSComparisonResult byVersion = LCNPCompareVersions(
+                sourceVersion,
+                app != nil ? app.versionString : installedVersion);
+            NSString *sourceName =
+                LCNPStringFromObject(info[@"sourceName"]);
+            NSDate *date = LCNPParseSourceDate(
+                LCNPStringFromObject(info[@"date"]));
+            NSString *notes =
+                LCNPStringFromObject(info[@"description"]);
+            if (notes.length == 0) {
+                notes = LCNPStringFromObject(info[@"subtitle"]);
+            }
+            // 简介第一行固定显示版本号和来源，跟更新页对得上；
+            // 同版本新 build 时带上 build，免得看着像没更新。
+            NSString *versionLabel = sourceVersion ?: @"";
+            if (byVersion == NSOrderedSame && sourceBuild.length > 0) {
+                versionLabel = [NSString stringWithFormat:@"%@ (%@)",
+                    versionLabel, sourceBuild];
+            }
+            NSString *headline = sourceName.length > 0
+                ? [NSString stringWithFormat:@"版本 %@ · 来源 %@",
+                      versionLabel, sourceName]
+                : [NSString stringWithFormat:@"版本 %@", versionLabel];
+            NSString *description = notes.length > 0
+                ? [NSString stringWithFormat:@"%@\n%@", headline, notes]
+                : headline;
+            NSString *rowName =
+                LCNPStringFromObject(info[@"name"]) ?: @"";
+            [available addObject:@{
+                @"app": app ?: [NSNull null],
+                @"name": rowName.length > 0 ? rowName
+                    : (app.displayName ?: @"应用"),
+                @"iconURL":
+                    LCNPStringFromObject(info[@"iconURL"]) ?: @"",
+                @"date": date != nil ? LCNPUpdateDateText(date)
+                    : (sourceName.length > 0 ? sourceName : headline),
+                @"description": description,
+                @"action": [info[@"locked"] boolValue]
+                    ? @"需解锁" : @"更新",
+                @"bundleID": bundleId ?: @"",
+                @"version": sourceVersion ?: @"",
+                @"updateKey":
+                    LCNPStringFromObject(info[@"updateKey"]) ?: @"",
+                @"folderName": candidateFolder.length > 0
+                    ? candidateFolder : (app.folderName ?: @""),
+                @"iconKey": [NSString stringWithFormat:@"%@|%@|%@",
+                    LCNPStringFromObject(info[@"updateKey"]) ?: @"",
+                    candidateFolder.length > 0 ? candidateFolder
+                        : (app.folderName ?: @""),
+                    LCNPStringFromObject(info[@"iconURL"]) ?: @""],
+                @"info": info ?: @{},
+                @"key": [NSString stringWithFormat:@"available-%@",
+                    LCNPStringFromObject(info[@"updateKey"]).length > 0
+                        ? LCNPStringFromObject(info[@"updateKey"])
+                        : [NSString stringWithFormat:@"%@|%@",
+                              bundleId ?: @"",
+                              candidateFolder.length > 0
+                                  ? candidateFolder
+                                  : (app.folderName ?: @"")]],
+            }];
+        }
+        result[@"available"] = available;
+
+        NSMutableArray *recent = [NSMutableArray array];
+        // 最近更新同一应用只留最新一条：身份=规范名，不带
+        // 包名/文件夹/版本号。同一更新显式记录与对账记录
+        // 文件夹不同时按文件夹身份会出两行一模一样的（果多
+        // 2.0 同来源重复，真机截图）；同名多份拷贝行面也
+        // 无法区分，合并成一行。不同名同包名（抖多/果多）
+        // 规范名不同，各留一条不互相吞。没名称的旧记录
+        // 退回包名+文件夹身份。
+        // 记录不保证新在前（旧包重装记录更新），先按身份
+        // 选日期最新一条，同日选版本更高一条，再组行。
+        NSArray<NSDictionary *> *updateRecords = LCNPUpdateRecords();
+        NSMutableDictionary<NSString *, NSDictionary *> *bestRecent =
+            [NSMutableDictionary dictionary];
+        for (NSDictionary *record in updateRecords) {
+            NSString *identityName = LCNPStoreCleanedName(
+                LCNPStringFromObject(record[@"name"]));
+            NSString *identity = identityName.length > 0
+                ? identityName
+                : [NSString stringWithFormat:@"%@|%@",
+                      LCNPStringFromObject(record[@"bundleId"]) ?: @"",
+                      LCNPStringFromObject(record[@"folderName"]) ?: @""];
+            NSDictionary *best = bestRecent[identity];
+            if (best == nil) {
+                bestRecent[identity] = record;
+                continue;
+            }
+            NSDate *date = [record[@"date"] isKindOfClass:[NSDate class]]
+                ? record[@"date"] : nil;
+            NSDate *bestDate =
+                [best[@"date"] isKindOfClass:[NSDate class]]
+                    ? best[@"date"] : nil;
+            NSComparisonResult dateOrder = [date ?: [NSDate distantPast]
+                compare:bestDate ?: [NSDate distantPast]];
+            if (dateOrder == NSOrderedDescending ||
+                (dateOrder == NSOrderedSame &&
+                 LCNPCompareVersions(
+                     LCNPStringFromObject(record[@"toVersion"]),
+                     LCNPStringFromObject(best[@"toVersion"])) ==
+                     NSOrderedDescending)) {
+                bestRecent[identity] = record;
+            }
+        }
+        NSMutableSet<NSDictionary *> *chosenRecent =
+            [NSMutableSet setWithArray:bestRecent.allValues];
+        for (NSDictionary *record in updateRecords) {
+            if (![chosenRecent containsObject:record]) continue;
+            [chosenRecent removeObject:record];
+            LCNPAppModel *app = [self installedAppForRecord:record installedApps:installedApps];
+            NSString *recordBundleId =
+                LCNPStringFromObject(record[@"bundleId"]) ?: @"";
+            NSString *recordFolder =
+                LCNPStringFromObject(record[@"folderName"]) ?: @"";
+            if (app == nil) {
+                // 同包名一份都不剩才是真删了；还有同包名多份
+                // 只是认不准哪份时行保留，图标走条目 iconURL，
+                // 不串第一份的图标。
+                BOOL anyCopy = NO;
+                for (LCNPAppModel *copy in installedApps) {
+                    if (!copy.isPluginPseudoApp &&
+                        [copy.bundleId isEqualToString:recordBundleId]) {
+                        anyCopy = YES;
+                        break;
+                    }
+                }
+                if (!anyCopy) continue;
+            }
+            // 源信息按包名+文件夹认，包名键只在它记的正是
+            // 这一份（或没记文件夹）时才用，防简介/图标串行。
+            NSString *recordUpdateKey = [NSString stringWithFormat:
+                @"%@|%@", recordBundleId, recordFolder];
+            NSDictionary *info = infos[recordUpdateKey];
+            NSString *recordName =
+                LCNPStringFromObject(record[@"name"]) ?: @"";
+            // 源信息必须核身份才用图标：名称对得上，或它记的
+            // 文件夹正是记录文件夹。包名键/全目录最高版信息
+            // 是同包名另一份时名称对不上，直接弃用不串图。
+            if (info != nil &&
+                !LCNPStoreNamesMatch(
+                    LCNPStringFromObject(info[@"name"]), recordName) &&
+                ![LCNPStringFromObject(info[@"folderName"])
+                    isEqualToString:recordFolder]) {
+                info = nil;
+            }
+            if (info == nil && recordBundleId.length > 0) {
+                NSDictionary *byBundle = infos[recordBundleId];
+                NSString *infoFolder =
+                    LCNPStringFromObject(byBundle[@"folderName"]) ?: @"";
+                if (LCNPStoreNamesMatch(
+                        LCNPStringFromObject(byBundle[@"name"]),
+                        recordName) &&
+                    (infoFolder.length == 0 ||
+                     [infoFolder isEqualToString:recordFolder])) {
+                    info = byBundle;
+                }
+            }
+            NSString *description =
+                LCNPStringFromObject(record[@"description"]);
+            if (description.length == 0 && info != nil &&
+                LCNPCompareVersions(LCNPStringFromObject(info[@"version"]),
+                    LCNPStringFromObject(record[@"toVersion"])) ==
+                    NSOrderedSame) {
+                description = LCNPStringFromObject(info[@"description"]);
+            }
+            NSString *toVersion =
+                LCNPStringFromObject(record[@"toVersion"]) ?: @"";
+            NSString *recentSource =
+                LCNPStringFromObject(record[@"sourceName"]) ?: @"";
+            if (recentSource.length == 0 && info != nil &&
+                LCNPCompareVersions(LCNPStringFromObject(info[@"version"]),
+                                    toVersion) == NSOrderedSame) {
+                recentSource = LCNPStringFromObject(info[@"sourceName"]) ?: @"";
+            }
+            NSString *headline = recentSource.length > 0
+                ? [NSString stringWithFormat:@"版本 %@ · 来源 %@",
+                      toVersion, recentSource]
+                : [NSString stringWithFormat:@"版本 %@", toVersion];
+            description = description.length > 0
+                ? [NSString stringWithFormat:@"%@\n%@", headline, description]
+                : headline;
+            NSDate *date = [record[@"date"] isKindOfClass:[NSDate class]]
+                ? record[@"date"] : nil;
+            [recent addObject:@{
+                @"app": app ?: [NSNull null],
+                @"name": LCNPStringFromObject(record[@"name"]).length > 0
+                    ? LCNPStringFromObject(record[@"name"])
+                    : (app.displayName ?: @"应用"),
+                @"bundleID": recordBundleId,
+                @"folderName": recordFolder,
+                @"updateKey": recordUpdateKey,
+                @"iconURL":
+                    LCNPStringFromObject(info[@"iconURL"]) ?: @"",
+                @"iconKey": [NSString stringWithFormat:@"%@|%@|%@|%@",
+                    recordUpdateKey, recordFolder,
+                    LCNPStringFromObject(record[@"name"]) ?: @"",
+                    LCNPStringFromObject(info[@"iconURL"]) ?: @""],
+                @"date": LCNPUpdateDateText(date),
+                @"sortDate": date ?: [NSDate distantPast],
+                @"sortVersion": toVersion,
+                @"description": description,
+                // app 认不准哪份时不留「打开」死按钮：显
+                // 「已更新」，点按重新解析唯一拷贝，认不准
+                // 弹提示说明，不无反应。
+                @"action": app != nil ? @"打开" : @"已更新",
+                @"info": info ?: @{},
+                @"key": [NSString stringWithFormat:@"recent-%@-%@-%@-%lld",
+                    recordUpdateKey,
+                    LCNPStringFromObject(record[@"name"]) ?: @"",
+                    LCNPStringFromObject(record[@"toVersion"]) ?: @"",
+                    (long long)(date != nil
+                        ? [date timeIntervalSince1970] : 0)],
+            }];
+        }
+        // 最近更新行序：日期降序，同日版本降序，再按名称
+        // 稳定排序；不按记录原始顺序（旧包重装记录会插队）。
+        [recent sortUsingComparator:
+            ^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+            NSDate *dateA = [a[@"sortDate"] isKindOfClass:[NSDate class]]
+                ? a[@"sortDate"] : [NSDate distantPast];
+            NSDate *dateB = [b[@"sortDate"] isKindOfClass:[NSDate class]]
+                ? b[@"sortDate"] : [NSDate distantPast];
+            NSComparisonResult byDate = [dateB compare:dateA];
+            if (byDate != NSOrderedSame) return byDate;
+            NSComparisonResult byVersion = LCNPCompareVersions(
+                LCNPStringFromObject(b[@"sortVersion"]),
+                LCNPStringFromObject(a[@"sortVersion"]));
+            if (byVersion != NSOrderedSame) return byVersion;
+            return [LCNPStringFromObject(a[@"name"]) ?: @""
+                localizedCompare:LCNPStringFromObject(b[@"name"]) ?: @""];
+        }];
+        result[@"recent"] = recent;
+    } @catch (NSException *exception) {
+        // 已算完的那组照常回传，没算完的保留页面现有列表。
+    }
+    return result;
+}
+
+- (NSArray<NSDictionary *> *)rowsForSection:(NSInteger)section {
+    return section == 0 ? self.availableRows : self.recentRows;
+}
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
+    return 2;
+}
+
+- (NSInteger)tableView:(UITableView *)tableView
+ numberOfRowsInSection:(NSInteger)section {
+    NSArray *rows = [self rowsForSection:section];
+    return MAX(1, (NSInteger)rows.count);
+}
+
+- (UIView *)tableView:(UITableView *)tableView
+viewForHeaderInSection:(NSInteger)section {
+    UIView *header = [[UIView alloc] initWithFrame:
+        CGRectMake(0.0, 0.0, CGRectGetWidth(tableView.bounds), 44.0)];
+    UILabel *label = [[UILabel alloc] initWithFrame:
+        CGRectMake(20.0, 8.0, CGRectGetWidth(tableView.bounds) - 40.0, 30.0)];
+    label.font = [UIFont systemFontOfSize:20.0 weight:UIFontWeightSemibold];
+    label.textColor = [UIColor secondaryLabelColor];
+    if (section == 0) {
+        label.text = self.refreshStatusText.length > 0
+            ? [NSString stringWithFormat:@"可用更新 · %@",
+                  self.refreshStatusText]
+            : @"可用更新";
+    } else {
+        label.text = @"最近更新";
+    }
+    [header addSubview:label];
+    if (section == 0) {
+        // 「可用更新」右侧蓝色按钮在「全部更新/全部暂停」
+        // 间切换：有活跃任务显「全部暂停」，否则「全部更新」
+        // 一键入队（锁定跳过）。无可下载更新且无活跃任务
+        // 时不显示；批量动作进行中禁用防连点。
+        BOOL hasDownloadable = [self availableUpdateCount] > 0;
+        NSString *title = [self allUpdatesButtonTitle];
+        BOOL hasActive = [title isEqualToString:@"全部暂停"];
+        // paused-only 也显示全部更新，点按续传暂停任务。
+        NSDictionary *summary = nil;
+        LCNPSourcesViewController *bridge = [self sourceUpdateBridge];
+        if ([bridge respondsToSelector:
+                @selector(visibleUpdateActivitySummary)]) {
+            summary = [bridge visibleUpdateActivitySummary];
+        }
+        BOOL hasPaused = [summary[@"paused"] integerValue] > 0;
+        if (hasDownloadable || hasActive || hasPaused) {
+            CGFloat width = CGRectGetWidth(tableView.bounds);
+            label.frame = CGRectMake(20.0, 8.0, width - 130.0, 30.0);
+            UIButton *allButton = [UIButton
+                buttonWithType:UIButtonTypeSystem];
+            allButton.tag = 7101;
+            allButton.frame = CGRectMake(width - 100.0, 4.0, 84.0, 36.0);
+            allButton.autoresizingMask =
+                UIViewAutoresizingFlexibleLeftMargin;
+            [allButton setTitle:title
+                       forState:UIControlStateNormal];
+            [allButton setTitleColor:[UIColor systemBlueColor]
+                            forState:UIControlStateNormal];
+            [allButton setTitleColor:[UIColor tertiaryLabelColor]
+                            forState:UIControlStateDisabled];
+            allButton.titleLabel.font =
+                [UIFont systemFontOfSize:17.0];
+            allButton.contentHorizontalAlignment =
+                UIControlContentHorizontalAlignmentRight;
+            allButton.enabled = !self.allUpdatesInFlight;
+            allButton.accessibilityLabel = title;
+            [allButton addTarget:self
+                          action:@selector(startAllUpdates)
+                forControlEvents:UIControlEventTouchUpInside];
+            [header addSubview:allButton];
+            self.allUpdatesButton = allButton;
+        } else {
+            self.allUpdatesButton = nil;
+        }
+    }
+    return header;
+}
+
+/// 非 locked 可用更新数：角标/顶栏状态/下拉文案/全部更新
+/// 入口统一这一口径，locked 只算需解锁、不算可用更新。
+- (NSInteger)availableUpdateCount {
+    NSInteger count = 0;
+    for (NSDictionary *row in self.availableRows) {
+        if ([row[@"info"][@"locked"] boolValue]) continue;
+        if ([row[@"action"] isEqualToString:@"需解锁"]) continue;
+        count++;
+    }
+    return count;
+}
+
+- (NSInteger)lockedUpdateCount {
+    NSInteger count = 0;
+    for (NSDictionary *row in self.availableRows) {
+        if ([row[@"info"][@"locked"] boolValue] ||
+            [row[@"action"] isEqualToString:@"需解锁"]) {
+            count++;
+        }
+    }
+    return count;
+}
+
+/// header 按钮标题派生：乐观覆盖未过期先用乐观值（点按
+/// 立刻翻标题防连点），否则 summary active>0 显
+/// 「全部暂停」，其余显「全部更新」。
+- (NSString *)allUpdatesButtonTitle {
+    if (self.allUpdatesOptimisticTitle != 0 &&
+        self.allUpdatesOptimisticUntil >
+            [NSDate date].timeIntervalSince1970) {
+        return self.allUpdatesOptimisticTitle == 1
+            ? @"全部暂停" : @"全部更新";
+    }
+    self.allUpdatesOptimisticTitle = 0;
+    NSDictionary *summary = nil;
+    LCNPSourcesViewController *bridge = [self sourceUpdateBridge];
+    if ([bridge respondsToSelector:
+            @selector(visibleUpdateActivitySummary)]) {
+        summary = [bridge visibleUpdateActivitySummary];
+    }
+    NSInteger active = [summary[@"active"] integerValue];
+    return active > 0 ? @"全部暂停" : @"全部更新";
+}
+
+/// 只更新 header 按钮标题/可用态（弱引用优先，tag 兜底），
+/// 定时器与状态通知走这里，不整表 reload、不重建 header。
+- (void)updateAllUpdatesButtonTitle {
+    if (!self.isViewLoaded) return;
+    UIButton *button = self.allUpdatesButton;
+    if (button == nil) {
+        UIView *header = [self.tableView headerViewForSection:0];
+        button = (UIButton *)[header viewWithTag:7101];
+        if (![button isKindOfClass:[UIButton class]]) return;
+        self.allUpdatesButton = button;
+    }
+    NSString *title = [self allUpdatesButtonTitle];
+    if (![[button titleForState:UIControlStateNormal]
+            isEqualToString:title]) {
+        [button setTitle:title forState:UIControlStateNormal];
+        button.accessibilityLabel = title;
+    }
+    button.enabled = !self.allUpdatesInFlight;
+}
+
+- (void)markFailedForRowKey:(NSString *)rowKey {
+    if (rowKey.length == 0) return;
+    [self.failedUpdateBundleIDs addObject:rowKey];
+    self.failedUpdateUntil[rowKey] =
+        @([NSDate date].timeIntervalSince1970 + 20.0);
+}
+
+- (void)clearFailedForRowKey:(NSString *)rowKey {
+    if (rowKey.length == 0) return;
+    [self.failedUpdateBundleIDs removeObject:rowKey];
+    [self.failedUpdateUntil removeObjectForKey:rowKey];
+}
+
+/// 商店全部更新⇄全部暂停 toggle：标题由 summary 派生，
+/// active>0 点按走 pauseAllVisibleUpdates，否则走原
+/// enqueueAllVisibleUpdates 一次批量入队（跳锁定、已有
+/// 任务去重），不逐行连点单行切换动作。点按先乐观翻
+/// 标题并禁用按钮防连点；回调/15 秒兜底后只更新 header
+/// 按钮与可见行，不整表 reload。乐观标题 6 秒过期后
+/// 回归 summary 派生，定时器每秒对账。
+- (void)startAllUpdates {
+    if (self.allUpdatesInFlight) return;
+    NSDictionary *summary = nil;
+    LCNPSourcesViewController *bridge = [self sourceUpdateBridge];
+    if ([bridge respondsToSelector:
+            @selector(visibleUpdateActivitySummary)]) {
+        summary = [bridge visibleUpdateActivitySummary];
+    }
+    BOOL pausing = [summary[@"active"] integerValue] > 0;
+    // paused-only（只有暂停任务、无活跃）点全部更新要续传
+    // 暂停任务：可用计数为 0（锁定行）时有 paused 也放行，
+    // 与软件源更新页同一批量作用域。
+    if (!pausing && [self availableUpdateCount] == 0 &&
+        [summary[@"paused"] integerValue] == 0) {
+        [self updateAllUpdatesButtonTitle];
+        return;
+    }
+    self.allUpdatesInFlight = YES;
+    NSInteger sequence = ++self.allUpdatesSequence;
+    self.allUpdatesOptimisticTitle = pausing ? 2 : 1;
+    self.allUpdatesOptimisticUntil =
+        [NSDate date].timeIntervalSince1970 + 6.0;
+    [self updateAllUpdatesButtonTitle];
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(15.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf == nil || !strongSelf.allUpdatesInFlight ||
+            strongSelf.allUpdatesSequence != sequence) return;
+        strongSelf.allUpdatesInFlight = NO;
+        strongSelf.allUpdatesOptimisticTitle = 0;
+        [strongSelf updateAllUpdatesButtonTitle];
+        [strongSelf refreshVisibleProgressCells];
+    });
+    if (pausing) {
+        if (![bridge respondsToSelector:
+                @selector(pauseAllVisibleUpdatesWithCompletion:)]) {
+            self.allUpdatesInFlight = NO;
+            self.allUpdatesOptimisticTitle = 0;
+            [self updateAllUpdatesButtonTitle];
+            LCNPShowAlert(self, @"全部暂停失败",
+                @"当前版本暂不支持全部暂停，可逐行点进度圈暂停。");
+            return;
+        }
+        [bridge pauseAllVisibleUpdatesWithCompletion:
+            ^(NSInteger paused, NSString *errorMessage) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                if (strongSelf == nil) return;
+                if (strongSelf.allUpdatesSequence == sequence) {
+                    strongSelf.allUpdatesInFlight = NO;
+                }
+                if (errorMessage.length > 0) {
+                    strongSelf.allUpdatesOptimisticTitle = 0;
+                    [strongSelf updateAllUpdatesButtonTitle];
+                    [strongSelf refreshVisibleProgressCells];
+                    LCNPShowAlert(strongSelf, @"全部暂停失败",
+                        errorMessage);
+                    return;
+                }
+                // 暂停已生效：乐观标题再撑几秒等 summary
+                // 对账，行状态刷成暂停态。
+                strongSelf.allUpdatesOptimisticTitle = 2;
+                strongSelf.allUpdatesOptimisticUntil =
+                    [NSDate date].timeIntervalSince1970 + 4.0;
+                [strongSelf updateAllUpdatesButtonTitle];
+                [strongSelf refreshVisibleProgressCells];
+            });
+        }];
+        return;
+    }
+    [bridge enqueueAllVisibleUpdatesWithCompletion:
+            ^(NSInteger queued, NSString *errorMessage) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (strongSelf == nil) return;
+            if (strongSelf.allUpdatesSequence == sequence) {
+                strongSelf.allUpdatesInFlight = NO;
+            }
+            if (errorMessage.length > 0) {
+                strongSelf.allUpdatesOptimisticTitle = 0;
+                // 批量没跑起来：可下载行标失败可逐行重试，
+                // 不留一排转圈。
+                for (NSDictionary *row in strongSelf.availableRows) {
+                    if (![row[@"action"] isEqualToString:@"更新"]) {
+                        continue;
+                    }
+                    NSString *rowKey =
+                        LCNPStringFromObject(row[@"key"]) ?:
+                        LCNPStringFromObject(row[@"bundleID"]);
+                    if (rowKey.length > 0 &&
+                        ![strongSelf.pendingUpdateBundleIDs
+                            containsObject:rowKey]) {
+                        [strongSelf markFailedForRowKey:rowKey];
+                    }
+                }
+            } else {
+                // 已批量入队/已有任务去重：清掉旧失败标记，
+                // 行状态按任务快照显排队中/进度；确有入队
+                // 时乐观标题保持「全部暂停」等 summary 对账，
+                // 一行都没入队则立刻回归派生标题。
+                for (NSDictionary *row in strongSelf.availableRows) {
+                    NSString *rowKey =
+                        LCNPStringFromObject(row[@"key"]) ?:
+                        LCNPStringFromObject(row[@"bundleID"]);
+                    [strongSelf clearFailedForRowKey:rowKey];
+                }
+                if (queued > 0) {
+                    strongSelf.allUpdatesOptimisticTitle = 1;
+                    strongSelf.allUpdatesOptimisticUntil =
+                        [NSDate date].timeIntervalSince1970 + 4.0;
+                } else {
+                    strongSelf.allUpdatesOptimisticTitle = 0;
+                }
+            }
+            [strongSelf updateAllUpdatesButtonTitle];
+            [strongSelf refreshVisibleProgressCells];
+        });
+    }];
+}
+
+- (LCNPSourcesViewController *)sourceUpdateBridge {
+    static LCNPSourcesViewController *bridge = nil;
+    if (bridge == nil) {
+        // 不加载界面：桥方法只转发共享 store，不建四页 UI。
+        bridge = [[LCNPSourcesViewController alloc] init];
+    }
+    return bridge;
+}
+
+- (CGFloat)tableView:(UITableView *)tableView
+heightForHeaderInSection:(NSInteger)section {
+    return 44.0;
+}
+
+- (CGFloat)tableView:(UITableView *)tableView
+heightForRowAtIndexPath:(NSIndexPath *)indexPath {
+    NSArray *rows = [self rowsForSection:indexPath.section];
+    if (rows.count == 0) return 64.0;
+    NSDictionary *row = rows[indexPath.row];
+    BOOL expanded = [self.expandedKeys containsObject:row[@"key"]];
+    return [LCNPAppUpdateCell heightForName:row[@"name"]
+                                description:row[@"description"]
+                                   expanded:expanded
+                                      width:CGRectGetWidth(tableView.bounds)];
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView
+         cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    NSArray *rows = [self rowsForSection:indexPath.section];
+    if (rows.count == 0) {
+        UITableViewCell *cell = [[UITableViewCell alloc]
+            initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+        cell.backgroundColor = [UIColor clearColor];
+        cell.contentView.backgroundColor = [UIColor clearColor];
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        // 空卡也留 16 边距，不贴边裁切。
+        UIView *card = [[UIView alloc] initWithFrame:CGRectMake(16.0, 0.0,
+            MAX(0.0, CGRectGetWidth(tableView.bounds) - 32.0), 64.0)];
+        card.backgroundColor =
+            [UIColor secondarySystemGroupedBackgroundColor];
+        card.layer.cornerRadius = 24.0;
+        card.layer.cornerCurve = kCACornerCurveContinuous;
+        card.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+        [cell.contentView addSubview:card];
+        UILabel *emptyLabel = [[UILabel alloc] initWithFrame:
+            CGRectMake(16.0, 0.0, CGRectGetWidth(card.bounds) - 32.0, 64.0)];
+        emptyLabel.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+        emptyLabel.text = indexPath.section == 0
+            ? (self.refreshing ? @"正在检查更新…"
+                : (self.didRefreshOnce ? @"已是最新" : @"暂无可用更新，下拉刷新检查"))
+            : @"暂无最近更新记录";
+        emptyLabel.textColor = [UIColor secondaryLabelColor];
+        emptyLabel.font = [UIFont systemFontOfSize:16.0];
+        [card addSubview:emptyLabel];
+        return cell;
+    }
+    NSDictionary *row = rows[indexPath.row];
+    LCNPAppModel *app = [row[@"app"] isKindOfClass:[LCNPAppModel class]]
+        ? row[@"app"] : nil;
+    LCNPAppUpdateCell *cell = [tableView
+        dequeueReusableCellWithIdentifier:@"LCNPAppUpdateCell"
+                             forIndexPath:indexPath];
+    BOOL expanded = [self.expandedKeys containsObject:row[@"key"]];
+    [cell configureWithIcon:[self iconForRow:row app:app]
+                       name:row[@"name"]
+                       date:row[@"date"]
+                description:row[@"description"]
+                actionTitle:row[@"action"]
+              downloadState:[self downloadStateForRow:row
+                                              section:indexPath.section]
+                   expanded:expanded
+             showsSeparator:indexPath.row < (NSInteger)rows.count - 1
+             cardPosition:rows.count == 1 ? 0
+                 : (indexPath.row == 0 ? 1
+                 : (indexPath.row == (NSInteger)rows.count - 1 ? 3 : 2))];
+    __weak typeof(self) weakSelf = self;
+    NSString *key = row[@"key"];
+    cell.onMore = ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf == nil) return;
+        if ([strongSelf.expandedKeys containsObject:key]) {
+            [strongSelf.expandedKeys removeObject:key];
+        } else {
+            [strongSelf.expandedKeys addObject:key];
+        }
+        [strongSelf.tableView reloadRowsAtIndexPaths:@[indexPath]
+                                    withRowAnimation:UITableViewRowAnimationAutomatic];
+    };
+    // locked / 已更新行弱化按钮样式（灰字），但保持可点：
+    // 点按弹提示说明，不做无反馈的死按钮。configure 里的
+    // setDownloadState 已定标题/底色，这里只改字色。
+    BOOL lockedRow = indexPath.section == 0 &&
+        ([row[@"info"][@"locked"] boolValue] ||
+         [row[@"action"] isEqualToString:@"需解锁"]);
+    BOOL updatedRow = indexPath.section == 1 && app == nil;
+    [cell.actionButton
+        setTitleColor:(lockedRow || updatedRow)
+            ? [UIColor secondaryLabelColor]
+            : [UIColor systemBlueColor]
+             forState:UIControlStateNormal];
+    if (lockedRow) {
+        cell.actionButton.accessibilityLabel =
+            @"需解锁，去软件源解锁后可更新";
+    }
+    cell.onAction = ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf == nil) return;
+        if (indexPath.section == 0) {
+            [strongSelf startUpdateRow:row];
+        } else {
+            [strongSelf openRecentRow:row app:app];
+        }
+    };
+    return cell;
+}
+
+/// 最近更新点按：认准的那份直接打开；app=nil 时按当前
+/// 已装列表重新解析——文件夹精确命中、或同包名仅一份、
+/// 或名称全等仅一份才打开，认不准弹提示，不留死按钮。
+- (void)openRecentRow:(NSDictionary *)row app:(LCNPAppModel *)app {
+    if (app != nil) {
+        if (self.onOpenApp != nil) self.onOpenApp(app);
+        return;
+    }
+    NSString *bundleID = LCNPStringFromObject(row[@"bundleID"]) ?: @"";
+    NSString *folderName =
+        LCNPStringFromObject(row[@"folderName"]) ?: @"";
+    NSString *name = LCNPStringFromObject(row[@"name"]) ?: @"";
+    NSMutableArray<LCNPAppModel *> *copies = [NSMutableArray array];
+    LCNPAppModel *folderMatch = nil;
+    NSMutableArray<LCNPAppModel *> *nameMatches = [NSMutableArray array];
+    for (LCNPAppModel *copy in self.installedApps) {
+        if (copy.isPluginPseudoApp ||
+            ![copy.bundleId isEqualToString:bundleID]) {
+            continue;
+        }
+        [copies addObject:copy];
+        // 文件夹会被复用：名称对不上不认这一份，防打开错应用。
+        if (folderName.length > 0 &&
+            [copy.folderName isEqualToString:folderName] &&
+            (name.length == 0 ||
+             LCNPStoreNamesMatch(copy.displayName, name))) {
+            folderMatch = copy;
+        }
+        if (LCNPStoreNamesMatch(copy.displayName, name)) {
+            [nameMatches addObject:copy];
+        }
+    }
+    LCNPAppModel *target = folderMatch;
+    if (target == nil && nameMatches.count == 1) {
+        target = nameMatches.firstObject;
+    }
+    if (target == nil && copies.count == 1) {
+        target = copies.firstObject;
+    }
+    if (target != nil && self.onOpenApp != nil) {
+        self.onOpenApp(target);
+        return;
+    }
+    LCNPShowAlert(self, @"已更新",
+        copies.count == 0
+            ? @"该应用已不在已装列表中，无法打开。"
+            : @"同包名有多份应用，无法确定打开哪一份，请从桌面打开对应应用。");
+}
+
+/// 商店长按行菜单：可用更新行都给「跳过此版本/忽略此
+/// 应用」（走 SourceBox 桥，与源页同一可见候选定位与
+/// 身份键记录，成功后整页重组行、该行移出可用更新）；
+/// 有进行中任务时另给暂停/继续（走现有
+/// performUpdateAction 语义）与取消更新，此时忽略/跳过
+/// 禁用防任务与候选脱节（先取消再忽略/跳过）。状态字典
+/// 不带 jobID，取消靠桌面安装快照按文件夹+包名唯一匹配
+/// jobID 再走桥 cancelUpdateJobID；匹配不唯一时取消项
+/// 禁用并说明，不硬造取消。安装中不给取消（已交宿主）。
+- (UIContextMenuConfiguration *)tableView:(UITableView *)tableView
+    contextMenuConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath
+                                        point:(CGPoint)point {
+    if (indexPath.section != 0) return nil;
+    NSArray<NSDictionary *> *rows = [self rowsForSection:0];
+    if (indexPath.row >= (NSInteger)rows.count) return nil;
+    NSDictionary *row = rows[indexPath.row];
+    NSDictionary *state = [self downloadStateForRow:row section:0];
+    NSString *kind = LCNPStringFromObject(state[@"kind"]) ?: @"";
+    NSString *dispatchState =
+        LCNPStringFromObject(state[@"dispatchState"]) ?: @"";
+    BOOL cancellable = [kind isEqualToString:@"queued"] ||
+        [kind isEqualToString:@"preparing"] ||
+        [kind isEqualToString:@"downloading"] ||
+        [kind isEqualToString:@"paused"] ||
+        ([kind isEqualToString:@"installing"] &&
+         ([dispatchState isEqualToString:@"deferred"] ||
+          [dispatchState isEqualToString:@"pausedDispatch"]));
+    NSString *bundleID = LCNPStringFromObject(row[@"bundleID"]) ?: @"";
+    // 没包名又没进行中任务：忽略/跳过无从定位，不出空菜单。
+    if (!cancellable && bundleID.length == 0) return nil;
+    NSString *folderName =
+        LCNPStringFromObject(row[@"folderName"]) ?: @"";
+    NSString *version = LCNPStringFromObject(row[@"version"]) ?: @"";
+    NSString *updateKey =
+        LCNPStringFromObject(row[@"updateKey"]) ?: @"";
+    NSMutableArray<NSString *> *jobIDs = [NSMutableArray array];
+    NSArray<NSDictionary *> *snapshot = cancellable
+        ? ([LCNPSourcesViewController desktopInstallStatesSnapshot] ?: @[])
+        : @[];
+    for (NSDictionary *item in snapshot) {
+        NSString *itemFolder =
+            LCNPStringFromObject(item[@"folderName"]) ?: @"";
+        NSString *itemBundle =
+            LCNPStringFromObject(item[@"bundleId"]) ?: @"";
+        NSString *itemSourceBundle =
+            LCNPStringFromObject(item[@"sourceBundleId"]) ?: @"";
+        BOOL bundleMatches = [itemBundle isEqualToString:bundleID] ||
+            [itemSourceBundle isEqualToString:bundleID];
+        if (!bundleMatches) continue;
+        // 名称核对：同包名多份任务名称对不上不认领取消，
+        // 文件夹精确对上时名称可不同（改名包）。
+        NSString *itemName =
+            LCNPStringFromObject(item[@"appName"]) ?: @"";
+        NSString *rowName =
+            LCNPStringFromObject(row[@"name"]) ?: @"";
+        if (folderName.length == 0 && itemName.length > 0 &&
+            rowName.length > 0 &&
+            !LCNPStoreNamesMatch(itemName, rowName)) {
+            continue;
+        }
+        if (folderName.length > 0) {
+            if (![itemFolder isEqualToString:folderName]) continue;
+        } else if (version.length > 0 &&
+                   ![LCNPStringFromObject(item[@"version"])
+                       isEqualToString:version]) {
+            continue;
+        }
+        NSString *jobID = LCNPStringFromObject(item[@"jobID"]) ?: @"";
+        if (jobID.length > 0) [jobIDs addObject:jobID];
+    }
+    NSString *jobID = jobIDs.count == 1 ? jobIDs.firstObject : nil;
+    __weak typeof(self) weakSelf = self;
+    return [UIContextMenuConfiguration
+        configurationWithIdentifier:nil
+                    previewProvider:nil
+                     actionProvider:^UIMenu *(
+                         NSArray<UIMenuElement *> *suggestedActions) {
+        NSMutableArray<UIMenuElement *> *actions =
+            [NSMutableArray array];
+        if (cancellable) {
+            BOOL paused = [kind isEqualToString:@"paused"] ||
+                [dispatchState isEqualToString:@"pausedDispatch"] ||
+                [dispatchState isEqualToString:@"deferred"];
+            [actions addObject:[UIAction
+                actionWithTitle:paused ? @"继续更新" : @"暂停更新"
+                          image:[UIImage systemImageNamed:
+                                     paused ? @"play.fill" : @"pause.fill"]
+                     identifier:nil
+                        handler:^(UIAction *action) {
+                [weakSelf startUpdateRow:row];
+            }]];
+            UIAction *cancel = [UIAction
+                actionWithTitle:@"取消更新"
+                          image:[UIImage systemImageNamed:@"xmark.circle"]
+                     identifier:nil
+                        handler:^(UIAction *action) {
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                if (strongSelf == nil || jobID.length == 0) return;
+                [[strongSelf sourceUpdateBridge] cancelUpdateJobID:jobID];
+                NSString *rowKey = LCNPStringFromObject(row[@"key"]) ?:
+                    bundleID;
+                [strongSelf.pendingUpdateBundleIDs removeObject:rowKey];
+                [strongSelf.pendingUpdateTokens removeObjectForKey:rowKey];
+                [strongSelf.optimisticStates removeObjectForKey:rowKey];
+                [strongSelf clearFailedForRowKey:rowKey];
+                [strongSelf refreshVisibleProgressCells];
+                [strongSelf updateAllUpdatesButtonTitle];
+                for (NSNumber *delay in @[@0.4, @1.2]) {
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                        (int64_t)([delay doubleValue] * NSEC_PER_SEC)),
+                        dispatch_get_main_queue(), ^{
+                        __strong typeof(weakSelf) delayedSelf = weakSelf;
+                        [delayedSelf refreshVisibleProgressCells];
+                        [delayedSelf updateAllUpdatesButtonTitle];
+                    });
+                }
+            }];
+            cancel.attributes = UIMenuElementAttributesDestructive |
+                (jobID.length > 0 ? 0 : UIMenuElementAttributesDisabled);
+            if (jobID.length == 0) {
+                cancel.subtitle = @"无法确定对应任务，请到软件源取消";
+            }
+            [actions addObject:cancel];
+        }
+        // 跳过/忽略与源页同文案同图标；进行中禁用（见上方
+        // 注释），空闲时带版本/updateKey/文件夹精确转交桥，
+        // 同包名多份不串。成功整页重组行（候选发布通知到
+        // 时还会再重组一轮），失败弹桥回的文案不假装生效。
+        BOOL ignoreSkipEnabled = !cancellable && bundleID.length > 0;
+        void (^finishIgnoreSkip)(NSString *, NSString *) =
+            ^(NSString *title, NSString *errorMessage) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                if (strongSelf == nil) return;
+                if (errorMessage.length > 0) {
+                    LCNPShowAlert(strongSelf, title, errorMessage);
+                    return;
+                }
+                NSString *rowKey =
+                    LCNPStringFromObject(row[@"key"]) ?: bundleID;
+                [strongSelf.pendingUpdateBundleIDs removeObject:rowKey];
+                [strongSelf.pendingUpdateTokens removeObjectForKey:rowKey];
+                [strongSelf.optimisticStates removeObjectForKey:rowKey];
+                [strongSelf clearFailedForRowKey:rowKey];
+                // 立刻移行给反馈：派生重算发布前商店 infos 还是
+                // 旧轮，此刻 lcnp_refreshPage 会把行又组回来，
+                // 看着像点了没反应。先本地移行+更新角标，派生
+                // 发布通知到时再整页重组确认。
+                NSMutableArray *kept = [NSMutableArray array];
+                for (NSDictionary *item in strongSelf.availableRows) {
+                    if (![LCNPStringFromObject(item[@"key"])
+                            isEqualToString:rowKey]) {
+                        [kept addObject:item];
+                    }
+                }
+                strongSelf.availableRows = [kept copy];
+                [strongSelf.tableView reloadData];
+                UILabel *badge = (UILabel *)[strongSelf.topBarView
+                    viewWithTag:4];
+                NSInteger count = [strongSelf availableUpdateCount];
+                badge.hidden = count <= 0;
+                badge.text = count > 99 ? @"99"
+                    : [NSString stringWithFormat:@"%ld", (long)count];
+                [strongSelf updateAllUpdatesButtonTitle];
+            });
+        };
+        UIAction *skip = [UIAction
+            actionWithTitle:@"跳过此版本"
+                      image:[UIImage systemImageNamed:@"forward.end"]
+                 identifier:nil
+                    handler:^(UIAction *action) {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (strongSelf == nil) return;
+            [[strongSelf sourceUpdateBridge]
+                skipVisibleUpdateForBundleID:bundleID
+                                     version:version.length > 0
+                                                 ? version : nil
+                                   updateKey:updateKey.length > 0
+                                                 ? updateKey : nil
+                                  folderName:folderName.length > 0
+                                                 ? folderName : nil
+                                  completion:^(NSString *errorMessage) {
+                finishIgnoreSkip(@"无法跳过此版本", errorMessage);
+            }];
+        }];
+        UIAction *ignore = [UIAction
+            actionWithTitle:@"忽略此应用"
+                      image:[UIImage systemImageNamed:@"eye.slash"]
+                 identifier:nil
+                    handler:^(UIAction *action) {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (strongSelf == nil) return;
+            [[strongSelf sourceUpdateBridge]
+                ignoreVisibleUpdateForBundleID:bundleID
+                                       version:version.length > 0
+                                                   ? version : nil
+                                     updateKey:updateKey.length > 0
+                                                   ? updateKey : nil
+                                    folderName:folderName.length > 0
+                                                   ? folderName : nil
+                                    completion:^(NSString *errorMessage) {
+                finishIgnoreSkip(@"无法忽略此应用", errorMessage);
+            }];
+        }];
+        if (!ignoreSkipEnabled) {
+            skip.attributes = UIMenuElementAttributesDisabled;
+            ignore.attributes = UIMenuElementAttributesDisabled;
+            if (cancellable) {
+                skip.subtitle = @"更新进行中，请先取消更新";
+                ignore.subtitle = @"更新进行中，请先取消更新";
+            }
+        }
+        [actions addObject:skip];
+        [actions addObject:ignore];
+        return [UIMenu menuWithTitle:@"" children:actions];
+    }];
+}
+
+/// 商店行图标：app 精确命中（文件夹/版本/名称已核）时
+/// 只用已装那份自己的图标，源图标绝不覆盖——源图可能是
+/// 同包名另一份的，覆盖就串图。源 iconURL 只在 app=nil
+/// 或已装只有占位图时异步加载，缓存键带
+/// updateKey/文件夹，同包名多份不串。回来只刷对应行。
+- (UIImage *)iconForRow:(NSDictionary *)row app:(LCNPAppModel *)app {
+    UIImage *appIcon = nil;
+    if (app != nil) {
+        UIImage *icon = [app cachedIconImage] ?: [app iconImage];
+        if (icon != nil && icon != [app placeholderIconImage]) {
+            appIcon = icon;
+        }
+    }
+    if (appIcon != nil) return appIcon;
+    NSString *iconURL = LCNPStringFromObject(row[@"iconURL"]) ?: @"";
+    NSString *iconKey = LCNPStringFromObject(row[@"iconKey"]) ?: @"";
+    if (iconKey.length == 0) {
+        iconKey = [NSString stringWithFormat:@"%@|%@|%@",
+            LCNPStringFromObject(row[@"updateKey"]) ?: @"",
+            LCNPStringFromObject(row[@"folderName"]) ?: @"", iconURL];
+    }
+    // 走到这里只有 app=nil 或已装占位图：源图缓存/异步
+    // 加载，加载中先显占位不闪空白。
+    UIImage *cached = self.rowIconCache[iconKey];
+    if (cached != nil) return cached;
+    NSURL *url = iconURL.length > 0 ? [NSURL URLWithString:iconURL] : nil;
+    NSString *scheme = url.scheme.lowercaseString ?: @"";
+    if (url != nil && ([scheme isEqualToString:@"https"] ||
+                       [scheme isEqualToString:@"http"]) &&
+        ![self.rowIconLoading containsObject:iconKey]) {
+        [self.rowIconLoading addObject:iconKey];
+        NSString *rowKey = LCNPStringFromObject(row[@"key"]) ?: @"";
+        __weak typeof(self) weakSelf = self;
+        NSURLSessionDataTask *task = [[NSURLSession sharedSession]
+            dataTaskWithURL:url
+          completionHandler:^(NSData *data, NSURLResponse *response,
+                              NSError *error) {
+            NSInteger status = [response isKindOfClass:
+                [NSHTTPURLResponse class]]
+                ? ((NSHTTPURLResponse *)response).statusCode : 0;
+            UIImage *image = nil;
+            if (error == nil && status >= 200 && status < 300 &&
+                data.length > 0 && data.length <= 12 * 1024 * 1024) {
+                image = [UIImage imageWithData:data];
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                if (strongSelf == nil) return;
+                [strongSelf.rowIconLoading removeObject:iconKey];
+                if (image == nil) return;
+                if (strongSelf.rowIconCache.count > 200) {
+                    [strongSelf.rowIconCache removeAllObjects];
+                }
+                strongSelf.rowIconCache[iconKey] = image;
+                if (!strongSelf.isViewLoaded) return;
+                // 回来核对行身份：只刷 iconKey 仍一致的行
+                // （同图标多行全刷），行已换内容不刷防串图。
+                NSMutableArray<NSIndexPath *> *paths =
+                    [NSMutableArray array];
+                for (NSInteger section = 0; section < 2; section++) {
+                    NSArray<NSDictionary *> *rows =
+                        [strongSelf rowsForSection:section];
+                    for (NSInteger i = 0; i < (NSInteger)rows.count; i++) {
+                        NSString *rowIconKey =
+                            LCNPStringFromObject(rows[i][@"iconKey"]) ?: @"";
+                        if ([rowIconKey isEqualToString:iconKey] ||
+                            (rowIconKey.length == 0 &&
+                             [LCNPStringFromObject(rows[i][@"key"])
+                                 isEqualToString:rowKey])) {
+                            [paths addObject:
+                                [NSIndexPath indexPathForRow:i
+                                                   inSection:section]];
+                        }
+                    }
+                }
+                if (paths.count > 0) {
+                    [strongSelf.tableView reloadRowsAtIndexPaths:paths
+                        withRowAnimation:UITableViewRowAnimationNone];
+                }
+            });
+        }];
+        [task resume];
+    }
+    if (app != nil) return [app placeholderIconImage];
+    UIImageSymbolConfiguration *configuration =
+        [UIImageSymbolConfiguration configurationWithPointSize:28.0
+                                                        weight:UIImageSymbolWeightRegular];
+    return [UIImage systemImageNamed:@"app.fill"
+                   withConfiguration:configuration];
+}
+
+/// 该行当前下载状态：入队中先转圈，失败变重试，其余查源内同一任务。
+- (NSDictionary *)downloadStateForRow:(NSDictionary *)row
+                              section:(NSInteger)section {
+    if (section != 0) return nil;
+    NSString *bundleID = LCNPStringFromObject(row[@"bundleID"]);
+    if (bundleID.length == 0) return nil;
+    // 同包名多行（抖多/果多）转圈/失败按行记，不串行。
+    NSString *rowKey = LCNPStringFromObject(row[@"key"]) ?: bundleID;
+    NSDictionary *optimistic = self.optimisticStates[rowKey];
+    if (optimistic != nil) {
+        if ([optimistic[@"until"] doubleValue] >
+            [NSDate date].timeIntervalSince1970) {
+            return optimistic;
+        }
+        [self.optimisticStates removeObjectForKey:rowKey];
+    }
+    // 带 updateKey/文件夹精确查这一份的状态，同包名多行
+    // 不串状态；桥不可用时退回旧转交查询。真实任务状态
+    // 优先于 pending：入队回调没回时任务可能已在下载，
+    // pending 盖住会只剩转圈、百分比不显示。
+    NSDictionary *state = [[self sourceUpdateBridge]
+        updateDownloadStateForBundleID:bundleID
+                               version:LCNPStringFromObject(row[@"version"])
+                             updateKey:LCNPStringFromObject(row[@"updateKey"])
+                            folderName:LCNPStringFromObject(row[@"folderName"])];
+    NSString *stateKind = LCNPStringFromObject(state[@"kind"]) ?: @"";
+    BOOL stateActive = [stateKind isEqualToString:@"preparing"] ||
+        [stateKind isEqualToString:@"queued"] ||
+        [stateKind isEqualToString:@"downloading"] ||
+        [stateKind isEqualToString:@"paused"] ||
+        [stateKind isEqualToString:@"installing"];
+    if (stateActive) {
+        // 真实任务已活跃：失败标记作废，任务状态为准。
+        [self clearFailedForRowKey:rowKey];
+        return state;
+    }
+    if ([self.pendingUpdateBundleIDs containsObject:rowKey]) {
+        return @{@"kind": @"preparing", @"progress": @0};
+    }
+    if ([self.failedUpdateBundleIDs containsObject:rowKey]) {
+        // 失败时效内优先于旧的非活跃真实状态，不被它盖掉
+        // 变回「更新」看着像没失败；时效过后若真实状态
+        // 仍在，清标记回归真实状态，无真实状态保留「重试」。
+        double until = [self.failedUpdateUntil[rowKey] doubleValue];
+        if (until > [NSDate date].timeIntervalSince1970 ||
+            state == nil) {
+            return @{@"kind": @"downloadFailed"};
+        }
+        [self clearFailedForRowKey:rowKey];
+    }
+    if (state != nil) return state;
+    if (LCNPStringFromObject(row[@"updateKey"]).length > 0 ||
+        LCNPStringFromObject(row[@"folderName"]).length > 0) {
+        return nil;
+    }
+    if (self.onQuerySourceUpdateState == nil) return nil;
+    return self.onQuerySourceUpdateState(
+        bundleID, LCNPStringFromObject(row[@"version"]));
+}
+
+- (void)refreshVisibleProgressCells {
+    if (!self.isViewLoaded) return;
+    for (UITableViewCell *cell in self.tableView.visibleCells) {
+        if (![cell isKindOfClass:[LCNPAppUpdateCell class]]) continue;
+        NSIndexPath *indexPath = [self.tableView indexPathForCell:cell];
+        if (indexPath == nil) continue;
+        NSArray<NSDictionary *> *rows = [self rowsForSection:indexPath.section];
+        if (indexPath.row >= (NSInteger)rows.count) continue;
+        [(LCNPAppUpdateCell *)cell
+            setDownloadState:[self downloadStateForRow:rows[indexPath.row]
+                                              section:indexPath.section]];
+    }
+}
+
+- (void)sourceBoxChanged {
+    // 进度变化只刷可见行；安装中行状态消失说明装完/失败，
+    // 整页重组行让它移出可用更新、进最近更新。
+    BOOL finishedInstalling = NO;
+    for (NSDictionary *row in self.availableRows) {
+        NSString *rowKey = LCNPStringFromObject(row[@"key"]) ?:
+            LCNPStringFromObject(row[@"bundleID"]) ?: @"";
+        NSDictionary *state = [self downloadStateForRow:row section:0];
+        NSString *kind = LCNPStringFromObject(state[@"kind"]) ?: @"";
+        if ([kind isEqualToString:@"installing"]) {
+            [self.installingRowKeys addObject:rowKey];
+        } else if ([self.installingRowKeys containsObject:rowKey] &&
+                   ![kind isEqualToString:@"downloading"] &&
+                   ![kind isEqualToString:@"preparing"] &&
+                   ![kind isEqualToString:@"queued"] &&
+                   ![kind isEqualToString:@"paused"]) {
+            [self.installingRowKeys removeObject:rowKey];
+            finishedInstalling = YES;
+        }
+    }
+    [self refreshVisibleProgressCells];
+    [self updateAllUpdatesButtonTitle];
+    if (finishedInstalling) [self lcnp_refreshPage];
+}
+
+/// 点「更新」就是软件源「更新」页同一条目：转交源内同一下载安装
+/// 流程（分段下载、断点续传、下载后交 LC 安装），不另拼 LC 链接、
+/// 不弹确认框；按钮原地变进度圈，点圈暂停、暂停后点圈续传，
+/// 失败原地变「重试」。
+- (void)startUpdateRow:(NSDictionary *)row {
+    NSString *bundleID = LCNPStringFromObject(row[@"bundleID"]);
+    if (bundleID.length == 0) return;
+    NSString *rowKey = LCNPStringFromObject(row[@"key"]) ?: bundleID;
+    // 已有任务（下载/准备/排队/暂停）点按是暂停/续传切换，
+    // 不能走入队 pending：pending 会把行盖成准备转圈、且
+    // pending 期间再点直接 return，看着就是点暂停没反应。
+    // 清掉残留 pending，乐观状态立刻刷新，动作直达源内。
+    NSDictionary *current = [self downloadStateForRow:row section:0];
+    NSString *currentKind = LCNPStringFromObject(current[@"kind"]) ?: @"";
+    BOOL toggling = [currentKind isEqualToString:@"downloading"] ||
+        [currentKind isEqualToString:@"preparing"] ||
+        [currentKind isEqualToString:@"queued"] ||
+        [currentKind isEqualToString:@"installing"] ||
+        [currentKind isEqualToString:@"paused"];
+    if (toggling) {
+        [self.pendingUpdateBundleIDs removeObject:rowKey];
+        [self.pendingUpdateTokens removeObjectForKey:rowKey];
+        [self clearFailedForRowKey:rowKey];
+        NSString *dispatchState =
+            LCNPStringFromObject(current[@"dispatchState"]) ?: @"";
+        // 待发送/已暂停派发点按是催派发/恢复，乐观状态保持
+        // 等待安装的 90%，不误显暂停；等待确认点按才是暂停等待。
+        BOOL urgingDispatch =
+            [currentKind isEqualToString:@"installing"] &&
+            ([dispatchState isEqualToString:@"deferred"] ||
+             [dispatchState isEqualToString:@"pausedDispatch"]);
+        BOOL pausing = ![currentKind isEqualToString:@"paused"] &&
+            !urgingDispatch;
+        double progress = [current[@"progress"] doubleValue];
+        self.optimisticStates[rowKey] = @{
+            @"kind": urgingDispatch ? @"installing"
+                : (pausing ? @"paused" : @"downloading"),
+            @"dispatchState": urgingDispatch ? @"deferred"
+                : dispatchState,
+            @"progress": @(urgingDispatch ? 0.90 : progress),
+            @"until": @([NSDate date].timeIntervalSince1970 + 4.0),
+        };
+        [self refreshVisibleProgressCells];
+        __weak typeof(self) weakToggle = self;
+        [[self sourceUpdateBridge]
+            performUpdateActionForBundleID:bundleID
+                                   version:LCNPStringFromObject(row[@"version"])
+                                 updateKey:LCNPStringFromObject(row[@"updateKey"])
+                                folderName:LCNPStringFromObject(row[@"folderName"])
+                                completion:^(NSDictionary *state,
+                                             NSString *errorMessage) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                __strong typeof(weakToggle) strongSelf = weakToggle;
+                if (strongSelf == nil) return;
+                [strongSelf.optimisticStates removeObjectForKey:rowKey];
+                if (errorMessage.length > 0 &&
+                    ![errorMessage isEqualToString:@"已是最新"]) {
+                    [strongSelf markFailedForRowKey:rowKey];
+                }
+                [strongSelf refreshVisibleProgressCells];
+            });
+        }];
+        // 快照通知可能晚到：0.4/1.2 秒再对账刷新一次，
+        // 乐观状态过期后行状态与任务快照一致。
+        for (NSNumber *delay in @[@0.4, @1.2]) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                (int64_t)([delay doubleValue] * NSEC_PER_SEC)),
+                dispatch_get_main_queue(), ^{
+                __strong typeof(weakToggle) strongSelf = weakToggle;
+                [strongSelf refreshVisibleProgressCells];
+            });
+        }
+        return;
+    }
+    // locked 行不走入队：源未解锁下载不了，点按弹提示
+    // 说明去软件源解锁，界面有反馈，不做死按钮。已有
+    // 任务的暂停/续传上面已处理，不受此门影响。
+    if ([row[@"info"][@"locked"] boolValue] ||
+        [row[@"action"] isEqualToString:@"需解锁"]) {
+        NSString *sourceName =
+            LCNPStringFromObject(row[@"info"][@"sourceName"]) ?: @"";
+        LCNPShowAlert(self, @"需解锁",
+            sourceName.length > 0
+                ? [NSString stringWithFormat:
+                      @"该更新来自锁定源「%@」，请先到「软件源」中解锁该源，再回来更新。",
+                      sourceName]
+                : @"该更新来自锁定源，请先到「软件源」中解锁该源，再回来更新。");
+        return;
+    }
+    if ([self.pendingUpdateBundleIDs containsObject:rowKey]) return;
+    [self clearFailedForRowKey:rowKey];
+    [self.pendingUpdateBundleIDs addObject:rowKey];
+    NSInteger token = ++self.pendingUpdateSequence;
+    self.pendingUpdateTokens[rowKey] = @(token);
+    [self refreshVisibleProgressCells];
+    __weak typeof(self) weakSelf = self;
+    // pending 15 秒超时兜底：入队回调迟迟不回（目录加载/
+    // 重建卡住等）清掉转圈标失败可重试，不永久转圈。
+    // 迟到回调成功仍会清失败标记，行状态按任务快照走。
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)(15.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf == nil) return;
+        if (![strongSelf.pendingUpdateBundleIDs containsObject:rowKey] ||
+            [strongSelf.pendingUpdateTokens[rowKey] integerValue] != token) {
+            return;
+        }
+        [strongSelf.pendingUpdateBundleIDs removeObject:rowKey];
+        [strongSelf.pendingUpdateTokens removeObjectForKey:rowKey];
+        // 已有任务状态（排队/下载）就不标失败，照常显示；
+        // 查不到任务才标失败变「重试」。
+        if ([strongSelf downloadStateForRow:row section:0] == nil) {
+            [strongSelf markFailedForRowKey:rowKey];
+        }
+        [strongSelf refreshVisibleProgressCells];
+    });
+    void (^completion)(NSDictionary *, NSString *) =
+        ^(NSDictionary *state, NSString *errorMessage) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (strongSelf == nil) return;
+            BOOL isCurrent =
+                [strongSelf.pendingUpdateTokens[rowKey] integerValue] ==
+                    token;
+            if (!isCurrent &&
+                [strongSelf.pendingUpdateBundleIDs containsObject:rowKey]) {
+                // 已超时重试的新一轮在 pending：旧回调不插手。
+                return;
+            }
+            [strongSelf.pendingUpdateBundleIDs removeObject:rowKey];
+            if (isCurrent) {
+                [strongSelf.pendingUpdateTokens removeObjectForKey:rowKey];
+            }
+            if (errorMessage.length > 0) {
+                if ([errorMessage isEqualToString:@"已是最新"]) {
+                    [strongSelf clearFailedForRowKey:rowKey];
+                    [strongSelf lcnp_refreshPage];
+                    return;
+                }
+                [strongSelf markFailedForRowKey:rowKey];
+            } else {
+                [strongSelf clearFailedForRowKey:rowKey];
+            }
+            [strongSelf refreshVisibleProgressCells];
+        });
+    };
+    // 带 updateKey/文件夹精确转交这一份，单行暂停/续传/
+    // 排队优先动作不变，只是不再回落同包名第一条。
+    [[self sourceUpdateBridge]
+        performUpdateActionForBundleID:bundleID
+                               version:LCNPStringFromObject(row[@"version"])
+                             updateKey:LCNPStringFromObject(row[@"updateKey"])
+                            folderName:LCNPStringFromObject(row[@"folderName"])
+                            completion:completion];
+}
+
+@end
+
+#pragma mark - 模块页
+
+/// 模块签名状态：优先调 LC 本体的 checkCodeSignature（照 LC 原生「已签名」
+/// 徽标口径），符号不在时退回查 Mach-O 是否带 LC_CODE_SIGNATURE。
+static BOOL LCNPModuleFileSigned(NSString *path) {
+    if (path.length == 0) return NO;
+    @try {
+        typedef bool (*LCNPCheckSignatureFn)(const char *);
+        static LCNPCheckSignatureFn checkFn = NULL;
+        static dispatch_once_t onceToken;
+        dispatch_once(&onceToken, ^{
+            checkFn = (LCNPCheckSignatureFn)dlsym(RTLD_DEFAULT,
+                                                  "checkCodeSignature");
+        });
+        if (checkFn != NULL) {
+            return checkFn(path.fileSystemRepresentation);
+        }
+        NSData *data = [NSData dataWithContentsOfFile:path
+                                              options:NSDataReadingMappedIfSafe
+                                                error:NULL];
+        if (data.length < 32) return NO;
+        const uint8_t *bytes = data.bytes;
+        uint32_t magic = 0;
+        memcpy(&magic, bytes, 4);
+        // 只处理常见的 64 位 Mach-O（arm64 dylib）；fat 取第一个切片。
+        NSUInteger offset = 0;
+        if (magic == 0xCAFEBABE || magic == 0xBEBAFECA) {
+            if (data.length < 48) return NO;
+            uint32_t sliceOffset = 0;
+            memcpy(&sliceOffset, bytes + 8 + 8, 4);
+            offset = NSSwapBigIntToHost(sliceOffset);
+            if (offset + 32 > data.length) return NO;
+            memcpy(&magic, bytes + offset, 4);
+        }
+        if (magic != 0xFEEDFACF && magic != 0xCFFAEDFE) return NO;
+        uint32_t commandCount = 0;
+        memcpy(&commandCount, bytes + offset + 16, 4);
+        if (magic == 0xCFFAEDFE) commandCount = NSSwapInt(commandCount);
+        NSUInteger cursor = offset + 32;
+        for (uint32_t i = 0; i < commandCount && cursor + 8 <= data.length; i++) {
+            uint32_t type = 0, size = 0;
+            memcpy(&type, bytes + cursor, 4);
+            memcpy(&size, bytes + cursor + 4, 4);
+            if (magic == 0xCFFAEDFE) {
+                type = NSSwapInt(type);
+                size = NSSwapInt(size);
+            }
+            if (type == 0x1D) return YES; // LC_CODE_SIGNATURE
+            if (size < 8) break;
+            cursor += size;
+        }
+    } @catch (NSException *exception) {
+        return NO;
+    }
+    return NO;
+}
+
+static BOOL LCNPModuleSigned(NSString *path, BOOL isFolder) {
+    if (!isFolder) return LCNPModuleFileSigned(path);
+    // 文件夹：里面模块全签了才算已签名；framework 查主二进制。
+    @try {
+        NSFileManager *fileManager = [NSFileManager defaultManager];
+        NSArray<NSString *> *entries =
+            [fileManager contentsOfDirectoryAtPath:path error:NULL];
+        BOOL found = NO;
+        for (NSString *name in entries) {
+            NSString *base = [name hasSuffix:@".disabled"]
+                ? [name substringToIndex:name.length - @".disabled".length]
+                : name;
+            NSString *entryPath = [path stringByAppendingPathComponent:name];
+            if ([base hasSuffix:@".dylib"]) {
+                found = YES;
+                if (!LCNPModuleFileSigned(entryPath)) return NO;
+            } else if ([base hasSuffix:@".framework"]) {
+                found = YES;
+                NSString *binary = [base stringByDeletingPathExtension];
+                NSString *binaryPath =
+                    [entryPath stringByAppendingPathComponent:binary];
+                if (!LCNPModuleFileSigned(binaryPath)) return NO;
+            }
+        }
+        return found;
+    } @catch (NSException *exception) {
+        return NO;
+    }
+}
+
+/// 左上 SideStore 图标照 LC 原版：用内置 SideStore 的真图标
+/// （BuiltInSideStoreAppInfo.iconIsDarkIcon：Frameworks/SideStoreApp.framework
+/// 的应用图标，缓存 Documents/SideStore/Library/Caches/
+/// BuiltInSideStoreIconCache/LCAppIcon{Light,Dark}.png），不是双箭头符号。
+static UIImage *LCNPSideStoreIconImage(void) {
+    static UIImage *cached = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        @try {
+            BOOL dark = NO;
+            dark = UITraitCollection.currentTraitCollection
+                       .userInterfaceStyle == UIUserInterfaceStyleDark;
+
+            NSURL *documents = [NSFileManager.defaultManager
+                URLsForDirectory:NSDocumentDirectory
+                       inDomains:NSUserDomainMask].firstObject;
+            NSString *cacheDir = [documents.path
+                stringByAppendingPathComponent:
+                    @"SideStore/Library/Caches/BuiltInSideStoreIconCache"];
+            for (NSString *name in @[dark ? @"LCAppIconDark.png"
+                                          : @"LCAppIconLight.png",
+                                     @"LCAppIconLight.png",
+                                     @"LCAppIconDark.png"]) {
+                UIImage *image = [UIImage imageWithContentsOfFile:
+                    [cacheDir stringByAppendingPathComponent:name]];
+                if (image != nil) { cached = image; return; }
+            }
+            NSURL *frameworkURL = [NSBundle.mainBundle.bundleURL
+                URLByAppendingPathComponent:
+                    @"Frameworks/SideStoreApp.framework"];
+            // 原版 generateIconForBundleURL:style:hasBorder: 生成图标。
+            SEL genSel = NSSelectorFromString(
+                @"generateIconForBundleURL:style:hasBorder:");
+            Method genMethod = class_getClassMethod([UIImage class], genSel);
+            if (genMethod != NULL &&
+                LCNPTypeEncodingMatches(method_getTypeEncoding(genMethod),
+                                        "@@:@qB|@@:@qc")) {
+                cached = ((UIImage *(*)(id, SEL, NSURL *, NSInteger, BOOL))
+                    objc_msgSend)((id)UIImage.class, genSel, frameworkURL,
+                                  dark ? 1 : 0, YES);
+                if (cached != nil) return;
+            }
+            // 退回 framework 包内图标文件（Assets.car 读不到时找 png）。
+            NSBundle *framework = [NSBundle bundleWithURL:frameworkURL];
+            NSDictionary *icons = framework.infoDictionary[@"CFBundleIcons"];
+            NSArray *files = icons[@"CFBundlePrimaryIcon"][@"CFBundleIconFiles"];
+            for (NSString *file in files.reverseObjectEnumerator) {
+                for (NSString *suffix in @[@"@3x.png", @"@2x.png", @".png"]) {
+                    NSString *path = [frameworkURL.path
+                        stringByAppendingPathComponent:
+                            [file stringByAppendingString:suffix]];
+                    UIImage *image = [UIImage imageWithContentsOfFile:path];
+                    if (image != nil) { cached = image; return; }
+                }
+            }
+            for (NSString *file in @[@"AppIcon60x60@3x.png",
+                                     @"AppIcon60x60@2x.png"]) {
+                UIImage *image = [UIImage imageWithContentsOfFile:
+                    [frameworkURL.path stringByAppendingPathComponent:file]];
+                if (image != nil) { cached = image; return; }
+            }
+        } @catch (NSException *exception) {
+            cached = nil;
+        }
+    });
+    return cached;
+}
+
+/// 模块镜像同步队列（串行）：哈希/复制都在这里跑，主线程只
+/// 刷新列表；串行保证两轮同步不互相覆盖应用组副本。
+static dispatch_queue_t LCNPModuleSyncQueue(void) {
+    static dispatch_queue_t queue = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        queue = dispatch_queue_create("LCNPModuleSync",
+            dispatch_queue_attr_make_with_qos_class(
+                DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
+    });
+    return queue;
+}
+
+/// 本插件带版本与不带版本是同一模块：手动把
+/// LC-iOSNative_v1.2.dylib 改名成 LC-iOSNative.dylib 后，另一目录
+/// 的旧名副本不能再被同步认回来，导入也不能再添第二份。
+static NSString *LCNPModuleBaseName(NSString *name) {
+    return [name hasSuffix:@".disabled"]
+        ? [name substringToIndex:name.length - @".disabled".length]
+        : (name ?: @"");
+}
+
+static BOOL LCNPIsSelfModuleName(NSString *name) {
+    NSString *base = LCNPModuleBaseName(name);
+    NSString *lower = base.lowercaseString;
+    if ([lower isEqualToString:@"lc-iosnative.dylib"]) return YES;
+    if (![lower hasPrefix:@"lc-iosnative_v"] ||
+        ![lower hasSuffix:@".dylib"]) {
+        return NO;
+    }
+    NSUInteger start = @"lc-iosnative_v".length;
+    NSUInteger length = lower.length - start - @".dylib".length;
+    if (length == 0) return NO;
+    NSString *version = [lower substringWithRange:NSMakeRange(start, length)];
+    NSCharacterSet *allowed = [NSCharacterSet
+        characterSetWithCharactersInString:@"0123456789."];
+    return [version rangeOfCharacterFromSet:allowed.invertedSet].location ==
+               NSNotFound &&
+           [NSCharacterSet.decimalDigitCharacterSet
+               characterIsMember:[version characterAtIndex:0]] &&
+           [NSCharacterSet.decimalDigitCharacterSet
+               characterIsMember:[version characterAtIndex:version.length - 1]];
+}
+
+static NSString *LCNPModuleIdentityKey(NSString *name) {
+    return LCNPIsSelfModuleName(name) ? @"LC-iOSNative.dylib"
+                                      : LCNPModuleBaseName(name);
+}
+
+@interface LCNPModulesViewController () <UIDocumentPickerDelegate>
+@property (nonatomic, strong) NSArray<NSDictionary *> *modules;
+@property (nonatomic, assign) BOOL signingModules;
+/// 后台同步进行中标记与合并重跑的完成回调（只在主线程读写）。
+@property (nonatomic, assign) BOOL moduleSyncInFlight;
+@property (nonatomic, strong) NSMutableArray *moduleSyncRerunCompletions;
+- (void)reloadModules;
+- (NSArray<NSURL *> *)tweakDirectoryURLs;
+- (void)installModuleBarButtons;
+- (void)handleModuleBack;
+- (void)handleOpenSideStore;
+- (void)handleSignAllModules;
+- (NSArray<NSURL *> *)moduleFilesToSign;
+- (void)handleImportModule;
+- (void)handleNewModuleFolder;
+- (NSURL *)primaryTweakDirectoryURL;
+- (void)syncModuleMirrorsAsyncWithCompletion:
+    (void (^)(NSArray<NSString *> *syncFailed))completion;
+- (void)startModuleSyncWithCompletions:(NSArray *)completions;
+- (NSArray<NSString *> *)performSyncModuleMirrors;
+- (BOOL)dedupeSelfModuleAliasesInDirectories:(NSArray<NSURL *> *)directories
+                               forcedEnabled:(NSNumber *)forcedEnabled;
+- (void)signModuleFiles:(NSArray<NSURL *> *)files
+             completion:(void (^)(BOOL success, NSString * _Nullable errorMessage))completion;
+- (void)patchImportedModuleAtURL:(NSURL *)url;
+@end
+
+@implementation LCNPModulesViewController
+
+- (instancetype)init {
+    return [super initWithStyle:UITableViewStyleInsetGrouped];
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    LCNPApplyNativeTableStyle(self, @"模块", @"Tweaks 插件");
+    [self lcnp_installEdgeSwipeBackWithTarget:self
+                                       action:@selector(handleModuleBack)];
+    UIRefreshControl *refresh = [[UIRefreshControl alloc] init];
+    [refresh addTarget:self
+                action:@selector(handlePullRefresh:)
+      forControlEvents:UIControlEventValueChanged];
+    self.refreshControl = refresh;
+    [self installModuleBarButtons];
+    [self reloadModules];
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    // 设置推入时也要显示右上角入口；每次出现都重装。
+    [self installModuleBarButtons];
+    // 先显示现有列表，镜像同步（哈希/复制）挪后台串行队列，
+    // 同步完回主线程刷新；页面已离开就不刷新/弹窗，
+    // 下次出现时 viewWillAppear 会再刷再同步。
+    [self reloadModules];
+    __weak typeof(self) weakSelf = self;
+    [self syncModuleMirrorsAsyncWithCompletion:
+        ^(NSArray<NSString *> *syncFailed) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf == nil || !strongSelf.isViewLoaded ||
+            strongSelf.view.window == nil) {
+            return;
+        }
+        [strongSelf reloadModules];
+        if (syncFailed.count > 0) {
+            LCNPShowAlert(strongSelf, @"模块同步失败",
+                [NSString stringWithFormat:
+                    @"这些模块双目录没对齐，共享客体可能加载旧版或已删模块：%@。",
+                    [syncFailed componentsJoinedByString:@"、"]]);
+        }
+    }];
+}
+
+- (void)handleModuleBack {
+    // 桌面「模块」伪应用进入：直接回桌面，不回设置。
+    if (self.onBackToDesktop != nil) {
+        self.onBackToDesktop();
+        return;
+    }
+    if (self.navigationController.viewControllers.count > 1) {
+        [self.navigationController popViewControllerAnimated:YES];
+    } else {
+        [self dismissViewControllerAnimated:YES completion:nil];
+    }
+}
+
+- (void)installModuleBarButtons {
+    // 左上：返回桌面 + SideStore 小圆图标并排；右上签名 + 加号小胶囊。
+    // 不放更多/刷新。签名必须常驻（没证书点按给中文提示），签名中转圈。
+    // 图标必须预缩放并锁尺寸：真图标原图很大，只设 frame 时 iOS 26
+    // 导航栏会按原图固有尺寸把胶囊撑成巨大长条并拉伸图标。
+    UIImageSymbolConfiguration *barSymbol =
+        [UIImageSymbolConfiguration configurationWithPointSize:17.0
+                                                       weight:UIImageSymbolWeightSemibold];
+    UIBarButtonItem *back = [[UIBarButtonItem alloc]
+        initWithImage:[[UIImage systemImageNamed:@"chevron.backward"]
+                          imageByApplyingSymbolConfiguration:barSymbol]
+                style:UIBarButtonItemStylePlain
+               target:self
+               action:@selector(handleModuleBack)];
+    back.accessibilityLabel = @"返回桌面";
+
+    // 图标 28×28 放在 42×34 容器里：左右上下都留内边距，
+    // 不挨胶囊描边（34 图标正好顶满胶囊高度、右边贴边）。
+    UIView *sideStoreContainer = [[UIView alloc]
+        initWithFrame:CGRectMake(0.0, 0.0, 42.0, 34.0)];
+    sideStoreContainer.translatesAutoresizingMaskIntoConstraints = NO;
+    [NSLayoutConstraint activateConstraints:@[
+        [sideStoreContainer.widthAnchor constraintEqualToConstant:42.0],
+        [sideStoreContainer.heightAnchor constraintEqualToConstant:34.0],
+    ]];
+    UIButton *sideStoreButton = [UIButton buttonWithType:UIButtonTypeCustom];
+    sideStoreButton.frame = CGRectMake(4.0, 3.0, 28.0, 28.0);
+    sideStoreButton.clipsToBounds = YES;
+    sideStoreButton.layer.cornerRadius = 7.0;
+    [sideStoreContainer addSubview:sideStoreButton];
+    UIImage *sideStoreIcon = LCNPSideStoreIconImage();
+    if (sideStoreIcon != nil) {
+        // 预缩到 28×28 再上按钮，aspect fit 不拉伸。
+        UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc]
+            initWithSize:CGSizeMake(28.0, 28.0)];
+        UIImage *smallIcon = [renderer
+            imageWithActions:^(UIGraphicsImageRendererContext *context) {
+                CGSize size = sideStoreIcon.size;
+                CGFloat scale = MIN(28.0 / MAX(size.width, 1.0),
+                                    28.0 / MAX(size.height, 1.0));
+                CGSize drawSize = CGSizeMake(size.width * scale,
+                                             size.height * scale);
+                CGRect drawRect = CGRectMake((28.0 - drawSize.width) / 2.0,
+                                             (28.0 - drawSize.height) / 2.0,
+                                             drawSize.width, drawSize.height);
+                [sideStoreIcon drawInRect:drawRect];
+            }];
+        [sideStoreButton setImage:smallIcon
+                         forState:UIControlStateNormal];
+        sideStoreButton.imageView.contentMode =
+            UIViewContentModeScaleAspectFit;
+        sideStoreButton.imageView.clipsToBounds = YES;
+        sideStoreButton.imageView.layer.cornerRadius = 7.0;
+        sideStoreButton.imageView.layer.masksToBounds = YES;
+    } else {
+        // 读不到真图标（无二合一）时蓝底白 S，不用双箭头冒充。
+        sideStoreButton.backgroundColor = [UIColor systemBlueColor];
+        sideStoreButton.layer.masksToBounds = YES;
+        [sideStoreButton setTitle:@"S" forState:UIControlStateNormal];
+        [sideStoreButton setTitleColor:[UIColor whiteColor]
+                              forState:UIControlStateNormal];
+        sideStoreButton.titleLabel.font =
+            [UIFont boldSystemFontOfSize:17.0];
+    }
+    [sideStoreButton addTarget:self
+                        action:@selector(handleOpenSideStore)
+              forControlEvents:UIControlEventTouchUpInside];
+    sideStoreButton.accessibilityLabel = @"SideStore";
+    UIBarButtonItem *sideStore =
+        [[UIBarButtonItem alloc] initWithCustomView:sideStoreContainer];
+    self.navigationItem.leftBarButtonItems = @[back, sideStore];
+    self.navigationItem.hidesBackButton = YES;
+
+    // 签名不用 signature 符号（小尺寸糊成乱画），换清晰的印章对勾；
+    // 同样放进带内边距的容器，不挨胶囊描边，签名中转圈同尺寸不跳动。
+    UIView *signContainer = [[UIView alloc]
+        initWithFrame:CGRectMake(0.0, 0.0, 40.0, 34.0)];
+    signContainer.translatesAutoresizingMaskIntoConstraints = NO;
+    [NSLayoutConstraint activateConstraints:@[
+        [signContainer.widthAnchor constraintEqualToConstant:40.0],
+        [signContainer.heightAnchor constraintEqualToConstant:34.0],
+    ]];
+    if (self.signingModules) {
+        UIActivityIndicatorView *spinner = [[UIActivityIndicatorView alloc]
+            initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
+        spinner.center = CGPointMake(22.0, 17.0);
+        [spinner startAnimating];
+        [signContainer addSubview:spinner];
+    } else {
+        UIButton *signButton = [UIButton buttonWithType:UIButtonTypeSystem];
+        signButton.frame = CGRectMake(8.0, 3.0, 28.0, 28.0);
+        [signButton setImage:[[UIImage systemImageNamed:@"checkmark.seal"]
+                                 imageByApplyingSymbolConfiguration:
+                                     [UIImageSymbolConfiguration
+                                         configurationWithPointSize:17.0
+                                                             weight:UIImageSymbolWeightSemibold]]
+                    forState:UIControlStateNormal];
+        signButton.tintColor = [UIColor labelColor];
+        [signButton addTarget:self
+                       action:@selector(handleSignAllModules)
+             forControlEvents:UIControlEventTouchUpInside];
+        signButton.accessibilityLabel = @"全部签名";
+        [signContainer addSubview:signButton];
+    }
+    UIBarButtonItem *sign =
+        [[UIBarButtonItem alloc] initWithCustomView:signContainer];
+    sign.accessibilityLabel = @"全部签名";
+
+    UIBarButtonItem *add = nil;
+    __weak typeof(self) weakSelf = self;
+    UIMenu *addMenu = [UIMenu menuWithTitle:@"" children:@[
+        [UIAction actionWithTitle:@"导入模块"
+                            image:[UIImage systemImageNamed:
+                                       @"square.and.arrow.down"]
+                       identifier:nil
+                          handler:^(UIAction *action) {
+            [weakSelf handleImportModule];
+        }],
+        [UIAction actionWithTitle:@"新建文件夹"
+                            image:[UIImage systemImageNamed:@"folder.badge.plus"]
+                       identifier:nil
+                          handler:^(UIAction *action) {
+            [weakSelf handleNewModuleFolder];
+        }],
+    ]];
+    add = [[UIBarButtonItem alloc]
+        initWithImage:[[UIImage systemImageNamed:@"plus"]
+                          imageByApplyingSymbolConfiguration:barSymbol]
+                style:UIBarButtonItemStylePlain
+               target:nil action:nil];
+    add.menu = addMenu;
+    add.accessibilityLabel = @"添加模块";
+
+    self.navigationItem.rightBarButtonItems = @[add, sign];
+}
+
+- (void)handleOpenSideStore {
+    // 根因（对照 LC 源码）：拼 livecontainer-launch?bundle-name=
+    // builtinSideStore 走 launchAppWithBundleId，runApp 没带
+    // bundleIdOverride，selected 被写成 BuiltInSideStoreAppInfo 的
+    // relativeBundlePath（nil），客体 bootstrap 判不出 isSideStore，
+    // 起的是 LC 界面不是 SideStore——黑屏→原生列表→插件桌面。
+    // 桌面点 SideStore 图标成功的是已安装的 SideStore 应用，
+    // 与内置 SS 不是同一条路。
+    // 换方法：走 LC 原生 sidestore:// 入口，handleURL 直接调
+    // LCUtils.openSideStore（runApp 带 bundleIdOverride=
+    // builtinSideStore，selected 正确），不再拼 launch URL、
+    // 不走桌面打开动画。已开/保活的 SS 先唤回原客体不重启。
+    NSURL *frameworkURL = [NSBundle.mainBundle.bundleURL
+        URLByAppendingPathComponent:@"Frameworks/SideStoreApp.framework"];
+    BOOL builtinExists = [[NSFileManager defaultManager]
+        fileExistsAtPath:frameworkURL.path];
+    __weak typeof(self) weakSelf = self;
+    if (!builtinExists) {
+        NSURL *url = [NSURL URLWithString:@"sidestore://"];
+        [[UIApplication sharedApplication] openURL:url options:@{}
+            completionHandler:^(BOOL opened) {
+                if (!opened) {
+                    [[LCNPDesktopManager sharedManager] reclaimKeyWindow];
+                    LCNPShowAlert(weakSelf, @"打不开 SideStore",
+                        @"当前 LC 没有 SideStore 入口，请回 LC 原生界面切换。");
+                }
+            }];
+        return;
+    }
+    LCNPAppModel *sideStore = [[LCNPAppModel alloc] init];
+    sideStore.folderName = @"builtinSideStore";
+    sideStore.displayName = @"SideStore";
+    sideStore.bundleId = @"";
+    sideStore.versionString = @"";
+    sideStore.appURL = frameworkURL;
+    sideStore.dataUUID = @"";
+    sideStore.folderMemberNames = @[];
+    // 解除桌面锁定并清 SS 最小化标记，轮询随后按真实客体藏桌面。
+    [[LCNPDesktopManager sharedManager] prepareForGuestLaunch:sideStore];
+    if ([[LCNPGuestManager sharedManager]
+            activateRunningGuestForApp:sideStore]) {
+        [[LCNPGuestManager sharedManager]
+            minimizeVisibleGuestsExceptApp:sideStore];
+        return;
+    }
+    [[LCNPGuestManager sharedManager]
+        minimizeVisibleGuestsExceptApp:sideStore];
+    if ([[LCNPGuestManager sharedManager]
+            restoreHiddenGuestForApp:sideStore iconFrame:CGRectZero]) {
+        return;
+    }
+    // 内置 SS 未单独指定多任务时跟随全局开关：插件默认多任务，
+    // 先打开再走原生入口，SS 与其他客体保活共存不关已有应用。
+    NSUserDefaults *standard = [NSUserDefaults standardUserDefaults];
+    if (![standard boolForKey:@"LCLaunchInMultitaskMode"]) {
+        [standard setBool:YES forKey:@"LCLaunchInMultitaskMode"];
+        [standard synchronize];
+    }
+    // key 还给 LC 原生窗口，多任务客体父 VC 才挂对；桌面仍盖在
+    // 上面，SS 客体一可见轮询就藏桌面，不闪原生列表。
+    [[LCNPDesktopManager sharedManager] resignKeyToNativeWindow];
+    NSURL *url = [NSURL URLWithString:@"sidestore://"];
+    [[UIApplication sharedApplication] openURL:url options:@{}
+        completionHandler:^(BOOL opened) {
+            if (!opened) {
+                [[LCNPDesktopManager sharedManager] reclaimKeyWindow];
+                LCNPShowAlert(weakSelf, @"打不开 SideStore",
+                    @"SideStore 入口没有响应，请回 LC 原生界面切换。");
+            }
+        }];
+}
+
+- (NSArray<NSURL *> *)moduleFilesToSign {
+    // 照 LCUtils.signTweaks 收集顶层 .dylib 与 .framework 主二进制
+    // （含 .disabled 的，force 全签），但只签原生目录已知模块的
+    // 双份副本；应用组独有的陌生模块不签、不显形。
+    NSMutableArray<NSURL *> *files = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    NSMutableSet<NSString *> *nativeBases = [NSMutableSet set];
+    NSFileManager *fileManager = [NSFileManager defaultManager];
+    NSArray<NSURL *> *directories = [self tweakDirectoryURLs];
+    for (NSUInteger directoryIndex = 0;
+         directoryIndex < directories.count; directoryIndex++) {
+        NSURL *directory = directories[directoryIndex];
+        NSArray<NSURL *> *entries = [fileManager
+            contentsOfDirectoryAtURL:directory
+          includingPropertiesForKeys:@[NSURLIsDirectoryKey]
+                             options:0 error:NULL];
+        for (NSURL *entry in entries) {
+            NSString *name = entry.lastPathComponent;
+            if ([name hasPrefix:@".lc-sign-"]) continue;
+            NSString *base = [name hasSuffix:@".disabled"]
+                ? [name substringToIndex:name.length - @".disabled".length]
+                : name;
+            if (directoryIndex == 0) {
+                [nativeBases addObject:base];
+            } else if (![nativeBases containsObject:base]) {
+                continue;
+            }
+            NSNumber *isDirectory = nil;
+            [entry getResourceValue:&isDirectory
+                             forKey:NSURLIsDirectoryKey error:NULL];
+            NSURL *file = nil;
+            if ([isDirectory boolValue] &&
+                [base.lowercaseString hasSuffix:@".framework"]) {
+                NSBundle *bundle = [NSBundle bundleWithURL:entry];
+                file = bundle.executableURL;
+                if (file == nil) {
+                    file = [entry URLByAppendingPathComponent:
+                        [base stringByDeletingPathExtension]];
+                }
+            } else if (![isDirectory boolValue] &&
+                       [base.lowercaseString hasSuffix:@".dylib"]) {
+                file = entry;
+            }
+            NSString *resolved = file.URLByResolvingSymlinksInPath.path
+                ?: file.path;
+            if (file != nil && resolved.length > 0 &&
+                ![seen containsObject:resolved] &&
+                [fileManager fileExistsAtPath:file.path]) {
+                [seen addObject:resolved];
+                [files addObject:file];
+            }
+        }
+    }
+    return files;
+}
+
+/// 共用签名入口（全部签名与导入自动签名都走这里）：照 LC 原版
+/// certificatePassword() != nil 才有签名（空字符串也是合法密码），
+/// 签名前补 ARM64e 修复，调宿主 LCUtils signFilesWithURLs:。
+/// completion 必在主线程回调；签名后核实文件还在，缺失按失败报。
+- (void)signModuleFiles:(NSArray<NSURL *> *)files
+             completion:(void (^)(BOOL success,
+                                   NSString * _Nullable errorMessage))completion {
+    void (^finish)(BOOL, NSString *) = ^(BOOL success, NSString *message) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (completion != nil) completion(success, message);
+        });
+    };
+    if (files.count == 0) {
+        finish(NO, @"Tweaks 目录里没有 .dylib / .framework 模块。");
+        return;
+    }
+    id password = nil;
+    id certificateData = nil;
+    @try {
+        Class sharedClass = NSClassFromString(@"LCSharedUtils");
+        SEL passwordSelector = NSSelectorFromString(@"certificatePassword");
+        if (LCNPClassMethodSignatureMatches(sharedClass, passwordSelector,
+                                            "@@:")) {
+            password = ((id (*)(id, SEL))objc_msgSend)(
+                (id)sharedClass, passwordSelector);
+        }
+        Class utilsClass = NSClassFromString(@"LCUtils");
+        SEL dataSelector = NSSelectorFromString(@"certificateData");
+        if (LCNPClassMethodSignatureMatches(utilsClass, dataSelector,
+                                            "@@:")) {
+            certificateData = ((id (*)(id, SEL))objc_msgSend)(
+                (id)utilsClass, dataSelector);
+        }
+    } @catch (NSException *exception) {
+        password = nil;
+        certificateData = nil;
+    }
+    if (password == nil || certificateData == nil) {
+        finish(NO, @"还没导入签名证书。请回 LC 原生设置导入证书后再签名。");
+        return;
+    }
+    // signTweaks 是 Swift async 扩展方法、没有 ObjC 选择器；它内部
+    // 最终调宿主 ObjC 入口 LCUtils signFilesWithURLs:completionHandler:。
+    Class utilsClass = NSClassFromString(@"LCUtils");
+    SEL signSelector =
+        NSSelectorFromString(@"signFilesWithURLs:completionHandler:");
+    if (utilsClass == Nil ||
+        ![utilsClass respondsToSelector:signSelector]) {
+        // 旧宿主签名入口兜底（照自更新路径）。
+        signSelector = NSSelectorFromString(
+            @"signFilesWithZSignWithURLs:completionHandler:");
+    }
+    // block 参数类型编码是 @?，漏写 ? 会把存在的入口误判没有。
+    if (!LCNPClassMethodSignatureMatches(utilsClass, signSelector,
+                                         "@@:@@?|@@:@@|v@:@@?|v@:@@")) {
+        finish(NO, @"当前 LC 没有签名入口，请回 LC 原生模块页点签名图标。");
+        return;
+    }
+    @try {
+        typedef void (*LCNPFixupFn)(NSURL *);
+        LCNPFixupFn fixup = (LCNPFixupFn)dlsym(
+            RTLD_DEFAULT, "LCPatchAppBundleFixupARM64eSlice");
+        if (fixup != NULL) {
+            for (NSURL *file in files) fixup(file);
+        }
+    } @catch (NSException *exception) {
+    }
+    void (^signCompletion)(BOOL, NSError *) =
+        ^(BOOL success, NSError *error) {
+        if (!success) {
+            finish(NO, error.localizedDescription.length > 0
+                ? error.localizedDescription
+                : @"签名时出错，请回 LC 原生模块页点签名图标重试。");
+            return;
+        }
+        // 签名成功也要核实文件还在（宿主签名是复制后 rename 覆盖，
+        // 缺失说明落盘/目录出了问题，不能假报成功）。
+        NSFileManager *fileManager = [NSFileManager defaultManager];
+        for (NSURL *file in files) {
+            if (![fileManager fileExistsAtPath:file.path]) {
+                finish(NO, [NSString stringWithFormat:
+                    @"签名后 %@ 不见了，请重新导入。", file.lastPathComponent]);
+                return;
+            }
+        }
+        finish(YES, nil);
+    };
+    @try {
+        ((id (*)(id, SEL, NSArray *, id))objc_msgSend)(
+            (id)utilsClass, signSelector, files, (id)signCompletion);
+    } @catch (NSException *exception) {
+        finish(NO, @"签名时出错，请回 LC 原生模块页点签名图标重试。");
+    }
+}
+
+- (void)handleSignAllModules {
+    if (self.signingModules) return;
+    self.signingModules = YES;
+    [self installModuleBarButtons];
+    __weak typeof(self) weakSelf = self;
+    // 签名前先把原生目录模块同步到应用组，两份一起签；应用组里
+    // 原生目录没有的陌生模块不回同步、不参与签名。同步在后台
+    // 跑，同步完才收集文件开签，不挡主线程哈希/复制。
+    [self syncModuleMirrorsAsyncWithCompletion:
+        ^(NSArray<NSString *> *preSyncFailed) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf == nil) return;
+        NSMutableArray<NSString *> *syncFailed =
+            [preSyncFailed mutableCopy] ?: [NSMutableArray array];
+        NSArray<NSURL *> *files = [strongSelf moduleFilesToSign];
+        if (files.count == 0) {
+            strongSelf.signingModules = NO;
+            [strongSelf installModuleBarButtons];
+            LCNPShowAlert(strongSelf, @"没有可签名的模块",
+                @"Tweaks 目录里没有 .dylib / .framework 模块。");
+            return;
+        }
+        [strongSelf signModuleFiles:files
+                         completion:^(BOOL success, NSString *errorMessage) {
+            __strong typeof(weakSelf) signingSelf = weakSelf;
+            if (signingSelf == nil) return;
+            // 签名后两份内容都变了，再后台同步一轮对齐应用组
+            // 副本，同步完才报结果，失败名单合并上报。
+            [signingSelf syncModuleMirrorsAsyncWithCompletion:
+                ^(NSArray<NSString *> *postSyncFailed) {
+                __strong typeof(weakSelf) doneSelf = weakSelf;
+                if (doneSelf == nil) return;
+                doneSelf.signingModules = NO;
+                [doneSelf installModuleBarButtons];
+                for (NSString *name in postSyncFailed) {
+                    if (![syncFailed containsObject:name]) {
+                        [syncFailed addObject:name];
+                    }
+                }
+                [doneSelf reloadModules];
+                NSString *syncText = syncFailed.count > 0
+                    ? [NSString stringWithFormat:
+                        @"\n这些模块双目录没对齐：%@。",
+                        [syncFailed componentsJoinedByString:@"、"]] : @"";
+                if (success) {
+                    LCNPShowAlert(doneSelf, @"已全部签名",
+                        [NSString stringWithFormat:
+                            @"%lu 个模块已重新签名，下次打开 LC 或进应用时加载。%@",
+                            (unsigned long)files.count, syncText]);
+                } else {
+                    LCNPShowAlert(doneSelf, @"签名失败",
+                        [NSString stringWithFormat:@"%@%@",
+                            errorMessage.length > 0 ? errorMessage
+                                : @"签名时出错，请回 LC 原生模块页点签名图标重试。",
+                            syncText]);
+                }
+            }];
+        }];
+    }];
+}
+
+- (NSURL *)primaryTweakDirectoryURL {
+    NSURL *directory = [self tweakDirectoryURLs].firstObject;
+    if (directory != nil) {
+        [[NSFileManager defaultManager] createDirectoryAtURL:directory
+                                 withIntermediateDirectories:YES
+                                                  attributes:nil
+                                                       error:NULL];
+    }
+    return directory;
+}
+
+- (void)handleImportModule {
+    if (self.presentedViewController != nil) return;
+    if ([self primaryTweakDirectoryURL] == nil) {
+        LCNPShowAlert(self, @"导入不了",
+                      @"没找到 Tweaks 目录，请回 LC 原生模块页导入。");
+        return;
+    }
+    NSMutableArray<UTType *> *types = [NSMutableArray array];
+    UTType *dylib = [UTType typeWithFilenameExtension:@"dylib"];
+    if (dylib != nil) [types addObject:dylib];
+    UTType *framework = [UTType typeWithFilenameExtension:@"framework"
+                                              conformingToType:UTTypePackage];
+    if (framework != nil) [types addObject:framework];
+    if (types.count == 0) [types addObject:UTTypeData];
+    UIDocumentPickerViewController *picker =
+        [[UIDocumentPickerViewController alloc]
+            initForOpeningContentTypes:types asCopy:YES];
+    picker.delegate = self;
+    picker.allowsMultipleSelection = YES;
+    picker.shouldShowFileExtensions = YES;
+    [self presentViewController:picker animated:YES completion:nil];
+}
+
+- (void)documentPicker:(UIDocumentPickerViewController *)controller
+    didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    NSArray<NSURL *> *directories = [self tweakDirectoryURLs];
+    NSURL *directory = directories.firstObject;
+    if (directory == nil) {
+        LCNPShowAlert(self, @"导入失败",
+                      @"没找到 Tweaks 目录，请回 LC 原生模块页导入。");
+        return;
+    }
+    NSFileManager *fileManager = [NSFileManager defaultManager];
+    for (NSURL *dir in directories) {
+        [fileManager createDirectoryAtURL:dir
+              withIntermediateDirectories:YES attributes:nil error:NULL];
+    }
+    NSMutableArray<NSString *> *imported = [NSMutableArray array];
+    NSMutableArray<NSString *> *failed = [NSMutableArray array];
+    NSMutableArray<NSURL *> *filesToSign = [NSMutableArray array];
+    for (NSURL *url in urls) {
+        NSString *name = url.lastPathComponent;
+        NSString *lower = name.lowercaseString;
+        BOOL isFramework = [lower hasSuffix:@".framework"];
+        if (![lower hasSuffix:@".dylib"] && !isFramework) {
+            [failed addObject:name];
+            continue;
+        }
+        // 扩展名统一小写：原生页/加载器按 .dylib/.framework 小写后缀
+        // 判定，大写扩展名导入了也看不见、加载不了。
+        NSString *storedName = [[name stringByDeletingPathExtension]
+            stringByAppendingPathExtension:isFramework ? @"framework"
+                                                        : @"dylib"];
+        NSURL *destination =
+            [directory URLByAppendingPathComponent:storedName];
+        // 双目录都查重（含 .disabled）：应用组独有的同名陌生模块
+        // 也算已存在，绝不为了导入把它静默删掉。本插件带版本与
+        // 不带版本按同一模块查重，已有一份就不再导入第二份。
+        BOOL nameTaken = NO;
+        for (NSURL *dir in directories) {
+            if (LCNPIsSelfModuleName(storedName)) {
+                NSArray<NSString *> *entries =
+                    [fileManager contentsOfDirectoryAtPath:dir.path
+                                                     error:NULL];
+                for (NSString *entry in entries) {
+                    if (LCNPIsSelfModuleName(entry)) {
+                        nameTaken = YES;
+                        break;
+                    }
+                }
+            } else {
+                NSURL *candidate =
+                    [dir URLByAppendingPathComponent:storedName];
+                nameTaken = [fileManager fileExistsAtPath:candidate.path] ||
+                    [fileManager fileExistsAtPath:
+                        [candidate.path
+                            stringByAppendingString:@".disabled"]];
+            }
+            if (nameTaken) break;
+        }
+        if (nameTaken) {
+            [failed addObject:[NSString stringWithFormat:@"%@（已存在）", name]];
+            continue;
+        }
+        BOOL scoped = [url startAccessingSecurityScopedResource];
+        NSError *error = nil;
+        BOOL copied = [fileManager copyItemAtURL:url
+                                           toURL:destination
+                                           error:&error];
+        if (scoped) [url stopAccessingSecurityScopedResource];
+        if (!copied) {
+            [failed addObject:name];
+            continue;
+        }
+        // 落原生目录补 rpath 后双写应用组一份（同一份已补 rpath 的
+        // 文件复制过去），重启/容器变化/共享客体都还在。
+        [self patchImportedModuleAtURL:destination];
+        NSMutableArray<NSURL *> *copies = [NSMutableArray arrayWithObject:destination];
+        if (directories.count > 1) {
+            NSURL *mirror = [directories[1]
+                URLByAppendingPathComponent:storedName];
+            // 上面已双目录查重，mirror 必然不存在，直接复制；
+            // 复制失败计入 failed 提示，不静默当双写成功。
+            if ([fileManager copyItemAtURL:destination
+                                     toURL:mirror error:NULL]) {
+                [copies addObject:mirror];
+            } else {
+                [fileManager removeItemAtURL:mirror error:NULL];
+                [failed addObject:[NSString stringWithFormat:
+                    @"%@（应用组副本没写上）", name]];
+            }
+        }
+        for (NSURL *copy in copies) {
+            NSURL *file = copy;
+            if (isFramework) {
+                NSBundle *bundle = [NSBundle bundleWithURL:copy];
+                file = bundle.executableURL ?:
+                    [copy URLByAppendingPathComponent:
+                        [storedName stringByDeletingPathExtension]];
+            }
+            if (file != nil &&
+                [fileManager fileExistsAtPath:file.path]) {
+                [filesToSign addObject:file];
+            }
+        }
+        [imported addObject:storedName];
+    }
+    [self reloadModules];
+    if (imported.count == 0) {
+        LCNPShowAlert(self, @"导入失败",
+            failed.count > 0
+                ? [NSString stringWithFormat:@"没导入：%@。同名模块先在 LC 原生模块页处理。",
+                      [failed componentsJoinedByString:@"、"]]
+                : @"没有选中可导入的 .dylib / .framework 模块。");
+        return;
+    }
+    // 导入自动签名，不用再手动点右上角签名；导入与签名全成功不提示，
+    // 列表刷新即反馈，只有失败才中文报错。
+    self.signingModules = YES;
+    [self installModuleBarButtons];
+    __weak typeof(self) weakSelf = self;
+    [self signModuleFiles:filesToSign
+               completion:^(BOOL success, NSString *errorMessage) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf == nil) return;
+        // 签名后后台同步一轮对齐应用组副本，同步完才报结果。
+        [strongSelf syncModuleMirrorsAsyncWithCompletion:
+            ^(NSArray<NSString *> *syncFailed) {
+            __strong typeof(weakSelf) doneSelf = weakSelf;
+            if (doneSelf == nil) return;
+            doneSelf.signingModules = NO;
+            [doneSelf installModuleBarButtons];
+            for (NSString *name in syncFailed) {
+                [failed addObject:[NSString stringWithFormat:
+                    @"%@（双目录没对齐）", name]];
+            }
+            [doneSelf reloadModules];
+            if (!success) {
+                NSMutableString *message =
+                    [NSMutableString stringWithFormat:
+                        @"%@ 已导入。",
+                        [imported componentsJoinedByString:@"、"]];
+                if (failed.count > 0) {
+                    [message appendFormat:@"\n没导入：%@。",
+                        [failed componentsJoinedByString:@"、"]];
+                }
+                [message appendFormat:@"\n自动签名失败：%@\n模块还在，可点右上角签名图标重试。",
+                    errorMessage.length > 0 ? errorMessage : @"签名时出错。"];
+                LCNPShowAlert(doneSelf, @"已导入，签名失败", message);
+            } else if (failed.count > 0) {
+                LCNPShowAlert(doneSelf, @"部分没导入",
+                    [NSString stringWithFormat:@"没导入：%@。",
+                        [failed componentsJoinedByString:@"、"]]);
+            }
+        }];
+    }];
+}
+
+- (void)handleNewModuleFolder {
+    if (self.presentedViewController != nil) return;
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:@"新建文件夹"
+                         message:@"在 Tweaks 目录里新建文件夹。"
+                  preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *textField) {
+        textField.placeholder = @"文件夹名称";
+        textField.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        textField.autocorrectionType = UITextAutocorrectionTypeNo;
+    }];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"创建"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *action) {
+        NSString *name = [alert.textFields.firstObject.text
+            stringByTrimmingCharactersInSet:
+                [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (name.length == 0 || [name containsString:@"/"]) {
+            LCNPShowAlert(weakSelf, @"创建不了", @"文件夹名称不对。");
+            return;
+        }
+        NSURL *directory = [weakSelf primaryTweakDirectoryURL];
+        NSURL *destination = [directory URLByAppendingPathComponent:name
+                                                        isDirectory:YES];
+        NSError *error = nil;
+        BOOL created = directory != nil &&
+            [[NSFileManager defaultManager] createDirectoryAtURL:destination
+                                     withIntermediateDirectories:NO
+                                                      attributes:nil
+                                                           error:&error];
+        if (!created) {
+            LCNPShowAlert(weakSelf, @"创建失败",
+                error.localizedDescription.length > 0
+                    ? error.localizedDescription
+                    : @"请回 LC 原生模块页创建。");
+            return;
+        }
+        [weakSelf reloadModules];
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消"
+                                              style:UIAlertActionStyleCancel
+                                            handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)lcnp_refreshPage {
+    [self reloadModules];
+}
+
+- (void)handlePullRefresh:(UIRefreshControl *)sender {
+    [self reloadModules];
+    [sender endRefreshing];
+}
+
+/// 全局 Tweaks 目录：原生 Documents/Tweaks 在前、应用组
+/// LiveContainer/Tweaks 在后。LC 原生模块页（LCTweaksView）只认
+/// Documents/Tweaks（LCPath.tweakPath），宿主自加载也走这里；但共享
+/// 客体的全局模块目录是应用组那份，且 LC 容器重签/重装后 Documents
+/// 可能换新、应用组还在。只落一份就会出现「添加签名成功、重启模块
+/// 没了/不加载」：导入必须双写，打开模块页只把原生目录同步到
+/// 应用组（见 performSyncModuleMirrors）。普通模块以原生目录为准：
+/// 应用组里原生目录没有的副本视为已在原生目录手动删除，同步时
+/// 清理应用组残留，绝不回同步/进列表/签名，避免删掉的模块被
+/// 另一份副本补回来、共享客体还继续加载。本插件例外，保留
+/// 应用组副本回补原生目录（自更新/重签恢复）；已在原生目录的
+/// 模块启停/删除仍双目录一起处理。
+- (NSArray<NSURL *> *)tweakDirectoryURLs {
+    NSMutableArray<NSURL *> *urls = [NSMutableArray array];
+    NSMutableSet<NSString *> *seen = [NSMutableSet set];
+    @try {
+        NSURL *privateApps = [LCNPEnv privateApplicationsURL];
+        if (privateApps != nil) {
+            NSURL *tweaks = [[privateApps URLByDeletingLastPathComponent]
+                URLByAppendingPathComponent:@"Tweaks" isDirectory:YES];
+            NSString *key = tweaks.URLByResolvingSymlinksInPath.path
+                ?: tweaks.path;
+            if (key.length > 0 && ![seen containsObject:key]) {
+                [seen addObject:key];
+                [urls addObject:tweaks];
+            }
+        }
+        NSURL *sharedApps = [LCNPEnv sharedApplicationsURL];
+        if (sharedApps != nil) {
+            NSURL *tweaks = [[sharedApps URLByDeletingLastPathComponent]
+                URLByAppendingPathComponent:@"Tweaks" isDirectory:YES];
+            NSString *key = tweaks.URLByResolvingSymlinksInPath.path
+                ?: tweaks.path;
+            if (key.length > 0 && ![seen containsObject:key]) {
+                [seen addObject:key];
+                [urls addObject:tweaks];
+            }
+        }
+    } @catch (NSException *exception) {
+        // 读不到目录给空状态。
+    }
+    return urls;
+}
+
+/// 照 LC 原生导入（LCTweaksView.startInstallTweak）：落盘后给模块
+/// 补 @executable_path/../../Tweaks 的 rpath，依赖同目录模块时才
+/// 找得到。宿主符号在才调，找不到不拦导入。
+- (void)patchImportedModuleAtURL:(NSURL *)url {
+    @try {
+        NSURL *file = url;
+        NSString *base = url.lastPathComponent;
+        if ([base hasSuffix:@".disabled"]) {
+            base = [base substringToIndex:base.length - @".disabled".length];
+        }
+        if ([base hasSuffix:@".framework"]) {
+            NSBundle *bundle = [NSBundle bundleWithURL:url];
+            file = bundle.executableURL ?:
+                [url URLByAppendingPathComponent:
+                    [base stringByDeletingPathExtension]];
+        }
+        if (file == nil) return;
+        typedef void (^LCNPParseCallback)(const char *, void *, int, void *,
+                                          uint64_t);
+        typedef id (*LCNPParseFn)(const char *, BOOL, LCNPParseCallback);
+        typedef void (*LCNPPatchFn)(const char *, void *);
+        LCNPParseFn parse = (LCNPParseFn)dlsym(RTLD_DEFAULT, "LCParseMachO");
+        LCNPPatchFn patch = (LCNPPatchFn)dlsym(RTLD_DEFAULT,
+                                               "LCPatchAddRPath");
+        if (parse == NULL || patch == NULL) return;
+        parse(file.path.UTF8String, NO,
+              ^(const char *path, void *header, int fd, void *filePtr,
+                uint64_t size) {
+                  patch(path, header);
+              });
+    } @catch (NSException *exception) {
+    }
+}
+
+/// 流式把文件内容喂给哈希：分块读，不整份读进内存
+/// （大 dylib/framework 主二进制整份读入会顶内存峰值）。
+/// 读不到/读出错返回 NO，空文件返回 YES（哈希为空内容）。
+- (BOOL)updateModuleHash:(CC_SHA256_CTX *)context
+           withFileAtURL:(NSURL *)url {
+    NSInputStream *stream = [NSInputStream inputStreamWithURL:url];
+    if (stream == nil) return NO;
+    [stream open];
+    const NSUInteger chunkSize = 256 * 1024;
+    uint8_t *buffer = malloc(chunkSize);
+    if (buffer == NULL) {
+        [stream close];
+        return NO;
+    }
+    BOOL ok = YES;
+    while (YES) {
+        NSInteger read = [stream read:buffer maxLength:chunkSize];
+        if (read < 0) {
+            ok = NO;
+            break;
+        }
+        if (read == 0) break;
+        CC_SHA256_Update(context, buffer, (CC_LONG)read);
+    }
+    if (stream.streamError != nil) ok = NO;
+    free(buffer);
+    [stream close];
+    return ok;
+}
+
+/// 模块内容哈希：普通文件流式哈希内容；framework 目录按相对
+/// 路径排序后逐文件流式哈希（路径+内容）。读不到返回 nil。
+- (NSString *)moduleContentHashAtURL:(NSURL *)url {
+    @try {
+        NSFileManager *fileManager = [NSFileManager defaultManager];
+        BOOL isDirectory = NO;
+        if (![fileManager fileExistsAtPath:url.path
+                               isDirectory:&isDirectory]) {
+            return nil;
+        }
+        CC_SHA256_CTX context;
+        CC_SHA256_Init(&context);
+        if (!isDirectory) {
+            if (![self updateModuleHash:&context withFileAtURL:url]) {
+                return nil;
+            }
+        } else {
+            NSMutableArray<NSString *> *relativePaths =
+                [NSMutableArray array];
+            NSDirectoryEnumerator<NSURL *> *enumerator =
+                [fileManager enumeratorAtURL:url
+                  includingPropertiesForKeys:@[NSURLIsRegularFileKey]
+                                     options:0 errorHandler:nil];
+            for (NSURL *entry in enumerator) {
+                NSNumber *regular = nil;
+                [entry getResourceValue:&regular
+                                 forKey:NSURLIsRegularFileKey error:NULL];
+                if (![regular boolValue]) continue;
+                NSString *relative = [entry.path
+                    substringFromIndex:url.path.length];
+                [relativePaths addObject:relative];
+            }
+            [relativePaths sortUsingSelector:@selector(compare:)];
+            for (NSString *relative in relativePaths) {
+                NSData *pathData =
+                    [relative dataUsingEncoding:NSUTF8StringEncoding];
+                CC_SHA256_Update(&context, pathData.bytes,
+                                 (CC_LONG)pathData.length);
+                if (![self updateModuleHash:&context
+                              withFileAtURL:[url
+                    URLByAppendingPathComponent:relative]]) {
+                    return nil;
+                }
+            }
+        }
+        unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+        CC_SHA256_Final(digest, &context);
+        NSMutableString *hex = [NSMutableString string];
+        for (NSInteger i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
+            [hex appendFormat:@"%02x", digest[i]];
+        }
+        return hex;
+    } @catch (NSException *exception) {
+        return nil;
+    }
+}
+
+/// 两份模块内容是否一致：先比类型与大小，普通文件大小+修改
+/// 时间都一样就免哈希；其余情况哈希确认（同名新版大小相同
+/// 也能查出来）。
+- (BOOL)moduleContentEqualAtURL:(NSURL *)first
+                         andURL:(NSURL *)second {
+    @try {
+        NSFileManager *fileManager = [NSFileManager defaultManager];
+        BOOL firstIsDirectory = NO, secondIsDirectory = NO;
+        if (![fileManager fileExistsAtPath:first.path
+                               isDirectory:&firstIsDirectory] ||
+            ![fileManager fileExistsAtPath:second.path
+                               isDirectory:&secondIsDirectory] ||
+            firstIsDirectory != secondIsDirectory) {
+            return NO;
+        }
+        if (!firstIsDirectory) {
+            NSDictionary *firstAttrs =
+                [fileManager attributesOfItemAtPath:first.path error:NULL];
+            NSDictionary *secondAttrs =
+                [fileManager attributesOfItemAtPath:second.path error:NULL];
+            if (firstAttrs == nil || secondAttrs == nil) return NO;
+            if (![firstAttrs[NSFileSize]
+                    isEqualToNumber:secondAttrs[NSFileSize]]) {
+                return NO;
+            }
+            NSDate *firstDate = firstAttrs[NSFileModificationDate];
+            NSDate *secondDate = secondAttrs[NSFileModificationDate];
+            if (firstDate != nil && secondDate != nil &&
+                fabs(firstDate.timeIntervalSince1970 -
+                     secondDate.timeIntervalSince1970) < 1.0) {
+                return YES;
+            }
+        }
+        NSString *firstHash = [self moduleContentHashAtURL:first];
+        NSString *secondHash = [self moduleContentHashAtURL:second];
+        return firstHash.length > 0 &&
+            [firstHash isEqualToString:secondHash];
+    } @catch (NSException *exception) {
+        return NO;
+    }
+}
+
+/// 把原生模块原子替换到应用组：先复制到应用组内临时名，
+/// 再 rename 覆盖目标，失败时旧镜像原样保留。目标是
+/// framework 目录时先把旧目录改名让位、新目录就位后再删
+/// 旧目录，中途失败改回原名。oldName 是应用组旧启停名
+/// （与 name 不同时替换成功后清掉）。
+- (BOOL)replaceModuleMirrorFromURL:(NSURL *)source
+                       toDirectory:(NSURL *)directory
+                              name:(NSString *)name
+                           oldName:(NSString *)oldName {
+    NSFileManager *fileManager = [NSFileManager defaultManager];
+    NSURL *destination = [directory URLByAppendingPathComponent:name];
+    NSURL *temporary = [directory URLByAppendingPathComponent:
+        [NSString stringWithFormat:@".lc-sync-%@-%@",
+            [NSUUID UUID].UUIDString, name]];
+    if (![fileManager copyItemAtURL:source toURL:temporary error:NULL]) {
+        [fileManager removeItemAtURL:temporary error:NULL];
+        return NO;
+    }
+    // 复制期间原生那份被删/改名（开关/删除在主线程并发发生）：
+    // 这份镜像已过期，丢弃临时副本不落盘，免得删掉的模块在
+    // 应用组复活；新状态由后续同步对齐，不算同步失败。
+    if (![fileManager fileExistsAtPath:source.path]) {
+        [fileManager removeItemAtURL:temporary error:NULL];
+        return YES;
+    }
+    BOOL destinationIsDirectory = NO;
+    BOOL destinationExists = [fileManager
+        fileExistsAtPath:destination.path
+             isDirectory:&destinationIsDirectory];
+    BOOL replaced = NO;
+    if (destinationExists && destinationIsDirectory) {
+        NSURL *backup = [directory URLByAppendingPathComponent:
+            [NSString stringWithFormat:@".lc-sync-old-%@",
+                [NSUUID UUID].UUIDString]];
+        if (rename(destination.path.fileSystemRepresentation,
+                   backup.path.fileSystemRepresentation) == 0) {
+            replaced = rename(temporary.path.fileSystemRepresentation,
+                              destination.path.fileSystemRepresentation) == 0;
+            if (replaced) {
+                [fileManager removeItemAtURL:backup error:NULL];
+            } else {
+                rename(backup.path.fileSystemRepresentation,
+                       destination.path.fileSystemRepresentation);
+            }
+        }
+    } else {
+        replaced = rename(temporary.path.fileSystemRepresentation,
+                          destination.path.fileSystemRepresentation) == 0;
+    }
+    if (!replaced) {
+        [fileManager removeItemAtURL:temporary error:NULL];
+        return NO;
+    }
+    if (oldName.length > 0 && ![oldName isEqualToString:name]) {
+        NSURL *old = [directory URLByAppendingPathComponent:oldName];
+        if ([fileManager fileExistsAtPath:old.path] &&
+            ![fileManager removeItemAtURL:old error:NULL]) {
+            return NO;
+        }
+    }
+    return YES;
+}
+
+/// 镜像同步入口：哈希/复制在后台串行队列跑，完成回调回
+/// 主线程。正在同步时新请求不叠加：合并成当前轮结束后再跑
+/// 一轮，回调挂在后一轮上，拿到的是最新目录状态的结果
+/// （开关/签名刚改完文件时尤其重要）。
+- (void)syncModuleMirrorsAsyncWithCompletion:
+    (void (^)(NSArray<NSString *> *syncFailed))completion {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self syncModuleMirrorsAsyncWithCompletion:completion];
+        });
+        return;
+    }
+    if (self.moduleSyncInFlight) {
+        if (self.moduleSyncRerunCompletions == nil) {
+            self.moduleSyncRerunCompletions = [NSMutableArray array];
+        }
+        if (completion != nil) {
+            [self.moduleSyncRerunCompletions addObject:[completion copy]];
+        }
+        return;
+    }
+    [self startModuleSyncWithCompletions:
+        completion != nil ? @[[completion copy]] : @[]];
+}
+
+- (void)startModuleSyncWithCompletions:(NSArray *)completions {
+    self.moduleSyncInFlight = YES;
+    dispatch_async(LCNPModuleSyncQueue(), ^{
+        NSArray<NSString *> *syncFailed = [self performSyncModuleMirrors];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.moduleSyncInFlight = NO;
+            for (void (^completion)(NSArray<NSString *> *)
+                     in completions) {
+                completion(syncFailed);
+            }
+            NSArray *rerun = self.moduleSyncRerunCompletions;
+            self.moduleSyncRerunCompletions = nil;
+            if (rerun != nil) {
+                if (self.moduleSyncInFlight) {
+                    // 回调里又触发了新一轮：合并请求挂到它后面再跑。
+                    self.moduleSyncRerunCompletions =
+                        [NSMutableArray arrayWithArray:rerun];
+                } else {
+                    [self startModuleSyncWithCompletions:rerun];
+                }
+            }
+        });
+    });
+}
+
+/// 本插件别名去重：LC-iOSNative.dylib 与
+/// LC-iOSNative_v<版本>.dylib 只留一份。手动改名去掉版本号时
+/// 保留不带版本名；内容取启用副本里最新的一份（全停用取最新），
+/// 任一副本启用则结果启用。先把保留份落到双目录并核实，再删
+/// 其他别名，失败时不删旧副本。forcedEnabled 非 nil 时开关
+/// 操作顺带把保留份落到目标启停状态。
+- (BOOL)dedupeSelfModuleAliasesInDirectories:(NSArray<NSURL *> *)directories
+                               forcedEnabled:(NSNumber *)forcedEnabled {
+    @try {
+        if (directories.count == 0) return NO;
+        NSFileManager *fileManager = [NSFileManager defaultManager];
+        NSMutableArray<NSDictionary *> *entries = [NSMutableArray array];
+        for (NSUInteger index = 0; index < directories.count; index++) {
+            NSURL *directory = directories[index];
+            [fileManager createDirectoryAtURL:directory
+                  withIntermediateDirectories:YES attributes:nil error:NULL];
+            NSArray<NSURL *> *contents = [fileManager
+                contentsOfDirectoryAtURL:directory
+              includingPropertiesForKeys:@[NSURLIsDirectoryKey,
+                                           NSURLContentModificationDateKey]
+                                 options:0 error:NULL];
+            for (NSURL *entry in contents) {
+                NSString *name = entry.lastPathComponent;
+                if (!LCNPIsSelfModuleName(name)) continue;
+                NSNumber *isDirectory = nil;
+                [entry getResourceValue:&isDirectory
+                                 forKey:NSURLIsDirectoryKey error:NULL];
+                if ([isDirectory boolValue]) continue;
+                NSDate *date = nil;
+                [entry getResourceValue:&date
+                                 forKey:NSURLContentModificationDateKey
+                                  error:NULL];
+                [entries addObject:@{
+                    @"url": entry,
+                    @"name": name,
+                    @"base": LCNPModuleBaseName(name),
+                    @"enabled": @(![name hasSuffix:@".disabled"]),
+                    @"date": date ?: [NSDate distantPast],
+                    @"directoryIndex": @(index),
+                }];
+            }
+        }
+        if (entries.count == 0) return forcedEnabled == nil;
+
+        BOOL anyEnabled = NO;
+        BOOL hasUnversioned = NO;
+        for (NSDictionary *entry in entries) {
+            anyEnabled = anyEnabled || [entry[@"enabled"] boolValue];
+            hasUnversioned = hasUnversioned ||
+                [entry[@"base"] isEqualToString:@"LC-iOSNative.dylib"];
+        }
+        NSMutableArray<NSDictionary *> *candidates = [NSMutableArray array];
+        for (NSDictionary *entry in entries) {
+            if (!anyEnabled || [entry[@"enabled"] boolValue]) {
+                [candidates addObject:entry];
+            }
+        }
+        [candidates sortUsingComparator:
+            ^NSComparisonResult(NSDictionary *left, NSDictionary *right) {
+            NSComparisonResult byDate =
+                [right[@"date"] compare:left[@"date"]];
+            if (byDate != NSOrderedSame) return byDate;
+            BOOL leftPlain = [left[@"base"]
+                isEqualToString:@"LC-iOSNative.dylib"];
+            BOOL rightPlain = [right[@"base"]
+                isEqualToString:@"LC-iOSNative.dylib"];
+            if (leftPlain != rightPlain) {
+                return leftPlain ? NSOrderedAscending : NSOrderedDescending;
+            }
+            return [left[@"directoryIndex"]
+                compare:right[@"directoryIndex"]];
+        }];
+        NSDictionary *keeper = candidates.firstObject;
+        NSURL *keeperURL = keeper[@"url"];
+        NSString *finalBase = hasUnversioned ? @"LC-iOSNative.dylib"
+                                              : keeper[@"base"];
+        BOOL finalEnabled = forcedEnabled != nil
+            ? forcedEnabled.boolValue : anyEnabled;
+        NSString *finalName = finalEnabled
+            ? finalBase
+            : [finalBase stringByAppendingString:@".disabled"];
+
+        // 双目录先都落保留份并核实内容，核实不过不删任何别名。
+        for (NSURL *directory in directories) {
+            NSURL *destination =
+                [directory URLByAppendingPathComponent:finalName];
+            if ([destination.path isEqualToString:keeperURL.path]) continue;
+            if (![fileManager fileExistsAtPath:destination.path] ||
+                ![self moduleContentEqualAtURL:keeperURL
+                                        andURL:destination]) {
+                if (![self replaceModuleMirrorFromURL:keeperURL
+                                          toDirectory:directory
+                                                 name:finalName
+                                              oldName:nil]) {
+                    return NO;
+                }
+            }
+            if (![fileManager fileExistsAtPath:destination.path] ||
+                ![self moduleContentEqualAtURL:keeperURL
+                                        andURL:destination]) {
+                return NO;
+            }
+        }
+        BOOL removed = YES;
+        for (NSDictionary *entry in entries) {
+            if ([entry[@"name"] isEqualToString:finalName]) continue;
+            NSURL *url = entry[@"url"];
+            if ([fileManager fileExistsAtPath:url.path] &&
+                ![fileManager removeItemAtURL:url error:NULL]) {
+                removed = NO;
+            }
+        }
+        return removed;
+    } @catch (NSException *exception) {
+        return NO;
+    }
+}
+
+/// 双目录镜像同步（顶层 .dylib/.framework，文件夹与 TweakLoader 不动）：
+/// 只单向以原生 Documents 为准同步到应用组：
+/// - 原生有、应用组缺失就补齐（原样复制保留签名，不改 Mach-O）；
+/// - 两份启停状态不一致时以原生那份为准改应用组那份（原生页开关
+///   只改 Documents，不同步应用组就会共享客体仍加载/列表显示与
+///   实际不一致）；
+/// - 应用组独有、原生没有的普通模块绝不复制回原生目录，并清理
+///   应用组残留：用户在原生 Tweaks 文件夹手动删掉后，另一份副本
+///   不能把模块补回来，共享客体也不能继续加载已删模块。
+/// 本插件例外：dedupeSelfModuleAliasesInDirectories 已先把应用组
+/// 副本回补原生目录（自更新/重签恢复），这里不清理本插件。
+/// 同名同启停也要比内容：原生目录里换了新版（同名）时，
+/// 应用组旧版一并换掉。返回同步失败的模块名，调用方上报。
+/// 只在 LCNPModuleSyncQueue 上跑（哈希/复制耗时），不要主线程直调，
+/// 入口走 syncModuleMirrorsAsyncWithCompletion:。
+- (NSArray<NSString *> *)performSyncModuleMirrors {
+    NSMutableArray<NSString *> *failed = [NSMutableArray array];
+    @try {
+        NSArray<NSURL *> *directories = [self tweakDirectoryURLs];
+        if (directories.count == 0) return failed;
+        NSFileManager *fileManager = [NSFileManager defaultManager];
+        for (NSURL *directory in directories) {
+            [fileManager createDirectoryAtURL:directory
+                  withIntermediateDirectories:YES attributes:nil error:NULL];
+        }
+        // 先清本插件带版本/不带版本别名，再走普通镜像；否则手动
+        // 改名后另一目录旧名会被当陌生模块认回来，两份都启用。
+        if (![self dedupeSelfModuleAliasesInDirectories:directories
+                                          forcedEnabled:nil]) {
+            [failed addObject:@"LC-iOSNative.dylib"];
+        }
+        if (directories.count < 2) return failed;
+        NSURL *nativeDirectory = directories.firstObject;
+        NSURL *sharedDirectory = directories[1];
+        // baseName -> 实际文件名（含 .disabled 后缀区分启停）；
+        // 应用组同名启停两份都在时全记下，同步后只留原生那份状态。
+        NSMutableDictionary<NSString *, NSString *> *nativeByBase =
+            [NSMutableDictionary dictionary];
+        NSMutableDictionary<NSString *, NSMutableArray<NSString *> *>
+            *sharedByBase = [NSMutableDictionary dictionary];
+        for (NSUInteger index = 0; index < 2; index++) {
+            NSArray<NSURL *> *entries = [fileManager
+                contentsOfDirectoryAtURL:directories[index]
+              includingPropertiesForKeys:nil
+                                 options:0 error:NULL];
+            for (NSURL *entry in entries) {
+                NSString *name = entry.lastPathComponent;
+                if ([name hasPrefix:@".lc-sign-"] ||
+                    [name hasPrefix:@".lc-sync-"]) continue;
+                NSString *base = [name hasSuffix:@".disabled"]
+                    ? [name substringToIndex:
+                        name.length - @".disabled".length] : name;
+                NSString *lowerBase = base.lowercaseString;
+                if ([base isEqualToString:@"TweakLoader.dylib"] ||
+                    (![lowerBase hasSuffix:@".dylib"] &&
+                     ![lowerBase hasSuffix:@".framework"])) {
+                    continue;
+                }
+                if (index == 0) {
+                    // 原生同名启停两份都在时以启用份为准，
+                    // 与列表显示口径一致，不随枚举顺序飘。
+                    NSString *existing = nativeByBase[base];
+                    if (existing == nil ||
+                        ([existing hasSuffix:@".disabled"] &&
+                         ![name hasSuffix:@".disabled"])) {
+                        nativeByBase[base] = name;
+                    }
+                } else {
+                    NSMutableArray<NSString *> *names = sharedByBase[base];
+                    if (names == nil) {
+                        names = [NSMutableArray array];
+                        sharedByBase[base] = names;
+                    }
+                    if (![names containsObject:name]) {
+                        [names addObject:name];
+                    }
+                }
+            }
+        }
+        // 只遍历原生目录已有的模块。sharedByBase 仅用于判断应用组
+        // 副本是否缺失/启停状态是否一致，绝不反向复制陌生模块。
+        for (NSString *base in nativeByBase) {
+            NSString *nativeName = nativeByBase[base];
+            NSArray<NSString *> *sharedNames = sharedByBase[base] ?: @[];
+            NSString *sharedName =
+                [sharedNames containsObject:nativeName]
+                    ? nativeName : sharedNames.firstObject;
+            NSURL *source =
+                [nativeDirectory URLByAppendingPathComponent:nativeName];
+            // 同步期间原生那份被删/改名：跳过不报失败，
+            // 新状态由后续同步对齐。
+            if (![fileManager fileExistsAtPath:source.path]) continue;
+            BOOL equal = sharedName != nil &&
+                [nativeName isEqualToString:sharedName] &&
+                [self moduleContentEqualAtURL:source
+                                       andURL:[sharedDirectory
+                    URLByAppendingPathComponent:sharedName]];
+            if (!equal) {
+                // 双向对齐：应用组缺失/启停不一致以原生为准补齐；
+                // 两边同名但内容不一致时较新那份为准（共享客体
+                // 签名只改应用组，单向覆盖会把新版盖回旧版）。
+                BOOL sharedNewer = NO;
+                NSURL *sharedURL = sharedName != nil
+                    ? [sharedDirectory
+                        URLByAppendingPathComponent:sharedName] : nil;
+                if (sharedURL != nil &&
+                    [nativeName isEqualToString:sharedName]) {
+                    NSDate *nativeDate = [fileManager
+                        attributesOfItemAtPath:source.path
+                                         error:NULL]
+                        [NSFileModificationDate];
+                    NSDate *sharedDate = [fileManager
+                        attributesOfItemAtPath:sharedURL.path
+                                         error:NULL]
+                        [NSFileModificationDate];
+                    sharedNewer = sharedDate != nil &&
+                        nativeDate != nil &&
+                        [sharedDate compare:nativeDate] ==
+                            NSOrderedDescending;
+                }
+                BOOL synced = sharedNewer
+                    ? [self replaceModuleMirrorFromURL:sharedURL
+                                           toDirectory:nativeDirectory
+                                                  name:nativeName
+                                               oldName:nil]
+                    : [self replaceModuleMirrorFromURL:source
+                                           toDirectory:sharedDirectory
+                                                  name:nativeName
+                                               oldName:sharedName];
+                if (!synced) {
+                    [failed addObject:base];
+                    continue;
+                }
+            }
+            // 以原生为准应用组只留一份：清掉同名另一启停状态的
+            // 残留副本（并发开关或旧残留），免得停用的模块在
+            // 共享客体里还被加载。
+            for (NSString *extraName in sharedNames) {
+                if ([extraName isEqualToString:nativeName] ||
+                    [extraName isEqualToString:sharedName]) {
+                    continue;
+                }
+                NSURL *extra = [sharedDirectory
+                    URLByAppendingPathComponent:extraName];
+                if ([fileManager fileExistsAtPath:extra.path] &&
+                    ![fileManager removeItemAtURL:extra error:NULL] &&
+                    ![failed containsObject:base]) {
+                    [failed addObject:base];
+                }
+            }
+        }
+        // 应用组独有、原生没有的普通模块：原生目录为准，清理
+        // 应用组残留（启用/停用两份都删），不补回原生目录。
+        // 本插件已由上面的别名去重回补双目录；去重失败时也保留
+        // 应用组那份作恢复备份，绝不在这里删掉。
+        for (NSString *base in sharedByBase) {
+            if (nativeByBase[base] != nil ||
+                LCNPIsSelfModuleName(base)) {
+                continue;
+            }
+            // 同步期间原生目录又出现同名模块（手动放回/重新导入）：
+            // 这份应用组副本不再是残留，留给下一轮按原生对齐。
+            BOOL nativeReappeared = NO;
+            for (NSString *candidate in @[base,
+                    [base stringByAppendingString:@".disabled"]]) {
+                NSURL *nativeCopy = [nativeDirectory
+                    URLByAppendingPathComponent:candidate];
+                if ([fileManager fileExistsAtPath:nativeCopy.path]) {
+                    nativeReappeared = YES;
+                    break;
+                }
+            }
+            if (nativeReappeared) continue;
+            for (NSString *sharedName in sharedByBase[base]) {
+                NSURL *residue = [sharedDirectory
+                    URLByAppendingPathComponent:sharedName];
+                if ([fileManager fileExistsAtPath:residue.path] &&
+                    ![fileManager removeItemAtURL:residue error:NULL] &&
+                    ![failed containsObject:base]) {
+                    [failed addObject:base];
+                }
+            }
+        }
+    } @catch (NSException *exception) {
+    }
+    return failed;
+}
+
+- (void)reloadModules {
+    NSMutableArray<NSDictionary *> *modules = [NSMutableArray array];
+    @try {
+        NSFileManager *fileManager = [NSFileManager defaultManager];
+        // 模块文件只认原生 Documents/Tweaks，与 LC 原生模块页一致。
+        // 应用组独有、原生没有的普通模块不显示，同步时会清理残留，
+        // 不会被补回来；本插件由同步回补原生目录后显示。文件夹仍
+        // 双目录合并（共享/私有应用的模块文件夹可能只在一边）。
+        // 启停/删除已显示模块时仍双目录一起处理。
+        // 开关只认原生文件启停（下次打开 LC 是否加载），不认当前进程
+        // 是否已加载——已加载的关掉后本次运行还在，但开关必须显示关，
+        // 否则点了关又弹回开、像没关掉。
+        NSMutableDictionary<NSString *, NSMutableDictionary *> *byName =
+            [NSMutableDictionary dictionary];
+        NSArray<NSURL *> *directories = [self tweakDirectoryURLs];
+        for (NSUInteger directoryIndex = 0;
+             directoryIndex < directories.count; directoryIndex++) {
+            NSURL *directory = directories[directoryIndex];
+            NSArray<NSURL *> *entries = [fileManager
+                contentsOfDirectoryAtURL:directory
+              includingPropertiesForKeys:@[NSURLFileSizeKey, NSURLIsDirectoryKey]
+                                 options:0
+                                   error:NULL];
+            for (NSURL *entry in entries) {
+                NSString *name = entry.lastPathComponent;
+                if ([name hasPrefix:@".lc-sign-"] ||
+                    [name hasPrefix:@".lc-sync-"]) continue;
+                BOOL disabled = [name hasSuffix:@".disabled"];
+                NSString *baseName = disabled
+                    ? [name substringToIndex:name.length - @".disabled".length]
+                    : name;
+                NSNumber *isDirectory = nil;
+                [entry getResourceValue:&isDirectory
+                                 forKey:NSURLIsDirectoryKey error:NULL];
+                BOOL isFolder = [isDirectory boolValue] &&
+                    ![baseName.lowercaseString hasSuffix:@".framework"];
+                // 应用组只合并文件夹；模块文件以原生目录为准，
+                // 应用组副本不进列表、也不影响开关状态。
+                if (directoryIndex > 0 && !isFolder) continue;
+                if (!isFolder &&
+                    ![baseName.lowercaseString hasSuffix:@".dylib"] &&
+                    ![baseName.lowercaseString hasSuffix:@".framework"]) {
+                    continue;
+                }
+                NSNumber *size = nil;
+                [entry getResourceValue:&size forKey:NSURLFileSizeKey error:NULL];
+                NSString *identityKey = LCNPModuleIdentityKey(baseName);
+                NSMutableDictionary *existing = byName[identityKey];
+                if (existing == nil) {
+                    NSMutableDictionary *module = [@{
+                        @"name": baseName,
+                        @"path": entry.path ?: @"",
+                        @"size": size ?: @0,
+                        @"enabled": @(!disabled),
+                        @"isFolder": @(isFolder),
+                        @"signed": @(LCNPModuleSigned(entry.path ?: @"",
+                                                       isFolder)),
+                    } mutableCopy];
+                    byName[identityKey] = module;
+                    [modules addObject:module];
+                } else {
+                    BOOL wasEnabled = [existing[@"enabled"] boolValue];
+                    existing[@"enabled"] = @(wasEnabled || !disabled);
+                    // 启用副本优先作代表；同启停时本插件不带版本名
+                    // 优先（手动改名后的名字），路径/大小/签名跟它走。
+                    BOOL preferPlain = LCNPIsSelfModuleName(baseName) &&
+                        [baseName isEqualToString:@"LC-iOSNative.dylib"] &&
+                        ![existing[@"name"]
+                            isEqualToString:@"LC-iOSNative.dylib"] &&
+                        (!disabled == wasEnabled);
+                    if ((!disabled && !wasEnabled) || preferPlain) {
+                        existing[@"name"] = baseName;
+                        existing[@"path"] = entry.path ?: @"";
+                        existing[@"size"] = size ?: @0;
+                        existing[@"isFolder"] = @(isFolder);
+                        existing[@"signed"] =
+                            @(LCNPModuleSigned(entry.path ?: @"", isFolder));
+                    }
+                }
+            }
+        }
+        [modules sortUsingComparator:^NSComparisonResult(NSDictionary *left,
+                                                         NSDictionary *right) {
+            return [left[@"name"] localizedStandardCompare:right[@"name"]];
+        }];
+    } @catch (NSException *exception) {
+        // 读不到给空状态。
+    }
+    self.modules = modules;
+    [self.tableView reloadData];
+}
+
+
+- (NSString *)tableView:(UITableView *)tableView
+titleForHeaderInSection:(NSInteger)section {
+    return nil;
+}
+
+- (NSString *)tableView:(UITableView *)tableView
+titleForFooterInSection:(NSInteger)section {
+    if (self.modules.count == 0) {
+        return @"没读到 Tweaks 目录里的模块。点右上角 + 导入模块，或回 LC 原生模块页导入。";
+    }
+    return @"这是全局文件夹，这里的全部模块会被加载到所有 App 中。要为 App 单独加载模块，请新建文件夹。";
+}
+
+- (NSInteger)tableView:(UITableView *)tableView
+ numberOfRowsInSection:(NSInteger)section {
+    return (NSInteger)self.modules.count;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView
+         cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    // 照 LC 原生模块行：行首绿色「已签名」徽标（未签名灰色「未签名」），
+    // 蓝色类型图标，名称可换行，右侧开关；文件夹带 > 和开关，
+    // TweakLoader 无开关。停用的整行变淡。
+    static NSString *const reuseID = @"LCNPModuleCell";
+    UITableViewCell *cell =
+        [tableView dequeueReusableCellWithIdentifier:reuseID];
+    if (cell == nil) {
+        cell = [[UITableViewCell alloc]
+            initWithStyle:UITableViewCellStyleDefault
+          reuseIdentifier:reuseID];
+        UIView *content = cell.contentView;
+        UIImageView *badgeIcon = [[UIImageView alloc] init];
+        badgeIcon.tag = 1;
+        badgeIcon.contentMode = UIViewContentModeScaleAspectFit;
+        badgeIcon.translatesAutoresizingMaskIntoConstraints = NO;
+        UILabel *badgeLabel = [[UILabel alloc] init];
+        badgeLabel.tag = 2;
+        badgeLabel.font = [UIFont systemFontOfSize:13.0];
+        badgeLabel.translatesAutoresizingMaskIntoConstraints = NO;
+        UIImageView *typeIcon = [[UIImageView alloc] init];
+        typeIcon.tag = 3;
+        typeIcon.contentMode = UIViewContentModeScaleAspectFit;
+        typeIcon.translatesAutoresizingMaskIntoConstraints = NO;
+        UILabel *nameLabel = [[UILabel alloc] init];
+        nameLabel.tag = 4;
+        nameLabel.font = [UIFont systemFontOfSize:17.0];
+        nameLabel.numberOfLines = 0;
+        nameLabel.translatesAutoresizingMaskIntoConstraints = NO;
+        UIImageView *chevron = [[UIImageView alloc] init];
+        chevron.tag = 5;
+        chevron.image = [UIImage systemImageNamed:@"chevron.forward"];
+        chevron.tintColor = [UIColor tertiaryLabelColor];
+        chevron.contentMode = UIViewContentModeScaleAspectFit;
+        chevron.translatesAutoresizingMaskIntoConstraints = NO;
+        [content addSubview:badgeIcon];
+        [content addSubview:badgeLabel];
+        [content addSubview:typeIcon];
+        [content addSubview:nameLabel];
+        [content addSubview:chevron];
+        [NSLayoutConstraint activateConstraints:@[
+            [badgeIcon.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:16.0],
+            [badgeIcon.centerYAnchor constraintEqualToAnchor:content.centerYAnchor],
+            [badgeIcon.widthAnchor constraintEqualToConstant:22.0],
+            [badgeIcon.heightAnchor constraintEqualToConstant:22.0],
+            [badgeLabel.leadingAnchor constraintEqualToAnchor:badgeIcon.trailingAnchor constant:4.0],
+            [badgeLabel.centerYAnchor constraintEqualToAnchor:content.centerYAnchor],
+            [badgeLabel.widthAnchor constraintEqualToConstant:44.0],
+            [typeIcon.leadingAnchor constraintEqualToAnchor:badgeLabel.trailingAnchor constant:10.0],
+            [typeIcon.centerYAnchor constraintEqualToAnchor:content.centerYAnchor],
+            [typeIcon.widthAnchor constraintEqualToConstant:26.0],
+            [typeIcon.heightAnchor constraintEqualToConstant:26.0],
+            [nameLabel.leadingAnchor constraintEqualToAnchor:typeIcon.trailingAnchor constant:10.0],
+            [nameLabel.topAnchor constraintGreaterThanOrEqualToAnchor:content.topAnchor constant:10.0],
+            [nameLabel.bottomAnchor constraintLessThanOrEqualToAnchor:content.bottomAnchor constant:-10.0],
+            [nameLabel.centerYAnchor constraintEqualToAnchor:content.centerYAnchor],
+            [chevron.leadingAnchor constraintEqualToAnchor:nameLabel.trailingAnchor constant:6.0],
+            [chevron.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-8.0],
+            [chevron.centerYAnchor constraintEqualToAnchor:content.centerYAnchor],
+            [chevron.widthAnchor constraintEqualToConstant:12.0],
+            [chevron.heightAnchor constraintEqualToConstant:18.0],
+        ]];
+    }
+    NSDictionary *module = self.modules[indexPath.row];
+    BOOL enabled = [module[@"enabled"] boolValue];
+    BOOL isFolder = [module[@"isFolder"] boolValue];
+    BOOL signedModule = [module[@"signed"] boolValue];
+    BOOL isLoader = [module[@"name"] isEqualToString:@"TweakLoader.dylib"];
+    cell.textLabel.text = nil;
+    cell.detailTextLabel.text = nil;
+    cell.accessoryType = UITableViewCellAccessoryNone;
+    UIImageView *badgeIcon = [cell.contentView viewWithTag:1];
+    UILabel *badgeLabel = [cell.contentView viewWithTag:2];
+    UIImageView *typeIcon = [cell.contentView viewWithTag:3];
+    UILabel *nameLabel = [cell.contentView viewWithTag:4];
+    UIImageView *chevron = [cell.contentView viewWithTag:5];
+    badgeIcon.image = [UIImage systemImageNamed:
+        signedModule ? @"checkmark.seal.fill" : @"xmark.seal.fill"];
+    badgeIcon.tintColor = signedModule ? [UIColor systemGreenColor]
+                                       : [UIColor systemGrayColor];
+    badgeLabel.text = signedModule ? @"已签名" : @"未签名";
+    badgeLabel.textColor = signedModule ? [UIColor systemGreenColor]
+                                        : [UIColor systemGrayColor];
+    typeIcon.image = [UIImage systemImageNamed:
+        isFolder ? @"folder.fill" : @"building.columns.fill"];
+    typeIcon.tintColor = [UIColor systemBlueColor];
+    nameLabel.text = module[@"name"];
+    nameLabel.textColor = [UIColor labelColor];
+    chevron.hidden = !isFolder;
+    cell.contentView.alpha = enabled ? 1.0 : 0.4;
+    cell.selectionStyle = isFolder ? UITableViewCellSelectionStyleDefault
+                                   : UITableViewCellSelectionStyleNone;
+    if (isLoader) {
+        cell.accessoryView = nil;
+    } else {
+        UISwitch *toggle = [[UISwitch alloc] initWithFrame:CGRectZero];
+        toggle.tag = indexPath.row;
+        toggle.on = enabled;
+        [toggle addTarget:self
+                   action:@selector(handleModuleSwitch:)
+         forControlEvents:UIControlEventValueChanged];
+        cell.accessoryView = toggle;
+    }
+    return cell;
+}
+
+- (void)tableView:(UITableView *)tableView
+didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if (indexPath.row < (NSInteger)self.modules.count &&
+        [self.modules[indexPath.row][@"isFolder"] boolValue]) {
+        // 点文件夹只看里面有什么，绝不跳回 LC 原生模块页；
+        // 关闭/启用用行右开关（开关点按不触发行选中跳转）。
+        NSDictionary *folder = self.modules[indexPath.row];
+        NSArray<NSString *> *contents = [[NSFileManager defaultManager]
+            contentsOfDirectoryAtPath:folder[@"path"] error:NULL] ?: @[];
+        NSString *message = contents.count > 0
+            ? [contents componentsJoinedByString:@"\n"]
+            : @"文件夹是空的。";
+        LCNPShowAlert(self, folder[@"name"] ?: @"文件夹", message);
+    }
+}
+
+// 左滑删除照 LC 原版 List.onDelete：红色「删除」，点下直接删
+// （无确认框，删自己也一样；双目录副本一起删），文件夹整目录删。
+// TweakLoader.dylib 原版 onDelete 其实也能删，但它是 LC 加载器、
+// 删了全部插件失效，这里按要求不可删（不给左滑）。
+- (UISwipeActionsConfiguration *)tableView:(UITableView *)tableView
+    trailingSwipeActionsConfigurationForRowAtIndexPath:
+        (NSIndexPath *)indexPath {
+    if (indexPath.row >= (NSInteger)self.modules.count) return nil;
+    NSDictionary *module = self.modules[indexPath.row];
+    if ([module[@"name"] isEqualToString:@"TweakLoader.dylib"]) return nil;
+    __weak typeof(self) weakSelf = self;
+    UIContextualAction *delete = [UIContextualAction
+        contextualActionWithStyle:UIContextualActionStyleDestructive
+                            title:@"删除"
+                          handler:^(UIContextualAction *action,
+                                    UIView *sourceView,
+                                    void (^completion)(BOOL)) {
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf == nil) { completion(NO); return; }
+        // 不弹确认框，删自己也直接删；deleteModule 双目录一起删。
+        completion([strongSelf deleteModule:module]);
+    }];
+    delete.image = [UIImage systemImageNamed:@"trash"];
+    delete.backgroundColor = [UIColor systemRedColor];
+    UISwipeActionsConfiguration *config =
+        [UISwipeActionsConfiguration configurationWithActions:@[delete]];
+    config.performsFirstActionWithFullSwipe = YES;
+    return config;
+}
+
+- (BOOL)deleteModule:(NSDictionary *)module {
+    @try {
+        NSString *path = module[@"path"];
+        if (path.length == 0 ||
+            [module[@"name"] isEqualToString:@"TweakLoader.dylib"]) {
+            return NO;
+        }
+        // 双目录同名副本一起删（启用/停用两种后缀），只删一份另一份
+        // 还在、刷新又冒出来。
+        NSFileManager *fileManager = [NSFileManager defaultManager];
+        NSString *baseName = module[@"name"] ?: path.lastPathComponent;
+        NSMutableArray<NSString *> *targets = [NSMutableArray array];
+        for (NSURL *directory in [self tweakDirectoryURLs]) {
+            if (LCNPIsSelfModuleName(baseName)) {
+                // 本插件带版本/不带版本别名一起删，只删一份另一份
+                // 会被同步认回来。
+                NSArray<NSString *> *entries = [fileManager
+                    contentsOfDirectoryAtPath:directory.path error:NULL];
+                for (NSString *entry in entries) {
+                    if (!LCNPIsSelfModuleName(entry)) continue;
+                    NSString *candidatePath = [directory.path
+                        stringByAppendingPathComponent:entry];
+                    if (![targets containsObject:candidatePath]) {
+                        [targets addObject:candidatePath];
+                    }
+                }
+                continue;
+            }
+            for (NSString *candidate in @[baseName,
+                    [baseName stringByAppendingString:@".disabled"]]) {
+                NSString *candidatePath =
+                    [directory.path stringByAppendingPathComponent:candidate];
+                if ([fileManager fileExistsAtPath:candidatePath] &&
+                    ![targets containsObject:candidatePath]) {
+                    [targets addObject:candidatePath];
+                }
+            }
+        }
+        if (targets.count == 0 && path.length > 0) [targets addObject:path];
+        NSError *error = nil;
+        BOOL removed = targets.count > 0;
+        for (NSString *target in targets) {
+            NSError *removeError = nil;
+            if (![fileManager removeItemAtPath:target error:&removeError]) {
+                removed = NO;
+                error = removeError;
+            }
+        }
+        if (!removed) {
+            LCNPShowAlert(self, @"删除失败",
+                error.localizedDescription.length > 0
+                    ? error.localizedDescription
+                    : @"删不掉，请回 LC 原生模块页左滑删除。");
+            return NO;
+        }
+        [self reloadModules];
+        return YES;
+    } @catch (NSException *exception) {
+        LCNPShowAlert(self, @"删除失败",
+                      @"删不掉，请回 LC 原生模块页左滑删除。");
+        return NO;
+    }
+}
+
+- (void)handleModuleSwitch:(UISwitch *)sender {
+    // 开关直接启停，不弹确认框（包括停用自己）。
+    BOOL wantEnabled = sender.isOn;
+    @try {
+        if (sender.tag < 0 || sender.tag >= (NSInteger)self.modules.count) {
+            [self reloadModules];
+            return;
+        }
+        NSDictionary *module = self.modules[sender.tag];
+        NSString *path = module[@"path"];
+        if (path.length == 0) {
+            sender.on = !wantEnabled;
+            [self reloadModules];
+            return;
+        }
+        if (LCNPIsSelfModuleName(module[@"name"])) {
+            // 带版本/不带版本别名一起收成一份再启停，只改代表
+            // 那份另一份还开着、同步又会认回来。
+            BOOL done = [self
+                dedupeSelfModuleAliasesInDirectories:
+                    [self tweakDirectoryURLs]
+                                       forcedEnabled:@(wantEnabled)];
+            if (!done) {
+                sender.on = !wantEnabled;
+                LCNPShowAlert(self, @"改不了",
+                              @"启用/停用没改成，请重试。");
+                [self reloadModules];
+                return;
+            }
+            [self syncModuleMirrorsAsyncWithCompletion:nil];
+            sender.on = wantEnabled;
+            [self reloadModules];
+            return;
+        }
+        NSString *newPath = wantEnabled
+            ? [path stringByDeletingPathExtension] // 去掉 .disabled
+            : [path stringByAppendingString:@".disabled"];
+        [self renameModuleAtPath:path toPath:newPath switch:sender];
+    } @catch (NSException *exception) {
+        sender.on = !wantEnabled;
+        LCNPShowAlert(self, @"改不了", @"启用/停用时出错，请重试。");
+        [self reloadModules];
+    }
+}
+
+- (void)renameModuleAtPath:(NSString *)path
+                    toPath:(NSString *)newPath
+                    switch:(UISwitch *)sender {
+    BOOL wantEnabled = ![newPath hasSuffix:@".disabled"];
+    @try {
+        // 同名模块可能在应用组与私有 Tweaks 各有一份（列表去重只露一行），
+        // 只改一份另一份还开着，刷新又变回启用=关闭没生效。
+        // 这里把两个目录里的同名副本（启用/停用两种后缀）一起改到目标状态，
+        // 目标已存在先删目标再改名，最后核实真改成了才刷新。
+        NSString *fileName = path.lastPathComponent;
+        NSString *baseName = [fileName hasSuffix:@".disabled"]
+            ? [fileName substringToIndex:fileName.length - @".disabled".length]
+            : fileName;
+        NSFileManager *fileManager = [NSFileManager defaultManager];
+        NSMutableArray<NSString *> *sources = [NSMutableArray array];
+        for (NSURL *directory in [self tweakDirectoryURLs]) {
+            for (NSString *candidate in @[baseName,
+                                          [baseName stringByAppendingString:@".disabled"]]) {
+                NSString *candidatePath =
+                    [directory.path stringByAppendingPathComponent:candidate];
+                if ([fileManager fileExistsAtPath:candidatePath] &&
+                    ![sources containsObject:candidatePath]) {
+                    [sources addObject:candidatePath];
+                }
+            }
+        }
+        if (sources.count == 0 && path.length > 0) [sources addObject:path];
+        NSString *targetName = wantEnabled
+            ? baseName : [baseName stringByAppendingString:@".disabled"];
+        BOOL anyMoved = NO;
+        NSError *lastError = nil;
+        for (NSString *source in sources) {
+            NSString *target = [[source stringByDeletingLastPathComponent]
+                stringByAppendingPathComponent:targetName];
+            if ([source isEqualToString:target]) { anyMoved = YES; continue; }
+            if ([fileManager fileExistsAtPath:target]) {
+                [fileManager removeItemAtPath:target error:NULL];
+            }
+            NSError *error = nil;
+            if ([fileManager moveItemAtPath:source toPath:target error:&error]) {
+                anyMoved = YES;
+            } else {
+                lastError = error;
+            }
+        }
+        // 核实：目标状态文件存在、相反状态不再残留，才算真生效。
+        BOOL verified = anyMoved;
+        for (NSURL *directory in [self tweakDirectoryURLs]) {
+            NSString *wrongName = wantEnabled
+                ? [baseName stringByAppendingString:@".disabled"] : baseName;
+            NSString *wrongPath =
+                [directory.path stringByAppendingPathComponent:wrongName];
+            if ([fileManager fileExistsAtPath:wrongPath]) verified = NO;
+        }
+        if (!verified) {
+            sender.on = !wantEnabled;
+            LCNPShowAlert(self, @"改不了",
+                          lastError.localizedDescription.length > 0
+                              ? lastError.localizedDescription
+                              : @"启用/停用没改成，请重试。");
+            [self reloadModules];
+            return;
+        }
+        // 双目录都落到目标状态；应用组副本缺失/残留由后台单向
+        // 同步补齐清理（文件夹不镜像），不挡开关当下反馈。
+        [self syncModuleMirrorsAsyncWithCompletion:nil];
+        sender.on = wantEnabled;
+        [self reloadModules];
+    } @catch (NSException *exception) {
+        sender.on = !wantEnabled;
+        LCNPShowAlert(self, @"改不了", @"启用/停用时出错，请重试。");
+        [self reloadModules];
+    }
+}
+
+@end
+
+#pragma mark - 应用设置（对照 LC 原生 LCAppSettingsView 全项）
+
+// 原生项与 LCAppInfo.plist 键一一对应（查 research/lc-src LCAppSettingsView /
+// LCAppModel / LCAppInfo）：数据（包文件名/备注/模块文件夹/共享私有转换）、
+// 容器（列表/新建/外部/未使用 + 容器详情）、辅助进程/JIT/JIT脚本/32位模拟器、
+// 锁定/隐藏、多任务三态、语言、修复四项、旋转锁定、隐藏LC/不注入/不加载
+// TweakLoader、兼容模式、强制SDK、旧修复文件导入、强制重新签名、统计。
+// 能写 plist/文件的直接接；共享私有转换涉及整包原子搬移，插件里不冒险，
+// 如实标明回 LC 原生界面操作。
+
+static NSURL *LCNPAppDataRootURL(LCNPAppModel *app) {
+    @try {
+        NSURL *apps = app.isFromPrivateDirectory
+            ? [LCNPEnv privateApplicationsURL]
+            : [LCNPEnv sharedApplicationsURL];
+        if (apps == nil) return nil;
+        return [[apps URLByDeletingLastPathComponent]
+            URLByAppendingPathComponent:@"Data/Application" isDirectory:YES];
+    } @catch (NSException *exception) {
+        return nil;
+    }
+}
+
+static NSURL *LCNPContainerURL(LCNPAppModel *app, NSDictionary *container) {
+    @try {
+        NSData *bookmark = container[@"bookmarkData"];
+        if ([bookmark isKindOfClass:[NSData class]] && bookmark.length > 0) {
+            BOOL stale = NO;
+            NSURL *resolved = [NSURL URLByResolvingBookmarkData:bookmark
+                options:0 relativeToURL:nil bookmarkDataIsStale:&stale error:NULL];
+            if (resolved != nil) return resolved;
+        }
+        NSURL *root = LCNPAppDataRootURL(app);
+        NSString *folder = LCNPStringFromObject(container[@"folderName"]);
+        if (root == nil || folder.length == 0) return nil;
+        return [root URLByAppendingPathComponent:folder isDirectory:YES];
+    } @catch (NSException *exception) {
+        return nil;
+    }
+}
+
+static NSMutableDictionary *LCNPReadPlistDict(NSURL *url) {
+    @try {
+        if (url == nil) return nil;
+        NSDictionary *dict = [NSDictionary dictionaryWithContentsOfURL:url];
+        return [dict isKindOfClass:[NSDictionary class]]
+            ? [dict mutableCopy] : nil;
+    } @catch (NSException *exception) {
+        return nil;
+    }
+}
+
+static BOOL LCNPWritePlistDict(NSDictionary *dict, NSURL *url) {
+    @try {
+        if (dict == nil || url == nil) return NO;
+        [[NSFileManager defaultManager]
+            createDirectoryAtURL:[url URLByDeletingLastPathComponent]
+            withIntermediateDirectories:YES attributes:nil error:NULL];
+        NSError *error = nil;
+        NSData *data = [NSPropertyListSerialization
+            dataWithPropertyList:dict
+                          format:NSPropertyListBinaryFormat_v1_0
+                         options:0 error:&error];
+        return data.length > 0 && error == nil &&
+            [data writeToURL:url atomically:YES];
+    } @catch (NSException *exception) {
+        return NO;
+    }
+}
+
+/// 容器是否正被某个 LC 使用（宿主 LCSharedUtils，防御调用）。
+static NSString *LCNPContainerInUseScheme(NSString *folderName) {
+    @try {
+        Class cls = NSClassFromString(@"LCSharedUtils");
+        SEL sel = NSSelectorFromString(@"getContainerUsingLCSchemeWithFolderName:");
+        if (!LCNPClassMethodSignatureMatches(cls, sel, "@@:@")) return nil;
+        id result = ((id (*)(id, SEL, id))objc_msgSend)(cls, sel, folderName);
+        return LCNPStringFromObject(result);
+    } @catch (NSException *exception) {
+        return nil;
+    }
+}
+
+static NSInteger LCNPFreeKeychainGroupId(LCNPAppModel *app) {
+    NSMutableSet<NSNumber *> *used = [NSMutableSet set];
+    for (NSDictionary *container in [LCNPEnv containersForApp:app]) {
+        NSURL *url = LCNPContainerURL(app, container);
+        NSDictionary *info = LCNPReadPlistDict(
+            [url URLByAppendingPathComponent:@"LCContainerInfo.plist"]);
+        NSNumber *group = info[@"keychainGroupId"];
+        if ([group isKindOfClass:[NSNumber class]]) [used addObject:group];
+    }
+    for (NSInteger i = 0; i < 128; i++) {
+        if (![used containsObject:@(i)]) return i;
+    }
+    return -1;
+}
+
+static BOOL LCNPWriteContainerInfo(LCNPAppModel *app, NSDictionary *container,
+                                   NSDictionary *changes) {
+    NSURL *url = LCNPContainerURL(app, container);
+    if (url == nil) return NO;
+    NSURL *plistURL = [url URLByAppendingPathComponent:@"LCContainerInfo.plist"];
+    NSMutableDictionary *info = LCNPReadPlistDict(plistURL);
+    if (info == nil) {
+        if ([[NSFileManager defaultManager] fileExistsAtPath:plistURL.path]) {
+            return NO;
+        }
+        info = [NSMutableDictionary dictionary];
+        info[@"appIdentifier"] = app.bundleId ?: @"";
+        info[@"name"] = container[@"name"] ?: container[@"folderName"] ?: @"";
+        NSInteger group = LCNPFreeKeychainGroupId(app);
+        info[@"keychainGroupId"] = @(group >= 0 ? group : 0);
+    }
+    for (NSString *key in changes) {
+        id value = changes[key];
+        if (value == [NSNull null]) {
+            [info removeObjectForKey:key];
+        } else {
+            info[key] = value;
+        }
+    }
+    return LCNPWritePlistDict(info, plistURL);
+}
+
+/// 更新 LCContainers 数组（保留 bookmarkData 等原键）。
+static BOOL LCNPSetContainers(LCNPAppModel *app,
+                              NSArray<NSDictionary *> *containers) {
+    return [LCNPEnv setAppInfoValue:containers forKey:@"LCContainers" app:app];
+}
+
+static NSArray<NSDictionary *> *LCNPRawContainers(LCNPAppModel *app) {
+    id raw = [LCNPEnv appInfoDictionaryForApp:app][@"LCContainers"];
+    NSMutableArray<NSDictionary *> *result = [NSMutableArray array];
+    if ([raw isKindOfClass:[NSArray class]]) {
+        for (id item in (NSArray *)raw) {
+            if ([item isKindOfClass:[NSDictionary class]] &&
+                LCNPStringFromObject(item[@"folderName"]).length > 0) {
+                [result addObject:item];
+            }
+        }
+    }
+    if (result.count == 0 && app.dataUUID.length > 0) {
+        [result addObject:@{@"folderName": app.dataUUID, @"name": app.dataUUID}];
+    }
+    return result;
+}
+
+#pragma mark 容器设置（Settings.bundle）
+
+@interface LCNPAppPreferenceViewController : UITableViewController
+- (instancetype)initWithPlistURL:(NSURL *)plistURL
+                        bundleId:(NSString *)bundleId
+                    containerURL:(NSURL *)containerURL
+                  settingsBundle:(NSBundle *)settingsBundle;
+@end
+
+@implementation LCNPAppPreferenceViewController {
+    NSURL *_plistURL;
+    NSString *_bundleId;
+    NSURL *_containerURL;
+    NSBundle *_settingsBundle;
+    NSArray<NSDictionary *> *_sections;
+    NSMutableDictionary *_values;
+    NSURL *_valuesURL;
+    NSString *_stringsTable;
+}
+
+- (instancetype)initWithPlistURL:(NSURL *)plistURL
+                        bundleId:(NSString *)bundleId
+                    containerURL:(NSURL *)containerURL
+                  settingsBundle:(NSBundle *)settingsBundle {
+    self = [super initWithStyle:UITableViewStyleInsetGrouped];
+    if (self) {
+        _plistURL = plistURL;
+        _bundleId = bundleId ?: @"";
+        _containerURL = containerURL;
+        _settingsBundle = settingsBundle;
+    }
+    return self;
+}
+
+- (NSString *)localize:(NSString *)key {
+    if (key.length == 0 || _stringsTable.length == 0) return key ?: @"";
+    NSString *value = [_settingsBundle localizedStringForKey:key
+                                                         value:nil
+                                                         table:_stringsTable];
+    return value.length > 0 ? value : key;
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    [self lcnp_installEdgeSwipeBackWithTarget:nil action:NULL];
+    self.title = @"容器设置";
+    NSDictionary *dict = LCNPReadPlistDict(_plistURL);
+    _stringsTable = LCNPStringFromObject(dict[@"StringsTable"]);
+    NSString *suite = LCNPStringFromObject(
+        dict[@"ApplicationGroupContainerIdentifier"]) ?: _bundleId;
+    _valuesURL = [[_containerURL URLByAppendingPathComponent:
+        @"Library/Preferences" isDirectory:YES]
+        URLByAppendingPathComponent:
+            [suite stringByAppendingPathExtension:@"plist"]];
+    _values = LCNPReadPlistDict(_valuesURL) ?: [NSMutableDictionary dictionary];
+    NSMutableArray<NSDictionary *> *sections = [NSMutableArray array];
+    NSMutableDictionary *current = nil;
+    for (id item in dict[@"PreferenceSpecifiers"]) {
+        if (![item isKindOfClass:[NSDictionary class]]) continue;
+        NSString *type = LCNPStringFromObject(item[@"Type"]);
+        if ([type isEqualToString:@"PSGroupSpecifier"]) {
+            current = [@{@"header": [self localize:item[@"Title"]],
+                          @"footer": [self localize:item[@"FooterText"]],
+                          @"rows": [NSMutableArray array]} mutableCopy];
+            [sections addObject:current];
+            continue;
+        }
+        if (current == nil) {
+            current = [@{@"header": @"", @"footer": @"",
+                          @"rows": [NSMutableArray array]} mutableCopy];
+            [sections addObject:current];
+        }
+        [current[@"rows"] addObject:item];
+    }
+    _sections = sections;
+    if (_sections.count == 0) {
+        LCNPShowAlert(self, @"读不了", @"这个应用的容器设置读不出来。");
+    }
+}
+
+- (void)saveValues {
+    LCNPWritePlistDict(_values, _valuesURL);
+}
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
+    return (NSInteger)_sections.count;
+}
+- (NSInteger)tableView:(UITableView *)tableView
+ numberOfRowsInSection:(NSInteger)section {
+    return (NSInteger)[_sections[section][@"rows"] count];
+}
+- (NSString *)tableView:(UITableView *)tableView
+titleForHeaderInSection:(NSInteger)section {
+    NSString *header = _sections[section][@"header"];
+    return header.length > 0 ? header : nil;
+}
+- (NSString *)tableView:(UITableView *)tableView
+titleForFooterInSection:(NSInteger)section {
+    NSString *footer = _sections[section][@"footer"];
+    return footer.length > 0 ? footer : nil;
+}
+
+- (NSDictionary *)specAt:(NSIndexPath *)indexPath {
+    return _sections[indexPath.section][@"rows"][indexPath.row];
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView
+         cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    UITableViewCell *cell = [tableView
+        dequeueReusableCellWithIdentifier:@"LCNPPrefCell"];
+    if (cell == nil) {
+        cell = [[UITableViewCell alloc]
+            initWithStyle:UITableViewCellStyleValue1
+          reuseIdentifier:@"LCNPPrefCell"];
+    }
+    cell.accessoryView = nil;
+    cell.accessoryType = UITableViewCellAccessoryNone;
+    cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    NSDictionary *spec = [self specAt:indexPath];
+    NSString *type = LCNPStringFromObject(spec[@"Type"]);
+    NSString *key = LCNPStringFromObject(spec[@"Key"]);
+    cell.textLabel.text = [self localize:spec[@"Title"]];
+    id value = key.length > 0 ? _values[key] : nil;
+    if (value == nil) value = spec[@"DefaultValue"];
+    if ([type isEqualToString:@"PSToggleSwitchSpecifier"]) {
+        UISwitch *toggle = [[UISwitch alloc] initWithFrame:CGRectZero];
+        id trueValue = spec[@"TrueValue"];
+        toggle.on = trueValue != nil ? [value isEqual:trueValue]
+                                     : [value boolValue];
+        toggle.tag = indexPath.section * 1000 + indexPath.row;
+        [toggle addTarget:self action:@selector(handlePrefToggle:)
+         forControlEvents:UIControlEventValueChanged];
+        cell.accessoryView = toggle;
+        cell.detailTextLabel.text = nil;
+    } else if ([type isEqualToString:@"PSSliderSpecifier"]) {
+        UISlider *slider = [[UISlider alloc] initWithFrame:CGRectMake(0, 0, 150, 30)];
+        slider.minimumValue = [spec[@"MinimumValue"] floatValue];
+        slider.maximumValue = [spec[@"MaximumValue"] floatValue];
+        slider.value = [value floatValue];
+        slider.tag = indexPath.section * 1000 + indexPath.row;
+        [slider addTarget:self action:@selector(handlePrefSlider:)
+         forControlEvents:UIControlEventValueChanged];
+        cell.accessoryView = slider;
+        cell.detailTextLabel.text = nil;
+    } else {
+        NSString *detail = nil;
+        NSArray *values = spec[@"Values"];
+        NSArray *titles = spec[@"Titles"];
+        if ([values isKindOfClass:[NSArray class]] &&
+            [titles isKindOfClass:[NSArray class]]) {
+            NSUInteger idx = [values indexOfObject:value ?: [NSNull null]];
+            if (idx != NSNotFound && idx < titles.count) {
+                detail = [self localize:LCNPStringFromObject(titles[idx])];
+            }
+        }
+        cell.detailTextLabel.text = detail ?: [value description] ?: @"";
+        cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+        if ([type isEqualToString:@"PSChildPaneSpecifier"]) {
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        }
+    }
+    return cell;
+}
+
+- (void)handlePrefToggle:(UISwitch *)sender {
+    NSDictionary *spec = _sections[sender.tag / 1000][@"rows"][sender.tag % 1000];
+    NSString *key = LCNPStringFromObject(spec[@"Key"]);
+    if (key.length == 0) return;
+    id trueValue = spec[@"TrueValue"];
+    id falseValue = spec[@"FalseValue"];
+    _values[key] = sender.isOn ? (trueValue ?: @YES) : (falseValue ?: @NO);
+    [self saveValues];
+}
+
+- (void)handlePrefSlider:(UISlider *)sender {
+    NSDictionary *spec = _sections[sender.tag / 1000][@"rows"][sender.tag % 1000];
+    NSString *key = LCNPStringFromObject(spec[@"Key"]);
+    if (key.length == 0) return;
+    _values[key] = @(sender.value);
+    [self saveValues];
+}
+
+- (void)tableView:(UITableView *)tableView
+didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    NSDictionary *spec = [self specAt:indexPath];
+    NSString *type = LCNPStringFromObject(spec[@"Type"]);
+    NSString *key = LCNPStringFromObject(spec[@"Key"]);
+    if ([type isEqualToString:@"PSChildPaneSpecifier"]) {
+        NSString *file = LCNPStringFromObject(spec[@"File"]);
+        NSURL *url = [[_plistURL URLByDeletingLastPathComponent]
+            URLByAppendingPathComponent:
+                [file stringByAppendingPathExtension:@"plist"]];
+        LCNPAppPreferenceViewController *child =
+            [[LCNPAppPreferenceViewController alloc]
+                initWithPlistURL:url bundleId:_bundleId
+                    containerURL:_containerURL settingsBundle:_settingsBundle];
+        child.title = [self localize:spec[@"Title"]];
+        [self.navigationController pushViewController:child animated:YES];
+        return;
+    }
+    if ([type isEqualToString:@"PSTextFieldSpecifier"] && key.length > 0) {
+        UIAlertController *alert = [UIAlertController
+            alertControllerWithTitle:[self localize:spec[@"Title"]]
+                             message:nil
+                      preferredStyle:UIAlertControllerStyleAlert];
+        [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
+            field.text = [self->_values[key] description] ?:
+                [spec[@"DefaultValue"] description] ?: @"";
+        }];
+        __weak typeof(self) weakSelf = self;
+        [alert addAction:[UIAlertAction actionWithTitle:@"取消"
+            style:UIAlertActionStyleCancel handler:nil]];
+        [alert addAction:[UIAlertAction actionWithTitle:@"保存"
+            style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                if (strongSelf == nil) return;
+                strongSelf->_values[key] =
+                    alert.textFields.firstObject.text ?: @"";
+                [strongSelf saveValues];
+                [strongSelf.tableView reloadData];
+            }]];
+        [self presentViewController:alert animated:YES completion:nil];
+        return;
+    }
+    NSArray *values = spec[@"Values"];
+    NSArray *titles = spec[@"Titles"];
+    if (([type isEqualToString:@"PSMultiValueSpecifier"] ||
+         [type isEqualToString:@"PSRadioGroupSpecifier"]) &&
+        key.length > 0 && [values isKindOfClass:[NSArray class]] &&
+        [titles isKindOfClass:[NSArray class]]) {
+        UIAlertController *sheet = [UIAlertController
+            alertControllerWithTitle:[self localize:spec[@"Title"]]
+                             message:nil
+                      preferredStyle:UIAlertControllerStyleActionSheet];
+        __weak typeof(self) weakSelf = self;
+        for (NSUInteger i = 0; i < MIN(values.count, titles.count); i++) {
+            id optionValue = values[i];
+            NSString *optionTitle =
+                [self localize:LCNPStringFromObject(titles[i])];
+            BOOL selected = [_values[key] ?: spec[@"DefaultValue"]
+                isEqual:optionValue];
+            [sheet addAction:[UIAlertAction
+                actionWithTitle:selected
+                    ? [@"✓ " stringByAppendingString:optionTitle] : optionTitle
+                style:UIAlertActionStyleDefault
+                handler:^(UIAlertAction *action) {
+                    __strong typeof(weakSelf) strongSelf = weakSelf;
+                    if (strongSelf == nil) return;
+                    strongSelf->_values[key] = optionValue;
+                    [strongSelf saveValues];
+                    [strongSelf.tableView reloadData];
+                }]];
+        }
+        [sheet addAction:[UIAlertAction actionWithTitle:@"取消"
+            style:UIAlertActionStyleCancel handler:nil]];
+        sheet.popoverPresentationController.sourceView =
+            [tableView cellForRowAtIndexPath:indexPath];
+        [self presentViewController:sheet animated:YES completion:nil];
+    }
+}
+
+@end
+
+#pragma mark 通用单选列表（语言/未使用容器）
+
+@interface LCNPPickerListViewController : UITableViewController
+@property (nonatomic, copy) NSArray<NSDictionary *> *options; // title/detail/value
+@property (nonatomic, copy) NSString *selectedValue;
+@property (nonatomic, copy) void (^onPick)(NSString *value);
+@end
+
+@implementation LCNPPickerListViewController
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    [self lcnp_installEdgeSwipeBackWithTarget:nil action:NULL];
+    self.tableView.backgroundColor = [UIColor systemGroupedBackgroundColor];
+}
+- (NSInteger)tableView:(UITableView *)tableView
+ numberOfRowsInSection:(NSInteger)section {
+    return MAX(1, (NSInteger)self.options.count);
+}
+- (UITableViewCell *)tableView:(UITableView *)tableView
+         cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    UITableViewCell *cell = [tableView
+        dequeueReusableCellWithIdentifier:@"LCNPPickerCell"];
+    if (cell == nil) {
+        cell = [[UITableViewCell alloc]
+            initWithStyle:UITableViewCellStyleSubtitle
+          reuseIdentifier:@"LCNPPickerCell"];
+    }
+    if (self.options.count == 0) {
+        cell.textLabel.text = @"没有可选的";
+        cell.detailTextLabel.text = nil;
+        cell.accessoryType = UITableViewCellAccessoryNone;
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        return cell;
+    }
+    NSDictionary *option = self.options[indexPath.row];
+    cell.textLabel.text = option[@"title"];
+    cell.detailTextLabel.text = option[@"detail"];
+    cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+    cell.accessoryType =
+        [option[@"value"] isEqualToString:self.selectedValue ?: @""]
+            ? UITableViewCellAccessoryCheckmark
+            : UITableViewCellAccessoryNone;
+    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+    return cell;
+}
+- (void)tableView:(UITableView *)tableView
+didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if (indexPath.row >= (NSInteger)self.options.count) return;
+    if (self.onPick != nil) self.onPick(self.options[indexPath.row][@"value"]);
+    [self.navigationController popViewControllerAnimated:YES];
+}
+@end
+
+#pragma mark 容器详情（对照 LCContainerView）
+
+@interface LCNPContainerViewController : UITableViewController
+- (instancetype)initWithApp:(LCNPAppModel *)app
+                  container:(NSDictionary *)container
+                  onChanged:(void (^)(void))onChanged;
+@end
+
+@implementation LCNPContainerViewController {
+    LCNPAppModel *_app;
+    NSMutableDictionary *_container;
+    void (^_onChanged)(void);
+    NSArray<NSDictionary *> *_sections;
+}
+
+- (instancetype)initWithApp:(LCNPAppModel *)app
+                  container:(NSDictionary *)container
+                  onChanged:(void (^)(void))onChanged {
+    self = [super initWithStyle:UITableViewStyleInsetGrouped];
+    if (self) {
+        _app = app;
+        _container = [container mutableCopy];
+        _onChanged = [onChanged copy];
+    }
+    return self;
+}
+
+- (NSString *)folderName {
+    return LCNPStringFromObject(_container[@"folderName"]) ?: @"";
+}
+- (BOOL)isDefault {
+    return [[LCNPEnv appInfoDictionaryForApp:_app][@"LCDataUUID"]
+        isEqualToString:[self folderName]];
+}
+- (NSDictionary *)containerInfo {
+    NSURL *url = LCNPContainerURL(_app, _container);
+    return LCNPReadPlistDict(
+        [url URLByAppendingPathComponent:@"LCContainerInfo.plist"]) ?: @{};
+}
+- (BOOL)inUse {
+    return LCNPContainerInUseScheme([self folderName]).length > 0;
+}
+
+- (void)rebuild {
+    NSDictionary *info = [self containerInfo];
+    BOOL external = _container[@"bookmarkData"] != nil;
+    NSURL *url = LCNPContainerURL(_app, _container);
+    BOOL unavailable = external && url == nil;
+    NSMutableArray<NSDictionary *> *rows0 = [NSMutableArray array];
+    [rows0 addObject:@{@"kind": @"rename", @"title": @"容器名称",
+                       @"detail": _container[@"name"] ?: [self folderName]}];
+    [rows0 addObject:@{@"kind": @"info", @"title": @"容器文件夹名",
+                       @"detail": [self folderName]}];
+    [rows0 addObject:@{@"kind": @"toggle", @"key": @"isolateAppGroup",
+                       @"title": @"独立AppGroup",
+                       @"on": @([info[@"isolateAppGroup"] boolValue])}];
+    NSURL *settingsBundleURL = [_app.appURL
+        URLByAppendingPathComponent:@"Settings.bundle" isDirectory:YES];
+    if ([[NSFileManager defaultManager]
+            fileExistsAtPath:settingsBundleURL.path]) {
+        [rows0 addObject:@{@"kind": @"preferences", @"title": @"容器设置",
+                           @"detail": @"Settings.bundle"}];
+    }
+    [rows0 addObject:@{@"kind": @"default",
+                       @"title": [self isDefault] ? @"该容器为默认容器"
+                                                  : @"设置为默认容器",
+                       @"detail": [self isDefault]
+                           ? @"当没有指定容器时，LiveContainer会使用默认容器。"
+                           : @""}];
+    NSMutableArray<NSDictionary *> *rows1 = [NSMutableArray array];
+    BOOL spoof = [info[@"spoofIdentifierForVendor"] boolValue];
+    [rows1 addObject:@{@"kind": @"toggle", @"key": @"spoofIdentifierForVendor",
+                       @"title": @"伪造identifierForVendor", @"on": @(spoof)}];
+    if (spoof) {
+        [rows1 addObject:@{@"kind": @"idfv", @"title": @"UUID",
+                           @"detail": LCNPStringFromObject(
+                               info[@"spoofedIdentifierForVendor"]) ?: @"自动"}];
+    }
+    NSMutableArray<NSDictionary *> *rows2 = [NSMutableArray array];
+    if ([self inUse]) {
+        [rows2 addObject:@{@"kind": @"info", @"title": @"容器当前正在使用",
+                           @"detail": @""}];
+    } else {
+        if (_app.isFromPrivateDirectory || external) {
+            [rows2 addObject:@{@"kind": @"openData", @"title": @"打开数据文件夹",
+                               @"detail": @""}];
+            [rows2 addObject:@{@"kind": @"unbind", @"title": @"与App解绑",
+                               @"detail": @""}];
+        }
+        [rows2 addObject:@{@"kind": @"deleteData", @"title": @"删除数据",
+                           @"detail": @"", @"destructive": @YES}];
+        [rows2 addObject:@{@"kind": @"cleanKeychain", @"title": @"清除钥匙串",
+                           @"detail": @"", @"destructive": @YES}];
+        if (!external) {
+            [rows2 addObject:@{@"kind": @"remove", @"title": @"移除容器",
+                               @"detail": @"", @"destructive": @YES}];
+        }
+    }
+    if (unavailable) {
+        _sections = @[
+            @{@"header": @"", @"footer": @"", @"rows": @[
+                @{@"kind": @"info", @"title": @"此容器当前不可用",
+                  @"detail": @"外部容器书签解析不到，先确认原文件夹还在"}]},
+            @{@"header": @"", @"footer": @"", @"rows": @[
+                @{@"kind": @"remove", @"title": @"移除容器", @"detail": @"",
+                  @"destructive": @YES}]},
+        ];
+    } else {
+        _sections = @[
+            @{@"header": @"", @"footer": @"当没有指定容器时，LiveContainer会使用默认容器。",
+              @"rows": rows0},
+            @{@"header": @"", @"footer": @"", @"rows": rows1},
+            @{@"header": @"", @"footer": @"", @"rows": rows2},
+        ];
+    }
+    self.title = _container[@"name"] ?: [self folderName];
+    [self.tableView reloadData];
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    [self lcnp_installEdgeSwipeBackWithTarget:nil action:NULL];
+    self.tableView.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    [self rebuild];
+}
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self rebuild];
+}
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
+    return (NSInteger)_sections.count;
+}
+- (NSInteger)tableView:(UITableView *)tableView
+ numberOfRowsInSection:(NSInteger)section {
+    return (NSInteger)[_sections[section][@"rows"] count];
+}
+- (NSString *)tableView:(UITableView *)tableView
+titleForFooterInSection:(NSInteger)section {
+    NSString *footer = _sections[section][@"footer"];
+    return footer.length > 0 ? footer : nil;
+}
+- (NSDictionary *)rowAt:(NSIndexPath *)indexPath {
+    return _sections[indexPath.section][@"rows"][indexPath.row];
+}
+- (UITableViewCell *)tableView:(UITableView *)tableView
+         cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    UITableViewCell *cell = [tableView
+        dequeueReusableCellWithIdentifier:@"LCNPContainerCell"];
+    if (cell == nil) {
+        cell = [[UITableViewCell alloc]
+            initWithStyle:UITableViewCellStyleValue1
+          reuseIdentifier:@"LCNPContainerCell"];
+    }
+    cell.accessoryView = nil;
+    cell.accessoryType = UITableViewCellAccessoryNone;
+    NSDictionary *row = [self rowAt:indexPath];
+    cell.textLabel.text = row[@"title"];
+    cell.textLabel.textColor = [row[@"destructive"] boolValue]
+        ? [UIColor systemRedColor] : [UIColor labelColor];
+    cell.detailTextLabel.text = row[@"detail"];
+    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+    if ([row[@"kind"] isEqualToString:@"toggle"]) {
+        UISwitch *toggle = [[UISwitch alloc] initWithFrame:CGRectZero];
+        toggle.on = [row[@"on"] boolValue];
+        toggle.tag = indexPath.section * 1000 + indexPath.row;
+        [toggle addTarget:self action:@selector(handleContainerToggle:)
+         forControlEvents:UIControlEventValueChanged];
+        cell.accessoryView = toggle;
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    } else if ([row[@"kind"] isEqualToString:@"preferences"]) {
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    } else if ([row[@"kind"] isEqualToString:@"info"]) {
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        cell.textLabel.textColor = [UIColor secondaryLabelColor];
+    }
+    return cell;
+}
+
+- (void)notifyChanged {
+    if (_onChanged != nil) _onChanged();
+    [self rebuild];
+}
+
+- (void)handleContainerToggle:(UISwitch *)sender {
+    NSDictionary *row = _sections[sender.tag / 1000][@"rows"][sender.tag % 1000];
+    NSString *key = row[@"key"];
+    NSMutableDictionary *changes = [@{key: @(sender.isOn)} mutableCopy];
+    if ([key isEqualToString:@"spoofIdentifierForVendor"] && sender.isOn &&
+        LCNPStringFromObject(
+            [self containerInfo][@"spoofedIdentifierForVendor"]).length == 0) {
+        changes[@"spoofedIdentifierForVendor"] = [NSUUID UUID].UUIDString;
+    }
+    if (!LCNPWriteContainerInfo(_app, _container, changes)) {
+        sender.on = !sender.isOn;
+        LCNPShowAlert(self, @"改不了", @"写入容器设置失败。");
+        return;
+    }
+    [self notifyChanged];
+}
+
+- (void)confirmTitle:(NSString *)title
+             message:(NSString *)message
+             handler:(void (^)(void))handler {
+    [self confirmTitle:title message:message
+           actionTitle:@"删除" handler:handler];
+}
+
+- (void)confirmTitle:(NSString *)title
+             message:(NSString *)message
+         actionTitle:(NSString *)actionTitle
+             handler:(void (^)(void))handler {
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:title message:message
+                  preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消"
+        style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:actionTitle
+        style:UIAlertActionStyleDestructive
+        handler:^(UIAlertAction *action) { handler(); }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+/// 解绑/移除后更新 LCContainers 与默认容器（照原生 unbindContainer）。
+/// 执行时复查 inUse（列表可能是旧状态）；每步写都查结果，
+/// 默认容器写失败时把容器列表回滚，失败不 pop。
+- (BOOL)unbind {
+    if ([self inUse]) {
+        LCNPShowAlert(self, @"解绑不了",
+                      @"该容器当前正在使用，先关闭使用它的应用再试。");
+        [self rebuild];
+        return NO;
+    }
+    NSArray<NSDictionary *> *original = LCNPRawContainers(_app);
+    BOOL wasDefault = [self isDefault];
+    NSMutableArray<NSDictionary *> *containers = [NSMutableArray array];
+    for (NSDictionary *item in original) {
+        if (![item[@"folderName"] isEqualToString:[self folderName]]) {
+            [containers addObject:item];
+        }
+    }
+    if (!LCNPSetContainers(_app, containers)) {
+        LCNPShowAlert(self, @"解绑失败",
+                      @"写入容器列表失败，容器未解绑。");
+        return NO;
+    }
+    if (wasDefault) {
+        NSString *next = containers.firstObject[@"folderName"];
+        if (![LCNPEnv setAppInfoValue:next forKey:@"LCDataUUID"
+                                  app:_app]) {
+            // 回滚容器列表，避免列表与默认容器不一致。
+            LCNPSetContainers(_app, original);
+            LCNPShowAlert(self, @"解绑失败",
+                          @"写入默认容器失败，容器未解绑。");
+            return NO;
+        }
+        _app.dataUUID = next ?: @"";
+    }
+    if (_onChanged != nil) _onChanged();
+    [self.navigationController popViewControllerAnimated:YES];
+    return YES;
+}
+
+- (void)tableView:(UITableView *)tableView
+didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    NSDictionary *row = [self rowAt:indexPath];
+    NSString *kind = row[@"kind"];
+    __weak typeof(self) weakSelf = self;
+    if ([kind isEqualToString:@"rename"] || [kind isEqualToString:@"idfv"]) {
+        BOOL isIDFV = [kind isEqualToString:@"idfv"];
+        UIAlertController *alert = [UIAlertController
+            alertControllerWithTitle:row[@"title"] message:nil
+                      preferredStyle:UIAlertControllerStyleAlert];
+        [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            field.text = isIDFV
+                ? LCNPStringFromObject(
+                      [strongSelf containerInfo][@"spoofedIdentifierForVendor"])
+                : (strongSelf != nil ? strongSelf->_container[@"name"] : @"");
+        }];
+        [alert addAction:[UIAlertAction actionWithTitle:@"取消"
+            style:UIAlertActionStyleCancel handler:nil]];
+        [alert addAction:[UIAlertAction actionWithTitle:@"保存"
+            style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                if (strongSelf == nil) return;
+                NSString *text = alert.textFields.firstObject.text ?: @"";
+                if (isIDFV) {
+                    NSUUID *uuid = [[NSUUID alloc] initWithUUIDString:text];
+                    if (uuid == nil) {
+                        LCNPShowAlert(strongSelf, @"无效的 IDFV",
+                                      @"请输入一个有效的 UUID。");
+                        return;
+                    }
+                    LCNPWriteContainerInfo(strongSelf->_app, strongSelf->_container,
+                        @{@"spoofedIdentifierForVendor": uuid.UUIDString});
+                } else if (text.length > 0) {
+                    strongSelf->_container[@"name"] = text;
+                    NSMutableArray<NSDictionary *> *containers =
+                        [NSMutableArray array];
+                    for (NSDictionary *item in LCNPRawContainers(strongSelf->_app)) {
+                        if ([item[@"folderName"]
+                                isEqualToString:[strongSelf folderName]]) {
+                            NSMutableDictionary *copy = [item mutableCopy];
+                            copy[@"name"] = text;
+                            [containers addObject:copy];
+                        } else {
+                            [containers addObject:item];
+                        }
+                    }
+                    LCNPSetContainers(strongSelf->_app, containers);
+                    LCNPWriteContainerInfo(strongSelf->_app, strongSelf->_container,
+                                           @{@"name": text});
+                }
+                [strongSelf notifyChanged];
+            }]];
+        [self presentViewController:alert animated:YES completion:nil];
+    } else if ([kind isEqualToString:@"preferences"]) {
+        NSURL *settingsURL = [_app.appURL
+            URLByAppendingPathComponent:@"Settings.bundle" isDirectory:YES];
+        NSBundle *bundle = [NSBundle bundleWithURL:settingsURL];
+        NSURL *containerURL = LCNPContainerURL(_app, _container);
+        if (bundle == nil || containerURL == nil) {
+            LCNPShowAlert(self, @"打不开", @"容器设置读不出来。");
+            return;
+        }
+        LCNPAppPreferenceViewController *vc =
+            [[LCNPAppPreferenceViewController alloc]
+                initWithPlistURL:[settingsURL
+                    URLByAppendingPathComponent:@"Root.plist"]
+                        bundleId:_app.bundleId
+                    containerURL:containerURL
+                  settingsBundle:bundle];
+        [self.navigationController pushViewController:vc animated:YES];
+    } else if ([kind isEqualToString:@"default"]) {
+        if (![self isDefault]) {
+            [LCNPEnv setAppInfoValue:[self folderName]
+                              forKey:@"LCDataUUID" app:_app];
+            _app.dataUUID = [self folderName];
+            [self notifyChanged];
+        }
+    } else if ([kind isEqualToString:@"openData"]) {
+        NSURL *root = LCNPAppDataRootURL(_app);
+        NSString *fullPath = [root.path stringByAppendingPathComponent:
+            [self folderName]];
+        NSString *encodedPath = [fullPath
+            stringByAddingPercentEncodingWithAllowedCharacters:
+                [NSCharacterSet URLPathAllowedCharacterSet]];
+        NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:
+            @"shareddocuments://%@", encodedPath]];
+        if (url != nil) {
+            [[UIApplication sharedApplication] openURL:url options:@{}
+                completionHandler:nil];
+        }
+    } else if ([kind isEqualToString:@"unbind"]) {
+        [self confirmTitle:@"与App解绑"
+                   message:@"解绑后该容器不再绑定此 App，"
+                           @"数据文件夹保留，可之后重新添加。"
+               actionTitle:@"解绑"
+                   handler:^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (strongSelf == nil) return;
+            [strongSelf unbind];
+        }];
+    } else if ([kind isEqualToString:@"deleteData"]) {
+        [self confirmTitle:@"删除数据"
+                   message:@"你确定要删除该容器的所有数据吗？"
+                   handler:^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (strongSelf == nil) return;
+            if ([strongSelf inUse]) {
+                LCNPShowAlert(strongSelf, @"删不了",
+                              @"该容器当前正在使用，先关闭使用它的应用再试。");
+                [strongSelf rebuild];
+                return;
+            }
+            NSString *folder = [strongSelf folderName];
+            if ([folder isEqualToString:@"."] ||
+                [folder isEqualToString:@".."]) {
+                LCNPShowAlert(strongSelf, @"删不了",
+                              @"容器文件夹名异常，已取消删除。");
+                return;
+            }
+            NSURL *url = LCNPContainerURL(strongSelf->_app, strongSelf->_container);
+            NSFileManager *fm = [NSFileManager defaultManager];
+            NSError *listError = nil;
+            NSArray<NSString *> *names = url != nil
+                ? [fm contentsOfDirectoryAtPath:url.path error:&listError]
+                : nil;
+            if (names == nil) {
+                LCNPShowAlert(strongSelf, @"删除失败",
+                    listError.localizedDescription.length > 0
+                        ? listError.localizedDescription
+                        : @"读不到容器数据文件夹，数据未删除。");
+                return;
+            }
+            NSMutableArray<NSString *> *failedNames =
+                [NSMutableArray array];
+            for (NSString *name in names) {
+                if ([name isEqualToString:@"LCContainerInfo.plist"]) continue;
+                if (![fm removeItemAtURL:
+                        [url URLByAppendingPathComponent:name]
+                                   error:NULL]) {
+                    [failedNames addObject:name];
+                }
+            }
+            [strongSelf notifyChanged];
+            if (failedNames.count > 0) {
+                LCNPShowAlert(strongSelf, @"部分没删掉",
+                    [NSString stringWithFormat:
+                        @"这些数据没删掉：%@。",
+                        [failedNames componentsJoinedByString:@"、"]]);
+            } else {
+                LCNPShowAlert(strongSelf, @"已删除",
+                              @"该容器的数据已删除。");
+            }
+        }];
+    } else if ([kind isEqualToString:@"cleanKeychain"]) {
+        NSString *folderName = [self folderName];
+        [self confirmTitle:@"清除钥匙串"
+                   message:@"你确定要清除该容器的钥匙串吗？"
+                   handler:^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (strongSelf == nil || folderName.length == 0) return;
+            if ([strongSelf inUse]) {
+                LCNPShowAlert(strongSelf, @"清不了",
+                              @"该容器当前正在使用，先关闭使用它的应用再试。");
+                [strongSelf rebuild];
+                return;
+            }
+            // 照 LCUtils.removeAppKeychain：按 alis=容器文件夹名删五类钥匙串项。
+            // Security 框架未链接本插件，运行时 dlsym 宿主已加载的 SecItemDelete，
+            // kSecClass/kSecAttrLabel 及类值用其公开字符串值。
+            typedef int (*LCNPSecItemDelete)(CFDictionaryRef);
+            LCNPSecItemDelete deleteFn = (LCNPSecItemDelete)
+                dlsym(RTLD_DEFAULT, "SecItemDelete");
+            if (deleteFn == NULL) {
+                LCNPShowAlert(strongSelf, @"清不了",
+                              @"宿主里找不到钥匙串删除入口，请回 LC 原生界面操作。");
+                return;
+            }
+            NSMutableArray<NSString *> *failures = [NSMutableArray array];
+            for (NSString *cls in @[@"genp", @"inet", @"cert", @"keys", @"idnt"]) {
+                NSDictionary *query = @{@"class": cls,
+                                        @"alis": folderName};
+                int status = deleteFn((__bridge CFDictionaryRef)query);
+                // errSecSuccess=0、errSecItemNotFound=-25300 都算清掉。
+                if (status != 0 && status != -25300) {
+                    [failures addObject:[NSString stringWithFormat:
+                        @"%@（%d）", cls, status]];
+                }
+            }
+            if (failures.count > 0) {
+                LCNPShowAlert(strongSelf, @"部分没清除",
+                    [NSString stringWithFormat:
+                        @"这些钥匙串项没清除：%@。请回 LC 原生界面重试。",
+                        [failures componentsJoinedByString:@"、"]]);
+            } else {
+                LCNPShowAlert(strongSelf, @"已清除",
+                              @"该容器的钥匙串已清除。");
+            }
+        }];
+    } else if ([kind isEqualToString:@"remove"]) {
+        [self confirmTitle:@"移除容器"
+                   message:@"你确定要删除此容器吗？"
+                   handler:^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (strongSelf == nil) return;
+            if ([strongSelf inUse]) {
+                LCNPShowAlert(strongSelf, @"移除不了",
+                              @"该容器当前正在使用，先关闭使用它的应用再试。");
+                [strongSelf rebuild];
+                return;
+            }
+            NSString *folder = [strongSelf folderName];
+            if ([folder isEqualToString:@"."] ||
+                [folder isEqualToString:@".."]) {
+                LCNPShowAlert(strongSelf, @"移除不了",
+                              @"容器文件夹名异常，已取消移除。");
+                return;
+            }
+            NSURL *url = LCNPContainerURL(strongSelf->_app, strongSelf->_container);
+            NSFileManager *fm = [NSFileManager defaultManager];
+            if (url == nil &&
+                strongSelf->_container[@"bookmarkData"] == nil) {
+                // 非外部容器却定位不到文件夹：停下不解绑，
+                // 免得数据还在却以为已移除。外部容器书签
+                // 解析不到时 url 为 nil 是预期，只解绑。
+                LCNPShowAlert(strongSelf, @"移除失败",
+                              @"定位不到容器文件夹，容器未移除。");
+                return;
+            }
+            if (url != nil && [fm fileExistsAtPath:url.path]) {
+                NSError *removeError = nil;
+                if (![fm removeItemAtURL:url error:&removeError]) {
+                    // 删目录失败就停下不解绑，避免数据成孤儿
+                    // 还以为容器已移除。
+                    LCNPShowAlert(strongSelf, @"移除失败",
+                        removeError.localizedDescription.length > 0
+                            ? removeError.localizedDescription
+                            : @"删除容器文件夹失败，容器未移除。");
+                    return;
+                }
+            }
+            [strongSelf unbind];
+        }];
+    }
+}
+
+@end
+
+#pragma mark 应用设置主页
+
+@interface LCNPAppSettingsViewController ()
+    <UIDocumentPickerDelegate>
+@property (nonatomic, copy) NSArray<NSDictionary *> *sections;
+@property (nonatomic, assign) BOOL signing;
+@property (nonatomic, assign) BOOL pickingJITScript;
+@end
+
+@implementation LCNPAppSettingsViewController
+
+- (instancetype)initWithApp:(LCNPAppModel *)app {
+    self = [super initWithStyle:UITableViewStyleInsetGrouped];
+    if (self) {
+        _app = app;
+    }
+    return self;
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = self.app.effectiveDisplayName ?: @"应用设置";
+    [self lcnp_installEdgeSwipeBackWithTarget:self
+                                       action:@selector(handleDone)];
+    self.tableView.backgroundColor = [UIColor systemGroupedBackgroundColor];
+    self.navigationItem.rightBarButtonItem =
+        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone
+                                                      target:self
+                                                      action:@selector(handleDone)];
+    [self rebuild];
+}
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self rebuild];
+}
+- (void)handleDone {
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+- (NSDictionary *)info {
+    return [LCNPEnv appInfoDictionaryForApp:self.app];
+}
+- (BOOL)isShared {
+    return !self.app.isFromPrivateDirectory;
+}
+- (BOOL)is32Bit {
+    return [self.info[@"is32bit"] boolValue];
+}
+
+- (NSDictionary *)toggleRow:(NSString *)title
+                        key:(NSString *)key
+                     detail:(NSString *)detail {
+    return @{@"kind": @"toggle", @"title": title, @"key": key,
+             @"detail": detail ?: @"",
+             @"on": @([self.info[key] boolValue])};
+}
+
+- (NSArray<NSString *> *)tweakFolderNames {
+    NSMutableSet<NSString *> *names = [NSMutableSet set];
+    NSURL *apps = [self isShared] ? [LCNPEnv sharedApplicationsURL]
+                                  : [LCNPEnv privateApplicationsURL];
+    NSURL *tweaks = [[apps URLByDeletingLastPathComponent]
+        URLByAppendingPathComponent:@"Tweaks" isDirectory:YES];
+    for (NSString *name in [[NSFileManager defaultManager]
+             contentsOfDirectoryAtPath:tweaks.path error:NULL]) {
+        NSString *path = [tweaks.path stringByAppendingPathComponent:name];
+        BOOL isDir = NO;
+        if ([[NSFileManager defaultManager] fileExistsAtPath:path
+                                                 isDirectory:&isDir] &&
+            isDir && ![name hasSuffix:@".framework"]) {
+            [names addObject:name];
+        }
+    }
+    return [[names allObjects] sortedArrayUsingSelector:
+        @selector(localizedStandardCompare:)];
+}
+
+- (void)rebuild {
+    NSDictionary *info = [self info];
+    BOOL locked = [info[@"isLocked"] boolValue];
+    BOOL jit = [info[@"isJITNeeded"] boolValue];
+    BOOL is32 = [self is32Bit];
+    NSInteger osMajor =
+        NSProcessInfo.processInfo.operatingSystemVersion.majorVersion;
+    NSMutableArray<NSDictionary *> *sections = [NSMutableArray array];
+
+    // 数据
+    NSMutableArray *data = [NSMutableArray array];
+    [data addObject:@{@"kind": @"copy", @"title": @"包文件名",
+                      @"detail": self.app.folderName ?: @""}];
+    [data addObject:@{@"kind": @"remark", @"title": @"备注",
+                      @"detail": LCNPStringFromObject(info[@"remark"]) ?: @"输入备注..."}];
+    NSString *tweakFolder = LCNPStringFromObject(info[@"LCTweakFolder"]);
+    [data addObject:@{@"kind": [self isShared] ? @"info" : @"tweakFolder",
+                      @"title": @"模块文件夹",
+                      @"detail": tweakFolder.length > 0 ? tweakFolder : @"无"}];
+    [data addObject:@{@"kind": @"convert",
+                      @"title": [self isShared] ? @"转换为私有App"
+                                                : @"转换为共享App",
+                      @"detail": @"整包搬移请回 LC 原生界面操作"}];
+    [sections addObject:@{@"header": @"数据", @"footer": @"", @"rows": data}];
+
+    // 容器
+    NSMutableArray *containers = [NSMutableArray array];
+    for (NSDictionary *container in LCNPRawContainers(self.app)) {
+        BOOL isDefault = [info[@"LCDataUUID"]
+            isEqualToString:container[@"folderName"]];
+        [containers addObject:@{@"kind": @"container",
+            @"title": container[@"name"] ?: container[@"folderName"],
+            @"detail": isDefault ? @"默认容器" : @"",
+            @"container": container}];
+    }
+    if (LCNPRawContainers(self.app).count < 128) {
+        [containers addObject:@{@"kind": @"newContainer",
+                                @"title": @"创建新的数据文件夹", @"detail": @""}];
+        [containers addObject:@{@"kind": @"externalContainer",
+                                @"title": @"选择外部容器", @"detail": @""}];
+        if (![self isShared]) {
+            [containers addObject:@{@"kind": @"unusedContainer",
+                                    @"title": @"选择未使用的容器", @"detail": @""}];
+        }
+    }
+    [sections addObject:@{@"header": @"容器", @"footer": @"", @"rows": containers}];
+
+    // 辅助进程 / JIT
+    NSMutableArray *jitRows = [NSMutableArray array];
+    NSMutableDictionary *helper = [[self toggleRow:@"启用应用辅助进程"
+        key:@"helperProcessesSupport" detail:@""] mutableCopy];
+    helper[@"disabled"] = @(is32);
+    [jitRows addObject:helper];
+    NSMutableDictionary *jitRow = [[self toggleRow:@"带JIT启动"
+        key:@"isJITNeeded" detail:@""] mutableCopy];
+    jitRow[@"disabled"] = @(is32);
+    [jitRows addObject:jitRow];
+    if (osMajor >= 26 && jit && !is32) {
+        NSString *script = LCNPStringFromObject(info[@"jitLaunchScriptJs"]);
+        [jitRows addObject:@{@"kind": @"jitScript", @"title": @"JIT启动脚本",
+            @"detail": script.length > 0 ? @"已选择脚本（点按更换，长按清除）"
+                                         : @"未选择文件"}];
+    }
+    if (is32) {
+        [jitRows addObject:@{@"kind": @"emulator", @"title": @"32位模拟器",
+            @"detail": LCNPStringFromObject(info[@"selected32BitEmulator"])
+                .length > 0 ? info[@"selected32BitEmulator"] : @"默认"}];
+    }
+    [sections addObject:@{@"header": @"",
+        @"footer": osMajor >= 26 && jit
+            ? @"在启动App前LiveContainer会尝试获取JIT权限。\n在带JIT启动时传递给StikDebug的脚本"
+            : @"在启动App前LiveContainer会尝试获取JIT权限。",
+        @"rows": jitRows}];
+
+    // 锁定 / 隐藏（照原生：隐藏只在锁定时出现）
+    NSMutableArray *lockRows = [NSMutableArray array];
+    [lockRows addObject:[self toggleRow:@"锁定App" key:@"isLocked" detail:@""]];
+    if (locked) {
+        [lockRows addObject:[self toggleRow:@"隐藏App" key:@"isHidden" detail:@""]];
+    }
+    [sections addObject:@{@"header": @"",
+        @"footer": locked ? @"要完全隐藏App，请在设置中启用严格隐藏模式。" : @"",
+        @"rows": lockRows}];
+
+    // 多任务三态
+    NSInteger specified = [info[@"MultitaskSpecified"] integerValue];
+    NSString *multiDetail = specified == 1 ? @"否" : (specified == 2 ? @"是" : @"默认");
+    [sections addObject:@{@"header": @"", @"footer": @"插件默认多任务开启，「默认」即开启。",
+        @"rows": @[@{@"kind": @"multitask", @"title": @"多任务",
+                     @"detail": multiDetail}]}];
+
+    // 语言
+    NSString *language = LCNPStringFromObject(info[@"LCSelectedLanguage"]);
+    NSString *languageDetail = @"自动";
+    if (language.length > 0) {
+        languageDetail = [[NSLocale currentLocale]
+            displayNameForKey:NSLocaleIdentifier value:language]
+            ?: language;
+    }
+    [sections addObject:@{@"header": @"", @"footer": @"",
+        @"rows": @[@{@"kind": @"language", @"title": @"语言",
+                     @"detail": languageDetail}]}];
+
+    // 修复
+    NSMutableArray *fixes = [NSMutableArray array];
+    [fixes addObject:[self toggleRow:@"修复文件导入" key:@"fixFilePickerNew" detail:@""]];
+    [fixes addObject:[self toggleRow:@"修复本地通知" key:@"fixLocalNotification" detail:@""]];
+    if (osMajor >= 26) {
+        [fixes addObject:[self toggleRow:@"修复后台处理任务"
+            key:@"fixBackgroundTaskIdentifiers" detail:@""]];
+    }
+    [fixes addObject:[self toggleRow:@"使用LiveContainer的包名"
+        key:@"doUseLCBundleId" detail:@""]];
+    [sections addObject:@{@"header": @"修复",
+        @"footer": @"通过使用LiveContainer的包名解决上述问题。", @"rows": fixes}];
+
+    // 旋转锁定（仅 iPhone，照原生）
+    if (UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPhone) {
+        NSInteger orientation = [info[@"LCOrientationLock"] integerValue];
+        [sections addObject:@{@"header": @"", @"footer": @"",
+            @"rows": @[@{@"kind": @"orientation", @"title": @"旋转锁定",
+                @"detail": orientation == 1 ? @"横屏"
+                    : (orientation == 2 ? @"竖屏" : @"禁用")}]}];
+    }
+
+    // 隐藏 LC / TweakLoader
+    NSMutableArray *loader = [NSMutableArray array];
+    [loader addObject:[self toggleRow:@"从dyld API中隐藏LiveContainer"
+        key:@"hideLiveContainer" detail:@""]];
+    NSMutableDictionary *dontInject = [[self toggleRow:@"不注入TweakLoader"
+        key:@"dontInjectTweakLoader" detail:@""] mutableCopy];
+    dontInject[@"disabled"] = @([info[@"LCTweakLoaderCantInject"] boolValue]);
+    [loader addObject:dontInject];
+    if ([info[@"dontInjectTweakLoader"] boolValue]) {
+        [loader addObject:[self toggleRow:@"不加载TweakLoader"
+            key:@"dontLoadTweakLoader" detail:@""]];
+    }
+    [sections addObject:@{@"header": @"",
+        @"footer": @"可能可以帮助绕过一些App的注入检测。", @"rows": loader}];
+
+    // 兼容模式
+    [sections addObject:@{@"header": @"",
+        @"footer": @"引导系统以合适的分辨率显示应用。在 iPadOS 上，不原生支持 iPad 的应用会以 iPhone 模式显示。",
+        @"rows": @[[self toggleRow:@"兼容模式" key:@"classicMode" detail:@""]]}];
+
+    // 强制 SDK
+    [sections addObject:@{@"header": @"",
+        @"footer": @"强制指定SDK版本会使得系统库拥有App构建的SDK版本的行为。",
+        @"rows": @[@{@"kind": @"toggle", @"title": @"强制指定SDK版本",
+                     @"key": @"spoofSDKVersion", @"detail": @"",
+                     @"on": @([info[@"spoofSDKVersion"] unsignedIntValue] != 0)}]}];
+
+    // 旧修复文件导入
+    [sections addObject:@{@"header": @"",
+        @"footer": @"若导入文件时点击“打开”没有反应，可启用本选项。启用后所有导入的文件会被复制到App数据文件夹的Inbox目录下。",
+        @"rows": @[[self toggleRow:@"(旧方法)修复文件导入"
+            key:@"doSymlinkInbox" detail:@""]]}];
+
+    // 强制重新签名
+    [sections addObject:@{@"header": @"",
+        @"footer": @"如果App启动时的报错包含“Invalid Signature”，则可以尝试强制重新签名。如果仍然报错，则可能需要刷新免JIT证书。",
+        @"rows": @[@{@"kind": @"forceSign",
+                     @"title": self.signing ? @"签名中…" : @"强制重新签名",
+                     @"detail": @""}]}];
+
+    // 统计
+    NSDateFormatter *formatter = [[NSDateFormatter alloc] init];
+    formatter.dateStyle = NSDateFormatterShortStyle;
+    formatter.timeStyle = NSDateFormatterMediumStyle;
+    id lastLaunched = info[@"lastLaunched"];
+    id installationDate = info[@"installationDate"];
+    [sections addObject:@{@"header": @"统计", @"footer": @"", @"rows": @[
+        @{@"kind": @"info", @"title": @"上次打开",
+          @"detail": [lastLaunched isKindOfClass:[NSDate class]]
+              ? [formatter stringFromDate:lastLaunched] : @"未知"},
+        @{@"kind": @"info", @"title": @"安装时间",
+          @"detail": [installationDate isKindOfClass:[NSDate class]]
+              ? [formatter stringFromDate:installationDate] : @"未知"},
+    ]}];
+
+    self.sections = sections;
+    [self.tableView reloadData];
+}
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
+    return (NSInteger)self.sections.count;
+}
+- (NSInteger)tableView:(UITableView *)tableView
+ numberOfRowsInSection:(NSInteger)section {
+    return (NSInteger)[self.sections[section][@"rows"] count];
+}
+- (NSString *)tableView:(UITableView *)tableView
+titleForHeaderInSection:(NSInteger)section {
+    NSString *header = self.sections[section][@"header"];
+    return header.length > 0 ? header : nil;
+}
+- (NSString *)tableView:(UITableView *)tableView
+titleForFooterInSection:(NSInteger)section {
+    NSString *footer = self.sections[section][@"footer"];
+    return footer.length > 0 ? footer : nil;
+}
+- (NSDictionary *)rowAt:(NSIndexPath *)indexPath {
+    return self.sections[indexPath.section][@"rows"][indexPath.row];
+}
+- (UITableViewCell *)tableView:(UITableView *)tableView
+         cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    UITableViewCell *cell = [tableView
+        dequeueReusableCellWithIdentifier:@"LCNPAppSettingCell"];
+    if (cell == nil) {
+        cell = [[UITableViewCell alloc]
+            initWithStyle:UITableViewCellStyleValue1
+          reuseIdentifier:@"LCNPAppSettingCell"];
+    }
+    cell.accessoryView = nil;
+    cell.accessoryType = UITableViewCellAccessoryNone;
+    NSDictionary *row = [self rowAt:indexPath];
+    cell.textLabel.text = row[@"title"];
+    cell.detailTextLabel.text = row[@"detail"];
+    BOOL disabled = [row[@"disabled"] boolValue];
+    cell.textLabel.textColor = disabled
+        ? [UIColor tertiaryLabelColor] : [UIColor labelColor];
+    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+    if ([row[@"kind"] isEqualToString:@"toggle"]) {
+        UISwitch *toggle = [[UISwitch alloc] initWithFrame:CGRectZero];
+        toggle.on = [row[@"on"] boolValue];
+        toggle.enabled = !disabled;
+        toggle.tag = indexPath.section * 1000 + indexPath.row;
+        [toggle addTarget:self action:@selector(handleToggle:)
+         forControlEvents:UIControlEventValueChanged];
+        cell.accessoryView = toggle;
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        cell.detailTextLabel.text = nil;
+    } else if ([row[@"kind"] isEqualToString:@"container"] ||
+               [row[@"kind"] isEqualToString:@"language"]) {
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    } else if ([row[@"kind"] isEqualToString:@"info"]) {
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    }
+    return cell;
+}
+
+- (void)notifyChanged {
+    [self rebuild];
+    if (self.onChanged != nil) self.onChanged();
+}
+- (void)writeFailed:(UISwitch *)sender {
+    if (sender != nil) sender.on = !sender.isOn;
+    LCNPShowAlert(self, @"改不了", @"写入应用设置失败，请回 LC 原生界面操作。");
+}
+
+/// 读可执行文件 Mach-O 的 SDK 版本（照 LC setSpoofSDKVersion）。
+- (uint32_t)executableSDKVersion {
+    @try {
+        NSDictionary *plist = [NSDictionary dictionaryWithContentsOfURL:
+            [self.app.appURL URLByAppendingPathComponent:@"Info.plist"]];
+        NSString *exec = LCNPStringFromObject(plist[@"CFBundleExecutable"]);
+        if (exec.length == 0) return 0;
+        NSData *data = [NSData dataWithContentsOfURL:
+            [self.app.appURL URLByAppendingPathComponent:exec]
+            options:NSDataReadingMappedIfSafe error:NULL];
+        if (data.length < 32) return 0;
+        const uint32_t *words = data.bytes;
+        NSUInteger offset = 0;
+        if (words[0] == 0xcafebabe || words[0] == 0xbebafeca) {
+            // fat：找 arm64 切片（大端头）。count 封顶防乘法溢出。
+            uint32_t count = CFSwapInt32BigToHost(words[1]);
+            if (count > 64) return 0;
+            for (uint32_t i = 0; i < count &&
+                     data.length >= 8 + (NSUInteger)(i + 1) * 20; i++) {
+                const uint32_t *arch = words + 2 + i * 5;
+                if (CFSwapInt32BigToHost(arch[0]) == 0x0100000c) {
+                    offset = CFSwapInt32BigToHost(arch[2]);
+                    break;
+                }
+            }
+            if (offset == 0 || offset + 32 > data.length) return 0;
+            words = (const uint32_t *)((const uint8_t *)data.bytes + offset);
+        }
+        if (words[0] != 0xfeedfacf) return 0; // MH_MAGIC_64
+        uint32_t ncmds = words[4];
+        NSUInteger cursor = offset + 32;
+        for (uint32_t i = 0; i < ncmds && cursor + 8 <= data.length; i++) {
+            const uint32_t *cmd =
+                (const uint32_t *)((const uint8_t *)data.bytes + cursor);
+            // cmdsize 必须完整落在文件内；读 cmd[3] 前还要
+            // 确认 cursor+16 不越界（截断文件 mapped 读取
+            // 越界是硬崩溃，@try 抓不住）。
+            if (cmd[1] < 8 || cmd[1] > data.length - cursor) break;
+            if ((cmd[0] == 0x32 && cmd[1] >= 24) || // LC_BUILD_VERSION
+                (cmd[0] == 0x24 && cmd[1] >= 16)) { // LC_VERSION_MIN_IPHONEOS
+                if (cursor + 16 > data.length) return 0;
+                return cmd[3]; // sdk
+            }
+            cursor += cmd[1];
+        }
+        return 0;
+    } @catch (NSException *exception) {
+        return 0;
+    }
+}
+
+- (void)handleToggle:(UISwitch *)sender {
+    @try {
+        NSDictionary *row =
+            self.sections[sender.tag / 1000][@"rows"][sender.tag % 1000];
+        NSString *key = row[@"key"];
+        BOOL on = sender.isOn;
+        __weak typeof(self) weakSelf = self;
+        if ([key isEqualToString:@"isLocked"] && !on) {
+            // 照原生：取消锁定先验证，验证过连隐藏一起清。
+            // 只清当前设置页这一个应用，其他应用 plist 不动。
+            sender.on = YES;
+            LCNPAppModel *targetApp = self.app;
+            [LCNPEnv authenticateHiddenAppsWithCompletion:^(BOOL success) {
+                if (!success || targetApp == nil) return;
+                BOOL wasHidden =
+                    [[LCNPEnv appInfoDictionaryForApp:targetApp][@"isHidden"]
+                        boolValue];
+                if (![LCNPEnv setAppInfoValue:@NO forKey:@"isLocked"
+                                          app:targetApp]) {
+                    return;
+                }
+                if (wasHidden &&
+                    [LCNPEnv setAppInfoValue:@NO forKey:@"isHidden"
+                                         app:targetApp]) {
+                    targetApp.isHidden = NO;
+                }
+                [weakSelf notifyChanged];
+            }];
+            return;
+        }
+        BOOL success = NO;
+        if ([key isEqualToString:@"spoofSDKVersion"]) {
+            uint32_t value = 0;
+            if (on) {
+                value = [self executableSDKVersion];
+                uint32_t minSDK = [self is32Bit] ? 0x20000 : 0xb0000;
+                if (([self is32Bit] || value != 0) && value < minSDK) {
+                    value = minSDK;
+                }
+            }
+            success = [LCNPEnv setAppInfoValue:@(value) forKey:key app:self.app];
+        } else if ([key isEqualToString:@"doUseLCBundleId"]) {
+            success = [self setUseLCBundleId:on];
+        } else {
+            success = [LCNPEnv setAppInfoValue:@(on) forKey:key app:self.app];
+            if (success && [key isEqualToString:@"dontInjectTweakLoader"]) {
+                // 照原生：改注入要重打补丁。
+                [LCNPEnv setAppInfoValue:@(-1) forKey:@"LCPatchRevision"
+                                     app:self.app];
+            }
+            if (success && [key isEqualToString:@"classicMode"] && !on) {
+                [LCNPEnv setAppInfoValue:nil forKey:@"LCClassicModeCache"
+                                     app:self.app];
+            }
+        }
+        if (!success) {
+            [self writeFailed:sender];
+            return;
+        }
+        if ([key isEqualToString:@"isHidden"]) {
+            self.app.isHidden = on;
+            if (on && self.app.folderName.length > 0) {
+                // 只让桌面把这一个应用从临时显示名单摘掉重新藏回，
+                // 其他已显示的隐藏应用不受影响。
+                [[NSNotificationCenter defaultCenter]
+                    postNotificationName:@"LCNPAppRehideRequested"
+                                  object:nil
+                                userInfo:@{@"folderName":
+                                               self.app.folderName}];
+            }
+        }
+        [self notifyChanged];
+    } @catch (NSException *exception) {
+        sender.on = !sender.isOn;
+    }
+}
+
+/// 照 LC setDoUseLCBundleId：换 Info.plist 的 CFBundleIdentifier 并存原值。
+/// 多步写任一步失败都回滚到操作前状态，绝不丢原包名：
+/// 开启时当前已是 LC 包名不拿它覆盖已存原值；关闭时先写
+/// Info.plist 成功再清原值。
+- (BOOL)setUseLCBundleId:(BOOL)use {
+    NSURL *infoURL = [self.app.appURL URLByAppendingPathComponent:@"Info.plist"];
+    NSMutableDictionary *plist = LCNPReadPlistDict(infoURL);
+    if (plist == nil) return NO;
+    NSString *current = LCNPStringFromObject(plist[@"CFBundleIdentifier"]);
+    NSString *lcBundleId = NSBundle.mainBundle.bundleIdentifier;
+    NSString *storedOriginal =
+        LCNPStringFromObject(self.info[@"LCOrignalBundleIdentifier"]);
+    if (current.length == 0 || lcBundleId.length == 0) return NO;
+    if (use) {
+        BOOL plistChanged = ![current isEqualToString:lcBundleId];
+        if (plistChanged) {
+            // 先存真原值（当前包名），存失败不动 plist。
+            if (![LCNPEnv setAppInfoValue:current
+                                   forKey:@"LCOrignalBundleIdentifier"
+                                      app:self.app]) {
+                return NO;
+            }
+            plist[@"CFBundleIdentifier"] = lcBundleId;
+            if (!LCNPWritePlistDict(plist, infoURL)) {
+                // 回滚已存原值到操作前。
+                [LCNPEnv setAppInfoValue:storedOriginal
+                                   forKey:@"LCOrignalBundleIdentifier"
+                                      app:self.app];
+                return NO;
+            }
+        }
+        // 当前已是 LC 包名：已存原值保持不动，只补开关标记。
+        if (![LCNPEnv setAppInfoValue:@YES forKey:@"doUseLCBundleId"
+                                  app:self.app]) {
+            if (plistChanged) {
+                plist[@"CFBundleIdentifier"] = current;
+                LCNPWritePlistDict(plist, infoURL);
+                [LCNPEnv setAppInfoValue:storedOriginal
+                                   forKey:@"LCOrignalBundleIdentifier"
+                                      app:self.app];
+            }
+            return NO;
+        }
+        return YES;
+    }
+    // 关闭：没有已存原值时，只有当前本就不是 LC 包名才算已关；
+    // 当前是 LC 包名又找不到原值，报失败不假装关掉。
+    if (storedOriginal.length == 0) {
+        if ([current isEqualToString:lcBundleId]) return NO;
+        return [LCNPEnv setAppInfoValue:@NO forKey:@"doUseLCBundleId"
+                                     app:self.app];
+    }
+    plist[@"CFBundleIdentifier"] = storedOriginal;
+    if (!LCNPWritePlistDict(plist, infoURL)) return NO;
+    // plist 已恢复原包名，这时才清已存原值；清失败回滚 plist。
+    if (![LCNPEnv setAppInfoValue:nil
+                           forKey:@"LCOrignalBundleIdentifier"
+                              app:self.app]) {
+        plist[@"CFBundleIdentifier"] = current;
+        LCNPWritePlistDict(plist, infoURL);
+        return NO;
+    }
+    if (![LCNPEnv setAppInfoValue:@NO forKey:@"doUseLCBundleId"
+                              app:self.app]) {
+        plist[@"CFBundleIdentifier"] = current;
+        LCNPWritePlistDict(plist, infoURL);
+        [LCNPEnv setAppInfoValue:storedOriginal
+                           forKey:@"LCOrignalBundleIdentifier"
+                              app:self.app];
+        return NO;
+    }
+    return YES;
+}
+
+- (void)presentChoiceTitle:(NSString *)title
+                   options:(NSArray<NSDictionary *> *)options
+                  selected:(NSString *)selected
+                    source:(UIView *)source
+                    handler:(void (^)(NSString *value))handler {
+    UIAlertController *sheet = [UIAlertController
+        alertControllerWithTitle:title message:nil
+                  preferredStyle:UIAlertControllerStyleActionSheet];
+    for (NSDictionary *option in options) {
+        NSString *value = option[@"value"];
+        NSString *label = option[@"title"];
+        if ([value isEqualToString:selected ?: @""]) {
+            label = [@"✓ " stringByAppendingString:label];
+        }
+        [sheet addAction:[UIAlertAction actionWithTitle:label
+            style:UIAlertActionStyleDefault
+            handler:^(UIAlertAction *action) { handler(value); }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消"
+        style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.sourceView = source;
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)addContainerWithFolder:(NSString *)folder
+                          name:(NSString *)name
+                  bookmarkData:(NSData *)bookmarkData
+                   externalURL:(NSURL *)externalURL {
+    NSMutableDictionary *entry = [@{@"folderName": folder,
+                                    @"name": name ?: folder} mutableCopy];
+    if (bookmarkData != nil) entry[@"bookmarkData"] = bookmarkData;
+    NSMutableArray<NSDictionary *> *containers =
+        [LCNPRawContainers(self.app) mutableCopy];
+    // LCNPRawContainers 兜底项（无 LCContainers 时）也要落盘，照原生升级。
+    [containers addObject:entry];
+    if (!LCNPSetContainers(self.app, containers)) {
+        [self writeFailed:nil];
+        return;
+    }
+    NSURL *url = externalURL ?: LCNPContainerURL(self.app, entry);
+    if (url != nil) {
+        NSURL *plistURL = [url URLByAppendingPathComponent:@"LCContainerInfo.plist"];
+        if (![[NSFileManager defaultManager] fileExistsAtPath:plistURL.path]) {
+            NSInteger group = LCNPFreeKeychainGroupId(self.app);
+            LCNPWritePlistDict(@{
+                @"appIdentifier": self.app.bundleId ?: @"",
+                @"name": name ?: folder,
+                @"keychainGroupId": @(group >= 0 ? group : 0),
+                @"isolateAppGroup": @NO,
+                @"spoofIdentifierForVendor": @NO,
+            }, plistURL);
+        }
+    }
+    if (LCNPStringFromObject(self.info[@"LCDataUUID"]).length == 0) {
+        [LCNPEnv setAppInfoValue:folder forKey:@"LCDataUUID" app:self.app];
+        self.app.dataUUID = folder;
+    }
+    [self notifyChanged];
+}
+
+- (void)forceSign {
+    if (self.signing) return;
+    __weak typeof(self) weakSelf = self;
+    void (^start)(void) = ^{
+        Class cls = NSClassFromString(@"LCAppInfo");
+        SEL initSel = NSSelectorFromString(@"initWithBundlePath:");
+        SEL signSel = NSSelectorFromString(
+            @"patchExecAndSignIfNeedWithCompletionHandler:progressHandler:forceSign:");
+        if (!LCNPInstanceMethodSignatureMatches(cls, initSel, "@@:@") ||
+            !LCNPInstanceMethodSignatureMatches(cls, signSel,
+                                                 "v@:@?@?B|v@:@?@?c|v@:@@B|v@:@@c")) {
+            LCNPShowAlert(weakSelf, @"签不了",
+                          @"宿主里找不到签名入口，请回 LC 原生界面操作。");
+            return;
+        }
+        weakSelf.signing = YES;
+        [weakSelf rebuild];
+        id appInfo = ((id (*)(id, SEL, id))objc_msgSend)(
+            [cls alloc], initSel, weakSelf.app.appURL.path);
+        void (^completion)(BOOL, NSString *) = ^(BOOL success, NSString *error) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                weakSelf.signing = NO;
+                [weakSelf rebuild];
+                if (success) {
+                    LCNPShowAlert(weakSelf, @"签名完成",
+                                  @"应用已强制重新签名。");
+                } else {
+                    LCNPShowAlert(weakSelf, @"签名失败",
+                                  error.length > 0 ? error : @"未知错误");
+                }
+            });
+        };
+        ((void (*)(id, SEL, id, id, BOOL))objc_msgSend)(
+            appInfo, signSel, completion, nil, YES);
+    };
+    if ([self.info[@"dontSign"] boolValue]) {
+        UIAlertController *alert = [UIAlertController
+            alertControllerWithTitle:@"强制重新签名"
+                             message:@"此App未被签名，你确定要签名吗？"
+                      preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"取消"
+            style:UIAlertActionStyleCancel handler:nil]];
+        [alert addAction:[UIAlertAction actionWithTitle:@"确定"
+            style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+                [LCNPEnv setAppInfoValue:@NO forKey:@"dontSign"
+                                     app:weakSelf.app];
+                start();
+            }]];
+        [self presentViewController:alert animated:YES completion:nil];
+    } else {
+        start();
+    }
+}
+
+#pragma mark 文件选择（JIT 脚本 / 外部容器）
+
+- (void)documentPicker:(UIDocumentPickerViewController *)controller
+    didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    NSURL *url = urls.firstObject;
+    if (url == nil) return;
+    if (self.pickingJITScript) {
+        self.pickingJITScript = NO;
+        BOOL scoped = [url startAccessingSecurityScopedResource];
+        NSData *data = [NSData dataWithContentsOfURL:url];
+        if (scoped) [url stopAccessingSecurityScopedResource];
+        if (data.length == 0 ||
+            ![LCNPEnv setAppInfoValue:[data base64EncodedStringWithOptions:0]
+                               forKey:@"jitLaunchScriptJs" app:self.app]) {
+            LCNPShowAlert(self, @"读不了", @"JIT 脚本读取失败。");
+            return;
+        }
+        [self notifyChanged];
+        return;
+    }
+    // 外部容器
+    BOOL scoped = [url startAccessingSecurityScopedResource];
+    NSArray *contents = [[NSFileManager defaultManager]
+        contentsOfDirectoryAtPath:url.path error:NULL];
+    if (contents == nil) {
+        if (scoped) [url stopAccessingSecurityScopedResource];
+        LCNPShowAlert(self, @"打不开", @"选的文件夹读不了。");
+        return;
+    }
+    NSError *error = nil;
+    NSData *bookmark = [url bookmarkDataWithOptions:0
+                     includingResourceValuesForKeys:nil
+                                      relativeToURL:nil error:&error];
+    if (bookmark.length == 0) {
+        if (scoped) [url stopAccessingSecurityScopedResource];
+        LCNPShowAlert(self, @"加不了", @"无法为所选文件夹生成书签。");
+        return;
+    }
+    NSString *folder = url.lastPathComponent;
+    NSDictionary *existing = LCNPReadPlistDict(
+        [url URLByAppendingPathComponent:@"LCContainerInfo.plist"]);
+    NSString *name = LCNPStringFromObject(existing[@"name"]) ?: folder;
+    [self addContainerWithFolder:folder name:name
+                    bookmarkData:bookmark externalURL:url];
+    if (scoped) [url stopAccessingSecurityScopedResource];
+}
+- (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)controller {
+    self.pickingJITScript = NO;
+}
+
+- (void)tableView:(UITableView *)tableView
+didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    NSDictionary *row = [self rowAt:indexPath];
+    NSString *kind = row[@"kind"];
+    UITableViewCell *cell = [tableView cellForRowAtIndexPath:indexPath];
+    __weak typeof(self) weakSelf = self;
+    if ([kind isEqualToString:@"copy"]) {
+        [UIPasteboard generalPasteboard].string = row[@"detail"];
+        LCNPShowAlert(self, @"已复制", row[@"detail"]);
+    } else if ([kind isEqualToString:@"remark"]) {
+        UIAlertController *alert = [UIAlertController
+            alertControllerWithTitle:@"备注" message:nil
+                      preferredStyle:UIAlertControllerStyleAlert];
+        [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
+            field.placeholder = @"输入备注...";
+            field.text = LCNPStringFromObject(weakSelf.info[@"remark"]);
+        }];
+        [alert addAction:[UIAlertAction actionWithTitle:@"取消"
+            style:UIAlertActionStyleCancel handler:nil]];
+        [alert addAction:[UIAlertAction actionWithTitle:@"保存"
+            style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+                NSString *text = alert.textFields.firstObject.text ?: @"";
+                BOOL ok = [LCNPEnv
+                    setAppInfoValue:text.length > 0 ? text : nil
+                             forKey:@"remark" app:weakSelf.app];
+                if (!ok) { [weakSelf writeFailed:nil]; return; }
+                [weakSelf notifyChanged];
+            }]];
+        [self presentViewController:alert animated:YES completion:nil];
+    } else if ([kind isEqualToString:@"tweakFolder"]) {
+        NSMutableArray<NSDictionary *> *options = [NSMutableArray array];
+        [options addObject:@{@"title": @"无", @"value": @""}];
+        for (NSString *name in [self tweakFolderNames]) {
+            [options addObject:@{@"title": name, @"value": name}];
+        }
+        NSString *current =
+            LCNPStringFromObject(self.info[@"LCTweakFolder"]) ?: @"";
+        [self presentChoiceTitle:@"模块文件夹" options:options
+                        selected:current source:cell
+                         handler:^(NSString *value) {
+            BOOL ok = [LCNPEnv
+                setAppInfoValue:value.length > 0 ? value : nil
+                         forKey:@"LCTweakFolder" app:weakSelf.app];
+            if (!ok) { [weakSelf writeFailed:nil]; return; }
+            [weakSelf notifyChanged];
+        }];
+    } else if ([kind isEqualToString:@"convert"]) {
+        LCNPShowAlert(self, row[@"title"],
+            [self isShared]
+                ? @"将App转换为私有App允许您在文件App中访问其数据和模块，但它不能由其他LiveContainers运行。整包搬移不在插件里做，请回 LC 原生界面操作。"
+                : @"将App移动到AppGroup以允许其他LiveContainers运行此App，并保留其所有数据和模块。整包搬移不在插件里做，请回 LC 原生界面操作。");
+    } else if ([kind isEqualToString:@"container"]) {
+        LCNPContainerViewController *vc = [[LCNPContainerViewController alloc]
+            initWithApp:self.app container:row[@"container"]
+              onChanged:^{ [weakSelf notifyChanged]; }];
+        [self.navigationController pushViewController:vc animated:YES];
+    } else if ([kind isEqualToString:@"newContainer"]) {
+        NSString *uuid = [NSUUID UUID].UUIDString;
+        UIAlertController *alert = [UIAlertController
+            alertControllerWithTitle:@"输入新的文件夹名" message:nil
+                      preferredStyle:UIAlertControllerStyleAlert];
+        [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
+            field.text = uuid;
+        }];
+        [alert addAction:[UIAlertAction actionWithTitle:@"取消"
+            style:UIAlertActionStyleCancel handler:nil]];
+        [alert addAction:[UIAlertAction actionWithTitle:@"创建"
+            style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+                NSString *name = alert.textFields.firstObject.text ?: @"";
+                if (name.length == 0) return;
+                NSURL *root = LCNPAppDataRootURL(weakSelf.app);
+                NSURL *dest = [root URLByAppendingPathComponent:uuid
+                                                   isDirectory:YES];
+                NSError *error = nil;
+                if (root == nil ||
+                    ![[NSFileManager defaultManager]
+                        createDirectoryAtURL:dest
+                        withIntermediateDirectories:YES
+                                         attributes:nil error:&error]) {
+                    LCNPShowAlert(weakSelf, @"创建失败",
+                                  error.localizedDescription ?: @"未知错误");
+                    return;
+                }
+                [weakSelf addContainerWithFolder:uuid name:name
+                                    bookmarkData:nil externalURL:dest];
+            }]];
+        [self presentViewController:alert animated:YES completion:nil];
+    } else if ([kind isEqualToString:@"externalContainer"]) {
+        self.pickingJITScript = NO;
+        UIDocumentPickerViewController *picker =
+            [[UIDocumentPickerViewController alloc]
+                initForOpeningContentTypes:@[UTTypeFolder] asCopy:NO];
+        picker.delegate = self;
+        picker.allowsMultipleSelection = NO;
+        [self presentViewController:picker animated:YES completion:nil];
+    } else if ([kind isEqualToString:@"unusedContainer"]) {
+        NSURL *root = LCNPAppDataRootURL(self.app);
+        NSMutableSet<NSString *> *bound = [NSMutableSet set];
+        for (LCNPAppModel *other in [LCNPEnv scanApps]) {
+            for (NSDictionary *container in LCNPRawContainers(other)) {
+                [bound addObject:container[@"folderName"]];
+            }
+        }
+        NSMutableArray<NSDictionary *> *options = [NSMutableArray array];
+        for (NSString *name in [[NSFileManager defaultManager]
+                 contentsOfDirectoryAtPath:root.path error:NULL]) {
+            if ([bound containsObject:name]) continue;
+            NSURL *url = [root URLByAppendingPathComponent:name isDirectory:YES];
+            BOOL isDir = NO;
+            if (![[NSFileManager defaultManager] fileExistsAtPath:url.path
+                                                      isDirectory:&isDir] ||
+                !isDir) continue;
+            NSDictionary *info = LCNPReadPlistDict(
+                [url URLByAppendingPathComponent:@"LCContainerInfo.plist"]);
+            NSString *displayName =
+                LCNPStringFromObject(info[@"name"]) ?: name;
+            NSString *owner =
+                LCNPStringFromObject(info[@"appIdentifier"]) ?: @"未知App";
+            [options addObject:@{@"title": displayName,
+                                 @"detail": [NSString stringWithFormat:
+                                     @"%@ - %@", name, owner],
+                                 @"value": name}];
+        }
+        LCNPPickerListViewController *vc =
+            [[LCNPPickerListViewController alloc]
+                initWithStyle:UITableViewStyleInsetGrouped];
+        vc.title = @"选择未使用的容器";
+        vc.options = options;
+        vc.onPick = ^(NSString *folder) {
+            NSURL *url = [root URLByAppendingPathComponent:folder
+                                              isDirectory:YES];
+            NSDictionary *info = LCNPReadPlistDict(
+                [url URLByAppendingPathComponent:@"LCContainerInfo.plist"]);
+            NSString *name = LCNPStringFromObject(info[@"name"]) ?: folder;
+            [weakSelf addContainerWithFolder:folder name:name
+                                bookmarkData:nil externalURL:url];
+        };
+        [self.navigationController pushViewController:vc animated:YES];
+    } else if ([kind isEqualToString:@"jitScript"]) {
+        NSString *script = LCNPStringFromObject(self.info[@"jitLaunchScriptJs"]);
+        if (script.length > 0) {
+            UIAlertController *sheet = [UIAlertController
+                alertControllerWithTitle:@"JIT启动脚本" message:nil
+                          preferredStyle:UIAlertControllerStyleActionSheet];
+            [sheet addAction:[UIAlertAction actionWithTitle:@"更换脚本"
+                style:UIAlertActionStyleDefault
+                handler:^(UIAlertAction *action) {
+                    [weakSelf pickJITScript];
+                }]];
+            [sheet addAction:[UIAlertAction actionWithTitle:@"清除脚本"
+                style:UIAlertActionStyleDestructive
+                handler:^(UIAlertAction *action) {
+                    [LCNPEnv setAppInfoValue:nil forKey:@"jitLaunchScriptJs"
+                                         app:weakSelf.app];
+                    [weakSelf notifyChanged];
+                }]];
+            [sheet addAction:[UIAlertAction actionWithTitle:@"取消"
+                style:UIAlertActionStyleCancel handler:nil]];
+            sheet.popoverPresentationController.sourceView = cell;
+            [self presentViewController:sheet animated:YES completion:nil];
+        } else {
+            [self pickJITScript];
+        }
+    } else if ([kind isEqualToString:@"emulator"]) {
+        NSMutableArray<NSDictionary *> *options = [NSMutableArray array];
+        [options addObject:@{@"title": @"默认", @"value": @""}];
+        for (LCNPAppModel *other in [LCNPEnv scanApps]) {
+            if ([[LCNPEnv appInfoDictionaryForApp:other][@"is32bitEmulator"]
+                    boolValue]) {
+                [options addObject:@{@"title": other.displayName ?: other.folderName,
+                                     @"value": other.folderName ?: @""}];
+            }
+        }
+        [self presentChoiceTitle:@"32位模拟器" options:options
+            selected:LCNPStringFromObject(self.info[@"selected32BitEmulator"]) ?: @""
+              source:cell handler:^(NSString *value) {
+            BOOL ok = [LCNPEnv
+                setAppInfoValue:value.length > 0 ? value : nil
+                         forKey:@"selected32BitEmulator" app:weakSelf.app];
+            if (!ok) { [weakSelf writeFailed:nil]; return; }
+            [weakSelf notifyChanged];
+        }];
+    } else if ([kind isEqualToString:@"multitask"]) {
+        [self presentChoiceTitle:@"多任务" options:@[
+            @{@"title": @"默认", @"value": @"0"},
+            @{@"title": @"否", @"value": @"1"},
+            @{@"title": @"是", @"value": @"2"},
+        ] selected:[NSString stringWithFormat:@"%ld",
+                        (long)[self.info[@"MultitaskSpecified"] integerValue]]
+          source:cell handler:^(NSString *value) {
+            BOOL ok = [LCNPEnv setAppInfoValue:@(value.integerValue)
+                                         forKey:@"MultitaskSpecified"
+                                            app:weakSelf.app];
+            if (!ok) { [weakSelf writeFailed:nil]; return; }
+            [weakSelf notifyChanged];
+        }];
+    } else if ([kind isEqualToString:@"language"]) {
+        NSMutableArray<NSDictionary *> *options = [NSMutableArray array];
+        [options addObject:@{@"title": @"自动", @"detail": @"", @"value": @""}];
+        for (NSString *name in [[NSFileManager defaultManager]
+                 contentsOfDirectoryAtPath:self.app.appURL.path error:NULL]) {
+            if (![name hasSuffix:@".lproj"]) continue;
+            NSString *code = [name stringByDeletingPathExtension];
+            if ([code isEqualToString:@"Base"]) continue;
+            NSString *localized = [[NSLocale localeWithLocaleIdentifier:code]
+                displayNameForKey:NSLocaleIdentifier value:code] ?: code;
+            NSString *current = [[NSLocale currentLocale]
+                displayNameForKey:NSLocaleIdentifier value:code] ?: @"";
+            [options addObject:@{@"title": localized,
+                                 @"detail": [NSString stringWithFormat:
+                                     @"%@ - %@", current, code],
+                                 @"value": code}];
+        }
+        LCNPPickerListViewController *vc =
+            [[LCNPPickerListViewController alloc]
+                initWithStyle:UITableViewStyleInsetGrouped];
+        vc.title = @"语言";
+        vc.options = options;
+        vc.selectedValue =
+            LCNPStringFromObject(self.info[@"LCSelectedLanguage"]) ?: @"";
+        vc.onPick = ^(NSString *value) {
+            BOOL ok = [LCNPEnv
+                setAppInfoValue:value.length > 0 ? value : nil
+                         forKey:@"LCSelectedLanguage" app:weakSelf.app];
+            if (!ok) { [weakSelf writeFailed:nil]; return; }
+            [weakSelf notifyChanged];
+        };
+        [self.navigationController pushViewController:vc animated:YES];
+    } else if ([kind isEqualToString:@"orientation"]) {
+        [self presentChoiceTitle:@"旋转锁定" options:@[
+            @{@"title": @"禁用", @"value": @"0"},
+            @{@"title": @"横屏", @"value": @"1"},
+            @{@"title": @"竖屏", @"value": @"2"},
+        ] selected:[NSString stringWithFormat:@"%ld",
+                        (long)[self.info[@"LCOrientationLock"] integerValue]]
+          source:cell handler:^(NSString *value) {
+            BOOL ok = [LCNPEnv setAppInfoValue:@(value.integerValue)
+                                         forKey:@"LCOrientationLock"
+                                            app:weakSelf.app];
+            if (!ok) { [weakSelf writeFailed:nil]; return; }
+            [weakSelf notifyChanged];
+        }];
+    } else if ([kind isEqualToString:@"forceSign"]) {
+        [self forceSign];
+    }
+}
+
+- (void)pickJITScript {
+    self.pickingJITScript = YES;
+    UTType *jsType = [UTType typeWithIdentifier:@"com.netscape.javascript-source"]
+        ?: UTTypeData;
+    UIDocumentPickerViewController *picker =
+        [[UIDocumentPickerViewController alloc]
+            initForOpeningContentTypes:@[jsType] asCopy:YES];
+    picker.delegate = self;
+    picker.allowsMultipleSelection = NO;
+    [self presentViewController:picker animated:YES completion:nil];
+}
+
+@end
