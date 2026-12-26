@@ -1,0 +1,361 @@
+// LCNPMultitaskGesture.m
+// 多任务手势：从屏幕右边缘向左滑 → 打开应用切换卡。
+//
+// 设计要点：
+// 1. 只建一条贴右边的透明热区（26pt），窗口 hitTest 之外一律穿透，
+//    所以除最右这一条以外，桌面/客体的触摸完全不受影响。
+// 2. 双识别器：UIScreenEdgePanGestureRecognizer(Right) 负责标准边缘起手，
+//    UIPanGestureRecognizer 兜底（部分场景系统边缘手势会先吃掉）。
+//    只认“向左”：起手往右或竖向优先时不接管。
+// 3. 触发后直接调 LCNPGuestManager 的 presentAppSwitcher；没有运行中客体
+//    就弹一句提示，不切界面、不改窗口层级。
+// 4. 手势窗口无任何可见控件，只有“没有正在运行的应用”提示需要显示。
+
+#import "LCNPMultitaskGesture.h"
+#import "LCNPGuest.h"
+#import "LCNPCommon.h"
+
+#import <UIKit/UIKit.h>
+#import <QuartzCore/QuartzCore.h>
+
+// 热区：只挡最右这一条，其余触摸原样穿透给下面的窗口。
+static const CGFloat kLCNPHotWidth = 26.0;
+static const CGFloat kLCNPEdgeBleed = 6.0;   // 往屏幕外多留一点，贴边起手更稳
+// 判定阈值（向左为负）
+static const CGFloat kLCNPTriggerDistance = 52.0;  // 直接够这个距离就算
+static const CGFloat kLCNPQuickDistance = 24.0;    // 距离够一点 + 快甩也算
+static const CGFloat kLCNPQuickVelocity = 430.0;
+static const CGFloat kLCNPReleaseDistance = 34.0;  // 松手时的兜底判定
+static const CGFloat kLCNPReleaseVelocity = 320.0;
+static const NSTimeInterval kLCNPCooldown = 0.7;
+static const NSTimeInterval kLCNPToastLife = 1.7;
+
+#pragma mark - 窗口
+
+@class LCNPMultitaskGesture;
+
+@interface LCNPMultitaskWindow : UIWindow
+@property (nonatomic, weak) UIView *lcnpHotView;
+@end
+
+@implementation LCNPMultitaskWindow
+
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    UIView *hot = self.lcnpHotView;
+    if (self.hidden || self.alpha <= 0.01) return nil;
+    if (!hot || hot.hidden || !hot.window || !hot.userInteractionEnabled) {
+        return nil;
+    }
+    CGPoint local = [self convertPoint:point toView:hot];
+    if (!CGRectContainsPoint(hot.bounds, local)) return nil;
+    return [super hitTest:point withEvent:event];
+}
+
+@end
+
+@interface LCNPMultitaskRootView : UIView
+@property (nonatomic, weak) LCNPMultitaskGesture *owner;
+@end
+
+@interface LCNPMultitaskGesture (LCNPLayout)
+- (void)lcnpLayout;
+@end
+
+@implementation LCNPMultitaskRootView
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    [self.owner lcnpLayout];
+}
+
+@end
+
+#pragma mark - 主类
+
+@interface LCNPMultitaskGesture () <UIGestureRecognizerDelegate>
+@property (nonatomic, strong) LCNPMultitaskWindow *gestureWindow;
+@property (nonatomic, strong) LCNPMultitaskRootView *rootView;
+@property (nonatomic, strong) UIView *hotView;
+@property (nonatomic, strong) UILabel *toastLabel;
+@property (nonatomic, strong) UIScreenEdgePanGestureRecognizer *edgePan;
+@property (nonatomic, strong) UIPanGestureRecognizer *pan;
+@property (nonatomic, assign) BOOL fired;
+@property (nonatomic, assign) BOOL busy;
+@property (nonatomic, assign) BOOL hintShown;
+@property (nonatomic, assign) NSInteger retries;
++ (instancetype)shared;
+- (void)lcnpLayout;
+- (void)lcnpSetupIfNeeded;
+- (void)lcnpInstallGestures;
+- (UIWindowScene *)lcnpScene;
+- (void)lcnpOnActivate;
+- (void)lcnpHandleSwipe:(UIPanGestureRecognizer *)g;
+- (void)lcnpFire;
+- (void)lcnpShowToast:(NSString *)text;
+- (void)lcnpHideToast;
+@end
+
+@implementation LCNPMultitaskGesture
+
++ (instancetype)shared {
+    static LCNPMultitaskGesture *g = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ g = [LCNPMultitaskGesture new]; });
+    return g;
+}
+
++ (BOOL)isInstalled {
+    return [LCNPMultitaskGesture shared].gestureWindow != nil;
+}
+
++ (void)install {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        LCNPMultitaskGesture *g = [LCNPMultitaskGesture shared];
+        [g lcnpSetupIfNeeded];
+        NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+        [nc removeObserver:g name:UIApplicationDidBecomeActiveNotification object:nil];
+        [nc addObserver:g selector:@selector(lcnpOnActivate)
+                   name:UIApplicationDidBecomeActiveNotification object:nil];
+        [nc removeObserver:g name:UISceneDidActivateNotification object:nil];
+        [nc addObserver:g selector:@selector(lcnpOnActivate)
+                   name:UISceneDidActivateNotification object:nil];
+    });
+}
+
+- (UIWindowScene *)lcnpScene {
+    UIWindowScene *fallback = nil;
+    for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
+        if (![s isKindOfClass:[UIWindowScene class]]) continue;
+        UIWindowScene *ws = (UIWindowScene *)s;
+        if (ws.activationState == UISceneActivationStateForegroundActive) return ws;
+        if (ws.activationState == UISceneActivationStateForegroundInactive && !fallback) {
+            fallback = ws;
+        }
+    }
+    return fallback;
+}
+
+- (void)lcnpOnActivate {
+    if (self.gestureWindow) {
+        self.gestureWindow.hidden = NO;
+    } else {
+        [self lcnpSetupIfNeeded];
+    }
+}
+
+- (void)lcnpSetupIfNeeded {
+    if (self.gestureWindow) { self.gestureWindow.hidden = NO; return; }
+
+    UIWindowScene *scene = [self lcnpScene];
+    if (!scene && self.retries < 40) {
+        self.retries += 1;
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ [weakSelf lcnpSetupIfNeeded]; });
+        return;
+    }
+    if (!scene) { NSLog(@"[LCNPSwipe] no window scene, give up"); return; }
+
+    CGRect bounds = scene.coordinateSpace.bounds;
+    if (CGRectIsEmpty(bounds)) bounds = [UIScreen mainScreen].bounds;
+
+    LCNPMultitaskRootView *root = [[LCNPMultitaskRootView alloc] initWithFrame:bounds];
+    root.backgroundColor = [UIColor clearColor];
+    root.owner = self;
+    self.rootView = root;
+
+    UIView *hot = [[UIView alloc] initWithFrame:CGRectZero];
+    hot.backgroundColor = [UIColor clearColor];
+    hot.userInteractionEnabled = YES;
+    [root addSubview:hot];
+    self.hotView = hot;
+
+    UILabel *toast = [[UILabel alloc] initWithFrame:CGRectZero];
+    toast.backgroundColor = [UIColor colorWithWhite:0.06 alpha:0.82];
+    toast.textColor = [UIColor colorWithWhite:1.0 alpha:0.95];
+    toast.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightMedium];
+    toast.textAlignment = NSTextAlignmentCenter;
+    toast.layer.cornerRadius = 11.0;
+    toast.layer.masksToBounds = YES;
+    toast.adjustsFontSizeToFitWidth = YES;
+    toast.minimumScaleFactor = 0.8;
+    toast.hidden = YES;
+    toast.alpha = 0.0;
+    toast.userInteractionEnabled = NO;
+    [root addSubview:toast];
+    self.toastLabel = toast;
+
+    UIViewController *vc = [UIViewController new];
+    vc.view = root;
+
+    LCNPMultitaskWindow *win = [[LCNPMultitaskWindow alloc] initWithWindowScene:scene];
+    win.frame = bounds;
+    win.windowLevel = UIWindowLevelAlert + 1.0;
+    win.backgroundColor = [UIColor clearColor];
+    win.opaque = NO;
+    win.rootViewController = vc;
+    win.lcnpHotView = hot;
+    win.hidden = NO;
+    self.gestureWindow = win;
+
+    [self lcnpInstallGestures];
+    [self lcnpLayout];
+    NSLog(@"[LCNPSwipe] installed, bounds=%@", NSStringFromCGRect(bounds));
+
+    NSUserDefaults *defaults = [LCNPEnv pluginDefaults];
+    NSString *hintKey =
+        [LCNPDefaultsPrefix stringByAppendingString:@"multitaskSwipeHintShown"];
+    if (defaults != nil && ![defaults boolForKey:hintKey]) {
+        [defaults setBool:YES forKey:hintKey];
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.6 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            LCNPMultitaskGesture *s = weakSelf;
+            if (s == nil || s.hintShown || !s.toastLabel.hidden) return;
+            s.hintShown = YES;
+            [s lcnpShowToast:@"从屏幕右边缘向左滑可打开多任务"];
+        });
+    }
+}
+
+- (void)lcnpLayout {
+    if (!self.rootView || !self.hotView || !self.toastLabel) return;
+    CGRect b = self.rootView.bounds;
+    CGFloat W = b.size.width, H = b.size.height;
+    if (W < 1.0 || H < 1.0) return;
+
+    // 热区只占最右一条；右侧多给一点，贴边起手不丢触摸。
+    self.hotView.frame = CGRectMake(W - kLCNPHotWidth, 0,
+                                    kLCNPHotWidth + kLCNPEdgeBleed, H);
+    CGFloat tw = MIN(320.0, W - 40.0);
+    self.toastLabel.frame = CGRectMake((W - tw) / 2.0, H - 130.0, tw, 34.0);
+}
+
+- (void)lcnpInstallGestures {
+    UIView *hot = self.hotView;
+    if (!hot) return;
+
+    UIScreenEdgePanGestureRecognizer *edgePan =
+        [[UIScreenEdgePanGestureRecognizer alloc] initWithTarget:self
+                                                          action:@selector(lcnpHandleSwipe:)];
+    edgePan.edges = UIRectEdgeRight;
+    edgePan.maximumNumberOfTouches = 1;
+    edgePan.cancelsTouchesInView = NO;
+    edgePan.delegate = self;
+    [hot addGestureRecognizer:edgePan];
+    self.edgePan = edgePan;
+
+    UIPanGestureRecognizer *pan =
+        [[UIPanGestureRecognizer alloc] initWithTarget:self
+                                                action:@selector(lcnpHandleSwipe:)];
+    pan.maximumNumberOfTouches = 1;
+    pan.cancelsTouchesInView = NO;
+    pan.delegate = self;
+    [hot addGestureRecognizer:pan];
+    self.pan = pan;
+}
+
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)g {
+    if (g == self.edgePan || g == self.pan) {
+        CGPoint t = [(UIPanGestureRecognizer *)g translationInView:self.hotView];
+        if (t.x > 0.0) return NO;                  // 只认向左
+        if (fabs(t.x) < fabs(t.y) * 1.15) return NO; // 竖向优先时不接管
+        return YES;
+    }
+    return YES;
+}
+
+#pragma mark - 触发
+
+- (void)lcnpHandleSwipe:(UIPanGestureRecognizer *)g {
+    CGPoint t = [g translationInView:self.hotView];
+    CGPoint v = [g velocityInView:self.hotView];
+
+    if (g.state == UIGestureRecognizerStateBegan) {
+        self.fired = NO;
+        return;
+    }
+    if (g.state == UIGestureRecognizerStateChanged) {
+        if (self.fired) return;
+        if (fabs(t.x) < fabs(t.y) * 1.15) return;   // 跑偏成竖向，不认
+        if (t.x <= -kLCNPTriggerDistance ||
+            (t.x <= -kLCNPQuickDistance && v.x <= -kLCNPQuickVelocity)) {
+            self.fired = YES;
+            NSLog(@"[LCNPSwipe] fire (changed) dx=%.1f vx=%.1f", t.x, v.x);
+            [self lcnpFire];
+        }
+        return;
+    }
+    if (g.state == UIGestureRecognizerStateEnded ||
+        g.state == UIGestureRecognizerStateCancelled) {
+        if (self.fired) return;
+        if (t.x <= -kLCNPReleaseDistance &&
+            v.x <= -kLCNPReleaseVelocity &&
+            fabs(t.x) >= fabs(t.y) * 1.15) {
+            self.fired = YES;
+            NSLog(@"[LCNPSwipe] fire (ended) dx=%.1f vx=%.1f", t.x, v.x);
+            [self lcnpFire];
+        }
+    }
+}
+
+- (void)lcnpFire {
+    if (self.busy) return;
+    self.busy = YES;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kLCNPCooldown * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ weakSelf.busy = NO; });
+
+    @try {
+        UIImpactFeedbackGenerator *gen =
+            [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+        [gen prepare];
+        [gen impactOccurred];
+    } @catch (NSException *exception) {
+    }
+
+    BOOL opened = NO;
+    @try {
+        LCNPGuestManager *manager = [LCNPGuestManager sharedManager];
+        if ([manager isAppSwitcherPresented]) {
+            NSLog(@"[LCNPSwipe] switcher already presented, ignore");
+            return;
+        }
+        opened = [manager presentAppSwitcher];
+    } @catch (NSException *exception) {
+        NSLog(@"[LCNPSwipe] present failed: %@", exception);
+        opened = NO;
+    }
+    if (!opened) {
+        [self lcnpShowToast:@"没有正在运行的应用"];
+    }
+}
+
+#pragma mark - 提示
+
+- (void)lcnpShowToast:(NSString *)text {
+    if (text.length == 0 || self.toastLabel == nil) return;
+    UILabel *label = self.toastLabel;
+    [NSObject cancelPreviousPerformRequestsWithTarget:self
+                                             selector:@selector(lcnpHideToast)
+                                               object:nil];
+    label.text = text;
+    label.hidden = NO;
+    [self.rootView bringSubviewToFront:label];
+    [UIView animateWithDuration:0.16 animations:^{ label.alpha = 1.0; }];
+    [self performSelector:@selector(lcnpHideToast)
+               withObject:nil
+               afterDelay:kLCNPToastLife];
+}
+
+- (void)lcnpHideToast {
+    UILabel *label = self.toastLabel;
+    if (label == nil) return;
+    [UIView animateWithDuration:0.24
+                     animations:^{ label.alpha = 0.0; }
+                     completion:^(BOOL finished) {
+        if (label.alpha <= 0.01) label.hidden = YES;
+    }];
+}
+
+@end

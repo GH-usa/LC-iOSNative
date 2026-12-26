@@ -7,6 +7,7 @@
 #import "LCNPGuest.h"
 #import "LCNPFloatingBall.h"
 #import "LCNPLaunchShield.h"
+#import "LCNPMultitaskGesture.h"
 
 static BOOL LCNPEntryInstalled = NO;
 static NSInteger LCNPEntryAttempts = 0;
@@ -36,6 +37,7 @@ static void LCNPEntryAttempt(void) {
             [LCNPEnv ensureMultitaskLaunchDefaultsWithVirtualWindow:NO];
             [[LCNPDesktopManager sharedManager] installDesktop];
             [[LCNPGuestManager sharedManager] startHostMonitoring];
+            [LCNPMultitaskGesture install];
             [LCNPGuestManager startBackgroundKeepAlive];
             LCNPEntryInstalled = YES;
             return;
