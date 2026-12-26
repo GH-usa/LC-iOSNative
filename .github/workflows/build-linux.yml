@@ -4,7 +4,7 @@ name: Build dylib (Linux)
 # 目的：绕开 macOS runner 排队 15 分钟拿不到机的问题。
 on:
   push:
-    branches: [main]
+    branches: [main, edge-gestures]
     paths:
       - "Sources/**"
       - "scripts/**"
@@ -121,9 +121,9 @@ jobs:
           VERSION=$(tr -d '[:space:]' < VERSION)
           F="dist/LC-iOSNative_v${VERSION}.dylib"
           SHA=$(sha256sum "$F" | awk '{print $1}')
-          gh release view lc-latest >/dev/null 2>&1 || gh release create lc-latest -t "LC-iOSNative latest" -n "最新构建"
+          gh release view lc-edge >/dev/null 2>&1 || gh release create lc-edge -t "LC-iOSNative edge" -n "LC-iOSNative edge 构建"
           cp "$F" dist/LC-iOSNative-latest.dylib
           cp "$F" "dist/LC-iOSNative_${VERSION}_latest.dylib"
-          gh release upload lc-latest "$F" dist/LC-iOSNative-latest.dylib "dist/LC-iOSNative_${VERSION}_latest.dylib" --clobber
+          gh release upload lc-edge "$F" dist/LC-iOSNative-latest.dylib "dist/LC-iOSNative_${VERSION}_latest.dylib" --clobber
           echo "sha256 $SHA"
-          echo "https://github.com/${GITHUB_REPOSITORY}/releases/download/lc-latest/LC-iOSNative_v${VERSION}.dylib"
+          echo "https://github.com/${GITHUB_REPOSITORY}/releases/download/lc-edge/LC-iOSNative_v${VERSION}.dylib"
