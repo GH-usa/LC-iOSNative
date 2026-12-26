@@ -4,7 +4,7 @@ name: Build dylib (Linux)
 # 目的：绕开 macOS runner 排队 15 分钟拿不到机的问题。
 on:
   push:
-    branches: [main]
+    branches: [main, mt-147]
     paths:
       - "Sources/**"
       - "scripts/**"
