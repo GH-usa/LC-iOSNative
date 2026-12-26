@@ -1989,6 +1989,16 @@ typedef void (^LCNPAppIconGestureHandler)(LCNPAppIconView *iconView,
     editBlankTap.delaysTouchesEnded = NO;
     self.editBlankTapGesture = editBlankTap;
     [self.view addGestureRecognizer:editBlankTap];
+
+    // 双击空白：打开多任务切换卡（原来只有双击悬浮球能开，悬浮球删了以后
+    // 切换器就成了死代码；把入口搬到桌面空白上）。
+    UITapGestureRecognizer *switcherDoubleTap =
+        [[UITapGestureRecognizer alloc] initWithTarget:self
+                                                action:@selector(handleSwitcherDoubleTap:)];
+    switcherDoubleTap.numberOfTapsRequired = 2;
+    switcherDoubleTap.cancelsTouchesInView = NO;
+    switcherDoubleTap.delegate = self;
+    [self.scrollView addGestureRecognizer:switcherDoubleTap];
 }
 
 - (void)viewDidAppear:(BOOL)animated {
@@ -8099,6 +8109,50 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
     if (clone != nil) {
         [self rebuildGridAndDock];
     }
+}
+
+/// 双击桌面空白：打开多任务切换卡。
+- (void)handleSwitcherDoubleTap:(UITapGestureRecognizer *)recognizer {
+    if (recognizer.state != UIGestureRecognizerStateEnded) return;
+    if (self.launching || self.selectedTab != 0 || self.editingDesktop ||
+        self.folderOverlayView != nil || !self.searchOverlayView.hidden) {
+        return;
+    }
+    if (![[LCNPGuestManager sharedManager] presentAppSwitcher]) {
+        [self showSwitcherEmptyToast];
+    }
+}
+
+- (void)showSwitcherEmptyToast {
+    UIView *old = [self.view viewWithTag:0x5C17];
+    [old removeFromSuperview];
+
+    UILabel *label = [[UILabel alloc] init];
+    label.tag = 0x5C17;
+    label.text = @"没有正在运行的应用";
+    label.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+    label.textColor = UIColor.whiteColor;
+    label.textAlignment = NSTextAlignmentCenter;
+    label.backgroundColor = [UIColor colorWithWhite:0 alpha:0.72];
+    label.layer.cornerRadius = 14;
+    label.clipsToBounds = YES;
+    [label sizeToFit];
+
+    CGFloat w = CGRectGetWidth(label.bounds) + 28;
+    CGFloat h = 32;
+    label.frame = CGRectMake((CGRectGetWidth(self.view.bounds) - w) / 2,
+                             CGRectGetHeight(self.view.bounds) - 120, w, h);
+    label.alpha = 0;
+    [self.view addSubview:label];
+    [UIView animateWithDuration:0.16 animations:^{
+        label.alpha = 1;
+    } completion:^(BOOL finished) {
+        [UIView animateWithDuration:0.24 delay:1.2 options:0 animations:^{
+            label.alpha = 0;
+        } completion:^(BOOL finished2) {
+            [label removeFromSuperview];
+        }];
+    }];
 }
 
 /// 长按桌面空白处进抖动编辑模式（同 iOS 原生）。
