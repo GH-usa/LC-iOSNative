@@ -358,12 +358,15 @@ BOOL LCNPNativeScrollListAdvance(void) {
         CGFloat maxY = MAX(0.0, gLCNPUScrollList.contentSize.height - height);
         gLCNPUScrollMaxStep = (NSInteger)floor(maxY / gLCNPUScrollStepSize);
     }
+    // LazyVStack 的 contentSize 会随着行被实例化而变大，每次都要重算。
+    CGFloat height = CGRectGetHeight(gLCNPUScrollList.bounds);
+    CGFloat maxY = MAX(0.0, gLCNPUScrollList.contentSize.height - height);
+    gLCNPUScrollStepSize = MAX(140.0, height * 0.62);
+    gLCNPUScrollMaxStep = (NSInteger)floor(maxY / gLCNPUScrollStepSize);
     NSInteger next = gLCNPUScrollStep + 1;
     if (next > gLCNPUScrollMaxStep) {
         return NO;
     }
-    CGFloat height = CGRectGetHeight(gLCNPUScrollList.bounds);
-    CGFloat maxY = MAX(0.0, gLCNPUScrollList.contentSize.height - height);
     CGPoint offset = CGPointMake(0, MIN(next * gLCNPUScrollStepSize, maxY));
     [gLCNPUScrollList setContentOffset:offset animated:NO];
     [gLCNPUScrollList layoutIfNeeded];
