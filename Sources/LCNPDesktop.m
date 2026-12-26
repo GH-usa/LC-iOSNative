@@ -6656,17 +6656,20 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
     }
     // 单个应用：留在插件桌面直接触发 LC 自己的卸载入口，
     // 确认框会像安装弹窗一样被上浮到桌面上，不需要切界面。
-    [self attemptNativeUninstallTriggerForName:name attempts:5];
+    LCNPNativeScrollListReset();
+    [self attemptNativeUninstallTriggerForName:name bundleId:app.bundleId attempts:3];
 }
 
 /// 优先替用户点开 LC 自己的卸载入口（弹出它的确认框），成功就不打扰；
 /// 目标 App 不在可视列表里、或 LC 版本结构对不上时退回文字引导。
-- (void)attemptNativeUninstallTriggerForName:(NSString *)name attempts:(NSInteger)attempts {
+- (void)attemptNativeUninstallTriggerForName:(NSString *)name
+                                    bundleId:(NSString *)bundleId
+                                    attempts:(NSInteger)attempts {
     __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         NSString *reason = nil;
-        if (LCNPNativeUninstallTriggerForAppNameDetailed(name, &reason)) {
+        if (LCNPNativeUninstallTriggerForAppIdentity(name, bundleId, &reason)) {
             // 触发成功还要确认 LC 真的把确认框弹出来了；
             // 没弹出来就退回文字引导，避免「点了删除没有任何反应」。
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
@@ -6682,8 +6685,15 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
             });
             return;
         }
+        // 目标行还没被 SwiftUI 实例化：把原生列表向前滚一屏再试。
+        if (LCNPNativeScrollListAdvance()) {
+            [weakSelf attemptNativeUninstallTriggerForName:name bundleId:bundleId attempts:attempts];
+            return;
+        }
+        // 整屏扫完还没命中：回到顶部再扫一遍（首次列表可能还没铺完）。
         if (attempts > 1) {
-            [weakSelf attemptNativeUninstallTriggerForName:name attempts:attempts - 1];
+            LCNPNativeScrollListReset();
+            [weakSelf attemptNativeUninstallTriggerForName:name bundleId:bundleId attempts:attempts - 1];
             return;
         }
         // 触发不了才退回老流程：切原生列表 + 文字引导。
@@ -6770,30 +6780,18 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
 }
 
 - (void)confirmDeleteApp:(LCNPAppModel *)app {
-    if (app.isPluginPseudoApp) return;
-    if (app == nil || self.presentedViewController != nil) {
+    if (app.isPluginPseudoApp) {
+        return;
+    }
+    if (app == nil) {
         return;
     }
     if (app.folderMemberNames.count > 1) {
         [self confirmDeleteFolder:app];
         return;
     }
-    UIAlertController *alert = [UIAlertController
-        alertControllerWithTitle:[NSString stringWithFormat:
-                                     @"卸载「%@」？",
-                                     app.effectiveDisplayName ?: @"应用"]
-                         message:@"确认后会直接弹出 LC 自己的卸载框"
-                                 @"（浮在桌面上），删除与原生列表刷新"
-                                 @"都由 LC 完成，两边状态天然一致。"
-                  preferredStyle:UIAlertControllerStyleAlert];
-    __weak typeof(self) weakSelf = self;
-    [alert addAction:[UIAlertAction actionWithTitle:@"取消"
-        style:UIAlertActionStyleCancel handler:nil]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"卸载"
-        style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
-        [weakSelf redirectUninstallToNativeListForApp:app batchCount:1];
-    }]];
-    [self presentViewController:alert animated:YES completion:nil];
+    // 不再弹插件自己的确认框：直接触发 LC 原生的卸载确认框。
+    [self redirectUninstallToNativeListForApp:app batchCount:1];
 }
 
 - (BOOL)isSafeAppURLForDeletion:(NSURL *)appURL {
