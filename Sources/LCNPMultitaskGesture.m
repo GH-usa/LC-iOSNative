@@ -20,8 +20,8 @@
 #import <QuartzCore/QuartzCore.h>
 
 // 热区：只挡最右这一条，其余触摸原样穿透给下面的窗口。
-static const CGFloat kLCNPHotWidth = 26.0;
-static const CGFloat kLCNPEdgeBleed = 6.0;   // 往屏幕外多留一点，贴边起手更稳
+static const CGFloat kLCNPHotWidth = 34.0;
+static const CGFloat kLCNPEdgeBleed = 10.0;  // 往屏幕外多留一点，贴边起手更稳
 // 判定阈值（向左为负）
 static const CGFloat kLCNPTriggerDistance = 52.0;  // 直接够这个距离就算
 static const CGFloat kLCNPQuickDistance = 24.0;    // 距离够一点 + 快甩也算
@@ -145,7 +145,11 @@ static const NSTimeInterval kLCNPToastLife = 1.7;
 
 - (void)lcnpOnActivate {
     if (self.gestureWindow) {
+        // 激活回来时重新压一遍层级：别家插件的边缘窗、LC 自己的切换器窗口
+        // 都可能在我们之后上屏，把右侧那条触摸抢走。
+        self.gestureWindow.windowLevel = UIWindowLevelAlert + 500.0;
         self.gestureWindow.hidden = NO;
+        [self lcnpLayout];
     } else {
         [self lcnpSetupIfNeeded];
     }
@@ -155,7 +159,7 @@ static const NSTimeInterval kLCNPToastLife = 1.7;
     if (self.gestureWindow) { self.gestureWindow.hidden = NO; return; }
 
     UIWindowScene *scene = [self lcnpScene];
-    if (!scene && self.retries < 40) {
+    if (!scene && self.retries < 240) {
         self.retries += 1;
         __weak typeof(self) weakSelf = self;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)),
@@ -198,7 +202,9 @@ static const NSTimeInterval kLCNPToastLife = 1.7;
 
     LCNPMultitaskWindow *win = [[LCNPMultitaskWindow alloc] initWithWindowScene:scene];
     win.frame = bounds;
-    win.windowLevel = UIWindowLevelAlert + 1.0;
+    // 层级要高过插件自带桌面（Normal+1）、悬浮球（StatusBar+2）以及同装的其他插件边缘窗，
+    // 否则右侧那条触摸会先被别人的窗口吃掉。
+    win.windowLevel = UIWindowLevelAlert + 500.0;
     win.backgroundColor = [UIColor clearColor];
     win.opaque = NO;
     win.rootViewController = vc;
@@ -265,9 +271,12 @@ static const NSTimeInterval kLCNPToastLife = 1.7;
 
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)g {
     if (g == self.edgePan || g == self.pan) {
-        CGPoint t = [(UIPanGestureRecognizer *)g translationInView:self.hotView];
-        if (t.x > 0.0) return NO;                  // 只认向左
-        if (fabs(t.x) < fabs(t.y) * 1.15) return NO; // 竖向优先时不接管
+        // 只卡“起手点在最右热区里”，方向留给 handleSwipe 判断：
+        // shouldBegin 阶段 translation 经常还是 0 或带一点抖动，
+        // 在这里筛方向会把正常手势误杀（旧版“滑了没反应”多半是这来的）。
+        CGPoint p = [g locationInView:self.hotView];
+        if (!CGRectContainsPoint(self.hotView.bounds, p)) return NO;
+        if (g.numberOfTouches > 1) return NO;
         return YES;
     }
     return YES;
