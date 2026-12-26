@@ -8,7 +8,7 @@
 #import "LCNPReturnGesture.h"
 #import "LCNPFloatingBall.h"
 #import "LCNPLaunchShield.h"
-#import "LCNPEdgeHandle.h"
+#import "LCNPMultitaskGesture.h"
 
 static BOOL LCNPEntryInstalled = NO;
 static NSInteger LCNPEntryAttempts = 0;
@@ -37,8 +37,8 @@ static void LCNPEntryAttempt(void) {
             [LCNPEnv installAppInfoSaveMergeProtection];
             [LCNPEnv ensureMultitaskLaunchDefaultsWithVirtualWindow:NO];
             [[LCNPDesktopManager sharedManager] installDesktop];
-            // 右边缘把手：贴右上滑在「插件桌面 ↔ LC 原生界面」之间切换。
-            [LCNPEdgeHandle install];
+            // 多任务手势（唯一手势）：从屏幕右边缘向左滑，打开应用切换卡。
+            [LCNPMultitaskGesture install];
             [[LCNPGuestManager sharedManager] startHostMonitoring];
             [LCNPGuestManager startBackgroundKeepAlive];
             LCNPEntryInstalled = YES;

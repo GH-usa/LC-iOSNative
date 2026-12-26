@@ -79,6 +79,8 @@ NS_ASSUME_NONNULL_BEGIN
 /// 客体（含最小化保活），未打开的已安装应用不进卡片。
 /// 没有运行客体返回 NO。
 - (BOOL)presentAppSwitcher;
+/// 应用切换器是否正开着。
+- (BOOL)isAppSwitcherPresented;
 /// 关闭应用切换器（不影响客体运行）。
 - (void)dismissAppSwitcher;
 /// 悬浮竖列（贴边圆图标列）数据源：已打开/运行中客体

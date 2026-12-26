@@ -3904,6 +3904,11 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
     return window;
 }
 
+/// 应用切换器是否正开着（多任务手势据此避免重复触发）。
+- (BOOL)isAppSwitcherPresented {
+    return self.switcherPresented;
+}
+
 - (void)dismissAppSwitcher {
     if (self.switcherExitingWindow != nil) {
         self.switcherExitingWindow.hidden = YES;
