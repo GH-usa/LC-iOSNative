@@ -237,7 +237,7 @@ static const NSTimeInterval kLCNPToastLife = 1.6;
         return CGRectContainsPoint(r, p);
     }
     if (g == self.edgePan || g == self.pan) {
-        CGPoint t = [g translationInView:self.hotView];
+        CGPoint t = [(UIPanGestureRecognizer *)g translationInView:self.hotView];
         if (t.y > 2.0) return NO;      // 只认往上
         return YES;
     }
@@ -253,7 +253,7 @@ static const NSTimeInterval kLCNPToastLife = 1.6;
     [UIView animateWithDuration:0.4 animations:^{ self.barView.alpha = 0.55; }];
 }
 
-- (void)lcnpHandlePan:(UIGestureRecognizer *)g {
+- (void)lcnpHandlePan:(UIPanGestureRecognizer *)g {
     CGPoint t = [g translationInView:self.hotView];
     CGPoint v = [g velocityInView:self.hotView];
 
