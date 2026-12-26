@@ -208,7 +208,7 @@ static const NSTimeInterval kLCNPToastLife = 1.6;
 
     self.edgePan = [[UIScreenEdgePanGestureRecognizer alloc] initWithTarget:self
                                                                     action:@selector(lcnpHandlePan:)];
-    self.edgePan.edges = UIScreenEdgePanGestureRecognizerEdgeRight;
+    self.edgePan.edges = UIRectEdgeRight;
     self.edgePan.maximumNumberOfTouches = 1;
     self.edgePan.cancelsTouchesInView = NO;
     self.edgePan.delegate = self;
