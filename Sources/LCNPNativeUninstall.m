@@ -2,6 +2,7 @@
 #import "LCNPCommon.h"
 #import <objc/message.h>
 #import <objc/runtime.h>
+#import <QuartzCore/QuartzCore.h>
 #import <string.h>
 #import <math.h>
 #import <stdlib.h>
