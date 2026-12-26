@@ -6,6 +6,7 @@
 #import "LCNPSettings.h"
 #import "LCNPDesktop.h"
 #import "LCNPFloatingBall.h"
+#import "LCNPDataPages.h"
 #import "LCNPGuest.h"
 #import <objc/message.h>
 #import <dlfcn.h>
@@ -4601,255 +4602,6 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
 - (NSArray<NSDictionary *> *)nativeSections;
 @end
 
-#pragma mark - 跳转 LC 原生管理页面
-
-static UIWindow *LCNPNativeSettingsWindow(void) {
-    for (UIWindow *window in [LCNPEnv allWindows]) {
-        if (window.hidden || window.rootViewController == nil) continue;
-        if (window.windowLevel > UIWindowLevelNormal) continue;
-        NSString *cls = NSStringFromClass([window.rootViewController class]);
-        if ([cls hasPrefix:@"LCNP"]) continue;
-        return window;
-    }
-    return nil;
-}
-
-/// 按文案找可点元素并激活（等价于 VoiceOver 双击）。
-/// SwiftUI 常把行挂在 accessibilityElements 里，所以两条树都要走。
-static BOOL LCNPActivateLabeledElement(id node, NSString *needle,
-                                      NSInteger depth) {
-    if (node == nil || needle.length == 0 || depth > 60) return NO;
-    if ([node isKindOfClass:[NSArray class]]) {
-        for (id child in (NSArray *)node) {
-            if (LCNPActivateLabeledElement(child, needle, depth + 1)) return YES;
-        }
-        return NO;
-    }
-    NSString *label = nil;
-    if ([node respondsToSelector:@selector(accessibilityLabel)]) {
-        label = [node accessibilityLabel];
-    }
-    if (label.length > 0 && [label containsString:needle]) {
-        UIAccessibilityTraits traits = 0;
-        if ([node respondsToSelector:@selector(accessibilityTraits)]) {
-            traits = [node accessibilityTraits];
-        }
-        BOOL interactive = (traits & (UIAccessibilityTraitButton |
-                                      UIAccessibilityTraitLink)) != 0;
-        if (interactive &&
-            [node respondsToSelector:@selector(accessibilityActivate)] &&
-            [node accessibilityActivate]) {
-            return YES;
-        }
-    }
-    if ([node respondsToSelector:@selector(accessibilityElements)]) {
-        id elements = [node accessibilityElements];
-        if (elements &&
-            LCNPActivateLabeledElement(elements, needle, depth + 1)) {
-            return YES;
-        }
-    }
-    if ([node isKindOfClass:[UIView class]]) {
-        for (UIView *sub in ((UIView *)node).subviews) {
-            if (LCNPActivateLabeledElement(sub, needle, depth + 1)) return YES;
-        }
-    }
-    return NO;
-}
-
-static UITabBar *LCNPFindTabBar(UIView *root) {
-    if ([root isKindOfClass:[UITabBar class]]) return (UITabBar *)root;
-    for (UIView *sub in root.subviews) {
-        UITabBar *bar = LCNPFindTabBar(sub);
-        if (bar != nil) return bar;
-    }
-    return nil;
-}
-
-static UIScrollView *LCNPBiggestScrollViewIn(UIView *root) {
-    UIScrollView *best = nil;
-    CGFloat bestScore = 0;
-    NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:root];
-    while (stack.count > 0) {
-        UIView *view = stack.lastObject;
-        [stack removeLastObject];
-        if ([view isKindOfClass:[UIScrollView class]] && view.window != nil) {
-            UIScrollView *scroll = (UIScrollView *)view;
-            CGFloat height = CGRectGetHeight(scroll.bounds);
-            CGFloat scrollable = MAX(0, scroll.contentSize.height - height);
-            if (height >= 100) {
-                CGFloat score = scroll.bounds.size.width * height + scrollable;
-                if (score > bestScore) {
-                    bestScore = score;
-                    best = scroll;
-                }
-            }
-        }
-        for (UIView *sub in view.subviews) [stack addObject:sub];
-    }
-    return best;
-}
-
-/// 从底部一屏一屏往上找（存储/数据管理在原生设置页靠下）。
-static void LCNPNativeScanUpForRow(UIWindow *window, NSString *title,
-                                   NSInteger steps) {
-    if (window == nil || steps <= 0) return;
-    if (LCNPActivateLabeledElement(window.rootViewController.view, title, 0)) {
-        return;
-    }
-    UIScrollView *scroll = LCNPBiggestScrollViewIn(window.rootViewController.view);
-    if (scroll == nil) return;
-    CGFloat height = CGRectGetHeight(scroll.bounds);
-    CGFloat y = MAX(0, scroll.contentOffset.y - height * 0.75);
-    [scroll setContentOffset:CGPointMake(0, y) animated:NO];
-    [scroll layoutIfNeeded];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.18 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        LCNPNativeScanUpForRow(window, title, steps - 1);
-    });
-}
-
-static void LCNPCollectNavigationControllers(UIViewController *vc,
-                                            NSMutableArray<UINavigationController *> *out) {
-    if (vc == nil) return;
-    if ([vc isKindOfClass:[UINavigationController class]]) {
-        [out addObject:(UINavigationController *)vc];
-    }
-    for (UIViewController *child in vc.childViewControllers) {
-        LCNPCollectNavigationControllers(child, out);
-    }
-    if (vc.presentedViewController != nil) {
-        LCNPCollectNavigationControllers(vc.presentedViewController, out);
-    }
-}
-
-static NSDictionary *LCNPNativeNavSnapshot(void) {
-    UIWindow *window = LCNPNativeSettingsWindow();
-    NSMutableArray<UINavigationController *> *navs = [NSMutableArray array];
-    LCNPCollectNavigationControllers(window.rootViewController, navs);
-    NSMutableDictionary *snapshot = [NSMutableDictionary dictionary];
-    for (UINavigationController *nav in navs) {
-        snapshot[@((uintptr_t)nav)] = @(nav.viewControllers.count);
-    }
-    return snapshot;
-}
-
-/// 在后台把原生设置页滚到目标行并点开（不切界面，桌面一直盖在上面）。
-static void LCNPNativeDriveToSettingsRow(NSString *title, void (^done)(void)) {
-    UIWindow *window = LCNPNativeSettingsWindow();
-    if (window == nil) {
-        done();
-        return;
-    }
-    UIView *root = window.rootViewController.view;
-    if (LCNPActivateLabeledElement(root, title, 0)) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), done);
-        return;
-    }
-    UITabBar *tabBar = LCNPFindTabBar(root);
-    BOOL switched = NO;
-    if (tabBar != nil) {
-        switched = LCNPActivateLabeledElement(tabBar, @"设置", 0)
-            || LCNPActivateLabeledElement(tabBar, @"Settings", 0);
-    }
-    if (!switched) {
-        switched = LCNPActivateLabeledElement(root, @"设置", 0)
-            || LCNPActivateLabeledElement(root, @"Settings", 0);
-    }
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                 (int64_t)((switched ? 0.45 : 0.05) * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        UIWindow *w = LCNPNativeSettingsWindow();
-        if (w == nil) {
-            done();
-            return;
-        }
-        UIScrollView *scroll = LCNPBiggestScrollViewIn(w.rootViewController.view);
-        if (scroll != nil) {
-            CGFloat maxY = MAX(0, scroll.contentSize.height -
-                                  CGRectGetHeight(scroll.bounds));
-            [scroll setContentOffset:CGPointMake(0, maxY) animated:NO];
-            [scroll layoutIfNeeded];
-        }
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.22 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            if (LCNPActivateLabeledElement(w.rootViewController.view, title, 0)) {
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                             (int64_t)(0.35 * NSEC_PER_SEC)),
-                               dispatch_get_main_queue(), done);
-                return;
-            }
-            LCNPNativeScanUpForRow(w, title, 6);
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                         (int64_t)((6 * 0.18 + 0.3) * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), done);
-        });
-    });
-}
-
-/// 兜底：确实拿不到页面时，切到原生界面并自动定位（旧行为）。
-void LCNPNativeOpenSettingsPageInNative(NSString *title) {
-    [[LCNPDesktopManager sharedManager] hideDesktopToNativeInterface];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.18 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        LCNPNativeDriveToSettingsRow(title, ^{});
-    });
-}
-
-/// 原生行被点开后，目标页是「新 push 的 UIHostingController」。
-/// 把它从原生导航栈里摘掉、改为在插件桌面上以全屏页呈现——和卸载弹窗一样不跳原生界面。
-static void LCNPNativeCapturePushedPage(NSString *title, NSDictionary *snapshot,
-                                        UIViewController *presenter, NSInteger ticks) {
-    UIWindow *window = LCNPNativeSettingsWindow();
-    if (window == nil || ticks <= 0) {
-        LCNPNativeOpenSettingsPageInNative(title);
-        return;
-    }
-    NSMutableArray<UINavigationController *> *navs = [NSMutableArray array];
-    LCNPCollectNavigationControllers(window.rootViewController, navs);
-    for (UINavigationController *nav in navs) {
-        NSInteger base = [snapshot[@((uintptr_t)nav)] integerValue];
-        if (nav.viewControllers.count <= base) continue;
-        if (nav.topViewController == nil) continue;
-        UIViewController *page = [nav popViewControllerAnimated:NO];
-        if (page == nil) continue;
-        UINavigationController *wrapper =
-            [[UINavigationController alloc] initWithRootViewController:page];
-        wrapper.modalPresentationStyle = UIModalPresentationFullScreen;
-        __weak UIViewController *weakPresenter = presenter;
-        UIAction *done = [UIAction actionWithTitle:@"关闭"
-                                             image:nil
-                                        identifier:nil
-                                           handler:^(__kindof UIAction *action) {
-            [weakPresenter dismissViewControllerAnimated:YES completion:nil];
-        }];
-        page.navigationItem.leftBarButtonItem =
-            [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone
-                                                     primaryAction:done];
-        [presenter presentViewController:wrapper animated:YES completion:nil];
-        return;
-    }
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        LCNPNativeCapturePushedPage(title, snapshot, presenter, ticks - 1);
-    });
-}
-
-/// 打开「存储管理 / 数据管理」：原生页直接浮到插件桌面上，不切原生界面。
-void LCNPNativeOpenSettingsPage(NSString *title) {
-    UIViewController *presenter =
-        [[LCNPDesktopManager sharedManager] installPromptPresentingViewController];
-    if (presenter == nil || presenter.presentedViewController != nil) {
-        LCNPNativeOpenSettingsPageInNative(title);
-        return;
-    }
-    NSDictionary *snapshot = LCNPNativeNavSnapshot();
-    LCNPNativeDriveToSettingsRow(title, ^{
-        LCNPNativeCapturePushedPage(title, snapshot, presenter, 12);
-    });
-}
-
 @implementation LCNPNativeSettingsViewController
 
 - (instancetype)init {
@@ -4976,7 +4728,7 @@ void LCNPNativeOpenSettingsPage(NSString *title) {
         ]}];
     [sections addObject:@{
         @"title": @"数据",
-        @"footer": @"打开 LiveContainer 原生的管理页面。",
+        @"footer": @"占用统计与清理都在插件内完成。",
         @"rows": @[
             @{@"kind": @"action", @"action": @"storage",
               @"title": @"存储管理", @"detail": @"查看每个 App 占用的空间",
@@ -5095,11 +4847,22 @@ void LCNPNativeOpenSettingsPage(NSString *title) {
     NSDictionary *row = rows[(NSUInteger)indexPath.row];
     if (![row[@"kind"] isEqualToString:@"action"]) return;
     NSString *action = row[@"action"];
-    if ([action isEqualToString:@"storage"]) {
-        LCNPNativeOpenSettingsPage(@"存储管理");
-    } else if ([action isEqualToString:@"data"]) {
-        LCNPNativeOpenSettingsPage(@"数据管理");
-    }
+    UIViewController *page = [action isEqualToString:@"storage"]
+        ? LCNPStoragePageCreate() : LCNPDataPageCreate();
+    if (page == nil) return;
+    UINavigationController *wrapper =
+        [[UINavigationController alloc] initWithRootViewController:page];
+    wrapper.modalPresentationStyle = UIModalPresentationFullScreen;
+    __weak UIViewController *weakSelf = self;
+    page.navigationItem.leftBarButtonItem =
+        [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone
+                                                 primaryAction:[UIAction actionWithTitle:@"关闭"
+                                                                                  image:nil
+                                                                             identifier:nil
+                                                                                handler:^(__kindof UIAction *a) {
+        [weakSelf dismissViewControllerAnimated:YES completion:nil];
+    }]];
+    [self presentViewController:wrapper animated:YES completion:nil];
 }
 
 @end
