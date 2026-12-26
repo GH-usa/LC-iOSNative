@@ -1,234 +1,333 @@
+//
+//  LCNPEdgeHandle.m
+//  右边缘把手：上滑 / 点条子 切换「插件桌面 <-> LC 原生界面」
+//
+
 #import "LCNPEdgeHandle.h"
 #import "LCNPDesktop.h"
 
-// 右边缘把手：从 LCOS 的 edge bar 移植过来的「切壳」手势。
-// - 窗口自带最右一条 5×40pt 的玻璃条，触摸区 12%（≤46pt）+ 20pt 越界；
-// - 贴边上滑（vy < -10、竖向为主、行程 > 60pt）→ 插件桌面 ↔ LC 原生界面；
-// - 轻点 → 只闪一下把手；
-// - 把手平时 0.18 alpha，触碰/切换时亮到 1.0 再落回 0.55。
+// 条子
+static const CGFloat kLCNPBarW = 6.0;
+static const CGFloat kLCNPBarH = 56.0;
+static const CGFloat kLCNPBarInset = 9.0;
+// 热区（只挡最右这一条，超过它的触摸会穿透到下面的窗口）
+static const CGFloat kLCNPHotW = 22.0;
+static const CGFloat kLCNPOverShoot = 40.0;
 
-#define LCNPEdgeLog(fmt, ...) NSLog(@"[LCNPEdge] " fmt, ##__VA_ARGS__)
+static const NSTimeInterval kLCNPCooldown = 0.8;
+static const NSTimeInterval kLCNPToastLife = 1.6;
 
-static const CGFloat kLCNPEdgeBarWidth  = 5.0;
-static const CGFloat kLCNPEdgeBarHeight = 40.0;
-static const CGFloat kLCNPEdgeZoneMax   = 34.0;   // 触摸区最大宽度
-static const CGFloat kLCNPEdgeArmDepth  = 12.0;   // 必须从最右侧 12pt 内起手，避免抢列表滚动
-static const CGFloat kLCNPEdgeOvershoot = 20.0;   // 右侧越界一段，方便贴边起手
-static const NSTimeInterval kLCNPEdgeToggleCooldown = 0.8;
+@class LCNPEdgeHandle;
 
 @interface LCNPEdgeWindow : UIWindow
-@property (nonatomic, weak) UIView *lcnpInteractiveView;
+@property (nonatomic, weak) UIView *lcnpHotView;
 @end
 
 @implementation LCNPEdgeWindow
 
-// 只有触摸区内的点才吃事件，其余一律穿透（根视图铺满全屏但返回 nil）。
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
-    if (self.hidden || self.alpha <= 0.01 || !self.userInteractionEnabled) return nil;
-    UIView *interactive = self.lcnpInteractiveView;
-    if (!interactive || !interactive.window) return nil;
-    CGPoint p = [self convertPoint:point toView:interactive];
-    if (!CGRectContainsPoint(interactive.bounds, p)) return nil;
+    UIView *hot = self.lcnpHotView;
+    if (self.hidden || self.alpha <= 0.01) return nil;
+    if (!hot || hot.hidden || !hot.window || !hot.userInteractionEnabled) return nil;
+    CGPoint p = [self convertPoint:point toView:hot];
+    if (!CGRectContainsPoint(hot.bounds, p)) return nil;
     return [super hitTest:point withEvent:event];
 }
 
 @end
 
-@interface LCNPEdgeHandle () <UIGestureRecognizerDelegate>
-@property (nonatomic, strong, nullable) LCNPEdgeWindow *edgeWindow;
-@property (nonatomic, strong, nullable) UIView *zoneView;
-@property (nonatomic, strong, nullable) UIView *barView;
-@property (nonatomic, assign) BOOL busy;
-@property (nonatomic, assign) NSInteger retries;
+@interface LCNPEdgeRootView : UIView
+@property (nonatomic, weak) LCNPEdgeHandle *handle;
 @end
 
-static LCNPEdgeHandle *gLCNPEdgeHandle = nil;
+@implementation LCNPEdgeRootView
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    [self.handle lcnpLayout];
+}
+@end
+
+@interface LCNPEdgeHandle : NSObject <UIGestureRecognizerDelegate>
+@property (nonatomic, strong) LCNPEdgeWindow *edgeWindow;
+@property (nonatomic, strong) LCNPEdgeRootView *rootView;
+@property (nonatomic, strong) UIView *hotView;
+@property (nonatomic, strong) UIView *barView;
+@property (nonatomic, strong) UILabel *toastLabel;
+@property (nonatomic, strong) UIScreenEdgePanGestureRecognizer *edgePan;
+@property (nonatomic, strong) UIPanGestureRecognizer *pan;
+@property (nonatomic, strong) UITapGestureRecognizer *tap;
+@property (nonatomic, assign) BOOL busy;
+@property (nonatomic, assign) BOOL fired;
+@property (nonatomic, assign) BOOL hintShown;
+@property (nonatomic, assign) NSInteger retries;
++ (instancetype)shared;
++ (void)install;
+- (void)lcnpLayout;
+@end
 
 @implementation LCNPEdgeHandle
 
-+ (void)install {
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        gLCNPEdgeHandle = [LCNPEdgeHandle new];
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [gLCNPEdgeHandle lcnpInstallEdgeWindow];
-        });
-    });
++ (instancetype)shared {
+    static LCNPEdgeHandle *g = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ g = [LCNPEdgeHandle new]; });
+    return g;
 }
 
 + (BOOL)isInstalled {
-    return gLCNPEdgeHandle.edgeWindow != nil;
+    return [LCNPEdgeHandle shared].edgeWindow != nil;
 }
 
-#pragma mark - 窗口
++ (void)install {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        LCNPEdgeHandle *h = [LCNPEdgeHandle shared];
+        [h lcnpSetupIfNeeded];
+        NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+        [nc removeObserver:h name:UIApplicationDidBecomeActiveNotification object:nil];
+        [nc addObserver:h selector:@selector(lcnpOnActivate)
+                   name:UIApplicationDidBecomeActiveNotification object:nil];
+        [nc removeObserver:h name:UISceneDidActivateNotification object:nil];
+        [nc addObserver:h selector:@selector(lcnpOnActivate)
+                   name:UISceneDidActivateNotification object:nil];
+    });
+}
 
-- (UIWindowScene *)lcnpActiveWindowScene {
+- (UIWindowScene *)lcnpScene {
     UIWindowScene *fallback = nil;
-    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
-        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
-        UIWindowScene *ws = (UIWindowScene *)scene;
-        if (!fallback) fallback = ws;
+    for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
+        if (![s isKindOfClass:[UIWindowScene class]]) continue;
+        UIWindowScene *ws = (UIWindowScene *)s;
         if (ws.activationState == UISceneActivationStateForegroundActive) return ws;
+        if (ws.activationState == UISceneActivationStateForegroundInactive && !fallback) fallback = ws;
     }
     return fallback;
 }
 
-- (void)lcnpInstallEdgeWindow {
-    if (self.edgeWindow) return;
+- (void)lcnpOnActivate {
+    if (self.edgeWindow) {
+        self.edgeWindow.hidden = NO;
+    } else {
+        [self lcnpSetupIfNeeded];
+    }
+}
 
-    UIWindowScene *scene = [self lcnpActiveWindowScene];
-    if (!scene) {
-        if (self.retries < 30) {
-            self.retries += 1;
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{
-                [self lcnpInstallEdgeWindow];
-            });
-        }
+- (void)lcnpSetupIfNeeded {
+    if (self.edgeWindow) { self.edgeWindow.hidden = NO; return; }
+
+    UIWindowScene *scene = [self lcnpScene];
+    if (!scene && self.retries < 40) {
+        self.retries += 1;
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ [weakSelf lcnpSetupIfNeeded]; });
         return;
     }
+    if (!scene) { NSLog(@"[LCNPEdge] no window scene, give up"); return; }
 
-    LCNPEdgeWindow *window = [[LCNPEdgeWindow alloc] initWithWindowScene:scene];
-    window.frame = scene.coordinateSpace.bounds;
-    // 压在所有 App 窗口之上，但让开切换器（StatusBar+1）、悬浮球（StatusBar+2）和系统弹窗。
-    window.windowLevel = UIWindowLevelStatusBar - 1.0;
-    window.backgroundColor = UIColor.clearColor;
-    window.opaque = NO;
-    window.hidden = NO;
-    window.userInteractionEnabled = YES;
+    CGRect bounds = scene.coordinateSpace.bounds;
+    if (CGRectIsEmpty(bounds)) bounds = [UIScreen mainScreen].bounds;
 
-    UIViewController *root = [UIViewController new];
-    root.view.backgroundColor = UIColor.clearColor;
-    window.rootViewController = root;
+    LCNPEdgeRootView *root = [[LCNPEdgeRootView alloc] initWithFrame:bounds];
+    root.backgroundColor = [UIColor clearColor];
+    root.handle = self;
+    self.rootView = root;
 
-    CGSize size = window.bounds.size;
-    CGFloat zoneWidth = MIN(size.width * 0.12, kLCNPEdgeZoneMax);
-    UIView *zone = [[UIView alloc] initWithFrame:CGRectMake(size.width - zoneWidth, 0,
-                                                            zoneWidth + kLCNPEdgeOvershoot, size.height)];
-    zone.backgroundColor = UIColor.clearColor;
-    zone.autoresizingMask = UIViewAutoresizingFlexibleHeight | UIViewAutoresizingFlexibleLeftMargin;
-    [root.view addSubview:zone];
-    self.zoneView = zone;
-    window.lcnpInteractiveView = zone;
+    UIView *hot = [[UIView alloc] initWithFrame:CGRectZero];
+    hot.backgroundColor = [UIColor clearColor];
+    hot.userInteractionEnabled = YES;
+    [root addSubview:hot];
+    self.hotView = hot;
 
-    UIView *bar = [[UIView alloc] initWithFrame:CGRectMake(zoneWidth - kLCNPEdgeBarWidth / 2.0,
-                                                           size.height / 2.0 - kLCNPEdgeBarHeight / 2.0,
-                                                           kLCNPEdgeBarWidth, kLCNPEdgeBarHeight)];
+    UIView *bar = [[UIView alloc] initWithFrame:CGRectMake(0, 0, kLCNPBarW, kLCNPBarH)];
     bar.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.55];
-    bar.layer.cornerRadius = kLCNPEdgeBarWidth / 2.0;
-    bar.layer.shadowColor = UIColor.blackColor.CGColor;
-    bar.layer.shadowOpacity = 0.35;
-    bar.layer.shadowRadius = 3.0;
-    bar.layer.shadowOffset = CGSizeZero;
+    bar.layer.cornerRadius = kLCNPBarW / 2.0;
     bar.userInteractionEnabled = NO;
-    bar.alpha = 0.18;
-    bar.autoresizingMask = UIViewAutoresizingFlexibleTopMargin
-        | UIViewAutoresizingFlexibleBottomMargin;
-    [zone addSubview:bar];
+    [hot addSubview:bar];
     self.barView = bar;
 
-    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self
-                                                                         action:@selector(lcnpHandleEdgePan:)];
-    pan.delegate = self;
-    pan.cancelsTouchesInView = NO;
-    [zone addGestureRecognizer:pan];
+    UILabel *toast = [[UILabel alloc] initWithFrame:CGRectZero];
+    toast.backgroundColor = [UIColor colorWithWhite:0.06 alpha:0.78];
+    toast.textColor = [UIColor colorWithWhite:1.0 alpha:0.95];
+    toast.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightMedium];
+    toast.textAlignment = NSTextAlignmentCenter;
+    toast.layer.cornerRadius = 11.0;
+    toast.layer.masksToBounds = YES;
+    toast.adjustsFontSizeToFitWidth = YES;
+    toast.minimumScaleFactor = 0.8;
+    toast.hidden = YES;
+    toast.alpha = 0.0;
+    toast.userInteractionEnabled = NO;
+    [root addSubview:toast];
+    self.toastLabel = toast;
 
-    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self
-                                                                          action:@selector(lcnpHandleEdgeTap:)];
-    tap.delegate = self;
-    [zone addGestureRecognizer:tap];
+    UIViewController *vc = [UIViewController new];
+    vc.view = root;
 
-    self.edgeWindow = window;
-    LCNPEdgeLog(@"edge handle installed zone=%.0fpt level=%.0f",
-                zoneWidth, window.windowLevel);
+    LCNPEdgeWindow *win = [[LCNPEdgeWindow alloc] initWithWindowScene:scene];
+    win.frame = bounds;
+    win.windowLevel = UIWindowLevelAlert + 1.0;
+    win.backgroundColor = [UIColor clearColor];
+    win.opaque = NO;
+    win.rootViewController = vc;
+    win.lcnpHotView = hot;
+    win.hidden = NO;
+    self.edgeWindow = win;
 
-    // 首次出现：把把手亮一下再淡下去，告诉用户这里有条。
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
+    [self lcnpInstallGestures];
+    [self lcnpLayout];
+    NSLog(@"[LCNPEdge] installed, bounds=%@", NSStringFromCGRect(bounds));
+
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
-        [self lcnpFlashBarThenSettle];
+        LCNPEdgeHandle *s = weakSelf;
+        if (!s.hintShown && s.toastLabel.hidden) {
+            s.hintShown = YES;
+            [s lcnpShowToast:@"右边缘上滑可切换 LC 原生界面"];
+        }
     });
 }
 
-#pragma mark - 手势
+- (void)lcnpLayout {
+    if (!self.rootView || !self.hotView || !self.barView) return;
+    CGRect b = self.rootView.bounds;
+    CGFloat W = b.size.width, H = b.size.height;
+    if (W < 1.0 || H < 1.0) return;
 
-- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gestureRecognizer {
-    if ([gestureRecognizer isKindOfClass:[UIPanGestureRecognizer class]]) {
-        CGPoint v = [(UIPanGestureRecognizer *)gestureRecognizer velocityInView:self.zoneView];
-        // 贴边的上滑才算；普通竖向滚动（下滑 / 横向）不抢。
-        if (!(v.y < -10.0 && fabs(v.y) > fabs(v.x) * 1.15)) return NO;
-        // 必须从屏幕最右侧 12pt 内起手，避免抢 LC 原生列表的边缘滚动。
-        CGPoint p = [gestureRecognizer locationInView:self.zoneView];
-        CGFloat screenEdge = CGRectGetWidth(self.zoneView.bounds) - kLCNPEdgeOvershoot;
-        return p.x >= screenEdge - kLCNPEdgeArmDepth;
+    self.hotView.frame = CGRectMake(W - kLCNPHotW, 0, kLCNPHotW + kLCNPOverShoot, H);
+    self.barView.frame = CGRectMake(kLCNPHotW - kLCNPBarInset - kLCNPBarW / 2.0,
+                                    (H - kLCNPBarH) / 2.0,
+                                    kLCNPBarW, kLCNPBarH);
+    CGFloat tw = MIN(320.0, W - 40.0);
+    self.toastLabel.frame = CGRectMake((W - tw) / 2.0, H - 130.0, tw, 34.0);
+}
+
+- (void)lcnpInstallGestures {
+    UIView *hot = self.hotView;
+    if (!hot) return;
+
+    self.edgePan = [[UIScreenEdgePanGestureRecognizer alloc] initWithTarget:self
+                                                                    action:@selector(lcnpHandlePan:)];
+    self.edgePan.edges = UIScreenEdgePanGestureRecognizerEdgeRight;
+    self.edgePan.maximumNumberOfTouches = 1;
+    self.edgePan.cancelsTouchesInView = NO;
+    self.edgePan.delegate = self;
+    [hot addGestureRecognizer:self.edgePan];
+
+    self.pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(lcnpHandlePan:)];
+    self.pan.maximumNumberOfTouches = 1;
+    self.pan.cancelsTouchesInView = NO;
+    self.pan.delegate = self;
+    [hot addGestureRecognizer:self.pan];
+
+    self.tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(lcnpHandleTap:)];
+    self.tap.cancelsTouchesInView = NO;
+    self.tap.delegate = self;
+    [hot addGestureRecognizer:self.tap];
+}
+
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)g {
+    if (g == self.tap) {
+        CGPoint p = [g locationInView:self.hotView];
+        CGRect r = CGRectInset(self.barView.frame, -18.0, -36.0);
+        return CGRectContainsPoint(r, p);
+    }
+    if (g == self.edgePan || g == self.pan) {
+        CGPoint t = [g translationInView:self.hotView];
+        if (t.y > 2.0) return NO;      // 只认往上
+        return YES;
     }
     return YES;
 }
 
-- (void)lcnpHandleEdgePan:(UIPanGestureRecognizer *)pan {
-    if (pan.state == UIGestureRecognizerStateBegan) {
-        [self lcnpFlashBarThenSettle];
+- (void)lcnpFlashBar {
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(lcnpSettleBar) object:nil];
+    [UIView animateWithDuration:0.1 animations:^{ self.barView.alpha = 1.0; }];
+}
+
+- (void)lcnpSettleBar {
+    [UIView animateWithDuration:0.4 animations:^{ self.barView.alpha = 0.55; }];
+}
+
+- (void)lcnpHandlePan:(UIGestureRecognizer *)g {
+    CGPoint t = [g translationInView:self.hotView];
+    CGPoint v = [g velocityInView:self.hotView];
+
+    if (g.state == UIGestureRecognizerStateBegan) {
+        self.fired = NO;
+        [self lcnpFlashBar];
         return;
     }
-    if (pan.state != UIGestureRecognizerStateEnded) return;
 
-    CGPoint translation = [pan translationInView:self.zoneView];
-    CGPoint velocity = [pan velocityInView:self.zoneView];
-    if (translation.y < -60.0 && velocity.y < -200.0) {
-        [self lcnpToggleShell];
+    if (!self.fired && g.state == UIGestureRecognizerStateChanged) {
+        BOOL up = (t.y <= -46.0) && (fabs(t.y) >= fabs(t.x) * 0.75);
+        if (up) {
+            self.fired = YES;
+            [self lcnpToggleShell];
+        }
+        return;
+    }
+
+    if (g.state == UIGestureRecognizerStateEnded || g.state == UIGestureRecognizerStateCancelled) {
+        if (!self.fired && t.y <= -30.0 && v.y <= -250.0) {
+            self.fired = YES;
+            [self lcnpToggleShell];
+        }
+        [self lcnpSettleBar];
     }
 }
 
-- (void)lcnpHandleEdgeTap:(UITapGestureRecognizer *)tap {
-    [self lcnpFlashBarThenSettle];
-}
-
-#pragma mark - 行为
-
-- (void)lcnpFlashBarThenSettle {
-    UIView *bar = self.barView;
-    if (!bar) return;
-    [bar.layer removeAllAnimations];
-    [UIView animateWithDuration:0.12 animations:^{
-        bar.alpha = 1.0;
-    } completion:^(BOOL finished) {
-        [UIView animateWithDuration:0.45 delay:0.25 options:UIViewAnimationOptionBeginFromCurrentState
-                         animations:^{
-            bar.alpha = 0.55;
-        } completion:nil];
-    }];
+- (void)lcnpHandleTap:(UITapGestureRecognizer *)g {
+    [self lcnpToggleShell];
 }
 
 - (void)lcnpToggleShell {
     if (self.busy) return;
     self.busy = YES;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kLCNPEdgeToggleCooldown * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        self.busy = NO;
-    });
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kLCNPCooldown * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ weakSelf.busy = NO; });
 
-    UIImpactFeedbackGenerator *feedback =
-        [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium];
-    [feedback impactOccurred];
-
-    LCNPDesktopManager *manager = [LCNPDesktopManager sharedManager];
-    if (!manager) {
-        LCNPEdgeLog(@"toggle skipped: no desktop manager");
-        return;
+    LCNPDesktopManager *m = [LCNPDesktopManager sharedManager];
+    BOOL visible = NO;
+    @try {
+        visible = [m isDesktopVisible];
+    } @catch (NSException *e) {
+        NSLog(@"[LCNPEdge] isDesktopVisible threw: %@", e);
     }
 
-    BOOL desktopVisible = [manager isDesktopVisible];
-
-    if (desktopVisible) {
-        LCNPEdgeLog(@"toggle -> native");
-        [manager hideDesktopToNativeInterface];
-    } else {
-        LCNPEdgeLog(@"toggle -> desktop");
-        if ([manager respondsToSelector:@selector(showDesktopFromFloatingBall)]) {
-            [manager showDesktopFromFloatingBall];
+    @try {
+        if (visible) {
+            [m hideDesktopToNativeInterface];
         } else {
-            [manager installDesktop];
+            [m showDesktopFromFloatingBall];
         }
+    } @catch (NSException *e) {
+        NSLog(@"[LCNPEdge] toggle threw: %@", e);
     }
+
+    NSLog(@"[LCNPEdge] toggle: desktopVisible=%d", (int)visible);
+    [self lcnpShowToast:(visible ? @"已切到 LC 原生界面" : @"已回到插件桌面")];
+    [self lcnpSettleBar];
+}
+
+- (void)lcnpShowToast:(NSString *)text {
+    if (!self.toastLabel) return;
+    self.toastLabel.text = text;
+    [self.rootView bringSubviewToFront:self.toastLabel];
+    self.toastLabel.hidden = NO;
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(lcnpHideToast) object:nil];
+    [UIView animateWithDuration:0.15 animations:^{ self.toastLabel.alpha = 1.0; }];
+    [self performSelector:@selector(lcnpHideToast) withObject:nil afterDelay:kLCNPToastLife];
+}
+
+- (void)lcnpHideToast {
+    __weak typeof(self) weakSelf = self;
+    [UIView animateWithDuration:0.3 animations:^{
+        weakSelf.toastLabel.alpha = 0.0;
+    } completion:^(BOOL finished) {
+        if (weakSelf.toastLabel.alpha < 0.02) weakSelf.toastLabel.hidden = YES;
+    }];
 }
 
 @end
