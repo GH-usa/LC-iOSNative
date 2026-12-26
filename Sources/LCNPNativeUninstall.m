@@ -291,7 +291,7 @@ void LCNPNativeScrollListReset(void) {
 
 BOOL LCNPNativeScrollListAdvance(void) {
     if (gLCNPUScrollList == nil || gLCNPUScrollList.window == nil) {
-        gLCNPUScrollList = LCNPNativeList();
+        gLCNPUScrollList = LCNPUNativeList();
         gLCNPUScrollStep = -1;
         if (gLCNPUScrollList == nil) {
             return NO;
