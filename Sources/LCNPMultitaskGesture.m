@@ -539,8 +539,11 @@ static NSString *const kLCNPPendingSwitcherKey = @"LCNPPendingSwitcher";
                    dispatch_get_main_queue(), ^{
         BOOL handled = NO;
         @try {
-            handled = [[LCNPGuestManager sharedManager] classicReturnHomeFromFloatingBall];
+            handled = [[LCNPGuestManager sharedManager] classicReturnHomeFastForSwipe];
         } @catch (NSException *exception) {}
+        if (!handled) {
+            @try { handled = [[LCNPGuestManager sharedManager] classicReturnHomeFromFloatingBall]; } @catch (NSException *exception) {}
+        }
         if (!handled) {
             @try { [LCNPEnv returnToHostHome]; } @catch (NSException *exception) {}
         }

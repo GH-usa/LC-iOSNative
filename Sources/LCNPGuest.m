@@ -4137,6 +4137,10 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
     backdropContainer.autoresizingMask =
         UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     [rootView addSubview:backdropContainer];
+    // 背景整层栅格化：壁纸 + 模糊 + 压暗只合成一次，卡片升降/滚动时
+    // 不再逐帧重算整屏模糊（iOS 17 上这就是切换器顿一下的主因）。
+    backdropContainer.layer.shouldRasterize = YES;
+    backdropContainer.layer.rasterizationScale = [UIScreen mainScreen].scale;
     self.switcherBackdropView = backdropContainer;
     UIImage *wallpaper = [self switcherWallpaperImage];
     if (wallpaper != nil) {
@@ -4254,28 +4258,20 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
     [self refreshSwitcherSelectionAnimated:NO];
     rootView.alpha = 1.0;
     if (animated && !UIAccessibilityIsReduceMotionEnabled()) {
-        // 首次入场：卡从下方 64pt、0.92 缩放弹簧升起居中，
-        // 背景模糊层 alpha 0→1 单独渐变（0.30s），两者错开
-        // 节奏。关卡后重建只做轻微回弹（0.985/下沉 10、
-        // 背景不重淡），免得每关一张整屏闪一次。
+        // 入场只做一次轻量位移+微缩放（easeOut 0.26s）。
+        // ① 不再用弹簧：每帧解算，叠加全屏卡片重采样在 iOS 17 掉帧明显。
+        // ② 背景模糊层不再 alpha 渐变：UIVisualEffectView 做透明度动画
+        //    会逐帧重算整屏模糊，是切换器“卡一下”的主因。
         BOOL firstEntry = !self.switcherHasEntered;
-        backdropContainer.alpha = firstEntry ? 0.0 : 1.0;
+        backdropContainer.alpha = 1.0;
         scroll.transform = CGAffineTransformConcat(
-            CGAffineTransformMakeScale(firstEntry ? 0.92 : 0.985,
-                                       firstEntry ? 0.92 : 0.985),
-            CGAffineTransformMakeTranslation(0.0, firstEntry ? 64.0 : 10.0));
-        if (firstEntry) {
-            [UIView animateWithDuration:0.30 delay:0
-                                options:UIViewAnimationOptionCurveEaseOut |
-                                        UIViewAnimationOptionAllowUserInteraction
-                             animations:^{
-                backdropContainer.alpha = 1.0;
-            } completion:nil];
-        }
-        [UIView animateWithDuration:firstEntry ? 0.45 : 0.28 delay:0
-             usingSpringWithDamping:firstEntry ? 0.86 : 0.90
-              initialSpringVelocity:firstEntry ? 0.35 : 0.2
-                            options:UIViewAnimationOptionBeginFromCurrentState |
+            CGAffineTransformMakeScale(firstEntry ? 0.94 : 0.99,
+                                       firstEntry ? 0.94 : 0.99),
+            CGAffineTransformMakeTranslation(0.0, firstEntry ? 44.0 : 8.0));
+        [UIView animateWithDuration:firstEntry ? 0.26 : 0.20
+                              delay:0
+                            options:UIViewAnimationOptionCurveEaseOut |
+                                    UIViewAnimationOptionBeginFromCurrentState |
                                     UIViewAnimationOptionAllowUserInteraction
                          animations:^{
             scroll.transform = CGAffineTransformIdentity;
@@ -5500,6 +5496,110 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
         UIApplicationStateActive) {
         [LCNPGuestVideoAutoPause cancelPauseAfterFailedClassicReturn];
     }
+}
+
+/// 右边缘手势专用：比悬浮球那条路径轻得多。
+/// 不铺全屏液态玻璃（全屏实时模糊在 iOS 17 上每帧重算就是卡顿源头），
+/// 只把当前画面轻微缩小淡出（0.2s easeOut），并在动画刚开始就切回宿主，
+/// 让系统切换与覆盖层动画并行，手感更利落。
+- (BOOL)classicReturnHomeFastForSwipe {
+    if (self.classicReturning) {
+        return YES;
+    }
+    if (![LCNPEnv canReturnToHostHome]) {
+        return NO;
+    }
+    [LCNPGuestVideoAutoPause pauseNow];
+    self.classicReturning = YES;
+    @try {
+        NSUserDefaults *defaults = [LCNPEnv pluginDefaults];
+        [defaults setBool:YES
+                   forKey:[LCNPDefaultsPrefix stringByAppendingString:@"pendingHomeDesktop"]];
+        [defaults synchronize];
+    } @catch (NSException *exception) {
+    }
+    self.classicReturnToken += 1;
+    NSUInteger returnToken = self.classicReturnToken;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.6 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) strongSelf = weakSelf;
+        if (strongSelf == nil) {
+            return;
+        }
+        if (strongSelf.classicReturning && strongSelf.classicReturnToken == returnToken) {
+            [strongSelf failClassicReturn];
+        }
+    });
+    @try {
+        UIWindowScene *scene = [LCNPEnv foregroundWindowScene];
+        UIWindow *keyWindow = [LCNPEnv currentKeyWindow];
+        if (scene == nil) {
+            scene = keyWindow.windowScene;
+        }
+        UIView *snapshot = keyWindow ? [keyWindow snapshotViewAfterScreenUpdates:NO] : nil;
+        if (scene == nil || snapshot == nil) {
+            BOOL success = [LCNPEnv returnToHostHome];
+            if (!success) {
+                [self failClassicReturn];
+            }
+            return success;
+        }
+        CGRect screenBounds = scene.coordinateSpace.bounds;
+        UIWindow *overlay = [[UIWindow alloc] initWithWindowScene:scene];
+        LCNPApplyAppearanceModeToWindow(overlay);
+        overlay.frame = screenBounds;
+        overlay.windowLevel = UIWindowLevelStatusBar;
+        UIColor *backdropColor = [UIColor colorWithRed:0.02 green:0.03 blue:0.09 alpha:1.0];
+        UIViewController *overlayController = [[UIViewController alloc] init];
+        overlayController.view.backgroundColor = backdropColor;
+        overlay.rootViewController = overlayController;
+        self.classicOverlayWindow = overlay;
+
+        snapshot.frame = screenBounds;
+        snapshot.clipsToBounds = YES;
+        [overlayController.view addSubview:snapshot];
+        overlay.hidden = NO;
+
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            [LCNPEnv returnToHostHome];
+        });
+
+        [UIView animateWithDuration:0.2
+                              delay:0.0
+                            options:UIViewAnimationOptionCurveEaseOut |
+                                    UIViewAnimationOptionBeginFromCurrentState |
+                                    UIViewAnimationOptionAllowUserInteraction
+                         animations:^{
+            snapshot.transform = CGAffineTransformMakeScale(0.94, 0.94);
+            snapshot.alpha = 0.0;
+            snapshot.layer.cornerRadius = 18.0;
+        }
+                         completion:^(BOOL finished) {
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (strongSelf == nil) {
+                return;
+            }
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                if (strongSelf.classicOverlayWindow == overlay) {
+                    overlay.hidden = YES;
+                    strongSelf.classicOverlayWindow = nil;
+                    strongSelf.classicReturning = NO;
+                }
+            });
+        }];
+    } @catch (NSException *exception) {
+        self.classicOverlayWindow.hidden = YES;
+        self.classicOverlayWindow = nil;
+        BOOL success = [LCNPEnv returnToHostHome];
+        if (!success) {
+            [self failClassicReturn];
+        }
+        return success;
+    }
+    return YES;
 }
 
 - (BOOL)classicReturnHomeFromFloatingBall {

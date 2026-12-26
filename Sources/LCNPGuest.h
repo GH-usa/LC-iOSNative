@@ -99,7 +99,10 @@ NS_ASSUME_NONNULL_BEGIN
 /// 没有运行客体返回 NO，调用方直接露桌面。
 - (BOOL)closeAllGuestsAndReturnDesktop;
 /// 经典客体进程：悬浮球触发的回 LC 首页（带缩小动画）。成功开始返回 YES。
+/// 经典客体（悬浮球）回宿主桌面。
 - (BOOL)classicReturnHomeFromFloatingBall;
+/// 右边缘手势专用：轻量路径，不铺全屏模糊。
+- (BOOL)classicReturnHomeFastForSwipe;
 
 @end
 
