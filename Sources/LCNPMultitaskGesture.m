@@ -210,13 +210,28 @@ static NSString *const kLCNPPendingSwitcherKey = @"LCNPPendingSwitcher";
         self.gestureWindow.windowLevel = UIWindowLevelAlert + 10000.0;
     }
     [self lcnpAttachToForegroundWindows];
+    // 客体重手势按住 0.5s 只会先回桌面并留个标记；回桌面是同一进程里的
+    // 界面切换，UIApplicationDidBecomeActive 不一定来，这里每秒兜一次。
+    if (![self lcnpIsGuestProcess]) {
+        [self lcnpConsumePendingSwitcher];
+    }
 }
 
-/// 当前进程是不是运行中的客体（独立进程显示 App 的那种）。
+/// 现在是不是「客体界面在前台」（而不是插件桌面）。
+///
+/// 别再用 isLiveProcess / isClassicGuestProcess / isHostProcess 判：LC 在
+/// 宿主里打开客体时，这几个进程内全局量（isLiveProcess、lcGuestAppId…）
+/// 同样会被置成客体的值，于是宿主也会被误判成客体 —— 表现就是按住 0.5s
+/// 只回桌面，回到桌面后（同一进程、收不到激活通知）还永远不消费待开多
+/// 任务的标记，多任务等于永远打不开。
+///
+/// 真实状态看界面：插件桌面可见 = 宿主模式；桌面被客体盖住 = 客体模式。
 - (BOOL)lcnpIsGuestProcess {
-    if ([LCNPEnv isLiveProcess]) return YES;
-    if ([LCNPEnv isClassicGuestProcess]) return YES;
-    return ![LCNPEnv isHostProcess];
+    @try {
+        return ![LCNPDesktopManager sharedManager].isDesktopVisible;
+    } @catch (NSException *e) {
+        return ![LCNPEnv isHostProcess];
+    }
 }
 
 /// 客体里按住 0.5s 时会写这个标记，宿主回前台读到就打开多任务。
@@ -498,7 +513,11 @@ static NSString *const kLCNPPendingSwitcherKey = @"LCNPPendingSwitcher";
             [manager dismissAppSwitcher];
             handled = YES;
         } else {
-            handled = [manager returnVisibleGuestToDesktop];
+            // 手势要跟手：用去掉 0.42s 弹簧缩放的快路径，失败再退完整版。
+            handled = [manager returnVisibleGuestToDesktopFastForSwipe];
+            if (!handled) {
+                handled = [manager returnVisibleGuestToDesktop];
+            }
         }
     } @catch (NSException *exception) {
         NSLog(@"[LCNPSwipe] go home failed: %@", exception);
@@ -527,6 +546,19 @@ static NSString *const kLCNPPendingSwitcherKey = @"LCNPPendingSwitcher";
     } @catch (NSException *exception) {}
 
     if (switcher) {
+        // 原地开：客体跑在宿主窗口里时，切换器窗口（StatusBar+1）本来就盖
+        // 得住客体界面，直接开即可 —— 先回桌面再开要多走一次窗口切换，画
+        // 面会闪一下桌面，用户看到的"手势卡"有一部分就来自这段绕路。
+        // 卡片里也还是活着的客体，更接近 iOS 的手感。
+        @try {
+            LCNPGuestManager *manager = [LCNPGuestManager sharedManager];
+            if ([manager presentAppSwitcher]) {
+                NSLog(@"[LCNPSwipe] guest return: switcher opened in place");
+                return;
+            }
+        } @catch (NSException *exception) {
+            NSLog(@"[LCNPSwipe] in-place switcher failed: %@", exception);
+        }
         @try {
             NSUserDefaults *defaults = [LCNPEnv pluginDefaults];
             [defaults setBool:YES forKey:kLCNPPendingSwitcherKey];
@@ -553,6 +585,14 @@ static NSString *const kLCNPPendingSwitcherKey = @"LCNPPendingSwitcher";
 
 - (void)lcnpFire {
     if (self.busy) return;
+    // 切换器已经开着时，再按住等于"收起切换器"，别去回桌面再开一遍。
+    @try {
+        LCNPGuestManager *manager = [LCNPGuestManager sharedManager];
+        if ([manager isAppSwitcherPresented]) {
+            [manager dismissAppSwitcher];
+            return;
+        }
+    } @catch (NSException *exception) {}
     // 客体里：先回宿主桌面，并让宿主回前台后打开多任务。
     if ([self lcnpIsGuestProcess]) {
         [self lcnpGuestReturnHomeRequestingSwitcher:YES];
@@ -584,7 +624,9 @@ static NSString *const kLCNPPendingSwitcherKey = @"LCNPPendingSwitcher";
         opened = NO;
     }
     if (!opened) {
-        [self lcnpShowToast:@"没有正在运行的应用"];
+        // 没卡片可给（桌面刚好在切换/无客体）：至少把人送回桌面，
+        // 别让手势看起来"按了没反应"。
+        @try { [[LCNPDesktopManager sharedManager] showDesktopFromFloatingBall]; } @catch (NSException *exception) {}
     }
 }
 

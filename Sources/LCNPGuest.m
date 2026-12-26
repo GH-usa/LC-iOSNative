@@ -3494,6 +3494,43 @@ static BOOL LCNPInstallNativeHook(Class cls, SEL selector, Method hookedMethod,
     }
 }
 
+- (BOOL)returnVisibleGuestToDesktopFastForSwipe {
+    @try {
+        [self dismissAppSwitcher];
+        for (UIViewController *viewController in [self discoverGuestViewControllers]) {
+            [self installStateForViewController:viewController];
+        }
+        [self cleanupDeadStates];
+        NSMutableArray<LCNPGuestState *> *visibleStates = [NSMutableArray array];
+        for (LCNPGuestState *state in self.states) {
+            if ([self isStateForegroundVisible:state]) {
+                [visibleStates addObject:state];
+            }
+        }
+        if (visibleStates.count == 0) {
+            return NO;
+        }
+        for (LCNPGuestState *state in visibleStates) {
+            [self pauseVideoForState:state];
+        }
+        LCNPGuestState *topState = self.lastVisibleState != nil &&
+                                   [visibleStates containsObject:self.lastVisibleState]
+                                       ? self.lastVisibleState
+                                       : visibleStates.firstObject;
+        [self noteVisibleState:topState];
+        // 桌面先瞬显，再直接最小化：跳过 animateTransitionCloneForState 的
+        // 0.42s 弹簧缩放（手势里那条动画就是卡顿来源）。
+        [[LCNPDesktopManager sharedManager] prepareDesktopForGuestReturn];
+        for (LCNPGuestState *state in visibleStates) {
+            [self dismissStateToDesktop:state animated:NO completion:nil];
+        }
+        [[LCNPDesktopManager sharedManager] showDesktopFromFloatingBall];
+        return YES;
+    } @catch (NSException *exception) {
+        return NO;
+    }
+}
+
 - (void)clearMinimizedMarks {
     for (LCNPGuestState *state in self.states) {
         state.minimizedByPlugin = NO;

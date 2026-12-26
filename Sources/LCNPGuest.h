@@ -67,6 +67,10 @@ NS_ASSUME_NONNULL_BEGIN
 /// 同上，全部客体收起并露插件桌面后回调（设置入口等收起完成再切页）。
 - (BOOL)returnVisibleGuestToDesktopWithCompletion:
     (nullable void (^)(void))completion;
+/// 手势专用：跟完整版的区别只是去掉 0.42s 弹簧缩放（全屏逐帧重采样，
+/// iOS 17 上手势里会明显顿一下）。桌面瞬显 + 直接最小化，观感是干净的
+/// 一瞬回桌面。
+- (BOOL)returnVisibleGuestToDesktopFastForSwipe;
 /// 插件主动启动/唤回某应用前调用：清掉该客体的“已最小化回桌面”标记，
 /// 轮询恢复按真实前台客体处理。
 - (void)noteGuestLaunchForApp:(LCNPAppModel *)app;
