@@ -4709,46 +4709,144 @@ static void LCNPNativeScanUpForRow(UIWindow *window, NSString *title,
     });
 }
 
-/// 切到原生界面并把「存储管理 / 数据管理」那一页打开。
-void LCNPNativeOpenSettingsPage(NSString *title) {
+static void LCNPCollectNavigationControllers(UIViewController *vc,
+                                            NSMutableArray<UINavigationController *> *out) {
+    if (vc == nil) return;
+    if ([vc isKindOfClass:[UINavigationController class]]) {
+        [out addObject:(UINavigationController *)vc];
+    }
+    for (UIViewController *child in vc.childViewControllers) {
+        LCNPCollectNavigationControllers(child, out);
+    }
+    if (vc.presentedViewController != nil) {
+        LCNPCollectNavigationControllers(vc.presentedViewController, out);
+    }
+}
+
+static NSDictionary *LCNPNativeNavSnapshot(void) {
+    UIWindow *window = LCNPNativeSettingsWindow();
+    NSMutableArray<UINavigationController *> *navs = [NSMutableArray array];
+    LCNPCollectNavigationControllers(window.rootViewController, navs);
+    NSMutableDictionary *snapshot = [NSMutableDictionary dictionary];
+    for (UINavigationController *nav in navs) {
+        snapshot[@((uintptr_t)nav)] = @(nav.viewControllers.count);
+    }
+    return snapshot;
+}
+
+/// 在后台把原生设置页滚到目标行并点开（不切界面，桌面一直盖在上面）。
+static void LCNPNativeDriveToSettingsRow(NSString *title, void (^done)(void)) {
+    UIWindow *window = LCNPNativeSettingsWindow();
+    if (window == nil) {
+        done();
+        return;
+    }
+    UIView *root = window.rootViewController.view;
+    if (LCNPActivateLabeledElement(root, title, 0)) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), done);
+        return;
+    }
+    UITabBar *tabBar = LCNPFindTabBar(root);
+    BOOL switched = NO;
+    if (tabBar != nil) {
+        switched = LCNPActivateLabeledElement(tabBar, @"设置", 0)
+            || LCNPActivateLabeledElement(tabBar, @"Settings", 0);
+    }
+    if (!switched) {
+        switched = LCNPActivateLabeledElement(root, @"设置", 0)
+            || LCNPActivateLabeledElement(root, @"Settings", 0);
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                 (int64_t)((switched ? 0.45 : 0.05) * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        UIWindow *w = LCNPNativeSettingsWindow();
+        if (w == nil) {
+            done();
+            return;
+        }
+        UIScrollView *scroll = LCNPBiggestScrollViewIn(w.rootViewController.view);
+        if (scroll != nil) {
+            CGFloat maxY = MAX(0, scroll.contentSize.height -
+                                  CGRectGetHeight(scroll.bounds));
+            [scroll setContentOffset:CGPointMake(0, maxY) animated:NO];
+            [scroll layoutIfNeeded];
+        }
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.22 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            if (LCNPActivateLabeledElement(w.rootViewController.view, title, 0)) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                             (int64_t)(0.35 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), done);
+                return;
+            }
+            LCNPNativeScanUpForRow(w, title, 6);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
+                                         (int64_t)((6 * 0.18 + 0.3) * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), done);
+        });
+    });
+}
+
+/// 兜底：确实拿不到页面时，切到原生界面并自动定位（旧行为）。
+void LCNPNativeOpenSettingsPageInNative(NSString *title) {
     [[LCNPDesktopManager sharedManager] hideDesktopToNativeInterface];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.18 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
-        UIWindow *window = LCNPNativeSettingsWindow();
-        if (window == nil) return;
-        UIView *root = window.rootViewController.view;
-        if (LCNPActivateLabeledElement(root, title, 0)) return;
-        // 先切「设置」tab（优先在 UITabBar 里找，避免误点别处同名按钮）
-        UITabBar *tabBar = LCNPFindTabBar(root);
-        BOOL switched = NO;
-        if (tabBar != nil) {
-            switched = LCNPActivateLabeledElement(tabBar, @"设置", 0)
-                || LCNPActivateLabeledElement(tabBar, @"Settings", 0);
-        }
-        if (!switched) {
-            switched = LCNPActivateLabeledElement(root, @"设置", 0)
-                || LCNPActivateLabeledElement(root, @"Settings", 0);
-        }
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,
-                                     (int64_t)((switched ? 0.45 : 0.05) * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            UIWindow *w = LCNPNativeSettingsWindow();
-            if (w == nil) return;
-            UIScrollView *scroll = LCNPBiggestScrollViewIn(w.rootViewController.view);
-            if (scroll != nil) {
-                CGFloat maxY = MAX(0, scroll.contentSize.height -
-                                      CGRectGetHeight(scroll.bounds));
-                [scroll setContentOffset:CGPointMake(0, maxY) animated:NO];
-                [scroll layoutIfNeeded];
-            }
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.22 * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{
-                if (LCNPActivateLabeledElement(w.rootViewController.view, title, 0)) {
-                    return;
-                }
-                LCNPNativeScanUpForRow(w, title, 6);
-            });
-        });
+        LCNPNativeDriveToSettingsRow(title, ^{});
+    });
+}
+
+/// 原生行被点开后，目标页是「新 push 的 UIHostingController」。
+/// 把它从原生导航栈里摘掉、改为在插件桌面上以全屏页呈现——和卸载弹窗一样不跳原生界面。
+static void LCNPNativeCapturePushedPage(NSString *title, NSDictionary *snapshot,
+                                        UIViewController *presenter, NSInteger ticks) {
+    UIWindow *window = LCNPNativeSettingsWindow();
+    if (window == nil || ticks <= 0) {
+        LCNPNativeOpenSettingsPageInNative(title);
+        return;
+    }
+    NSMutableArray<UINavigationController *> *navs = [NSMutableArray array];
+    LCNPCollectNavigationControllers(window.rootViewController, navs);
+    for (UINavigationController *nav in navs) {
+        NSInteger base = [snapshot[@((uintptr_t)nav)] integerValue];
+        if (nav.viewControllers.count <= base) continue;
+        if (nav.topViewController == nil) continue;
+        UIViewController *page = [nav popViewControllerAnimated:NO];
+        if (page == nil) continue;
+        UINavigationController *wrapper =
+            [[UINavigationController alloc] initWithRootViewController:page];
+        wrapper.modalPresentationStyle = UIModalPresentationFullScreen;
+        __weak UIViewController *weakPresenter = presenter;
+        UIAction *done = [UIAction actionWithTitle:@"关闭"
+                                             image:nil
+                                        identifier:nil
+                                           handler:^(__kindof UIAction *action) {
+            [weakPresenter dismissViewControllerAnimated:YES completion:nil];
+        }];
+        page.navigationItem.leftBarButtonItem =
+            [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone
+                                                     primaryAction:done];
+        [presenter presentViewController:wrapper animated:YES completion:nil];
+        return;
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        LCNPNativeCapturePushedPage(title, snapshot, presenter, ticks - 1);
+    });
+}
+
+/// 打开「存储管理 / 数据管理」：原生页直接浮到插件桌面上，不切原生界面。
+void LCNPNativeOpenSettingsPage(NSString *title) {
+    UIViewController *presenter =
+        [[LCNPDesktopManager sharedManager] installPromptPresentingViewController];
+    if (presenter == nil || presenter.presentedViewController != nil) {
+        LCNPNativeOpenSettingsPageInNative(title);
+        return;
+    }
+    NSDictionary *snapshot = LCNPNativeNavSnapshot();
+    LCNPNativeDriveToSettingsRow(title, ^{
+        LCNPNativeCapturePushedPage(title, snapshot, presenter, 12);
     });
 }
 
