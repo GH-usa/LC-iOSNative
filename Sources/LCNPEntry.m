@@ -26,6 +26,8 @@ static void LCNPEntryAttempt(void) {
             // 发信号，这里暂停/恢复自己真正在播的视频。
             [LCNPGuestManager startGuestVideoAutoPauseClassic:NO];
             [LCNPGuestManager startBackgroundKeepAlive];
+            // 右边缘左滑（松手回桌面 / 按住 0.5s 多任务）：客体界面里也装一份。
+            [LCNPMultitaskGesture install];
             LCNPEntryInstalled = YES;
             return;
         }
@@ -46,6 +48,8 @@ static void LCNPEntryAttempt(void) {
             [LCNPGuestManager startGuestVideoAutoPauseClassic:YES];
             [LCNPGuestManager startBackgroundKeepAlive];
             [[LCNPFloatingBallManager sharedManager] installClassicFloatingBall];
+            // 经典客体界面里同样装右边缘手势（客体是独立进程，宿主窗口看不见）。
+            [LCNPMultitaskGesture install];
             LCNPEntryInstalled = YES;
             return;
         }

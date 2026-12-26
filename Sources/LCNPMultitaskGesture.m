@@ -31,6 +31,7 @@ static const CGFloat kLCNPReleaseVelocity = 320.0;
 static const NSTimeInterval kLCNPHoldDelay = 0.5;  // 越过阈值后按住这么久 → 多任务（松手 → 回主页）
 static const NSTimeInterval kLCNPCooldown = 0.7;
 static const NSTimeInterval kLCNPToastLife = 1.7;
+static NSString *const kLCNPPendingSwitcherKey = @"LCNPPendingSwitcher";
 
 #pragma mark - 窗口
 
@@ -88,6 +89,7 @@ static const NSTimeInterval kLCNPToastLife = 1.7;
 @property (nonatomic, assign) BOOL busy;
 @property (nonatomic, assign) BOOL hintShown;
 @property (nonatomic, assign) NSInteger retries;
+@property (nonatomic, strong) NSTimer *watchdogTimer;
 + (instancetype)shared;
 - (void)lcnpLayout;
 - (void)lcnpSetupIfNeeded;
@@ -99,6 +101,12 @@ static const NSTimeInterval kLCNPToastLife = 1.7;
 - (void)lcnpFire;
 - (void)lcnpScheduleSwitcherHold;
 - (void)lcnpGoHome;
+- (BOOL)lcnpIsGuestProcess;
+- (void)lcnpConsumePendingSwitcher;
+- (void)lcnpAttachToForegroundWindows;
+- (void)lcnpGuestReturnHomeRequestingSwitcher:(BOOL)switcher;
+- (void)lcnpStartWatchdog;
+- (void)lcnpWatchdogTick:(NSTimer *)timer;
 - (void)lcnpShowToast:(NSString *)text;
 - (void)lcnpHideToast;
 @end
@@ -120,6 +128,7 @@ static const NSTimeInterval kLCNPToastLife = 1.7;
     dispatch_async(dispatch_get_main_queue(), ^{
         LCNPMultitaskGesture *g = [LCNPMultitaskGesture shared];
         [g lcnpSetupIfNeeded];
+        [g lcnpStartWatchdog];
         NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
         [nc removeObserver:g name:UIApplicationDidBecomeActiveNotification object:nil];
         [nc addObserver:g selector:@selector(lcnpOnActivate)
@@ -168,6 +177,82 @@ static const NSTimeInterval kLCNPToastLife = 1.7;
         [self lcnpLayout];
     } else {
         [self lcnpSetupIfNeeded];
+    }
+    if (![self lcnpIsGuestProcess]) {
+        [self lcnpConsumePendingSwitcher];
+    }
+    // 应用/客体可能新建窗口把右侧那条触摸接走，激活时补挂一遍。
+    [self lcnpAttachToForegroundWindows];
+}
+
+/// LC 切到客体界面时可能把我们的窗口隐藏或重建窗口/场景，
+/// 每秒兜一次：窗口被藏了就恢复，新窗口出现就补挂识别器。
+- (void)lcnpStartWatchdog {
+    if (self.watchdogTimer != nil) return;
+    self.watchdogTimer = [NSTimer timerWithTimeInterval:1.0
+                                                 target:self
+                                               selector:@selector(lcnpWatchdogTick:)
+                                               userInfo:nil
+                                                repeats:YES];
+    [[NSRunLoop mainRunLoop] addTimer:self.watchdogTimer forMode:NSRunLoopCommonModes];
+}
+
+- (void)lcnpWatchdogTick:(NSTimer *)timer {
+    if (self.gestureWindow == nil) {
+        [self lcnpSetupIfNeeded];
+        return;
+    }
+    if (self.gestureWindow.hidden) {
+        self.gestureWindow.hidden = NO;
+        NSLog(@"[LCNPSwipe] watchdog revived gesture window");
+    }
+    if (self.gestureWindow.windowLevel != UIWindowLevelAlert + 10000.0) {
+        self.gestureWindow.windowLevel = UIWindowLevelAlert + 10000.0;
+    }
+    [self lcnpAttachToForegroundWindows];
+}
+
+/// 当前进程是不是运行中的客体（独立进程显示 App 的那种）。
+- (BOOL)lcnpIsGuestProcess {
+    if ([LCNPEnv isLiveProcess]) return YES;
+    if ([LCNPEnv isClassicGuestProcess]) return YES;
+    return ![LCNPEnv isHostProcess];
+}
+
+/// 客体里按住 0.5s 时会写这个标记，宿主回前台读到就打开多任务。
+- (void)lcnpConsumePendingSwitcher {
+    NSUserDefaults *defaults = nil;
+    @try { defaults = [LCNPEnv pluginDefaults]; } @catch (NSException *e) { return; }
+    if (![defaults boolForKey:kLCNPPendingSwitcherKey]) return;
+    [defaults setBool:NO forKey:kLCNPPendingSwitcherKey];
+    [defaults synchronize];
+    NSLog(@"[LCNPSwipe] host consume pending switcher");
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        @try {
+            [[LCNPGuestManager sharedManager] presentAppSwitcher];
+        } @catch (NSException *e) {
+            NSLog(@"[LCNPSwipe] presentAppSwitcher failed: %@", e);
+        }
+        (void)weakSelf;
+    });
+}
+
+/// 把识别器挂到当前前台的所有非插件窗口上（客体界面也靠这条收触摸）。
+- (void)lcnpAttachToForegroundWindows {
+    for (id scene in [UIApplication sharedApplication].connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        for (UIWindow *win in [(UIWindowScene *)scene windows]) {
+            UIViewController *vc = win.rootViewController;
+            if (vc == nil) continue;
+            NSString *cls = NSStringFromClass([vc class]);
+            if ([cls rangeOfString:@"LCNP"].location != NSNotFound) continue;
+            UIView *view = vc.view;
+            if (view == nil) continue;
+            if ([view isKindOfClass:[LCNPMultitaskRootView class]]) continue;
+            [LCNPMultitaskGesture installOnView:view];
+        }
     }
 }
 
@@ -386,6 +471,11 @@ static const NSTimeInterval kLCNPToastLife = 1.7;
 /// 右边缘左滑松手：回到插件主页。
 - (void)lcnpGoHome {
     if (self.busy) return;
+    // 客体（运行中的应用）里：宿主窗口已经被盖住，走客体的返回链路。
+    if ([self lcnpIsGuestProcess]) {
+        [self lcnpGuestReturnHomeRequestingSwitcher:NO];
+        return;
+    }
     self.busy = YES;
     __weak typeof(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kLCNPCooldown * NSEC_PER_SEC)),
@@ -420,8 +510,49 @@ static const NSTimeInterval kLCNPToastLife = 1.7;
     }
 }
 
+/// 客体进程里：回宿主桌面；需要多任务就留个标记，宿主回前台时自己打开。
+- (void)lcnpGuestReturnHomeRequestingSwitcher:(BOOL)switcher {
+    self.busy = YES;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kLCNPCooldown * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ weakSelf.busy = NO; });
+
+    @try {
+        UIImpactFeedbackGenerator *gen =
+            [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+        [gen prepare];
+        [gen impactOccurred];
+    } @catch (NSException *exception) {}
+
+    if (switcher) {
+        @try {
+            NSUserDefaults *defaults = [LCNPEnv pluginDefaults];
+            [defaults setBool:YES forKey:kLCNPPendingSwitcherKey];
+            [defaults synchronize];
+        } @catch (NSException *exception) {}
+    }
+    NSLog(@"[LCNPSwipe] guest return home, ask switcher=%d", switcher);
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.06 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        BOOL handled = NO;
+        @try {
+            handled = [[LCNPGuestManager sharedManager] classicReturnHomeFromFloatingBall];
+        } @catch (NSException *exception) {}
+        if (!handled) {
+            @try { [LCNPEnv returnToHostHome]; } @catch (NSException *exception) {}
+        }
+        NSLog(@"[LCNPSwipe] guest return handled=%d", handled);
+    });
+}
+
 - (void)lcnpFire {
     if (self.busy) return;
+    // 客体里：先回宿主桌面，并让宿主回前台后打开多任务。
+    if ([self lcnpIsGuestProcess]) {
+        [self lcnpGuestReturnHomeRequestingSwitcher:YES];
+        return;
+    }
     self.busy = YES;
     __weak typeof(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kLCNPCooldown * NSEC_PER_SEC)),
