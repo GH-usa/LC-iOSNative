@@ -8,6 +8,7 @@
 #import "LCNPFloatingBall.h"
 #import "LCNPLaunchShield.h"
 #import "LCNPNativeUninstall.h"
+#import "LCNPMultitaskGesture.h"
 #import <QuartzCore/QuartzCore.h>
 #import <PhotosUI/PhotosUI.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
@@ -9354,6 +9355,10 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
             self.desktopWindow = window;
             self.mode = LCNPDesktopModeVisible;
             [window makeKeyAndVisible];
+            // 右边缘左滑（松手回桌面 / 按住 0.5s 多任务）：
+            // 除了独立热区窗口，再在桌面 rootView 上挂一份兜底，
+            // 免得热区窗口被别家同层级的窗口挡住时整个手势失灵。
+            [LCNPMultitaskGesture installOnView:viewController.view];
             // 黑幕只在首屏图标真正落地后撤（见 refreshApps → applyApps），
             // 早撤会闪一帧「没有找到应用 / 0 个应用」。
             if ([self consumePendingHomeDesktopIfNeeded]) {

@@ -28,7 +28,6 @@ static const CGFloat kLCNPQuickDistance = 24.0;    // 距离够一点 + 快甩�
 static const CGFloat kLCNPQuickVelocity = 430.0;
 static const CGFloat kLCNPReleaseDistance = 34.0;  // 松手时的兜底判定
 static const CGFloat kLCNPReleaseVelocity = 320.0;
-static const CGFloat kLCNPDisarmDistance = 22.0;   // 又滑回边缘以内 → 撤销本次手势
 static const NSTimeInterval kLCNPHoldDelay = 0.5;  // 越过阈值后按住这么久 → 多任务（松手 → 回主页）
 static const NSTimeInterval kLCNPCooldown = 0.7;
 static const NSTimeInterval kLCNPToastLife = 1.7;
@@ -93,6 +92,7 @@ static const NSTimeInterval kLCNPToastLife = 1.7;
 - (void)lcnpLayout;
 - (void)lcnpSetupIfNeeded;
 - (void)lcnpInstallGestures;
+- (void)lcnpAttachRecognizersToView:(UIView *)view;
 - (UIWindowScene *)lcnpScene;
 - (void)lcnpOnActivate;
 - (void)lcnpHandleSwipe:(UIPanGestureRecognizer *)g;
@@ -130,6 +130,22 @@ static const NSTimeInterval kLCNPToastLife = 1.7;
     });
 }
 
+/// 在已有视图（桌面/客体窗口的 rootView）上再挂一份识别器。
+/// 独立热区窗口万一没上屏或被别家窗口挡住，这里还能兜住右侧那条触摸。
++ (void)installOnView:(UIView *)view {
+    if (view == nil) return;
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self installOnView:view]; });
+        return;
+    }
+    static NSMutableSet *attached = nil;
+    if (attached == nil) attached = [NSMutableSet set];
+    NSValue *key = [NSValue valueWithNonretainedObject:view];
+    if ([attached containsObject:key]) return;
+    [attached addObject:key];
+    [[LCNPMultitaskGesture shared] lcnpAttachRecognizersToView:view];
+}
+
 - (UIWindowScene *)lcnpScene {
     UIWindowScene *fallback = nil;
     for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
@@ -147,7 +163,7 @@ static const NSTimeInterval kLCNPToastLife = 1.7;
     if (self.gestureWindow) {
         // 激活回来时重新压一遍层级：别家插件的边缘窗、LC 自己的切换器窗口
         // 都可能在我们之后上屏，把右侧那条触摸抢走。
-        self.gestureWindow.windowLevel = UIWindowLevelAlert + 500.0;
+        self.gestureWindow.windowLevel = UIWindowLevelAlert + 10000.0;
         self.gestureWindow.hidden = NO;
         [self lcnpLayout];
     } else {
@@ -204,7 +220,7 @@ static const NSTimeInterval kLCNPToastLife = 1.7;
     win.frame = bounds;
     // 层级要高过插件自带桌面（Normal+1）、悬浮球（StatusBar+2）以及同装的其他插件边缘窗，
     // 否则右侧那条触摸会先被别人的窗口吃掉。
-    win.windowLevel = UIWindowLevelAlert + 500.0;
+    win.windowLevel = UIWindowLevelAlert + 10000.0;
     win.backgroundColor = [UIColor clearColor];
     win.opaque = NO;
     win.rootViewController = vc;
@@ -269,15 +285,38 @@ static const NSTimeInterval kLCNPToastLife = 1.7;
     self.pan = pan;
 }
 
+- (void)lcnpAttachRecognizersToView:(UIView *)view {
+    if (view == nil) return;
+    UIScreenEdgePanGestureRecognizer *edgePan =
+        [[UIScreenEdgePanGestureRecognizer alloc] initWithTarget:self
+                                                          action:@selector(lcnpHandleSwipe:)];
+    edgePan.edges = UIRectEdgeRight;
+    edgePan.maximumNumberOfTouches = 1;
+    edgePan.cancelsTouchesInView = NO;
+    edgePan.delegate = self;
+    [view addGestureRecognizer:edgePan];
+
+    UIPanGestureRecognizer *pan =
+        [[UIPanGestureRecognizer alloc] initWithTarget:self
+                                                action:@selector(lcnpHandleSwipe:)];
+    pan.maximumNumberOfTouches = 1;
+    pan.cancelsTouchesInView = NO;
+    pan.delegate = self;
+    [view addGestureRecognizer:pan];
+    NSLog(@"[LCNPSwipe] attached to %@", NSStringFromClass([view class]));
+}
+
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)g {
-    if (g == self.edgePan || g == self.pan) {
-        // 只卡“起手点在最右热区里”，方向留给 handleSwipe 判断：
-        // shouldBegin 阶段 translation 经常还是 0 或带一点抖动，
-        // 在这里筛方向会把正常手势误杀（旧版“滑了没反应”多半是这来的）。
-        CGPoint p = [g locationInView:self.hotView];
-        if (!CGRectContainsPoint(self.hotView.bounds, p)) return NO;
-        if (g.numberOfTouches > 1) return NO;
-        return YES;
+    if (![g isKindOfClass:[UIPanGestureRecognizer class]]) return YES;
+    UIView *view = g.view;
+    if (view == nil) return NO;
+    if (g.numberOfTouches > 1) return NO;
+    // 独立热区窗口：整个 hot 视图就是接收区。
+    // 挂在桌面/客体 rootView 上的备份识别器：只认最右 kLCNPHotWidth 起手。
+    if (view != self.hotView) {
+        CGPoint p = [g locationInView:view];
+        if (view.bounds.size.width < 80.0) return NO;
+        if (p.x < view.bounds.size.width - kLCNPHotWidth) return NO;
     }
     return YES;
 }
@@ -285,8 +324,9 @@ static const NSTimeInterval kLCNPToastLife = 1.7;
 #pragma mark - 触发
 
 - (void)lcnpHandleSwipe:(UIPanGestureRecognizer *)g {
-    CGPoint t = [g translationInView:self.hotView];
-    CGPoint v = [g velocityInView:self.hotView];
+    UIView *coord = g.view ?: self.hotView;
+    CGPoint t = [g translationInView:coord];
+    CGPoint v = [g velocityInView:coord];
 
     if (g.state == UIGestureRecognizerStateBegan) {
         if (self.activeRecognizer != nil && self.activeRecognizer != g) return;
@@ -310,12 +350,6 @@ static const NSTimeInterval kLCNPToastLife = 1.7;
             NSLog(@"[LCNPSwipe] armed dx=%.1f vx=%.1f", t.x, v.x);
             // 越过阈值后不立即动作：按住 → 多任务；松手 → 回主页。
             [self lcnpScheduleSwitcherHold];
-            return;
-        }
-        if (t.x > -kLCNPDisarmDistance) {           // 滑出去又退回边缘：撤销
-            self.armed = NO;
-            self.holdToken += 1;
-            NSLog(@"[LCNPSwipe] disarm dx=%.1f", t.x);
         }
         return;
     }
