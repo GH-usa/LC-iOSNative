@@ -350,7 +350,7 @@ BOOL LCNPNativeSearchListForApp(NSString *displayName, NSString *bundleId) {
         return NO;
     }
     UITextField *field = nil;
-    UISearchBar *bar = LCNPNativeSearchBar(&field);
+    UISearchBar *bar = LCNPUNativeSearchBar(&field);
     if (bar == nil || field == nil) {
         return NO;
     }
@@ -366,7 +366,7 @@ void LCNPNativeSearchListClear(void) {
     }
     gLCNPUNativeSearchActive = NO;
     UITextField *field = nil;
-    UISearchBar *bar = LCNPNativeSearchBar(&field);
+    UISearchBar *bar = LCNPUNativeSearchBar(&field);
     if (bar == nil || field == nil) {
         return;
     }
