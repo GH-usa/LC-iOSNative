@@ -134,23 +134,30 @@ static void LCNPUCollectLabelTexts(UIView *view, NSMutableArray<NSString *> *out
     return nil;
 }
 
-static UICollectionView *LCNPUNativeList(void) {
+/// 原生 App 列表不是 List，而是 SwiftUI 的 ScrollView + LazyVStack，
+/// 所以要找的是页面里最大的 UIScrollView（UICollectionView 也是它的子类）。
+static UIScrollView *LCNPUNativeList(void) {
     NSInteger windowCount = 0;
     UIViewController *root = LCNPUNativeRootVC(&windowCount);
     if (root == nil) {
         return nil;
     }
-    UICollectionView *best = nil;
-    CGFloat bestArea = 0;
+    UIScrollView *best = nil;
+    CGFloat bestScore = 0;
     NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:root.view];
     while (stack.count > 0) {
         UIView *view = stack.lastObject;
         [stack removeLastObject];
-        if ([view isKindOfClass:[UICollectionView class]]) {
-            CGFloat area = view.bounds.size.width * view.bounds.size.height;
-            if (area > bestArea && view.window != nil) {
-                bestArea = area;
-                best = (UICollectionView *)view;
+        if ([view isKindOfClass:[UIScrollView class]] && view.window != nil) {
+            UIScrollView *scrollView = (UIScrollView *)view;
+            CGFloat height = CGRectGetHeight(scrollView.bounds);
+            CGFloat scrollable = MAX(0, scrollView.contentSize.height - height);
+            if (height >= 100 && scrollable >= 40) {
+                CGFloat score = scrollView.bounds.size.width * height + scrollable;
+                if (score > bestScore) {
+                    bestScore = score;
+                    best = scrollView;
+                }
             }
         }
         for (UIView *sub in view.subviews) {
@@ -277,10 +284,57 @@ static id LCNPUActionHandlerBlock(UIAction *action) {
     return YES;
 }
 
-static UICollectionView *gLCNPUScrollList = nil;
+static UIScrollView *gLCNPUScrollList = nil;
 static NSInteger gLCNPUScrollStep = -1;
 static CGFloat gLCNPUScrollStepSize = 0;
 static NSInteger gLCNPUScrollMaxStep = -1;
+
+/// 原生列表是 SwiftUI 的 LazyVStack：目标 App 不在窗口里时不会被创建。
+/// 用 .searchable 的搜索框按 bundleId 过滤，让目标行立刻出现。
+BOOL LCNPNativeSearchListForApp(NSString *displayName, NSString *bundleId) {
+    NSInteger windowCount = 0;
+    UIViewController *root = LCNPUNativeRootVC(&windowCount);
+    if (root == nil) {
+        return NO;
+    }
+    NSString *query = bundleId.length > 0 ? bundleId : displayName;
+    if (query.length == 0) {
+        return NO;
+    }
+    UISearchBar *searchBar = nil;
+    UITextField *searchField = nil;
+    NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:root.view];
+    while (stack.count > 0) {
+        UIView *view = stack.lastObject;
+        [stack removeLastObject];
+        if ([view isKindOfClass:[UISearchBar class]]) {
+            searchBar = (UISearchBar *)view;
+            if ([searchBar respondsToSelector:@selector(searchTextField)]) {
+                searchField = searchBar.searchTextField;
+            }
+            if (searchField == nil) {
+                searchField = [searchBar valueForKey:@"searchField"];
+            }
+            if (searchField != nil && searchBar.window != nil) {
+                break;
+            }
+        }
+        for (UIView *sub in view.subviews) {
+            [stack addObject:sub];
+        }
+    }
+    if (searchBar == nil || searchField == nil || searchBar.window == nil) {
+        return NO;
+    }
+    [searchBar setText:query];
+    [searchField setText:query];
+    id delegate = searchBar.delegate;
+    if ([delegate respondsToSelector:@selector(searchBar:textDidChange:)]) {
+        [delegate searchBar:searchBar textDidChange:query];
+    }
+    [searchField sendActionsForControlEvents:UIControlEventEditingChanged];
+    return YES;
+}
 
 void LCNPNativeScrollListReset(void) {
     gLCNPUScrollList = nil;
@@ -300,7 +354,7 @@ BOOL LCNPNativeScrollListAdvance(void) {
         if (height < 100) {
             height = 600;
         }
-        gLCNPUScrollStepSize = MAX(140.0, height * 0.72);
+        gLCNPUScrollStepSize = MAX(140.0, height * 0.62);
         CGFloat maxY = MAX(0.0, gLCNPUScrollList.contentSize.height - height);
         gLCNPUScrollMaxStep = (NSInteger)floor(maxY / gLCNPUScrollStepSize);
     }

@@ -6666,26 +6666,31 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
                                     bundleId:(NSString *)bundleId
                                     attempts:(NSInteger)attempts {
     __weak typeof(self) weakSelf = self;
+    void (^handOff)(NSString *) = ^(NSString *reason) {
+        // 触发不了才退回老流程：切到原生列表 + 文字引导（带诊断码）。
+        [[LCNPDesktopManager sharedManager] hideDesktopToNativeInterface];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            [weakSelf presentNativeUninstallGuideForName:name batch:NO reason:reason];
+        });
+    };
+    void (^verify)(void) = ^{
+        // 触发成功还要确认 LC 真的把确认框弹出来了。
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            if (!LCNPNativeAlertIsPresented()) {
+                handOff(@"no-alert");
+            }
+        });
+    };
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         NSString *reason = nil;
         if (LCNPNativeUninstallTriggerForAppIdentity(name, bundleId, &reason)) {
-            // 触发成功还要确认 LC 真的把确认框弹出来了；
-            // 没弹出来就退回文字引导，避免「点了删除没有任何反应」。
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{
-                if (LCNPNativeAlertIsPresented()) {
-                    return;
-                }
-                [[LCNPDesktopManager sharedManager] hideDesktopToNativeInterface];
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)),
-                               dispatch_get_main_queue(), ^{
-                    [weakSelf presentNativeUninstallGuideForName:name batch:NO reason:@"no-alert"];
-                });
-            });
+            verify();
             return;
         }
-        // 目标行还没被 SwiftUI 实例化：把原生列表向前滚一屏再试。
+        // 目标行还没被 LazyVStack 实例化：把原生列表往前滚一屏再试。
         if (LCNPNativeScrollListAdvance()) {
             [weakSelf attemptNativeUninstallTriggerForName:name bundleId:bundleId attempts:attempts];
             return;
@@ -6696,12 +6701,20 @@ didFinishPicking:(NSArray<PHPickerResult *> *)results {
             [weakSelf attemptNativeUninstallTriggerForName:name bundleId:bundleId attempts:attempts - 1];
             return;
         }
-        // 触发不了才退回老流程：切原生列表 + 文字引导。
-        [[LCNPDesktopManager sharedManager] hideDesktopToNativeInterface];
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            [weakSelf presentNativeUninstallGuideForName:name batch:NO reason:reason];
-        });
+        // 还不行就用原生 .searchable 搜索框按 bundleId 过滤，把目标行逼出来。
+        if (LCNPNativeSearchListForApp(name, bundleId)) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.9 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                NSString *searchReason = nil;
+                if (LCNPNativeUninstallTriggerForAppIdentity(name, bundleId, &searchReason)) {
+                    verify();
+                    return;
+                }
+                handOff(searchReason ?: @"no-search");
+            });
+            return;
+        }
+        handOff(reason);
     });
 }
 
