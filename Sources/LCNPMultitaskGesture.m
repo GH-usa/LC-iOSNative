@@ -13,6 +13,7 @@
 
 #import "LCNPMultitaskGesture.h"
 #import "LCNPGuest.h"
+#import "LCNPDesktop.h"
 #import "LCNPCommon.h"
 
 #import <UIKit/UIKit.h>
