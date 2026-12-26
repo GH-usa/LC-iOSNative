@@ -40,6 +40,10 @@ static const NSTimeInterval kLCNPToastLife = 1.6;
 @property (nonatomic, weak) LCNPEdgeHandle *handle;
 @end
 
+@interface LCNPEdgeHandle (LCNPLayout)
+- (void)lcnpLayout;
+@end
+
 @implementation LCNPEdgeRootView
 - (void)layoutSubviews {
     [super layoutSubviews];
@@ -47,7 +51,7 @@ static const NSTimeInterval kLCNPToastLife = 1.6;
 }
 @end
 
-@interface LCNPEdgeHandle : NSObject <UIGestureRecognizerDelegate>
+@interface LCNPEdgeHandle () <UIGestureRecognizerDelegate>
 @property (nonatomic, strong) LCNPEdgeWindow *edgeWindow;
 @property (nonatomic, strong) LCNPEdgeRootView *rootView;
 @property (nonatomic, strong) UIView *hotView;
