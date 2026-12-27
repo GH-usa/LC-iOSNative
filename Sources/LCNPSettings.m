@@ -311,12 +311,13 @@ static void LCNPStabilizeAlertBackground(UIView *view) {
     [self setDouble:LCNPClamp(edge, 0, 1) forKey:@"module.beadEdge"];
 }
 + (CGFloat)beadSize {
-    // 0.05 宽 × 0.16 高（相对屏幕短边），压成近方形圆点，对应 LCSwitcher 的圆珠观感。
+    // 1.4.7.56：单位改回「点」。设置页六档是 28/34/40/46/54/64，以前被当比例系数
+    // 再乘屏宽，导致每档都渲染成 53~64pt 的粗珠。默认 34pt。
     return [self doubleForKey:@"module.beadSize"
-                 defaultValue:0.08 min:0.04 max:0.3];
+                 defaultValue:34.0 min:20.0 max:80.0];
 }
 + (void)setBeadSize:(CGFloat)size {
-    [self setDouble:LCNPClamp(size, 0.04, 0.3) forKey:@"module.beadSize"];
+    [self setDouble:LCNPClamp(size, 20.0, 80.0) forKey:@"module.beadSize"];
 }
 + (CGFloat)beadCenterY {
     return [self doubleForKey:@"module.beadCenterY"

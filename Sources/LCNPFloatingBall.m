@@ -851,16 +851,18 @@ static void LCNPInstallScreenTouchHook(BOOL observeGuestTouch) {
 // 微珠是 7 x 60 的贴边细条（LCSwitcher 折叠微珠的尺寸），经典球是正方形。
 - (CGSize)ballSize {
     if ([self beadMode]) {
-        // LCSwitcher 的珠子不是长条豆子：短边 8%，高度 ~0.16 屏宽、宽度按珠型放大
-        // （辉光/极光要留出光晕），最终渲染成一个带柔和阴影的小圆点。
+        // 1.4.7.56：beadSize 存的是「点」(设置页 28/34/40/46/54/64)，以前被当比例系数
+        // 再乘屏宽 1.55 → 28pt 渲染成 53pt、64 封顶 64，六档看起来几乎一样粗。
+        // 现在按点数直接用，老比例值（<1）折回点数保持兼容。
         CGFloat unit = MIN(CGRectGetWidth(self.window.bounds),
                            CGRectGetHeight(self.window.bounds));
-        CGFloat ratio = [LCNPSettings beadSize];
-        CGFloat height = unit * ratio * 1.55;
+        CGFloat raw = [LCNPSettings beadSize];
+        CGFloat diameter = (raw < 1.0) ? (unit * raw * 1.55) : raw;
+        diameter = LCNPClamp(diameter, 12.0, 80.0);
         NSInteger style = [LCNPSettings beadStyle];
         CGFloat mul = (style == LCNPBeadStyleNeonGlow ||
                        style == LCNPBeadStyleAuroraPill) ? 1.30 : 1.0;
-        return CGSizeMake(unit * ratio * mul, height * mul);
+        return CGSizeMake(diameter * mul, diameter * mul);
     }
     CGFloat diameter = [LCNPSettings floatingBallDiameter];
     return CGSizeMake(diameter, diameter);
