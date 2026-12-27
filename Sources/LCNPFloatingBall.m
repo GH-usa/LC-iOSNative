@@ -275,6 +275,10 @@ static IMP LCNPFloatingBallOriginalSendEventIMP = NULL;
 }
 
 - (void)installClassicFloatingBall {
+    // 悬浮球已取消（经典模式客体改用右边缘手势），不再挂观察者与建窗。
+    return;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunreachable-code"
     dispatch_async(dispatch_get_main_queue(), ^{
         @try {
             self.classicMode = YES;
@@ -319,7 +323,9 @@ static IMP LCNPFloatingBallOriginalSendEventIMP = NULL;
 }
 
 - (BOOL)shouldShow {
-    return [LCNPSettings floatingBallEnabled];
+    // 悬浮球已取消：回桌面/多任务统一交给右边缘向左滑的手势，
+    // 这里恒返回 NO，让显隐、闲置计时、触摸钩子全部走关闭分支。
+    return NO;
 }
 
 - (void)refreshVisibility {
@@ -444,9 +450,8 @@ static void LCNPInstallScreenTouchHook(BOOL observeGuestTouch) {
 }
 
 + (void)installLiveProcessTouchListener {
-    // 多任务客体进程：只旁听触摸发通知给宿主，不建管理器/界面。
-    LCNPFloatingBallIsLiveProcessListener = YES;
-    LCNPInstallScreenTouchHook(NO);
+    // 悬浮球已取消：多任务客体里不用再旁听触摸唤回球体。
+    return;
 }
 
 - (void)installScreenTouchHook {

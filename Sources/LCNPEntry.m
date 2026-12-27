@@ -18,10 +18,8 @@ static void LCNPEntryAttempt(void) {
             return;
         }
         if ([LCNPEnv isLiveProcess]) {
-            // LiveProcess（多任务客体）里不建桌面/悬浮球，只旁听触摸
-            // 跨进程通知宿主唤回闲置隐藏的悬浮球：客体触摸不进宿主
-            // 事件入口，不装这个在应用里摸任意处球不出来。
-            [LCNPFloatingBallManager installLiveProcessTouchListener];
+            // LiveProcess（多任务客体）里不建桌面，也不装右边缘手势：
+            // 这类客体的前台窗口属于宿主，手势由宿主窗口负责。
             // 视频自动暂停：播放器在客体进程里，宿主只按应用+容器
             // 发信号，这里暂停/恢复自己真正在播的视频。
             [LCNPGuestManager startGuestVideoAutoPauseClassic:NO];
@@ -45,7 +43,9 @@ static void LCNPEntryAttempt(void) {
         if ([LCNPEnv isClassicGuestProcess]) {
             [LCNPGuestManager startGuestVideoAutoPauseClassic:YES];
             [LCNPGuestManager startBackgroundKeepAlive];
-            [[LCNPFloatingBallManager sharedManager] installClassicFloatingBall];
+            // 悬浮球已取消：经典模式客体里改用右边缘向左滑回插件桌面，
+            // 手势窗口铺在自己的进程里，只吃右边缘一条热区。
+            [LCNPMultitaskGesture install];
             LCNPEntryInstalled = YES;
             return;
         }

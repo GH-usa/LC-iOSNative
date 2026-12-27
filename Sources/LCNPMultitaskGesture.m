@@ -377,7 +377,17 @@ static const NSTimeInterval kLCNPToastLife = 1.7;
         if ([manager isAppSwitcherPresented]) {
             [manager dismissAppSwitcher];
             handled = YES;
-        } else {
+        }
+        // 经典模式客体进程：自己没有桌面可露，要交给 LC 宿主退回桌面
+        // （原来这活由悬浮球按钮承担，悬浮球取消后改走手势）。
+        if (!handled && [LCNPEnv isClassicGuestProcess]) {
+            handled = [manager classicReturnHomeFromFloatingBall];
+            if (!handled) {
+                NSLog(@"[LCNPSwipe] classic return home not handled");
+            }
+            return;
+        }
+        if (!handled) {
             handled = [manager returnVisibleGuestToDesktop];
         }
     } @catch (NSException *exception) {
@@ -410,6 +420,11 @@ static const NSTimeInterval kLCNPToastLife = 1.7;
     BOOL opened = NO;
     @try {
         LCNPGuestManager *manager = [LCNPGuestManager sharedManager];
+        if ([LCNPEnv isClassicGuestProcess] && ![manager isAppSwitcherPresented]) {
+            // 经典模式客体里没有多任务可开，按住同样退回插件桌面。
+            [self lcnpGoHome];
+            return;
+        }
         if ([manager isAppSwitcherPresented]) {
             NSLog(@"[LCNPSwipe] switcher already presented, ignore");
             return;
