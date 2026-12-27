@@ -204,25 +204,25 @@ static NSArray<NSString *> *LCNPBeadEdgeTitles(void) {
             title = @"微珠尺寸";
             options = @[ @"28 pt", @"34 pt", @"40 pt", @"46 pt", @"54 pt", @"64 pt" ];
             current = [self lcnp_indexForValue:[LCNPSettings beadSize]
-                                       options:@[28, @34, @40, @46, @54, @64]];
+                                       options:@[@28, @34, @40, @46, @54, @64]];
             break;
         case LCNPBeadRowStroke:
             title = @"描边粗细";
             options = @[ @"0（无）", @"0.5 pt", @"1 pt", @"1.5 pt", @"2 pt", @"3 pt" ];
             current = [self lcnp_indexForValue:[LCNPSettings beadStroke]
-                                       options:@[0, @0.5, @1, @1.5, @2, @3]];
+                                       options:@[@0, @0.5, @1, @1.5, @2, @3]];
             break;
         case LCNPBeadRowOpacity:
             title = @"透明度";
             options = @[ @"15%", @"25%", @"35%", @"45%", @"60%", @"80%", @"100%" ];
             current = [self lcnp_indexForValue:[LCNPSettings beadOpacity]
-                                       options:@[0.15, @0.25, @0.35, @0.45, @0.6, @0.8, @1.0]];
+                                       options:@[@0.15, @0.25, @0.35, @0.45, @0.6, @0.8, @1.0]];
             break;
         case LCNPBeadRowCenterY:
             title = @"垂直位置";
             options = @[ @"15%", @"30%", @"40%", @"50%", @"60%", @"70%", @"85%" ];
             current = [self lcnp_indexForValue:[LCNPSettings beadCenterY]
-                                       options:@[0.15, @0.3, @0.4, @0.5, @0.6, @0.7, @0.85]];
+                                       options:@[@0.15, @0.3, @0.4, @0.5, @0.6, @0.7, @0.85]];
             break;
         default:
             return;
