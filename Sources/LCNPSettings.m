@@ -295,12 +295,47 @@ static void LCNPStabilizeAlertBackground(UIView *view) {
 + (void)setBeadOpacity:(CGFloat)opacity {
     [self setDouble:LCNPClamp(opacity, 0.15, 1.0) forKey:@"module.beadOpacity"];
 }
++ (CGFloat)beadStroke {
+    return [self doubleForKey:@"module.beadStroke"
+                defaultValue:0.38 min:0.0 max:1.0];
+}
++ (void)setBeadStroke:(CGFloat)value {
+    [self setDouble:LCNPClamp(value, 0.0, 1.0) forKey:@"module.beadStroke"];
+}
 + (NSInteger)beadEdge {
     return (NSInteger)round([self doubleForKey:@"module.beadEdge"
                                   defaultValue:0 min:0 max:1]);
 }
 + (void)setBeadEdge:(NSInteger)edge {
     [self setDouble:LCNPClamp(edge, 0, 1) forKey:@"module.beadEdge"];
+}
++ (CGFloat)beadSize {
+    // 0.05 宽 × 0.16 高（相对屏幕短边），压成近方形圆点，对应 LCSwitcher 的圆珠观感。
+    return [self doubleForKey:@"module.beadSize"
+                 defaultValue:0.08 min:0.04 max:0.3];
+}
++ (void)setBeadSize:(CGFloat)size {
+    [self setDouble:LCNPClamp(size, 0.04, 0.3) forKey:@"module.beadSize"];
+}
++ (CGFloat)beadCenterY {
+    return [self doubleForKey:@"module.beadCenterY"
+                 defaultValue:0.5 min:0.2 max:0.8];
+}
++ (void)setBeadCenterY:(CGFloat)y {
+    [self setDouble:LCNPClamp(y, 0.2, 0.8) forKey:@"module.beadCenterY"];
+}
++ (BOOL)beadPinnedRight {
+    return [self boolForKey:@"module.beadPinnedRight" defaultValue:YES];
+}
++ (void)setBeadPinnedRight:(BOOL)pinned {
+    [self setBool:pinned forKey:@"module.beadPinnedRight"];
+}
++ (BOOL)beadSwipeOpen {
+    // 边缘手势：向内滑出时是否直接把多任务/切换器拉开（LCSwitcher 的 edgeSwipe）。
+    return [self boolForKey:@"module.beadSwipeOpen" defaultValue:YES];
+}
++ (void)setBeadSwipeOpen:(BOOL)enabled {
+    [self setBool:enabled forKey:@"module.beadSwipeOpen"];
 }
 // 布局模式内存缓存：选完立即以缓存为准重建桌面，不等 defaults
 // 跨 suite 同步（宿主 appGroup 与 standard 可能读到旧值，表现为选了无效）。
@@ -11315,7 +11350,7 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
 
 - (NSInteger)tableView:(UITableView *)tableView
     numberOfRowsInSection:(NSInteger)section {
-    return 4;
+    return 6;
 }
 
 - (NSString *)tableView:(UITableView *)tableView
@@ -11376,6 +11411,32 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
                 cell.accessoryType = UITableViewCellAccessoryNone;
             }
             break;
+        case 4: {
+            cell.textLabel.text = @"微珠尺寸";
+            CGFloat side = MIN(UIScreen.mainScreen.bounds.size.width,
+                               UIScreen.mainScreen.bounds.size.height);
+            cell.detailTextLabel.text =
+                [NSString stringWithFormat:@"%ld pt",
+                    (long)lround(side * [LCNPSettings beadSize]
+                                 / 0.0178 * 7.0)];
+            if (edge) {
+                cell.textLabel.textColor = [UIColor tertiaryLabelColor];
+                cell.detailTextLabel.textColor = [UIColor tertiaryLabelColor];
+                cell.accessoryType = UITableViewCellAccessoryNone;
+            }
+            break;
+        }
+        case 5:
+            cell.textLabel.text = @"微珠描边";
+            cell.detailTextLabel.text =
+                [NSString stringWithFormat:@"%ld%%",
+                    (long)lround([LCNPSettings beadStroke] * 100)];
+            if (edge) {
+                cell.textLabel.textColor = [UIColor tertiaryLabelColor];
+                cell.detailTextLabel.textColor = [UIColor tertiaryLabelColor];
+                cell.accessoryType = UITableViewCellAccessoryNone;
+            }
+            break;
         default:
             cell.textLabel.text = @"边缘条位置";
             cell.detailTextLabel.text =
@@ -11393,7 +11454,8 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
 - (void)tableView:(UITableView *)tableView
     didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
-    if ([self lcnp_edgeMode] && (indexPath.row == 1 || indexPath.row == 2))
+    if ([self lcnp_edgeMode] &&
+        (indexPath.row >= 1 && indexPath.row <= 5))
         return;
 
     UIAlertController *sheet = [UIAlertController
@@ -11441,6 +11503,40 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
                                            style:UIAlertActionStyleDefault
                                          handler:^(UIAlertAction *a) {
                 [LCNPSettings setBeadOpacity:levels[i].doubleValue];
+                [weakSelf lcnp_apply];
+            }]];
+        }
+    } else if (indexPath.row == 4) {
+        CGFloat side = MIN(UIScreen.mainScreen.bounds.size.width,
+                           UIScreen.mainScreen.bounds.size.height);
+        NSArray<NSNumber *> *pts = @[ @5, @7, @10, @14 ];
+        CGFloat current = side * [LCNPSettings beadSize] / 0.0178 * 7.0;
+        for (NSNumber *pt in pts) {
+            BOOL hit = fabs(current - pt.doubleValue) < 1.0;
+            NSString *mark = hit ? @"✓ " : @"";
+            NSString *title = [NSString stringWithFormat:@"%@%ld pt", mark,
+                                                         (long)pt.integerValue];
+            [sheet addAction:[UIAlertAction
+                                 actionWithTitle:title
+                                           style:UIAlertActionStyleDefault
+                                         handler:^(UIAlertAction *a) {
+                [LCNPSettings setBeadSize:pt.doubleValue / 7.0 * 0.0178];
+                [weakSelf lcnp_apply];
+            }]];
+        }
+    } else if (indexPath.row == 5) {
+        NSArray<NSNumber *> *levels = @[ @0.0, @0.15, @0.25, @0.38, @0.6 ];
+        NSArray<NSString *> *names =
+            @[ @"无描边", @"极淡", @"淡", @"标准", @"明显" ];
+        CGFloat current = [LCNPSettings beadStroke];
+        for (NSInteger i = 0; i < (NSInteger)levels.count; i++) {
+            BOOL hit = fabs(current - levels[i].doubleValue) < 0.06;
+            NSString *mark = hit ? @"✓ " : @"";
+            [sheet addAction:[UIAlertAction
+                                 actionWithTitle:[mark stringByAppendingString:names[i]]
+                                           style:UIAlertActionStyleDefault
+                                         handler:^(UIAlertAction *a) {
+                [LCNPSettings setBeadStroke:levels[i].doubleValue];
                 [weakSelf lcnp_apply];
             }]];
         }

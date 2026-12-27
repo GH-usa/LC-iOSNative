@@ -68,6 +68,19 @@ typedef NS_ENUM(NSInteger, LCNPDesktopLayoutMode) {
 // 边缘手势作用边：0 = 右边缘（向左划），1 = 左边缘（向右划）。
 + (NSInteger)beadEdge;
 + (void)setBeadEdge:(NSInteger)edge;
+// 微珠尺寸（相对屏幕短边的比例，0.04~0.30）与纵向位置（0.2~0.8，0.5 = 居中）。
++ (CGFloat)beadSize;
++ (void)setBeadSize:(CGFloat)size;
++ (CGFloat)beadCenterY;
++ (void)setBeadCenterY:(CGFloat)y;
+// 微珠描边强度（0 = 无描边，1 = 满白）。
++ (CGFloat)beadStroke;
++ (void)setBeadStroke:(CGFloat)value;
+// 微珠贴哪条边（YES 右 / NO 左）与「向内划直接拉开切换器」。
++ (BOOL)beadPinnedRight;
++ (void)setBeadPinnedRight:(BOOL)pinned;
++ (BOOL)beadSwipeOpen;
++ (void)setBeadSwipeOpen:(BOOL)enabled;
 + (void)setFloatingBallDiameter:(CGFloat)diameter;
 + (void)setFloatingBallOpacity:(CGFloat)opacity;
 + (void)setFloatingBallIdleHideEnabled:(BOOL)enabled;

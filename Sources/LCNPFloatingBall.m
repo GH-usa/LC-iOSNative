@@ -151,13 +151,21 @@ enum { LCNPBeadStyleMinimalLine = 0, LCNPBeadStyleGlassCapsule,
        LCNPBeadStyleNeonGlow, LCNPBeadStyleObsidianDot,
        LCNPBeadStyleAuroraPill };
 
+/// 贴边微珠：LCSwitcher 的「折叠微珠」观感 ——
+/// 一条加压渐变（亮 → 半透明暗）、上下各一道细高光、边缘一条白色细描边，
+/// 整颗只有 5~8pt 宽，贴屏边露出一道发光的细条，向内滑出即拉出切换器。
+/// 形状随「微珠尺寸」在「细条 ↔ 圆珠」之间连续变化，圆珠时额外加一圈光晕。
 @interface LCNPBeadView : LCNPBallView
 @property (nonatomic, assign) NSInteger beadStyle;
 @property (nonatomic, assign) CGFloat beadOpacity;
-@property (nonatomic, strong) CAGradientLayer *bodyLayer;
+@property (nonatomic, assign) BOOL pinnedRight;
+/// 向内滑（离开边）超过这个距离就直接拉开切换器，对应 LCSwitcher 的 edgeSwipe。
+@property (nonatomic, assign) BOOL beadSwipeEnabled;
+@property (nonatomic, strong) CAGradientLayer *beadBodyLayer;
 @property (nonatomic, strong) CAGradientLayer *glowLayer;
-@property (nonatomic, strong) CAShapeLayer *rimLayer;
-@property (nonatomic, strong) CAGradientLayer *coreLayer;
+@property (nonatomic, strong) CAShapeLayer *beadRimLayer;
+@property (nonatomic, strong) CAGradientLayer *beadHighlightLayer;
+@property (nonatomic, assign) BOOL beadSwipeFired;
 - (void)refreshAppearance;
 @end
 
@@ -167,29 +175,50 @@ enum { LCNPBeadStyleMinimalLine = 0, LCNPBeadStyleGlassCapsule,
     if (self) {
         self.backgroundColor = UIColor.clearColor;
         self.layer.masksToBounds = NO;
+        // 由外到内：柔光 → 珠体 → 描边 → 高光（体系独立于台球那套 layer）。
         _glowLayer = [CAGradientLayer layer];
-        _glowLayer.startPoint = CGPointMake(0.5, 0.0);
-        _glowLayer.endPoint = CGPointMake(0.5, 1.0);
+        _glowLayer.type = kCAGradientLayerRadial;
+        _glowLayer.startPoint = CGPointMake(0.5, 0.5);
+        _glowLayer.endPoint = CGPointMake(1.0, 1.0);
         [self.layer addSublayer:_glowLayer];
-        _bodyLayer = [CAGradientLayer layer];
-        _bodyLayer.startPoint = CGPointMake(0.5, 0.0);
-        _bodyLayer.endPoint = CGPointMake(0.5, 1.0);
-        [self.layer addSublayer:_bodyLayer];
-        _rimLayer = [CAShapeLayer layer];
-        _rimLayer.fillColor = UIColor.clearColor.CGColor;
-        [self.layer addSublayer:_rimLayer];
-        _coreLayer = [CAGradientLayer layer];
-        _coreLayer.startPoint = CGPointMake(0.5, 0.0);
-        _coreLayer.endPoint = CGPointMake(0.5, 1.0);
-        [self.layer addSublayer:_coreLayer];
+        _beadBodyLayer = [CAGradientLayer layer];
+        _beadBodyLayer.startPoint = CGPointMake(0.5, 0.0);
+        _beadBodyLayer.endPoint = CGPointMake(0.5, 1.0);
+        [self.layer addSublayer:_beadBodyLayer];
+        _beadRimLayer = [CAShapeLayer layer];
+        _beadRimLayer.fillColor = UIColor.clearColor.CGColor;
+        [self.layer addSublayer:_beadRimLayer];
+        _beadHighlightLayer = [CAGradientLayer layer];
+        _beadHighlightLayer.startPoint = CGPointMake(0.5, 0.0);
+        _beadHighlightLayer.endPoint = CGPointMake(0.5, 1.0);
+        [self.layer addSublayer:_beadHighlightLayer];
         _beadStyle = LCNPBeadStyleMinimalLine;
-        _beadOpacity = 0.55;
+        _beadOpacity = 0.90;
+        _pinnedRight = YES;
+        _beadMoved = CGPointZero;
+        _beadSwipeFired = NO;
     }
     return self;
 }
 
+- (void)setBeadSwipeEnabled:(BOOL)enabled {
+    _beadSwipeEnabled = enabled;
+}
+
+// 命中区放大：珠子很小，手指摸边就得能抓住（比可见尺寸四周各外扩），
+// 但外扩区是全局窗口上的死区，所以控制在 ~16pt 内。
 - (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
-    return CGRectContainsPoint(CGRectInset(self.bounds, -24.0, -16.0), point);
+    return CGRectContainsPoint(CGRectInset(self.bounds, -16.0, -18.0), point);
+}
+
+- (void)setHighlighted:(BOOL)highlighted {
+    if (_highlighted == highlighted) return;
+    _highlighted = highlighted;
+    [UIView animateWithDuration:0.16 delay:0.0
+                        options:(UIViewAnimationOptionBeginFromCurrentState |
+                                 UIViewAnimationOptionAllowUserInteraction)
+                     animations:^{ [self refreshAppearance]; }
+                     completion:nil];
 }
 
 - (void)layoutSubviews {
@@ -197,90 +226,150 @@ enum { LCNPBeadStyleMinimalLine = 0, LCNPBeadStyleGlassCapsule,
     [self refreshAppearance];
 }
 
+- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    _beadMoved = CGPointZero;
+    _beadSwipeFired = NO;
+    [super touchesBegan:touches withEvent:event];
+}
+
+- (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    if (_beadSwipeEnabled && !_beadSwipeFired) {
+        UITouch *t = touches.anyObject;
+        if (t) {
+            CGPoint p = [t locationInView:self];
+            CGPoint s = [t previousLocationInView:self];
+            CGFloat dx = p.x - s.x;
+            // 只有「离开贴的那条边」才算向内划（右贴边 → dx<0；左贴边 → dx>0）。
+            BOOL inward = _pinnedRight ? (dx < 0) : (dx > 0);
+            if (inward) {
+                _beadMoved.x += dx;
+                CGFloat need = 24.0;
+                if (fabs(_beadMoved.x) >= need) {
+                    _beadSwipeFired = YES;
+                    [self endTrackingWithFiredSwipe];
+                    return;
+                }
+            }
+        }
+    }
+    [super touchesMoved:touches withEvent:event];
+}
+
 - (void)refreshAppearance {
     CGRect b = self.bounds;
     CGFloat w = b.size.width, h = b.size.height;
-    CGFloat inset = 0.0, radius = w * 0.5;
+    if (w < 1.0 || h < 1.0) return;
+
+    // LCSwitcher 观感：一颗带柔和光晕的圆珠，不是胶囊也不是细线。
+    // 光晕 / 珠体 / 高光三层叠在同一圆心，内缩由 gl 控制。
+    CGFloat unit = MIN(w, h);
     UIColor *top = nil, *bottom = nil, *glow = nil, *rim = nil;
-    CGFloat glowRadius = 0.0, rimWidth = 0.0, coreH = 0.0, coreA = 0.0;
+    CGFloat gl = 0.0, rimWidth = 0.5;
+
     switch (_beadStyle) {
         case LCNPBeadStyleGlassCapsule:
-            top = [UIColor colorWithWhite:1.0 alpha:0.24];
-            bottom = [UIColor colorWithWhite:1.0 alpha:0.07];
-            rim = [UIColor colorWithWhite:1.0 alpha:0.42];
-            rimWidth = 0.5; radius = 3.5; coreH = 12.0; coreA = 0.30;
+            // 玻璃珠：冷白半透，外圈一圈细光圈。
+            top = [UIColor colorWithWhite:0.97 alpha:0.92];
+            bottom = [UIColor colorWithWhite:0.80 alpha:0.55];
+            rim = [UIColor colorWithWhite:1.0 alpha:0.55];
+            glow = [UIColor colorWithWhite:1.0 alpha:0.30];
+            gl = unit * 0.10;
             break;
         case LCNPBeadStyleNeonGlow:
-            top = [UIColor colorWithRed:0.23 green:0.95 blue:1.00 alpha:0.96];
-            bottom = [UIColor colorWithRed:0.49 green:0.36 blue:1.00 alpha:0.88];
-            rim = [UIColor colorWithRed:0.70 green:0.96 blue:1.00 alpha:0.55];
-            rimWidth = 0.6; radius = 3.5; glowRadius = 9.0;
-            glow = [UIColor colorWithRed:0.30 green:0.80 blue:1.00 alpha:0.75];
-            coreH = 10.0; coreA = 0.35;
+            top = [UIColor colorWithRed:0.60 green:0.97 blue:1.00 alpha:1.0];
+            bottom = [UIColor colorWithRed:0.30 green:0.40 blue:1.00 alpha:0.95];
+            rim = [UIColor colorWithRed:0.80 green:0.99 blue:1.00 alpha:0.75];
+            glow = [UIColor colorWithRed:0.32 green:0.84 blue:1.00 alpha:0.85];
+            gl = unit * 0.16;
             break;
         case LCNPBeadStyleObsidianDot:
-            inset = 0.4;
-            top = [UIColor colorWithRed:0.14 green:0.14 blue:0.16 alpha:1.0];
-            bottom = [UIColor colorWithRed:0.03 green:0.03 blue:0.04 alpha:1.0];
-            rim = [UIColor colorWithWhite:1.0 alpha:0.20];
-            rimWidth = 0.5; radius = 3.0; coreH = 8.0; coreA = 0.55;
+            // 曜石：近乎黑的实体珠，只留一道白边。
+            top = [UIColor colorWithRed:0.28 green:0.28 blue:0.32 alpha:1.0];
+            bottom = [UIColor colorWithRed:0.03 green:0.03 blue:0.05 alpha:1.0];
+            rim = [UIColor colorWithWhite:1.0 alpha:0.34];
+            glow = [UIColor colorWithWhite:0.0 alpha:0.42];
+            gl = unit * 0.05;
             break;
         case LCNPBeadStyleAuroraPill:
-            top = [UIColor colorWithRed:0.30 green:0.95 blue:0.78 alpha:0.92];
-            bottom = [UIColor colorWithRed:1.00 green:0.44 blue:0.85 alpha:0.90];
-            rim = [UIColor colorWithWhite:1.0 alpha:0.30];
-            rimWidth = 0.5; radius = 3.5; glowRadius = 7.0;
-            glow = [UIColor colorWithRed:0.62 green:0.42 blue:1.00 alpha:0.65];
-            coreH = 14.0; coreA = 0.28;
+            // 极光：青→紫粉渐变，偏亮，适合配合深色壁纸。
+            top = [UIColor colorWithRed:0.38 green:0.98 blue:0.85 alpha:1.0];
+            bottom = [UIColor colorWithRed:0.95 green:0.44 blue:0.86 alpha:0.96];
+            rim = [UIColor colorWithWhite:1.0 alpha:0.40];
+            glow = [UIColor colorWithRed:0.62 green:0.44 blue:1.00 alpha:0.80];
+            gl = unit * 0.14;
             break;
         default: {
-            inset = (w - 2.6) * 0.5;
-            top = [UIColor colorWithWhite:1.0 alpha:0.92];
-            bottom = [UIColor colorWithWhite:0.82 alpha:0.42];
-            radius = 1.3; glowRadius = 4.0;
-            glow = [UIColor colorWithWhite:1.0 alpha:0.45];
-            coreH = 0.0;
+            // 极细亮线（默认）：LCSwitcher 的原味珠 —— 白亮小圆点 + 一层淡淡柔光，
+            // 在浅色/深色壁纸上都只留一个「点」的存在感。
+            top = [UIColor colorWithWhite:1.0 alpha:0.96];
+            bottom = [UIColor colorWithWhite:0.82 alpha:0.72];
+            rim = [UIColor colorWithWhite:1.0 alpha:0.42];
+            glow = [UIColor colorWithWhite:1.0 alpha:0.55];
+            gl = unit * 0.08;
             break;
         }
     }
-    if (_beadStyle == LCNPBeadStyleAuroraPill) {
-        _bodyLayer.colors = @[(id)top.CGColor,
-                              (id)[UIColor colorWithRed:0.48 green:0.44 blue:1.00 alpha:0.90].CGColor,
-                              (id)bottom.CGColor];
-        _bodyLayer.locations = @[@0.0, @0.45, @1.0];
-    } else {
-        _bodyLayer.colors = @[(id)top.CGColor, (id)bottom.CGColor];
-        _bodyLayer.locations = nil;
-    }
-    CGRect bodyRect = CGRectInset(b, inset, 1.0);
-    _bodyLayer.frame = bodyRect;
-    _bodyLayer.cornerRadius = radius;
-    _bodyLayer.cornerCurve = kCACornerCurveContinuous;
-    CGFloat glowPad = glowRadius;
-    _glowLayer.hidden = (glowRadius <= 0.0);
-    _glowLayer.frame = CGRectInset(bodyRect, -glowPad * 0.1, -glowPad);
-    _glowLayer.cornerRadius = radius + glowPad * 0.1;
+
+    _beadBodyLayer.colors = (_beadStyle == LCNPBeadStyleAuroraPill)
+        ? @[(id)top.CGColor,
+            (id)[UIColor colorWithRed:0.48 green:0.44 blue:1.00 alpha:0.92].CGColor,
+            (id)bottom.CGColor]
+        : @[(id)top.CGColor, (id)bottom.CGColor];
+    _beadBodyLayer.locations = (_beadStyle == LCNPBeadStyleAuroraPill)
+        ? @[@0.0, @0.45, @1.0] : nil;
+    CGRect bodyRect = CGRectInset(b, gl, gl);
+    _beadBodyLayer.frame = bodyRect;
+    _beadBodyLayer.cornerRadius = MIN(bodyRect.size.width, bodyRect.size.height) * 0.5;
+    _beadBodyLayer.cornerCurve = kCACornerCurveContinuous;
+
+    // 外圈柔光：圆环径向淡出，撑出「发光的一颗」而不是硬边圆。
+    _glowLayer.hidden = (glow == nil);
+    _glowLayer.frame = b;
+    _glowLayer.cornerRadius = unit * 0.5;
     _glowLayer.colors = @[(id)[glow colorWithAlphaComponent:0.0].CGColor,
-                          (id)[glow colorWithAlphaComponent:1.0].CGColor,
+                          (id)[glow colorWithAlphaComponent:0.85].CGColor,
                           (id)[glow colorWithAlphaComponent:0.0].CGColor];
-    _glowLayer.locations = @[@0.0, @0.5, @1.0];
-    _glowLayer.compositingFilter = nil;
-    _rimLayer.hidden = (rimWidth <= 0.0);
-    _rimLayer.path = [UIBezierPath bezierPathWithRoundedRect:CGRectInset(bodyRect, 0.25, 0.25)
-                                                cornerRadius:radius].CGPath;
-    _rimLayer.strokeColor = rim.CGColor;
-    _rimLayer.lineWidth = rimWidth;
-    _coreLayer.hidden = (coreH <= 0.0 || coreA <= 0.0);
-    _coreLayer.frame = CGRectMake(bodyRect.origin.x + (bodyRect.size.width - 1.2) * 0.5,
-                                  bodyRect.origin.y + 6.0, 1.2, MIN(coreH, h - 12.0));
-    _coreLayer.cornerRadius = 0.6;
-    _coreLayer.colors = @[(id)[UIColor colorWithWhite:1.0 alpha:0.0].CGColor,
-                          (id)[UIColor colorWithWhite:1.0 alpha:coreA].CGColor,
-                          (id)[UIColor colorWithWhite:1.0 alpha:0.0].CGColor];
-    _coreLayer.locations = @[@0.0, @0.5, @1.0];
-    self.alpha = MAX(0.12, MIN(1.0, _beadOpacity));
+    _glowLayer.locations = @[@0.0, @0.72, @1.0];
+
+    _beadRimLayer.hidden = (rim == nil);
+    _beadRimLayer.path = [UIBezierPath bezierPathWithOvalInRect:CGRectInset(bodyRect, 0.35, 0.35)].CGPath;
+    // 描边强度可调：0 = 完全去掉白边，1 = 满白（同时跟随珠径略加粗）。
+    CGFloat stroke = [LCNPSettings beadStroke];
+    if (rim == nil || stroke <= 0.001) {
+        _beadRimLayer.hidden = YES;
+    } else {
+        _beadRimLayer.hidden = NO;
+        CGFloat a = rim.CGColor ? CGColorGetAlpha(rim.CGColor) : 1.0;
+        _beadRimLayer.strokeColor =
+            [UIColor colorWithWhite:(_beadStyle == LCNPBeadStyleNeonGlow ? 0.9 : 1.0)
+                              alpha:a * stroke * 1.4].CGColor;
+        _beadRimLayer.lineWidth = rimWidth * (0.6 + stroke * 1.4);
+    }
+
+    // 高光：珠体上部一小片椭圆反光，按下时整颗略放大、反光变亮。
+    CGFloat hiA = (self.highlighted ? 0.95 : 0.62);
+    CGFloat hiW = bodyRect.size.width * 0.46;
+    CGFloat hiH = bodyRect.size.height * 0.30;
+    _beadHighlightLayer.hidden = NO;
+    _beadHighlightLayer.frame = CGRectMake(CGRectGetMidX(bodyRect) - hiW * 0.5,
+                                       CGRectGetMinY(bodyRect) + bodyRect.size.height * 0.16,
+                                       hiW, hiH);
+    _beadHighlightLayer.cornerRadius = hiH * 0.5;
+    _beadHighlightLayer.colors = @[(id)[UIColor colorWithWhite:1.0 alpha:hiA].CGColor,
+                               (id)[UIColor colorWithWhite:1.0 alpha:0.0].CGColor];
+    _beadHighlightLayer.locations = @[@0.0, @1.0];
+
+    CGFloat alpha = MAX(0.18, MIN(1.0, _beadOpacity));
+    if (self.highlighted) alpha = MIN(1.0, alpha + 0.25);
+    self.alpha = alpha;
+
+    // 按下微放大 + 抬起回弹，构成“抓得住”的手感。
+    CGFloat scale = self.highlighted ? 1.16 : 1.0;
+    self.transform = CGAffineTransformMakeScale(scale, scale);
 }
 @end
+
+#pragma mark - 闲置唤回
 
 /// 闲置隐藏后摸屏幕任意处唤回：悬浮窗口本身穿透、收不到别处触摸，
 /// 在 UIApplication 事件入口旁听 touchesBegan（不拦截、不改事件），
@@ -748,20 +837,44 @@ static void LCNPInstallScreenTouchHook(BOOL observeGuestTouch) {
 }
 
 - (CGFloat)ballDiameter {
-    if ([self beadMode]) return 7.0;
+    if ([self beadMode]) {
+        // 微珠尺寸走设置（屏短边比例），默认等价原来的 7pt（393pt 宽屏 → 0.0178）。
+        CGFloat side = MIN(UIScreen.mainScreen.bounds.size.width,
+                           UIScreen.mainScreen.bounds.size.height);
+        CGFloat d = side * [LCNPSettings beadSize] * 1.55;
+        return MAX(4.0, MIN(64.0, d));
+    }
     return [LCNPSettings floatingBallDiameter];
 }
 
 // 微珠是 7 x 60 的贴边细条（LCSwitcher 折叠微珠的尺寸），经典球是正方形。
 - (CGSize)ballSize {
-    if ([self beadMode]) return CGSizeMake(7.0, 60.0);
+    if ([self beadMode]) {
+        // LCSwitcher 的珠子不是长条豆子：短边 8%，高度 ~0.16 屏宽、宽度按珠型放大
+        // （辉光/极光要留出光晕），最终渲染成一个带柔和阴影的小圆点。
+        CGFloat unit = MIN(CGRectGetWidth(self.window.bounds),
+                           CGRectGetHeight(self.window.bounds));
+        CGFloat ratio = [LCNPSettings beadSize];
+        CGFloat height = unit * ratio * 1.55;
+        NSInteger style = [LCNPSettings beadStyle];
+        CGFloat mul = (style == LCNPBeadStyleNeonGlow ||
+                       style == LCNPBeadStyleAuroraPill) ? 1.30 : 1.0;
+        return CGSizeMake(unit * ratio * mul, height * mul);
+    }
     CGFloat diameter = [LCNPSettings floatingBallDiameter];
     return CGSizeMake(diameter, diameter);
 }
 
 // 贴边留白：微珠只用 2pt（贴住屏幕边缘），经典球用默认留白。
 - (CGFloat)ballEdgeMargin {
-    return [self beadMode] ? 2.0 : LCNPFloatingButtonEdgeMargin;
+    // 圆珠整颗都贴边露出（不是半潜进边缘），所以在边距外再退半颗球。
+    return [self beadMode] ? 0.0 : LCNPFloatingButtonEdgeMargin;
+}
+
+- (LCNPFloatingButtonEdge)effectiveEdge {
+    if (![self beadMode]) return self.edge;
+    return [LCNPSettings beadPinnedRight] ? LCNPFloatingButtonEdgeRight
+                                          : LCNPFloatingButtonEdgeLeft;
 }
 
 - (void)buildBall {
@@ -770,11 +883,13 @@ static void LCNPInstallScreenTouchHook(BOOL observeGuestTouch) {
     CGFloat diameter = size.width;
     LCNPBallView *ball;
     if (bead) {
-        // 折叠微珠：贴边细条，尺寸/样式照 LCSwitcher（7 x 60）。
+        // 折叠微珠：学 LCSwitcher 的贴边圆珠（大小/位置/珠型都在「微珠设置」里调）。
         LCNPBeadView *beadView = [[LCNPBeadView alloc]
             initWithFrame:CGRectMake(0, 0, size.width, size.height)];
         beadView.beadStyle = [LCNPSettings beadStyle];
         beadView.beadOpacity = [LCNPSettings beadOpacity];
+        beadView.pinnedRight = [LCNPSettings beadPinnedRight];
+        beadView.beadSwipeEnabled = [LCNPSettings beadSwipeOpen];
         ball = beadView;
         ball.isAccessibilityElement = YES;
         ball.accessibilityTraits = UIAccessibilityTraitButton;
@@ -932,6 +1047,8 @@ static void LCNPInstallScreenTouchHook(BOOL observeGuestTouch) {
         LCNPBeadView *bead = (LCNPBeadView *)self.ball;
         bead.beadStyle = [LCNPSettings beadStyle];
         bead.beadOpacity = [LCNPSettings beadOpacity];
+        bead.pinnedRight = [LCNPSettings beadPinnedRight];
+        bead.beadSwipeEnabled = [LCNPSettings beadSwipeOpen];
         if (fabs(size.width - self.appliedBallDiameter) > 0.5) {
             self.ball.bounds = CGRectMake(0, 0, size.width, size.height);
             if (!CGPointEqualToPoint(center, CGPointZero)) {
@@ -1037,6 +1154,12 @@ static void LCNPInstallScreenTouchHook(BOOL observeGuestTouch) {
     CGFloat maxX = MAX(minX, width - safe.right - margin - halfW);
     CGFloat minY = safe.top + margin + halfH;
     CGFloat maxY = MAX(minY, height - safe.bottom - margin - halfH);
+    if ([self beadMode]) {
+        CGFloat beadRatio = [LCNPSettings beadCenterY];
+        CGFloat cy = LCNPClamp(height * beadRatio, minY, maxY);
+        return (edge == LCNPFloatingButtonEdgeLeft)
+            ? CGPointMake(minX, cy) : CGPointMake(maxX, cy);
+    }
     switch (edge) {
         case LCNPFloatingButtonEdgeLeft:
             return CGPointMake(minX, LCNPClamp(height * ratio, minY, maxY));
@@ -1051,7 +1174,7 @@ static void LCNPInstallScreenTouchHook(BOOL observeGuestTouch) {
 }
 
 - (CGRect)ballRestFrame {
-    CGPoint center = [self restCenterForEdge:self.edge ratio:self.edgeRatio];
+    CGPoint center = [self restCenterForEdge:[self effectiveEdge] ratio:self.edgeRatio];
     CGSize size = [self ballSize];
     if (self.idleStage == LCNPFloatingBallIdleStageEdgePeek &&
         [LCNPSettings floatingBallIdleHideEnabled] &&
@@ -1322,6 +1445,18 @@ static const NSTimeInterval LCNPBallDoubleTapWindow = 0.32;
     if (![[LCNPGuestManager sharedManager] closeAllGuestsAndReturnDesktop]) {
         [[LCNPDesktopManager sharedManager] showDesktopFromFloatingBall];
     }
+}
+
+/// 珠子上向内划达标：停掉拖动，落边，并直接拉开切换器（LCSwitcher edgeSwipe 观感）。
+- (void)endTrackingWithFiredSwipe {
+    self.panning = NO;
+    self.highlighted = NO;
+    [self layoutBallAnimated:YES];
+    [self collapseDockAnimated:NO];
+    self.interactionCount++;
+    [self scheduleIdleHide];
+    [[NSNotificationCenter defaultCenter] postNotificationName:LCNPGuestSwitcherSwipeNotification
+                                                        object:nil];
 }
 
 - (void)beginPanAtPoint:(CGPoint)point {
