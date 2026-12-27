@@ -1,0 +1,80 @@
+== compile ==
+-- Sources/LCNPBeadSettings.m
+-- Sources/LCNPCommon.m
+-- Sources/LCNPDataPages.m
+-- Sources/LCNPDesktop.m
+Sources/LCNPDesktop.m:2810:13: warning: object of type 'NSObject<NSCoding> * _Nonnull' is not compatible with array element type 'UIView *' [-Wobjc-literal-conversion]
+ 2810 |             self.view ?: [NSNull null],
+      |             ^~~~~~~~~~~~~~~~~~~~~~~~~~
+Sources/LCNPDesktop.m:2811:13: warning: object of type 'NSObject<NSCoding> * _Nonnull' is not compatible with array element type 'UIView *' [-Wobjc-literal-conversion]
+ 2811 |             self.wallpaperView ?: [NSNull null],
+      |             ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Sources/LCNPDesktop.m:2812:13: warning: object of type 'NSObject<NSCoding> * _Nonnull' is not compatible with array element type 'UIView *' [-Wobjc-literal-conversion]
+ 2812 |             self.contentView ?: [NSNull null],
+      |             ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Sources/LCNPDesktop.m:2813:13: warning: object of type 'NSObject<NSCoding> * _Nonnull' is not compatible with array element type 'UIView *' [-Wobjc-literal-conversion]
+ 2813 |             self.scrollView ?: [NSNull null],
+      |             ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Sources/LCNPDesktop.m:2814:13: warning: object of type 'NSObject<NSCoding,NSSecureCoding> * _Nonnull' is not compatible with array element type 'UIView *' [-Wobjc-literal-conversion]
+ 2814 |             self.dockView ?: [NSNull null],
+      |             ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Sources/LCNPDesktop.m:2815:13: warning: object of type 'NSObject<NSCoding> * _Nonnull' is not compatible with array element type 'UIView *' [-Wobjc-literal-conversion]
+ 2815 |             self.searchPillView ?: [NSNull null],
+      |             ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Sources/LCNPDesktop.m:2816:13: warning: object of type 'NSObject<NSCoding> * _Nonnull' is not compatible with array element type 'UIView *' [-Wobjc-literal-conversion]
+ 2816 |             self.pageControl ?: [NSNull null],
+      |             ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Sources/LCNPDesktop.m:2817:13: warning: object of type 'NSObject<NSCoding> * _Nonnull' is not compatible with array element type 'UIView *' [-Wobjc-literal-conversion]
+ 2817 |             self.appCountView ?: [NSNull null],
+      |             ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+8 warnings generated.
+-- Sources/LCNPEntry.m
+-- Sources/LCNPFloatingBall.m
+Sources/LCNPFloatingBall.m:199:9: error: use of undeclared identifier '_beadMoved'
+  199 |         _beadMoved = CGPointZero;
+      |         ^~~~~~~~~~
+Sources/LCNPFloatingBall.m:216:9: error: use of undeclared identifier '_highlighted'; did you mean 'highlighted'?
+  216 |     if (_highlighted == highlighted) return;
+      |         ^~~~~~~~~~~~
+      |         highlighted
+Sources/LCNPFloatingBall.m:215:30: note: 'highlighted' declared here
+  215 | - (void)setHighlighted:(BOOL)highlighted {
+      |                              ^
+Sources/LCNPFloatingBall.m:216:22: warning: self-comparison always evaluates to true [-Wtautological-compare]
+  216 |     if (_highlighted == highlighted) return;
+      |                      ^
+Sources/LCNPFloatingBall.m:217:5: error: use of undeclared identifier '_highlighted'; did you mean 'highlighted'?
+  217 |     _highlighted = highlighted;
+      |     ^~~~~~~~~~~~
+      |     highlighted
+Sources/LCNPFloatingBall.m:215:30: note: 'highlighted' declared here
+  215 | - (void)setHighlighted:(BOOL)highlighted {
+      |                              ^
+Sources/LCNPFloatingBall.m:231:5: error: use of undeclared identifier '_beadMoved'
+  231 |     _beadMoved = CGPointZero;
+      |     ^~~~~~~~~~
+Sources/LCNPFloatingBall.m:246:17: error: use of undeclared identifier '_beadMoved'
+  246 |                 _beadMoved.x += dx;
+      |                 ^~~~~~~~~~
+Sources/LCNPFloatingBall.m:248:26: error: use of undeclared identifier '_beadMoved'
+  248 |                 if (fabs(_beadMoved.x) >= need) {
+      |                          ^~~~~~~~~~
+Sources/LCNPFloatingBall.m:250:27: error: no visible @interface for 'LCNPBeadView' declares the selector 'endTrackingWithFiredSwipe'
+  250 |                     [self endTrackingWithFiredSwipe];
+      |                      ~~~~ ^~~~~~~~~~~~~~~~~~~~~~~~~
+Sources/LCNPFloatingBall.m:351:25: error: no getter method for read from property
+  351 |     CGFloat hiA = (self.highlighted ? 0.95 : 0.62);
+      |                    ~~~~~^~~~~~~~~~~
+Sources/LCNPFloatingBall.m:364:14: error: no getter method for read from property
+  364 |     if (self.highlighted) alpha = MIN(1.0, alpha + 0.25);
+      |         ~~~~~^~~~~~~~~~~
+Sources/LCNPFloatingBall.m:368:26: error: no getter method for read from property
+  368 |     CGFloat scale = self.highlighted ? 1.16 : 1.0;
+      |                     ~~~~~^~~~~~~~~~~
+Sources/LCNPFloatingBall.m:1456:10: error: property 'highlighted' not found on object of type 'LCNPFloatingBallManager *'
+ 1456 |     self.highlighted = NO;
+      |          ^
+Sources/LCNPFloatingBall.m:1459:10: error: property 'interactionCount' not found on object of type 'LCNPFloatingBallManager *'
+ 1459 |     self.interactionCount++;
+      |          ^
+1 warning and 12 errors generated.

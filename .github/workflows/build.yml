@@ -1,0 +1,96 @@
+name: Build dylib
+
+# 产物：artifact（需登录下载）+ Release lc-latest（匿名可下）。
+on:
+  # 只保留手动触发：日常构建走 build-linux.yml（ubuntu runner 不排队）。
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    # 用 Intel 版 macOS runner：arm64（macos-latest）排队常年拿不到机，
+    # 而 xcrun --sdk iphoneos clang -arch arm64 交叉编译在 Intel 机器上同样可用。
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Toolchain check
+        run: |
+          xcodebuild -version
+          echo "iphoneos SDK: $(xcrun --sdk iphoneos --show-sdk-path)"
+          xcrun --sdk iphoneos clang --version
+
+      - name: Read and validate VERSION
+        id: version
+        run: |
+          VERSION="$(tr -d '[:space:]' < VERSION)"
+          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+(\.[0-9]+)*$'; then
+            echo "::error::VERSION 格式不对：'$VERSION'（应为如 0.1 的数字版本号）"
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Building LC-iOSNative v$VERSION"
+
+      - name: Build dylib
+        run: bash scripts/build.sh
+
+      - name: Report build errors
+        if: failure()
+        run: |
+          {
+            echo "## Build failed"
+            echo ""
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ -f logs/build.log ]; then
+            grep -E 'error:' logs/build.log | head -n 20 | while IFS= read -r line; do
+              echo "::error::$line"
+              echo "$line" >> "$GITHUB_STEP_SUMMARY"
+            done
+          else
+            echo "::error::logs/build.log 不存在，构建在写日志前就失败了"
+            echo "logs/build.log 不存在" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Verify Mach-O
+        run: python3 scripts/verify_macho.py "dist/LC-iOSNative_v${{ steps.version.outputs.version }}.dylib"
+
+      - name: SHA256
+        run: |
+          cd dist
+          shasum -a 256 "LC-iOSNative_v${{ steps.version.outputs.version }}.dylib" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LC-iOSNative_v${{ steps.version.outputs.version }}_run${{ github.run_number }}
+          path: |
+            dist/*.dylib
+            dist/SHA256SUMS.txt
+            logs/build.log
+          if-no-files-found: error
+
+      # artifact 需要登录才能下载，所以再挂一份到 Release（匿名可下）：
+      # https://github.com/GH-usa/LC-iOSNative/releases/download/lc-latest/...
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          V="$(tr -d '[:space:]' < VERSION)"
+          gh release create lc-latest --title "LC-iOSNative 最新构建" \
+            --notes "v$V build ${{ github.run_number }}（${{ github.sha }}）" --latest=false 2>/dev/null || true
+          cp "dist/LC-iOSNative_v$V.dylib" dist/LC-iOSNative-latest.dylib
+          gh release upload lc-latest "dist/LC-iOSNative_v$V.dylib" dist/LC-iOSNative-latest.dylib dist/SHA256SUMS.txt --clobber
+# retrigger 1623 - 1
+# retrigger 2
+# retrigger 4 0903

@@ -1,0 +1,6 @@
+dist/
+logs/
+build/
+.DS_Store
+*.dylib
+__pycache__/

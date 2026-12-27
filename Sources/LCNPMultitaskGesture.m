@@ -1,0 +1,481 @@
+// LCNPMultitaskGesture.m
+// 右边缘左滑手势：松手 → 回主页；滑出去后按住停顿 → 打开多任务（像 iOS 上滑回主屏 / 停顿进多任务）。
+//
+// 设计要点：
+// 1. 只建一条贴右边的透明热区（26pt），窗口 hitTest 之外一律穿透，
+//    所以除最右这一条以外，桌面/客体的触摸完全不受影响。
+// 2. 双识别器：UIScreenEdgePanGestureRecognizer(Right) 负责标准边缘起手，
+//    UIPanGestureRecognizer 兜底（部分场景系统边缘手势会先吃掉）。
+//    只认“向左”：起手往右或竖向优先时不接管。
+// 3. 越过阈值只“武装”不动作：继续按住 0.5s → presentAppSwitcher（多任务）；
+//    这期间松手 → 收起当前客体回插件主页。没有运行中客体时多任务弹提示。
+// 4. 手势窗口无任何可见控件，只有提示文案需要显示。
+
+#import "LCNPMultitaskGesture.h"
+#import "LCNPGuest.h"
+#import "LCNPDesktop.h"
+#import "LCNPCommon.h"
+
+#import <UIKit/UIKit.h>
+#import <QuartzCore/QuartzCore.h>
+
+// 热区：只挡最右这一条，其余触摸原样穿透给下面的窗口。
+static const CGFloat kLCNPHotWidth = 34.0;
+static const CGFloat kLCNPEdgeBleed = 10.0;  // 往屏幕外多留一点，贴边起手更稳
+// 判定阈值（向左为负）
+static const CGFloat kLCNPTriggerDistance = 52.0;  // 直接够这个距离就算
+static const CGFloat kLCNPQuickDistance = 24.0;    // 距离够一点 + 快甩也算
+static const CGFloat kLCNPQuickVelocity = 430.0;
+static const CGFloat kLCNPReleaseDistance = 34.0;  // 松手时的兜底判定
+static const CGFloat kLCNPReleaseVelocity = 320.0;
+static const CGFloat kLCNPDisarmDistance = 22.0;   // 又滑回边缘以内 → 撤销本次手势
+static const NSTimeInterval kLCNPHoldDelay = 0.5;  // 越过阈值后按住这么久 → 多任务（松手 → 回主页）
+static const NSTimeInterval kLCNPCooldown = 0.7;
+static const NSTimeInterval kLCNPToastLife = 1.7;
+
+#pragma mark - 窗口
+
+@class LCNPMultitaskGesture;
+
+@interface LCNPMultitaskWindow : UIWindow
+@property (nonatomic, weak) UIView *lcnpHotView;
+@end
+
+@implementation LCNPMultitaskWindow
+
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    UIView *hot = self.lcnpHotView;
+    if (self.hidden || self.alpha <= 0.01) return nil;
+    if (!hot || hot.hidden || !hot.window || !hot.userInteractionEnabled) {
+        return nil;
+    }
+    CGPoint local = [self convertPoint:point toView:hot];
+    if (!CGRectContainsPoint(hot.bounds, local)) return nil;
+    return [super hitTest:point withEvent:event];
+}
+
+@end
+
+@interface LCNPMultitaskRootView : UIView
+@property (nonatomic, weak) LCNPMultitaskGesture *owner;
+@end
+
+@interface LCNPMultitaskGesture (LCNPLayout)
+- (void)lcnpLayout;
+@end
+
+@implementation LCNPMultitaskRootView
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    [self.owner lcnpLayout];
+}
+
+@end
+
+#pragma mark - 主类
+
+@interface LCNPMultitaskGesture () <UIGestureRecognizerDelegate>
+@property (nonatomic, strong) LCNPMultitaskWindow *gestureWindow;
+@property (nonatomic, strong) LCNPMultitaskRootView *rootView;
+@property (nonatomic, strong) UIView *hotView;
+@property (nonatomic, strong) UILabel *toastLabel;
+@property (nonatomic, strong) UIScreenEdgePanGestureRecognizer *edgePan;
+@property (nonatomic, strong) UIPanGestureRecognizer *pan;
+@property (nonatomic, assign) BOOL fired;
+@property (nonatomic, assign) BOOL armed;
+@property (nonatomic, assign) NSInteger holdToken;
+@property (nonatomic, weak) UIGestureRecognizer *activeRecognizer;
+@property (nonatomic, assign) BOOL busy;
+@property (nonatomic, assign) BOOL hintShown;
+@property (nonatomic, assign) NSInteger retries;
++ (instancetype)shared;
+- (void)lcnpLayout;
+- (void)lcnpSetupIfNeeded;
+- (void)lcnpInstallGestures;
+- (UIWindowScene *)lcnpScene;
+- (void)lcnpOnActivate;
+- (void)lcnpHandleSwipe:(UIPanGestureRecognizer *)g;
+- (void)lcnpFire;
+- (void)lcnpScheduleSwitcherHold;
+- (void)lcnpGoHome;
+- (void)lcnpShowToast:(NSString *)text;
+- (void)lcnpHideToast;
+@end
+
+@implementation LCNPMultitaskGesture
+
++ (instancetype)shared {
+    static LCNPMultitaskGesture *g = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ g = [LCNPMultitaskGesture new]; });
+    return g;
+}
+
++ (BOOL)isInstalled {
+    return [LCNPMultitaskGesture shared].gestureWindow != nil;
+}
+
++ (void)install {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        LCNPMultitaskGesture *g = [LCNPMultitaskGesture shared];
+        [g lcnpSetupIfNeeded];
+        NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+        [nc removeObserver:g name:UIApplicationDidBecomeActiveNotification object:nil];
+        [nc addObserver:g selector:@selector(lcnpOnActivate)
+                   name:UIApplicationDidBecomeActiveNotification object:nil];
+        [nc removeObserver:g name:UISceneDidActivateNotification object:nil];
+        [nc addObserver:g selector:@selector(lcnpOnActivate)
+                   name:UISceneDidActivateNotification object:nil];
+    });
+}
+
+- (UIWindowScene *)lcnpScene {
+    UIWindowScene *fallback = nil;
+    for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
+        if (![s isKindOfClass:[UIWindowScene class]]) continue;
+        UIWindowScene *ws = (UIWindowScene *)s;
+        if (ws.activationState == UISceneActivationStateForegroundActive) return ws;
+        if (ws.activationState == UISceneActivationStateForegroundInactive && !fallback) {
+            fallback = ws;
+        }
+    }
+    return fallback;
+}
+
+- (void)lcnpOnActivate {
+    if (self.gestureWindow) {
+        // 激活回来时重新压一遍层级：别家插件的边缘窗、LC 自己的切换器窗口
+        // 都可能在我们之后上屏，把右侧那条触摸抢走。
+        self.gestureWindow.windowLevel = UIWindowLevelAlert + 500.0;
+        self.gestureWindow.hidden = NO;
+        [self lcnpLayout];
+    } else {
+        [self lcnpSetupIfNeeded];
+    }
+}
+
+- (void)lcnpSetupIfNeeded {
+    if (self.gestureWindow) { self.gestureWindow.hidden = NO; return; }
+
+    UIWindowScene *scene = [self lcnpScene];
+    if (!scene && self.retries < 240) {
+        self.retries += 1;
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ [weakSelf lcnpSetupIfNeeded]; });
+        return;
+    }
+    if (!scene) { NSLog(@"[LCNPSwipe] no window scene, give up"); return; }
+
+    CGRect bounds = scene.coordinateSpace.bounds;
+    if (CGRectIsEmpty(bounds)) bounds = [UIScreen mainScreen].bounds;
+
+    LCNPMultitaskRootView *root = [[LCNPMultitaskRootView alloc] initWithFrame:bounds];
+    root.backgroundColor = [UIColor clearColor];
+    root.owner = self;
+    self.rootView = root;
+
+    UIView *hot = [[UIView alloc] initWithFrame:CGRectZero];
+    hot.backgroundColor = [UIColor clearColor];
+    hot.userInteractionEnabled = YES;
+    [root addSubview:hot];
+    self.hotView = hot;
+
+    UILabel *toast = [[UILabel alloc] initWithFrame:CGRectZero];
+    toast.backgroundColor = [UIColor colorWithWhite:0.06 alpha:0.82];
+    toast.textColor = [UIColor colorWithWhite:1.0 alpha:0.95];
+    toast.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightMedium];
+    toast.textAlignment = NSTextAlignmentCenter;
+    toast.layer.cornerRadius = 11.0;
+    toast.layer.masksToBounds = YES;
+    toast.adjustsFontSizeToFitWidth = YES;
+    toast.minimumScaleFactor = 0.8;
+    toast.hidden = YES;
+    toast.alpha = 0.0;
+    toast.userInteractionEnabled = NO;
+    [root addSubview:toast];
+    self.toastLabel = toast;
+
+    UIViewController *vc = [UIViewController new];
+    vc.view = root;
+
+    LCNPMultitaskWindow *win = [[LCNPMultitaskWindow alloc] initWithWindowScene:scene];
+    win.frame = bounds;
+    // 层级要高过插件自带桌面（Normal+1）、悬浮球（StatusBar+2）以及同装的其他插件边缘窗，
+    // 否则右侧那条触摸会先被别人的窗口吃掉。
+    win.windowLevel = UIWindowLevelAlert + 500.0;
+    win.backgroundColor = [UIColor clearColor];
+    win.opaque = NO;
+    win.rootViewController = vc;
+    win.lcnpHotView = hot;
+    win.hidden = NO;
+    self.gestureWindow = win;
+
+    [self lcnpInstallGestures];
+    [self lcnpLayout];
+    NSLog(@"[LCNPSwipe] installed, bounds=%@", NSStringFromCGRect(bounds));
+
+    NSUserDefaults *defaults = [LCNPEnv pluginDefaults];
+    NSString *hintKey =
+        [LCNPDefaultsPrefix stringByAppendingString:@"homeSwipeHintShown"];
+    if (defaults != nil && ![defaults boolForKey:hintKey]) {
+        [defaults setBool:YES forKey:hintKey];
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.6 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            LCNPMultitaskGesture *s = weakSelf;
+            if (s == nil || s.hintShown || !s.toastLabel.hidden) return;
+            s.hintShown = YES;
+            [s lcnpShowToast:@"右边缘左滑回桌面 · 按住停顿打开多任务"];
+        });
+    }
+}
+
+- (void)lcnpLayout {
+    if (!self.rootView || !self.hotView || !self.toastLabel) return;
+    CGRect b = self.rootView.bounds;
+    CGFloat W = b.size.width, H = b.size.height;
+    if (W < 1.0 || H < 1.0) return;
+
+    // 热区只占最右一条；右侧多给一点，贴边起手不丢触摸。
+    self.hotView.frame = CGRectMake(W - kLCNPHotWidth, 0,
+                                    kLCNPHotWidth + kLCNPEdgeBleed, H);
+    CGFloat tw = MIN(320.0, W - 40.0);
+    self.toastLabel.frame = CGRectMake((W - tw) / 2.0, H - 130.0, tw, 34.0);
+}
+
+- (void)lcnpInstallGestures {
+    UIView *hot = self.hotView;
+    if (!hot) return;
+
+    UIScreenEdgePanGestureRecognizer *edgePan =
+        [[UIScreenEdgePanGestureRecognizer alloc] initWithTarget:self
+                                                          action:@selector(lcnpHandleSwipe:)];
+    edgePan.edges = UIRectEdgeRight;
+    edgePan.maximumNumberOfTouches = 1;
+    edgePan.cancelsTouchesInView = NO;
+    edgePan.delegate = self;
+    [hot addGestureRecognizer:edgePan];
+    self.edgePan = edgePan;
+
+    UIPanGestureRecognizer *pan =
+        [[UIPanGestureRecognizer alloc] initWithTarget:self
+                                                action:@selector(lcnpHandleSwipe:)];
+    pan.maximumNumberOfTouches = 1;
+    pan.cancelsTouchesInView = NO;
+    pan.delegate = self;
+    [hot addGestureRecognizer:pan];
+    self.pan = pan;
+}
+
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)g {
+    if (g == self.edgePan || g == self.pan) {
+        // 只卡“起手点在最右热区里”，方向留给 handleSwipe 判断：
+        // shouldBegin 阶段 translation 经常还是 0 或带一点抖动，
+        // 在这里筛方向会把正常手势误杀（旧版“滑了没反应”多半是这来的）。
+        CGPoint p = [g locationInView:self.hotView];
+        if (!CGRectContainsPoint(self.hotView.bounds, p)) return NO;
+        if (g.numberOfTouches > 1) return NO;
+        return YES;
+    }
+    return YES;
+}
+
+#pragma mark - 触发
+
+- (void)lcnpHandleSwipe:(UIPanGestureRecognizer *)g {
+    CGPoint t = [g translationInView:self.hotView];
+    CGPoint v = [g velocityInView:self.hotView];
+
+    if (g.state == UIGestureRecognizerStateBegan) {
+        if (self.activeRecognizer != nil && self.activeRecognizer != g) return;
+        self.activeRecognizer = g;
+        self.fired = NO;
+        self.armed = NO;
+        self.holdToken += 1;                        // 取消上一次残留的停顿计时
+        return;
+    }
+    if (self.activeRecognizer != g) return;         // 另一个识别器接管了，忽略
+
+    if (g.state == UIGestureRecognizerStateChanged) {
+        if (self.fired) return;
+        if (fabs(t.x) < fabs(t.y) * 1.15) return;   // 跑偏成竖向，不认
+
+        if (!self.armed) {
+            BOOL crossed = (t.x <= -kLCNPTriggerDistance) ||
+                           (t.x <= -kLCNPQuickDistance && v.x <= -kLCNPQuickVelocity);
+            if (!crossed) return;
+            self.armed = YES;
+            NSLog(@"[LCNPSwipe] armed dx=%.1f vx=%.1f", t.x, v.x);
+            // 越过阈值后不立即动作：按住 → 多任务；松手 → 回主页。
+            [self lcnpScheduleSwitcherHold];
+            return;
+        }
+        if (t.x > -kLCNPDisarmDistance) {           // 滑出去又退回边缘：撤销
+            self.armed = NO;
+            self.holdToken += 1;
+            NSLog(@"[LCNPSwipe] disarm dx=%.1f", t.x);
+        }
+        return;
+    }
+
+    if (g.state == UIGestureRecognizerStateEnded ||
+        g.state == UIGestureRecognizerStateCancelled ||
+        g.state == UIGestureRecognizerStateFailed) {
+        self.activeRecognizer = nil;
+        self.holdToken += 1;                        // 松手即取消停顿计时
+        BOOL wasArmed = self.armed;
+        self.armed = NO;
+        if (self.fired) return;                     // 多任务已在按住时打开
+        if (g.state == UIGestureRecognizerStateEnded &&
+            (wasArmed ||
+             (t.x <= -kLCNPReleaseDistance &&
+              v.x <= -kLCNPReleaseVelocity &&
+              fabs(t.x) >= fabs(t.y) * 1.15))) {
+            self.fired = YES;
+            NSLog(@"[LCNPSwipe] go home dx=%.1f vx=%.1f", t.x, v.x);
+            [self lcnpGoHome];
+        }
+    }
+}
+
+/// 越过阈值后继续按住 kLCNPHoldDelay 秒 → 打开多任务（像 iOS 上滑后停顿）。
+- (void)lcnpScheduleSwitcherHold {
+    self.holdToken += 1;
+    NSInteger token = self.holdToken;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kLCNPHoldDelay * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) self = weakSelf;
+        if (self == nil || self.holdToken != token || self.fired) return;
+        self.fired = YES;
+        NSLog(@"[LCNPSwipe] hold fired -> switcher");
+        [self lcnpFire];
+    });
+}
+
+/// 右边缘左滑松手：回到插件主页。
+- (void)lcnpGoHome {
+    if (self.busy) return;
+    self.busy = YES;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kLCNPCooldown * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ weakSelf.busy = NO; });
+
+    @try {
+        UIImpactFeedbackGenerator *gen =
+            [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+        [gen prepare];
+        [gen impactOccurred];
+    } @catch (NSException *exception) {
+    }
+
+    BOOL handled = NO;
+    @try {
+        LCNPGuestManager *manager = [LCNPGuestManager sharedManager];
+        if ([manager isAppSwitcherPresented]) {
+            [manager dismissAppSwitcher];
+            handled = YES;
+        }
+        // 经典模式客体进程：自己没有桌面可露，要交给 LC 宿主退回桌面
+        // （原来这活由悬浮球按钮承担，悬浮球取消后改走手势）。
+        if (!handled && [LCNPEnv isClassicGuestProcess]) {
+            handled = [manager classicReturnHomeFromFloatingBall];
+            if (!handled) {
+                NSLog(@"[LCNPSwipe] classic return home not handled");
+            }
+            return;
+        }
+        if (!handled) {
+            handled = [manager returnVisibleGuestToDesktop];
+        }
+    } @catch (NSException *exception) {
+        NSLog(@"[LCNPSwipe] go home failed: %@", exception);
+    }
+    if (!handled) {
+        @try {
+            [[LCNPDesktopManager sharedManager] showDesktopFromFloatingBall];
+        } @catch (NSException *exception) {
+            NSLog(@"[LCNPSwipe] show desktop failed: %@", exception);
+        }
+    }
+}
+
++ (void)lcnpHandleSwitcherSwipeRequest {
+    @try {
+        LCNPGuestManager *manager = [LCNPGuestManager sharedManager];
+        if ([manager isAppSwitcherPresented]) return;
+        if (![manager presentAppSwitcher]) {
+            NSLog(@"[LCNPSwipe] bead swipe: nothing to present");
+        }
+    } @catch (NSException *exception) {
+        NSLog(@"[LCNPSwipe] bead swipe failed: %@", exception);
+    }
+}
+
+- (void)lcnpFire {
+    if (self.busy) return;
+    self.busy = YES;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kLCNPCooldown * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ weakSelf.busy = NO; });
+
+    @try {
+        UIImpactFeedbackGenerator *gen =
+            [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+        [gen prepare];
+        [gen impactOccurred];
+    } @catch (NSException *exception) {
+    }
+
+    BOOL opened = NO;
+    @try {
+        LCNPGuestManager *manager = [LCNPGuestManager sharedManager];
+        if ([LCNPEnv isClassicGuestProcess] && ![manager isAppSwitcherPresented]) {
+            // 经典模式客体里没有多任务可开，按住同样退回插件桌面。
+            [self lcnpGoHome];
+            return;
+        }
+        if ([manager isAppSwitcherPresented]) {
+            NSLog(@"[LCNPSwipe] switcher already presented, ignore");
+            return;
+        }
+        opened = [manager presentAppSwitcher];
+    } @catch (NSException *exception) {
+        NSLog(@"[LCNPSwipe] present failed: %@", exception);
+        opened = NO;
+    }
+    if (!opened) {
+        [self lcnpShowToast:@"没有正在运行的应用"];
+    }
+}
+
+#pragma mark - 提示
+
+- (void)lcnpShowToast:(NSString *)text {
+    if (text.length == 0 || self.toastLabel == nil) return;
+    UILabel *label = self.toastLabel;
+    [NSObject cancelPreviousPerformRequestsWithTarget:self
+                                             selector:@selector(lcnpHideToast)
+                                               object:nil];
+    label.text = text;
+    label.hidden = NO;
+    [self.rootView bringSubviewToFront:label];
+    [UIView animateWithDuration:0.16 animations:^{ label.alpha = 1.0; }];
+    [self performSelector:@selector(lcnpHideToast)
+               withObject:nil
+               afterDelay:kLCNPToastLife];
+}
+
+- (void)lcnpHideToast {
+    UILabel *label = self.toastLabel;
+    if (label == nil) return;
+    [UIView animateWithDuration:0.24
+                     animations:^{ label.alpha = 0.0; }
+                     completion:^(BOOL finished) {
+        if (label.alpha <= 0.01) label.hidden = YES;
+    }];
+}
+
+@end

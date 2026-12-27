@@ -1,0 +1,128 @@
+name: Build dylib (Linux)
+
+# 用 ubuntu runner + clang/ld64.lld 交叉编译 iOS dylib
+# 目的：绕开 macOS runner 排队 15 分钟拿不到机的问题。
+on:
+  push:
+    branches: [main, mt-147]
+    paths:
+      - "Sources/**"
+      - "scripts/**"
+      - "VERSION"
+      - ".github/workflows/build-linux.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-linux-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld libblocksruntime-dev zlib1g-dev
+          clang --version | head -2
+          which ld64.lld || ls /usr/bin/ld64*
+
+      - name: Fetch iPhoneOS SDK (sparse)
+        run: |
+          set -e
+          git clone -q --filter=blob:none --no-checkout --depth 1 https://github.com/theos/sdks.git /tmp/sdks
+          cd /tmp/sdks
+          git sparse-checkout init --no-cone
+          git sparse-checkout set '/iPhoneOS16.5.sdk/*'
+          git checkout -q
+          test -d iPhoneOS16.5.sdk/usr/include && echo "SDK ok"
+          du -sh iPhoneOS16.5.sdk
+
+      - name: Build
+        run: |
+          set -o pipefail
+          SDK=/tmp/sdks/iPhoneOS16.5.sdk
+          VERSION=$(tr -d '[:space:]' < VERSION)
+          mkdir -p dist obj logs
+          {
+            echo "== compile =="
+            for f in Sources/*.m; do
+              echo "-- $f"
+              clang -target arm64-apple-ios15.0 -isysroot "$SDK" \
+                -fobjc-arc -fblocks -Oz -g0 -fvisibility=hidden \
+                -Wno-incomplete-implementation \
+                -I Sources -c "$f" -o "obj/$(basename "$f" .m).o" \
+                || exit 1
+            done
+            echo "== link =="
+            # 必须显式链接框架（不能只靠 -undefined dynamic_lookup）：
+            # 否则 ObjC 类引用会变成 flat 查找，宿主未加载对应框架时
+            # dlopen 直接报 "symbol not found in flat namespace '_OBJC_CLASS_$_PHPickerConfiguration'"
+            ld64.lld -dylib -arch arm64 -x -S \
+              -platform_version ios 15.0 16.5 \
+              -install_name "@rpath/LC-iOSNative.dylib" \
+              -F "$SDK/System/Library/Frameworks" \
+              -L "$SDK/usr/lib" \
+              -framework UIKit -framework Foundation -framework CoreGraphics \
+              -framework QuartzCore -framework UniformTypeIdentifiers \
+              -framework LocalAuthentication -framework AVFoundation \
+              -framework AVKit -framework ImageIO -framework PhotosUI \
+              -framework CoreFoundation \
+              -lSystem.B -lobjc.A -lz.1 \
+              -undefined dynamic_lookup \
+              -o "dist/LC-iOSNative_v${VERSION}.dylib" obj/*.o
+            python3 scripts/verify_bindings.py "dist/LC-iOSNative_v${VERSION}.dylib"
+            echo "== strip =="
+            llvm-strip -x "dist/LC-iOSNative_v${VERSION}.dylib" 2>/dev/null || strip -x "dist/LC-iOSNative_v${VERSION}.dylib" || true
+            ls -l dist/
+            file "dist/LC-iOSNative_v${VERSION}.dylib" || true
+          } 2>&1 | tee logs/build.log
+
+      - name: Annotate errors
+        if: failure()
+        run: |
+          grep -E 'error:' logs/build.log | head -n 10 | while read -r l; do
+            echo "::error::$l"
+          done
+
+      - name: Publish build log to ci-logs branch
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cd "$GITHUB_WORKSPACE"
+          git config user.email "ci@local"
+          git config user.name "ci"
+          git checkout -q --orphan ci-logs || git checkout -q ci-logs
+          git rm -rq --cached . || true
+          cp logs/build.log ./build-LAST.log || true
+          git add -f build-LAST.log
+          git commit -q -m "ci log $(date -u +%H%M%S) ${GITHUB_RUN_ID}" || true
+          git push -f origin ci-logs
+
+      - name: Upload artifact
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dylib
+          path: dist/*.dylib
+
+      - name: Publish release
+        if: success()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION=$(tr -d '[:space:]' < VERSION)
+          F="dist/LC-iOSNative_v${VERSION}.dylib"
+          SHA=$(sha256sum "$F" | awk '{print $1}')
+          gh release view lc-latest >/dev/null 2>&1 || gh release create lc-latest -t "LC-iOSNative latest" -n "最新构建"
+          cp "$F" dist/LC-iOSNative-latest.dylib
+          gh release upload lc-latest "$F" dist/LC-iOSNative-latest.dylib --clobber
+          echo "sha256 $SHA"
+          echo "https://github.com/${GITHUB_REPOSITORY}/releases/download/lc-latest/LC-iOSNative_v${VERSION}.dylib"
