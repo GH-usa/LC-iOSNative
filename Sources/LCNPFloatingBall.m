@@ -76,6 +76,8 @@ typedef NS_ENUM(NSInteger, LCNPFloatingButtonEdge) {
 @interface LCNPFloatingWindow : UIWindow
 @property (nonatomic, weak) UIView *ballView;
 @property (nonatomic, weak) UIView *dockView;
+/// 边缘手势模式下的边缘条：热区靠它接手势，必须参与命中测试，否则划不到。
+@property (nonatomic, weak) UIView *edgeStripView;
 @end
 
 @implementation LCNPFloatingWindow
@@ -83,10 +85,11 @@ typedef NS_ENUM(NSInteger, LCNPFloatingButtonEdge) {
     if (self.hidden || self.alpha <= 0.01 || !self.userInteractionEnabled) {
         return nil;
     }
-    for (UIView *candidate in @[self.dockView ?: [NSNull null],
-                                 self.ballView ?: [NSNull null]]) {
-        if (![candidate isKindOfClass:[UIView class]]) continue;
-        UIView *view = (UIView *)candidate;
+    NSMutableArray<UIView *> *candidates = [NSMutableArray array];
+    if (self.dockView != nil) [candidates addObject:self.dockView];
+    if (self.ballView != nil) [candidates addObject:self.ballView];
+    if (self.edgeStripView != nil) [candidates addObject:self.edgeStripView];
+    for (UIView *view in candidates) {
         if (view.hidden || view.alpha <= 0.01 || view.superview == nil) continue;
         CGPoint local = [view convertPoint:point fromView:self];
         CGRect hitRect = CGRectInset(view.bounds, -6.0, -6.0);
@@ -882,6 +885,9 @@ static void LCNPInstallScreenTouchHook(BOOL observeGuestTouch) {
     [strip addGestureRecognizer:pan];
     [host addSubview:strip];
     self.edgeStripView = strip;
+    if ([self.window isKindOfClass:[LCNPFloatingWindow class]]) {
+        ((LCNPFloatingWindow *)self.window).edgeStripView = strip;
+    }
     [self updateEdgeStripVisibility];
 }
 
