@@ -28,6 +28,8 @@ typedef NS_ENUM(NSInteger, LCNPAppearanceMode) {
     LCNPAppearanceModeDark = 2,     // 深色
 };
 extern NSString *const LCNPAppearanceModeChangedNotification;
+/// 微珠左滑：请求打开切换器（当前进程即时处理，跨进程走 Darwin 通知名）。
+extern NSString *const LCNPGuestSwitcherSwipeNotification;
 LCNPAppearanceMode LCNPAppearanceModeCurrent(void);
 NSString *LCNPAppearanceModeName(LCNPAppearanceMode mode);
 /// 存选择（双写 defaults）、即时套到全部插件窗口并广播通知。

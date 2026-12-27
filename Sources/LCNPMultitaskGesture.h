@@ -12,5 +12,7 @@
 + (BOOL)isInstalled;
 /// 安装（内含重试与 scene 激活补挂，可重复调用）。
 + (void)install;
+/// 微珠左滑等外部入口：直接打开切换器（不跳回桌面）。
++ (void)lcnpHandleSwitcherSwipeRequest;
 
 @end

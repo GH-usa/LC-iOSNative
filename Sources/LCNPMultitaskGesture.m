@@ -402,6 +402,18 @@ static const NSTimeInterval kLCNPToastLife = 1.7;
     }
 }
 
++ (void)lcnpHandleSwitcherSwipeRequest {
+    @try {
+        LCNPGuestManager *manager = [LCNPGuestManager sharedManager];
+        if ([manager isAppSwitcherPresented]) return;
+        if (![manager presentAppSwitcher]) {
+            NSLog(@"[LCNPSwipe] bead swipe: nothing to present");
+        }
+    } @catch (NSException *exception) {
+        NSLog(@"[LCNPSwipe] bead swipe failed: %@", exception);
+    }
+}
+
 - (void)lcnpFire {
     if (self.busy) return;
     self.busy = YES;

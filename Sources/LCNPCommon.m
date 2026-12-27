@@ -10,11 +10,13 @@
 #import <CommonCrypto/CommonDigest.h>
 #include <string.h>
 
-NSString *const LCNPVersion = @"1.4.7.54";
+NSString *const LCNPVersion = @"1.4.7.55";
 NSString *const LCNPDisplayName = @"LC原生插件（LC-iOSNative）";
 NSString *const LCNPDefaultsPrefix = @"LCNP.";
 NSString *const LCNPAppearanceModeChangedNotification =
     @"LCNPAppearanceModeChanged";
+NSString *const LCNPGuestSwitcherSwipeNotification =
+    @"LCNPGuestSwitcherSwipeNotification";
 
 #pragma mark - 日夜间模式（外观）
 
