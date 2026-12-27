@@ -10,6 +10,7 @@
 #import "LCNPGuest.h"
 #import <objc/message.h>
 #import <dlfcn.h>
+#import <math.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <PhotosUI/PhotosUI.h>
 #import <ImageIO/ImageIO.h>
@@ -271,6 +272,35 @@ static void LCNPStabilizeAlertBackground(UIView *view) {
 + (void)setWallpaperOpacity:(CGFloat)opacity {
     [self setDouble:LCNPClamp(opacity, 0.2, 1.0)
              forKey:@"wallpaper.opacity"];
+}
+#pragma mark 微珠 / 边缘手势
++ (NSInteger)beadTriggerMode {
+    return (NSInteger)round([self doubleForKey:@"module.beadTriggerMode"
+                                  defaultValue:0 min:0 max:1]);
+}
++ (void)setBeadTriggerMode:(NSInteger)mode {
+    [self setDouble:LCNPClamp(mode, 0, 1) forKey:@"module.beadTriggerMode"];
+}
++ (NSInteger)beadStyle {
+    return (NSInteger)round([self doubleForKey:@"module.beadStyle"
+                                  defaultValue:0 min:0 max:4]);
+}
++ (void)setBeadStyle:(NSInteger)style {
+    [self setDouble:LCNPClamp(style, 0, 4) forKey:@"module.beadStyle"];
+}
++ (CGFloat)beadOpacity {
+    return [self doubleForKey:@"module.beadOpacity"
+                 defaultValue:0.45 min:0.15 max:1.0];
+}
++ (void)setBeadOpacity:(CGFloat)opacity {
+    [self setDouble:LCNPClamp(opacity, 0.15, 1.0) forKey:@"module.beadOpacity"];
+}
++ (NSInteger)beadEdge {
+    return (NSInteger)round([self doubleForKey:@"module.beadEdge"
+                                  defaultValue:0 min:0 max:1]);
+}
++ (void)setBeadEdge:(NSInteger)edge {
+    [self setDouble:LCNPClamp(edge, 0, 1) forKey:@"module.beadEdge"];
 }
 // 布局模式内存缓存：选完立即以缓存为准重建桌面，不等 defaults
 // 跨 suite 同步（宿主 appGroup 与 standard 可能读到旧值，表现为选了无效）。
@@ -1539,6 +1569,29 @@ didCompleteWithError:(NSError *)error {
 - (void)lcnp_reloadUpdateTableIfLoaded;
 @end
 
+@interface LCNPBeadSettingsViewController : UITableViewController
+@end
+
+#pragma mark 微珠样式文案
+
+static NSString *LCNPBeadStyleTitle(NSInteger style) {
+    switch (style) {
+        case 1: return @"玻璃胶囊";
+        case 2: return @"霓虹辉光";
+        case 3: return @"曜石圆珠";
+        case 4: return @"极光长条";
+        default: return @"极细亮线";
+    }
+}
+
+static NSString *LCNPBeadEdgeTitle(NSInteger edge) {
+    return edge == 1 ? @"左边缘" : @"右边缘";
+}
+
+static NSString *LCNPBeadModeTitle(NSInteger mode) {
+    return mode == 1 ? @"边缘手势" : @"折叠微珠";
+}
+
 @implementation LCNPSettingsViewController
 
 - (instancetype)init {
@@ -1698,8 +1751,8 @@ titleForFooterInSection:(NSInteger)section {
  numberOfRowsInSection:(NSInteger)section {
     if (section == 0) {
         // LC 原生界面 + 后台保活入口（三合一设置页）+ 功能开关
-        // + 隐藏应用说明 + 原生设置入口。悬浮球已取消（改用右边缘向左滑）。
-        return 2 + (NSInteger)[self switchRows].count + 2;
+        // + 隐藏应用说明 + 原生设置入口 + 唤出方式入口。悬浮球已取消（折叠微珠/边缘手势）。
+        return 2 + (NSInteger)[self switchRows].count + 3;
     }
     if (section == 1) return 6;
     if (section == 2) return (NSInteger)[self updateRows].count;
@@ -1747,6 +1800,20 @@ titleForFooterInSection:(NSInteger)section {
                     [UIColor systemBlueColor]),
                 @"原生设置",
                 @"多任务、外观、杂项");
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            return cell;
+        }
+        if (indexPath.row == 4 + (NSInteger)[self switchRows].count) {
+            NSString *mode = [LCNPSettings beadTriggerMode] == 1
+                ? @"边缘手势" : @"折叠微珠";
+            NSString *style = [LCNPSettings beadTriggerMode] == 1
+                ? ([LCNPSettings beadEdge] == 1 ? @"左边缘向内滑" : @"右边缘向内滑")
+                : LCNPBeadStyleTitle([LCNPSettings beadStyle]);
+            LCNPConfigureNativeCell(cell,
+                LCNPSymbolSquareImage(@"dot.circle.and.hand.point.up.left.fill",
+                    [UIColor systemTealColor]),
+                @"唤出方式",
+                [NSString stringWithFormat:@"%@ · %@", mode, style]);
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
             return cell;
         }
@@ -1966,6 +2033,12 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
                 LCNPNativeSettingsViewController *native =
                     [[LCNPNativeSettingsViewController alloc] init];
                 [self.navigationController pushViewController:native
+                                                     animated:YES];
+            } else if (indexPath.row == 4
+                       + (NSInteger)[self switchRows].count) {
+                LCNPBeadSettingsViewController *bead =
+                    [[LCNPBeadSettingsViewController alloc] init];
+                [self.navigationController pushViewController:bead
                                                      animated:YES];
             }
             return;
@@ -11213,6 +11286,186 @@ didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     picker.delegate = self;
     picker.allowsMultipleSelection = NO;
     [self presentViewController:picker animated:YES completion:nil];
+}
+
+@end
+
+#pragma mark - 唤出方式（折叠微珠 / 边缘手势）
+
+@implementation LCNPBeadSettingsViewController
+
+- (instancetype)init {
+    return [super initWithStyle:UITableViewStyleInsetGrouped];
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"唤出方式";
+    self.tableView.rowHeight = 56.0;
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self.tableView reloadData];
+}
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
+    return 1;
+}
+
+- (NSInteger)tableView:(UITableView *)tableView
+    numberOfRowsInSection:(NSInteger)section {
+    return 4;
+}
+
+- (NSString *)tableView:(UITableView *)tableView
+    titleForHeaderInSection:(NSInteger)section {
+    return @"桌面唤出";
+}
+
+- (NSString *)tableView:(UITableView *)tableView
+    titleForFooterInSection:(NSInteger)section {
+    return @"折叠微珠：贴边留一颗细珠，点一下打开应用切换，长按回桌面。"
+           @"边缘手势：不显示珠，从边缘向内滑打开应用切换。"
+           @"回桌面手势固定为右边缘向左滑。";
+}
+
+- (BOOL)lcnp_edgeMode {
+    return [LCNPSettings beadTriggerMode] == 1;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView
+         cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    UITableViewCell *cell =
+        [tableView dequeueReusableCellWithIdentifier:@"bead"];
+    if (cell == nil) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1
+                                      reuseIdentifier:@"bead"];
+        cell.backgroundColor =
+            [UIColor secondarySystemGroupedBackgroundColor];
+    }
+    BOOL edge = [self lcnp_edgeMode];
+    cell.textLabel.textColor = [UIColor labelColor];
+    cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+
+    switch (indexPath.row) {
+        case 0:
+            cell.textLabel.text = @"唤出方式";
+            cell.detailTextLabel.text =
+                LCNPBeadModeTitle([LCNPSettings beadTriggerMode]);
+            break;
+        case 1:
+            cell.textLabel.text = @"微珠样式";
+            cell.detailTextLabel.text =
+                LCNPBeadStyleTitle([LCNPSettings beadStyle]);
+            if (edge) {
+                cell.textLabel.textColor = [UIColor tertiaryLabelColor];
+                cell.detailTextLabel.textColor = [UIColor tertiaryLabelColor];
+                cell.accessoryType = UITableViewCellAccessoryNone;
+            }
+            break;
+        case 2:
+            cell.textLabel.text = @"微珠透明度";
+            cell.detailTextLabel.text = [NSString
+                stringWithFormat:@"%ld%%",
+                                 (long)lround([LCNPSettings beadOpacity] * 100)];
+            if (edge) {
+                cell.textLabel.textColor = [UIColor tertiaryLabelColor];
+                cell.detailTextLabel.textColor = [UIColor tertiaryLabelColor];
+                cell.accessoryType = UITableViewCellAccessoryNone;
+            }
+            break;
+        default:
+            cell.textLabel.text = @"边缘条位置";
+            cell.detailTextLabel.text =
+                LCNPBeadEdgeTitle([LCNPSettings beadEdge]);
+            break;
+    }
+    return cell;
+}
+
+- (void)lcnp_apply {
+    [[LCNPFloatingBallManager sharedManager] applyEnabledSetting];
+    [self.tableView reloadData];
+}
+
+- (void)tableView:(UITableView *)tableView
+    didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    if ([self lcnp_edgeMode] && (indexPath.row == 1 || indexPath.row == 2))
+        return;
+
+    UIAlertController *sheet = [UIAlertController
+        alertControllerWithTitle:nil
+                         message:nil
+                  preferredStyle:UIAlertControllerStyleActionSheet];
+    __weak typeof(self) weakSelf = self;
+
+    if (indexPath.row == 0) {
+        NSArray<NSString *> *titles = @[ @"折叠微珠", @"边缘手势" ];
+        NSInteger current = [LCNPSettings beadTriggerMode];
+        for (NSInteger i = 0; i < (NSInteger)titles.count; i++) {
+            NSString *mark = (i == current) ? @"✓ " : @"";
+            [sheet addAction:[UIAlertAction
+                                 actionWithTitle:[mark stringByAppendingString:titles[i]]
+                                           style:UIAlertActionStyleDefault
+                                         handler:^(UIAlertAction *a) {
+                [LCNPSettings setBeadTriggerMode:i];
+                [weakSelf lcnp_apply];
+            }]];
+        }
+    } else if (indexPath.row == 1) {
+        NSInteger current = [LCNPSettings beadStyle];
+        for (NSInteger i = 0; i < 5; i++) {
+            NSString *mark = (i == current) ? @"✓ " : @"";
+            [sheet addAction:[UIAlertAction
+                                 actionWithTitle:[mark stringByAppendingString:
+                                                       LCNPBeadStyleTitle(i)]
+                                           style:UIAlertActionStyleDefault
+                                         handler:^(UIAlertAction *a) {
+                [LCNPSettings setBeadStyle:i];
+                [weakSelf lcnp_apply];
+            }]];
+        }
+    } else if (indexPath.row == 2) {
+        NSArray<NSNumber *> *levels = @[ @0.3, @0.45, @0.6, @0.8 ];
+        NSArray<NSString *> *names =
+            @[ @"30%（极淡）", @"45%（低调）", @"60%（标准）", @"80%（明显）" ];
+        CGFloat current = [LCNPSettings beadOpacity];
+        for (NSInteger i = 0; i < (NSInteger)levels.count; i++) {
+            BOOL hit = fabs(current - levels[i].doubleValue) < 0.06;
+            NSString *mark = hit ? @"✓ " : @"";
+            [sheet addAction:[UIAlertAction
+                                 actionWithTitle:[mark stringByAppendingString:names[i]]
+                                           style:UIAlertActionStyleDefault
+                                         handler:^(UIAlertAction *a) {
+                [LCNPSettings setBeadOpacity:levels[i].doubleValue];
+                [weakSelf lcnp_apply];
+            }]];
+        }
+    } else {
+        NSInteger current = [LCNPSettings beadEdge];
+        for (NSInteger i = 0; i < 2; i++) {
+            NSString *mark = (i == current) ? @"✓ " : @"";
+            [sheet addAction:[UIAlertAction
+                                 actionWithTitle:[mark stringByAppendingString:
+                                                       LCNPBeadEdgeTitle(i)]
+                                           style:UIAlertActionStyleDefault
+                                         handler:^(UIAlertAction *a) {
+                [LCNPSettings setBeadEdge:i];
+                [weakSelf lcnp_apply];
+            }]];
+        }
+    }
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消"
+                                              style:UIAlertActionStyleCancel
+                                            handler:nil]];
+    sheet.popoverPresentationController.sourceView = self.view;
+    sheet.popoverPresentationController.sourceRect =
+        [tableView rectForRowAtIndexPath:indexPath];
+    [self presentViewController:sheet animated:YES completion:nil];
 }
 
 @end

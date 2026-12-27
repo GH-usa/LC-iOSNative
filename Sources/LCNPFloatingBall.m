@@ -142,6 +142,143 @@ typedef NS_ENUM(NSInteger, LCNPFloatingButtonEdge) {
 }
 @end
 
+#pragma mark - 微珠（学 LCSwitcher 的「折叠微珠」）
+
+enum { LCNPBeadStyleMinimalLine = 0, LCNPBeadStyleGlassCapsule,
+       LCNPBeadStyleNeonGlow, LCNPBeadStyleObsidianDot,
+       LCNPBeadStyleAuroraPill };
+
+@interface LCNPBeadView : LCNPBallView
+@property (nonatomic, assign) NSInteger beadStyle;
+@property (nonatomic, assign) CGFloat beadOpacity;
+@property (nonatomic, strong) CAGradientLayer *bodyLayer;
+@property (nonatomic, strong) CAGradientLayer *glowLayer;
+@property (nonatomic, strong) CAShapeLayer *rimLayer;
+@property (nonatomic, strong) CAGradientLayer *coreLayer;
+- (void)refreshAppearance;
+@end
+
+@implementation LCNPBeadView
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.backgroundColor = UIColor.clearColor;
+        self.layer.masksToBounds = NO;
+        _glowLayer = [CAGradientLayer layer];
+        _glowLayer.startPoint = CGPointMake(0.5, 0.0);
+        _glowLayer.endPoint = CGPointMake(0.5, 1.0);
+        [self.layer addSublayer:_glowLayer];
+        _bodyLayer = [CAGradientLayer layer];
+        _bodyLayer.startPoint = CGPointMake(0.5, 0.0);
+        _bodyLayer.endPoint = CGPointMake(0.5, 1.0);
+        [self.layer addSublayer:_bodyLayer];
+        _rimLayer = [CAShapeLayer layer];
+        _rimLayer.fillColor = UIColor.clearColor.CGColor;
+        [self.layer addSublayer:_rimLayer];
+        _coreLayer = [CAGradientLayer layer];
+        _coreLayer.startPoint = CGPointMake(0.5, 0.0);
+        _coreLayer.endPoint = CGPointMake(0.5, 1.0);
+        [self.layer addSublayer:_coreLayer];
+        _beadStyle = LCNPBeadStyleMinimalLine;
+        _beadOpacity = 0.55;
+    }
+    return self;
+}
+
+- (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
+    return CGRectContainsPoint(CGRectInset(self.bounds, -24.0, -16.0), point);
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    [self refreshAppearance];
+}
+
+- (void)refreshAppearance {
+    CGRect b = self.bounds;
+    CGFloat w = b.size.width, h = b.size.height;
+    CGFloat inset = 0.0, radius = w * 0.5;
+    UIColor *top = nil, *bottom = nil, *glow = nil, *rim = nil;
+    CGFloat glowRadius = 0.0, rimWidth = 0.0, coreH = 0.0, coreA = 0.0;
+    switch (_beadStyle) {
+        case LCNPBeadStyleGlassCapsule:
+            top = [UIColor colorWithWhite:1.0 alpha:0.24];
+            bottom = [UIColor colorWithWhite:1.0 alpha:0.07];
+            rim = [UIColor colorWithWhite:1.0 alpha:0.42];
+            rimWidth = 0.5; radius = 3.5; coreH = 12.0; coreA = 0.30;
+            break;
+        case LCNPBeadStyleNeonGlow:
+            top = [UIColor colorWithRed:0.23 green:0.95 blue:1.00 alpha:0.96];
+            bottom = [UIColor colorWithRed:0.49 green:0.36 blue:1.00 alpha:0.88];
+            rim = [UIColor colorWithRed:0.70 green:0.96 blue:1.00 alpha:0.55];
+            rimWidth = 0.6; radius = 3.5; glowRadius = 9.0;
+            glow = [UIColor colorWithRed:0.30 green:0.80 blue:1.00 alpha:0.75];
+            coreH = 10.0; coreA = 0.35;
+            break;
+        case LCNPBeadStyleObsidianDot:
+            inset = 0.4;
+            top = [UIColor colorWithRed:0.14 green:0.14 blue:0.16 alpha:1.0];
+            bottom = [UIColor colorWithRed:0.03 green:0.03 blue:0.04 alpha:1.0];
+            rim = [UIColor colorWithWhite:1.0 alpha:0.20];
+            rimWidth = 0.5; radius = 3.0; coreH = 8.0; coreA = 0.55;
+            break;
+        case LCNPBeadStyleAuroraPill:
+            top = [UIColor colorWithRed:0.30 green:0.95 blue:0.78 alpha:0.92];
+            bottom = [UIColor colorWithRed:1.00 green:0.44 blue:0.85 alpha:0.90];
+            rim = [UIColor colorWithWhite:1.0 alpha:0.30];
+            rimWidth = 0.5; radius = 3.5; glowRadius = 7.0;
+            glow = [UIColor colorWithRed:0.62 green:0.42 blue:1.00 alpha:0.65];
+            coreH = 14.0; coreA = 0.28;
+            break;
+        default: {
+            inset = (w - 2.6) * 0.5;
+            top = [UIColor colorWithWhite:1.0 alpha:0.92];
+            bottom = [UIColor colorWithWhite:0.82 alpha:0.42];
+            radius = 1.3; glowRadius = 4.0;
+            glow = [UIColor colorWithWhite:1.0 alpha:0.45];
+            coreH = 0.0;
+            break;
+        }
+    }
+    if (_beadStyle == LCNPBeadStyleAuroraPill) {
+        _bodyLayer.colors = @[(id)top.CGColor,
+                              (id)[UIColor colorWithRed:0.48 green:0.44 blue:1.00 alpha:0.90].CGColor,
+                              (id)bottom.CGColor];
+        _bodyLayer.locations = @[@0.0, @0.45, @1.0];
+    } else {
+        _bodyLayer.colors = @[(id)top.CGColor, (id)bottom.CGColor];
+        _bodyLayer.locations = nil;
+    }
+    CGRect bodyRect = CGRectInset(b, inset, 1.0);
+    _bodyLayer.frame = bodyRect;
+    _bodyLayer.cornerRadius = radius;
+    _bodyLayer.cornerCurve = kCACornerCurveContinuous;
+    CGFloat glowPad = glowRadius;
+    _glowLayer.hidden = (glowRadius <= 0.0);
+    _glowLayer.frame = CGRectInset(bodyRect, -glowPad * 0.1, -glowPad);
+    _glowLayer.cornerRadius = radius + glowPad * 0.1;
+    _glowLayer.colors = @[(id)[glow colorWithAlphaComponent:0.0].CGColor,
+                          (id)[glow colorWithAlphaComponent:1.0].CGColor,
+                          (id)[glow colorWithAlphaComponent:0.0].CGColor];
+    _glowLayer.locations = @[@0.0, @0.5, @1.0];
+    _glowLayer.compositingFilter = nil;
+    _rimLayer.hidden = (rimWidth <= 0.0);
+    _rimLayer.path = [UIBezierPath bezierPathWithRoundedRect:CGRectInset(bodyRect, 0.25, 0.25)
+                                                cornerRadius:radius].CGPath;
+    _rimLayer.strokeColor = rim.CGColor;
+    _rimLayer.lineWidth = rimWidth;
+    _coreLayer.hidden = (coreH <= 0.0 || coreA <= 0.0);
+    _coreLayer.frame = CGRectMake(bodyRect.origin.x + (bodyRect.size.width - 1.2) * 0.5,
+                                  bodyRect.origin.y + 6.0, 1.2, MIN(coreH, h - 12.0));
+    _coreLayer.cornerRadius = 0.6;
+    _coreLayer.colors = @[(id)[UIColor colorWithWhite:1.0 alpha:0.0].CGColor,
+                          (id)[UIColor colorWithWhite:1.0 alpha:coreA].CGColor,
+                          (id)[UIColor colorWithWhite:1.0 alpha:0.0].CGColor];
+    _coreLayer.locations = @[@0.0, @0.5, @1.0];
+    self.alpha = MAX(0.12, MIN(1.0, _beadOpacity));
+}
+@end
+
 /// 闲置隐藏后摸屏幕任意处唤回：悬浮窗口本身穿透、收不到别处触摸，
 /// 在 UIApplication 事件入口旁听 touchesBegan（不拦截、不改事件），
 /// 仅开关打开时唤回/重置闲置计时。
@@ -185,6 +322,9 @@ static IMP LCNPFloatingBallOriginalSendEventIMP = NULL;
 @property (nonatomic, strong) NSTimer *idleTimer;
 @property (nonatomic, strong) NSTimer *longPressTimer;
 @property (nonatomic, assign) BOOL longPressTriggered;
+@property (nonatomic, assign) BOOL beadDragArmed;
+@property (nonatomic, assign) BOOL edgeGestureFired;
+@property (nonatomic, strong) UIView *edgeStripView;
 @property (nonatomic, assign) BOOL panning;
 @property (nonatomic, assign) CGPoint panStartPoint;
 @property (nonatomic, assign) CGPoint panOriginalCenter;
@@ -225,6 +365,10 @@ static IMP LCNPFloatingBallOriginalSendEventIMP = NULL;
 - (void)layoutBallAnimated:(BOOL)animated;
 - (void)hideForIdle;
 - (void)performLongPress;
+- (void)fireBeadPrimaryAction;
+- (void)installEdgeGesture;
+- (void)updateEdgeStripVisibility;
+- (void)handleEdgePan:(UIPanGestureRecognizer *)pan;
 @end
 
 @implementation LCNPFloatingBallManager
@@ -275,8 +419,9 @@ static IMP LCNPFloatingBallOriginalSendEventIMP = NULL;
 }
 
 - (void)installClassicFloatingBall {
-    // 悬浮球已取消（经典模式客体改用右边缘手势），不再挂观察者与建窗。
-    return;
+    // 两种唤出方式都要建窗：微珠模式建珠，边缘手势模式只挂右边缘条（珠隐藏）。
+    // 客体进程里同样需要边缘条，否则客人里划不出来。
+    if (![self beadMode] && ![self edgeGestureMode]) return;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wunreachable-code"
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -310,7 +455,7 @@ static IMP LCNPFloatingBallOriginalSendEventIMP = NULL;
             // 时间继续跑，关了闲置/贴边、改了等待秒数都像没反应。
             // refreshVisibility 会按新设置重新排（闲置关则不排）。
             [self cancelIdleTimers];
-            if ([LCNPSettings floatingBallEnabled]) {
+            if ([self beadMode]) {
                 // 刚打开开关/改设置就露出来，不停留在闲置隐藏/露半态：
                 // 立即恢复不透明度与正常贴边位置。
                 self.idleHidden = NO;
@@ -323,9 +468,9 @@ static IMP LCNPFloatingBallOriginalSendEventIMP = NULL;
 }
 
 - (BOOL)shouldShow {
-    // 悬浮球已取消：回桌面/多任务统一交给右边缘向左滑的手势，
-    // 这里恒返回 NO，让显隐、闲置计时、触摸钩子全部走关闭分支。
-    return NO;
+    // 唤出方式：0 = 折叠微珠（贴边细珠常显），1 = 边缘手势（只留右边缘条，珠隐藏）。
+    // 两种模式都要窗口：微珠靠窗口承载珠，手势模式靠窗口承载边缘条（条是手势热区）。
+    return [self beadMode] || [self edgeGestureMode];
 }
 
 - (void)refreshVisibility {
@@ -355,6 +500,7 @@ static IMP LCNPFloatingBallOriginalSendEventIMP = NULL;
     }
     // 先应用大小/不透明度/红点再判隐藏：闲置隐藏期间改这些设置也要生效，
     // 不能被下面的隐藏早退挡掉（alpha 仍按 idleHidden 为 0）。
+    [self installEdgeGesture];
     [self applyBallAppearance];
     if (self.idleHidden) {
         // 客体轮询不能把闲置隐藏的按钮顶回来，只有摸屏才唤回。
@@ -362,7 +508,8 @@ static IMP LCNPFloatingBallOriginalSendEventIMP = NULL;
         return;
     }
     self.window.hidden = NO;
-    self.ball.hidden = NO;
+    // 边缘手势模式只留边缘条，珠必须藏住（否则手势模式下还挂着一颗珠）。
+    self.ball.hidden = [self edgeGestureMode];
     if (self.activeTouch != nil) return;
     if (self.dockExpanded) {
         [self cancelIdleTimers];
@@ -487,7 +634,7 @@ static void LCNPInstallScreenTouchHook(BOOL observeGuestTouch) {
     // 闲置隐藏是闲置总开关：关掉后贴边露半/完全隐藏整条时间线
     // 都不排、计时停。
     if (!self.enabledCached || self.window == nil || self.idleHidden ||
-        self.dockExpanded ||
+        self.dockExpanded || [self edgeGestureMode] ||
         ![LCNPSettings floatingBallIdleHideEnabled]) return;
     // 闲置时间线：贴边露半（贴边开关开时，设置秒）→ 直接完全隐藏
     // （设置秒，默认露半 5 秒、隐藏 10 秒），无淡化阶段。隐藏等待比
@@ -539,6 +686,7 @@ static void LCNPInstallScreenTouchHook(BOOL observeGuestTouch) {
 }
 
 - (void)hideForIdle {
+    if ([self beadMode]) return; // 微珠常显，不做闲置隐藏
     if (![LCNPSettings floatingBallIdleHideEnabled]) return;
     self.idleHidden = YES;
     self.idleStage = LCNPFloatingBallIdleStageHidden;
@@ -575,7 +723,7 @@ static void LCNPInstallScreenTouchHook(BOOL observeGuestTouch) {
     self.idleStage = LCNPFloatingBallIdleStageNormal;
     if (![self ensureWindow]) return;
     self.window.hidden = NO;
-    self.ball.hidden = NO;
+    self.ball.hidden = [self edgeGestureMode];
     [self applyBallAppearance];
     [self layoutBallAnimated:NO];
     if (wasHidden) self.ball.alpha = 0.0;
@@ -586,56 +734,99 @@ static void LCNPInstallScreenTouchHook(BOOL observeGuestTouch) {
 
 #pragma mark 按钮本体（原液态玻璃白环红点）
 
+- (BOOL)beadMode {
+    // 唤出方式 0 = 折叠微珠（贴边细珠）。默认值即此，开箱就有珠。
+    return [LCNPSettings beadTriggerMode] == 0;
+}
+
+- (BOOL)edgeGestureMode {
+    // 唤出方式 1 = 只靠边缘手势，不显示珠。
+    return [LCNPSettings beadTriggerMode] == 1;
+}
+
 - (CGFloat)ballDiameter {
+    if ([self beadMode]) return 7.0;
     return [LCNPSettings floatingBallDiameter];
 }
 
+// 微珠是 7 x 60 的贴边细条（LCSwitcher 折叠微珠的尺寸），经典球是正方形。
+- (CGSize)ballSize {
+    if ([self beadMode]) return CGSizeMake(7.0, 60.0);
+    CGFloat diameter = [LCNPSettings floatingBallDiameter];
+    return CGSizeMake(diameter, diameter);
+}
+
+// 贴边留白：微珠只用 2pt（贴住屏幕边缘），经典球用默认留白。
+- (CGFloat)ballEdgeMargin {
+    return [self beadMode] ? 2.0 : LCNPFloatingButtonEdgeMargin;
+}
+
 - (void)buildBall {
-    CGFloat diameter = [self ballDiameter];
-    LCNPBallView *ball = [[LCNPBallView alloc]
-        initWithFrame:CGRectMake(0, 0, diameter, diameter)];
-    ball.isAccessibilityElement = YES;
-    ball.accessibilityTraits = UIAccessibilityTraitButton;
-    ball.accessibilityLabel = @"悬浮球";
-    ball.accessibilityHint =
-        @"单击展开竖列，双击应用切换卡，长按关闭全部应用，拖动移动";
-    ball.layer.shadowColor = [UIColor blackColor].CGColor;
-    ball.layer.shadowOpacity =
-        ball.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark
-            ? 0.30 : 0.18;
-    ball.layer.shadowRadius = 10.0;
-    ball.layer.shadowOffset = CGSizeMake(0, 3);
+    BOOL bead = [self beadMode];
+    CGSize size = [self ballSize];
+    CGFloat diameter = size.width;
+    LCNPBallView *ball;
+    if (bead) {
+        // 折叠微珠：贴边细条，尺寸/样式照 LCSwitcher（7 x 60）。
+        LCNPBeadView *beadView = [[LCNPBeadView alloc]
+            initWithFrame:CGRectMake(0, 0, size.width, size.height)];
+        beadView.beadStyle = [LCNPSettings beadStyle];
+        beadView.beadOpacity = [LCNPSettings beadOpacity];
+        ball = beadView;
+        ball.isAccessibilityElement = YES;
+        ball.accessibilityTraits = UIAccessibilityTraitButton;
+        ball.accessibilityLabel = @"微珠";
+        ball.accessibilityHint = @"单击打开应用切换，长按 0.5 秒后拖动可移动";
+        ball.layer.shadowColor = [UIColor blackColor].CGColor;
+        ball.layer.shadowOpacity = 0.22;
+        ball.layer.shadowRadius = 8.0;
+        ball.layer.shadowOffset = CGSizeZero;
+    } else {
+        ball = [[LCNPBallView alloc]
+            initWithFrame:CGRectMake(0, 0, diameter, diameter)];
+        ball.isAccessibilityElement = YES;
+        ball.accessibilityTraits = UIAccessibilityTraitButton;
+        ball.accessibilityLabel = @"悬浮球";
+        ball.accessibilityHint =
+            @"单击展开竖列，双击应用切换卡，长按关闭全部应用，拖动移动";
+        ball.layer.shadowColor = [UIColor blackColor].CGColor;
+        ball.layer.shadowOpacity =
+            ball.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark
+                ? 0.30 : 0.18;
+        ball.layer.shadowRadius = 10.0;
+        ball.layer.shadowOffset = CGSizeMake(0, 3);
 
-    // 原球（照三合一）：玻璃壳 + 内圈白环 + 中心红点。
-    UIVisualEffectView *glass = LCNPCreateOriginalBallGlassView(diameter);
-    glass.frame = ball.bounds;
-    glass.userInteractionEnabled = NO;
-    [ball addSubview:glass];
-    self.ballGlassView = glass;
+        // 原球（照三合一）：玻璃壳 + 内圈白环 + 中心红点。
+        UIVisualEffectView *glass = LCNPCreateOriginalBallGlassView(diameter);
+        glass.frame = ball.bounds;
+        glass.userInteractionEnabled = NO;
+        [ball addSubview:glass];
+        self.ballGlassView = glass;
 
-    CAShapeLayer *ring = [CAShapeLayer layer];
-    ring.fillColor = [UIColor clearColor].CGColor;
-    // 白环在球内圈（直径 40%），不是贴外缘；半透明白、细线。
-    ring.strokeColor = [UIColor colorWithWhite:1.0 alpha:0.5].CGColor;
-    ring.lineWidth = MAX(1.2, diameter * 0.03);
-    [ball.layer addSublayer:ring];
-    self.ballRingLayer = ring;
+        CAShapeLayer *ring = [CAShapeLayer layer];
+        ring.fillColor = [UIColor clearColor].CGColor;
+        // 白环在球内圈（直径 40%），不是贴外缘；半透明白、细线。
+        ring.strokeColor = [UIColor colorWithWhite:1.0 alpha:0.5].CGColor;
+        ring.lineWidth = MAX(1.2, diameter * 0.03);
+        [ball.layer addSublayer:ring];
+        self.ballRingLayer = ring;
 
-    UIView *redDot = [[UIView alloc] initWithFrame:CGRectZero];
-    redDot.backgroundColor = [[UIColor colorWithRed:1.0
-                                               green:0.23
-                                                blue:0.19
-                                               alpha:1.0]
-        colorWithAlphaComponent:0.95];
-    redDot.userInteractionEnabled = NO;
-    redDot.layer.shadowColor = [UIColor blackColor].CGColor;
-    redDot.layer.shadowOpacity =
-        ball.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark
-            ? 0.25 : 0.18;
-    redDot.layer.shadowRadius = 1.5;
-    redDot.layer.shadowOffset = CGSizeMake(0, 0.5);
-    [ball addSubview:redDot];
-    self.ballRedDotView = redDot;
+        UIView *redDot = [[UIView alloc] initWithFrame:CGRectZero];
+        redDot.backgroundColor = [[UIColor colorWithRed:1.0
+                                                   green:0.23
+                                                    blue:0.19
+                                                   alpha:1.0]
+            colorWithAlphaComponent:0.95];
+        redDot.userInteractionEnabled = NO;
+        redDot.layer.shadowColor = [UIColor blackColor].CGColor;
+        redDot.layer.shadowOpacity =
+            ball.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark
+                ? 0.25 : 0.18;
+        redDot.layer.shadowRadius = 1.5;
+        redDot.layer.shadowOffset = CGSizeMake(0, 0.5);
+        [ball addSubview:redDot];
+        self.ballRedDotView = redDot;
+    }
 
     __weak typeof(self) weakSelf = self;
     ball.onTouchesBegan = ^(NSSet<UITouch *> *touches, UIEvent *event) {
@@ -660,8 +851,99 @@ static void LCNPInstallScreenTouchHook(BOOL observeGuestTouch) {
     [self applyBallAppearance];
 }
 
+- (void)fireBeadPrimaryAction {
+    [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium]
+        impactOccurred];
+    [self performDoubleTap];
+}
+
+#pragma mark - 边缘手势（照 LCSwitcher：24pt 热区，位移 16pt / 速度 140pt/s 触发）
+
+// LCSwitcher 用「边缘容器 + 普通 pan」而不是 UIScreenEdgePanGestureRecognizer，
+// 但热区同样是 24pt、松手阈值同样是 16pt / 140pt/s，这里照抄这套参数。
+- (void)installEdgeGesture {
+    [self.edgeStripView removeFromSuperview];
+    self.edgeStripView = nil;
+    if (![self edgeGestureMode]) return;
+    UIView *host = self.rootViewController.view;
+    if (host == nil) return;
+    BOOL leftEdge = [LCNPSettings beadEdge] == 1;
+    CGRect frame = host.bounds;
+    frame.size.width = 24.0;
+    frame.origin.x = leftEdge ? 0.0 : CGRectGetWidth(host.bounds) - 24.0;
+    UIView *strip = [[UIView alloc] initWithFrame:frame];
+    strip.backgroundColor = [UIColor clearColor];
+    strip.autoresizingMask = UIViewAutoresizingFlexibleHeight |
+        UIViewAutoresizingFlexibleWidth |
+        (leftEdge ? UIViewAutoresizingFlexibleRightMargin
+                  : UIViewAutoresizingFlexibleLeftMargin);
+    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc]
+        initWithTarget:self action:@selector(handleEdgePan:)];
+    [strip addGestureRecognizer:pan];
+    [host addSubview:strip];
+    self.edgeStripView = strip;
+    [self updateEdgeStripVisibility];
+}
+
+- (void)updateEdgeStripVisibility {
+    if (self.edgeStripView == nil) return;
+    // 插件桌面自己在用这块屏幕时让出边缘，免得吃掉右侧图标/dock 的点击。
+    BOOL desktopVisible =
+        [[LCNPDesktopManager sharedManager] isDesktopVisible];
+    self.edgeStripView.hidden = desktopVisible;
+}
+
+- (void)handleEdgePan:(UIPanGestureRecognizer *)pan {
+    if (![self edgeGestureMode]) return;
+    if (pan.state == UIGestureRecognizerStateBegan) {
+        self.edgeGestureFired = NO;
+        return;
+    }
+    if (self.edgeGestureFired) return;
+    if (pan.state != UIGestureRecognizerStateChanged &&
+        pan.state != UIGestureRecognizerStateEnded) {
+        return;
+    }
+    UIView *view = pan.view;
+    CGPoint translation = [pan translationInView:view];
+    CGPoint velocity = [pan velocityInView:view];
+    BOOL leftEdge = [LCNPSettings beadEdge] == 1;
+    BOOL triggered = leftEdge
+        ? (translation.x >= 16.0 || velocity.x >= 140.0)
+        : (translation.x <= -16.0 || velocity.x <= -140.0);
+    if (!triggered) return;
+    self.edgeGestureFired = YES;
+    pan.enabled = NO;
+    pan.enabled = YES;
+    [self fireBeadPrimaryAction];
+}
+
 - (void)applyBallAppearance {
     if (self.ball == nil) return;
+    if ([self beadMode] && [self.ball isKindOfClass:[LCNPBeadView class]]) {
+        CGSize size = [self ballSize];
+        CGPoint center = self.ball.center;
+        LCNPBeadView *bead = (LCNPBeadView *)self.ball;
+        bead.beadStyle = [LCNPSettings beadStyle];
+        bead.beadOpacity = [LCNPSettings beadOpacity];
+        if (fabs(size.width - self.appliedBallDiameter) > 0.5) {
+            self.ball.bounds = CGRectMake(0, 0, size.width, size.height);
+            if (!CGPointEqualToPoint(center, CGPointZero)) {
+                self.ball.center = center;
+            }
+            self.appliedBallDiameter = size.width;
+        }
+        [bead refreshAppearance];
+        self.ball.layer.shadowPath = [UIBezierPath
+            bezierPathWithRoundedRect:self.ball.bounds
+                         cornerRadius:MIN(size.width, size.height) / 2.0].CGPath;
+        if (self.window != nil && self.activeTouch == nil && !self.panning) {
+            [self layoutBallAnimated:NO];
+        }
+        [self applyBallAlphaAnimated:NO];
+        [self updateEdgeStripVisibility];
+        return;
+    }
     CGFloat diameter = [self ballDiameter];
     if (fabs(diameter - self.appliedBallDiameter) > 0.5) {
         CGPoint center = self.ball.center;
@@ -696,7 +978,8 @@ static void LCNPInstallScreenTouchHook(BOOL observeGuestTouch) {
 
 - (void)applyBallAlphaAnimated:(BOOL)animated {
     if (self.ball == nil) return;
-    CGFloat alpha = [LCNPSettings floatingBallOpacity];
+    CGFloat alpha = [self beadMode] ? [LCNPSettings beadOpacity]
+                                    : [LCNPSettings floatingBallOpacity];
     if (self.idleHidden) alpha = 0.0;
     if (animated && !UIAccessibilityIsReduceMotionEnabled()) {
         [UIView animateWithDuration:0.30 animations:^{
@@ -738,14 +1021,16 @@ static void LCNPInstallScreenTouchHook(BOOL observeGuestTouch) {
                        ratio:(CGFloat)ratio {
     CGRect bounds = self.window.bounds;
     UIEdgeInsets safe = self.window.safeAreaInsets;
-    CGFloat half = [self ballDiameter] / 2.0;
-    CGFloat margin = LCNPFloatingButtonEdgeMargin;
+    CGSize size = [self ballSize];
+    CGFloat halfW = size.width / 2.0;
+    CGFloat halfH = size.height / 2.0;
+    CGFloat margin = [self ballEdgeMargin];
     CGFloat width = CGRectGetWidth(bounds);
     CGFloat height = CGRectGetHeight(bounds);
-    CGFloat minX = safe.left + margin + half;
-    CGFloat maxX = MAX(minX, width - safe.right - margin - half);
-    CGFloat minY = safe.top + margin + half;
-    CGFloat maxY = MAX(minY, height - safe.bottom - margin - half);
+    CGFloat minX = safe.left + margin + halfW;
+    CGFloat maxX = MAX(minX, width - safe.right - margin - halfW);
+    CGFloat minY = safe.top + margin + halfH;
+    CGFloat maxY = MAX(minY, height - safe.bottom - margin - halfH);
     switch (edge) {
         case LCNPFloatingButtonEdgeLeft:
             return CGPointMake(minX, LCNPClamp(height * ratio, minY, maxY));
@@ -761,7 +1046,7 @@ static void LCNPInstallScreenTouchHook(BOOL observeGuestTouch) {
 
 - (CGRect)ballRestFrame {
     CGPoint center = [self restCenterForEdge:self.edge ratio:self.edgeRatio];
-    CGFloat diameter = [self ballDiameter];
+    CGSize size = [self ballSize];
     if (self.idleStage == LCNPFloatingBallIdleStageEdgePeek &&
         [LCNPSettings floatingBallIdleHideEnabled] &&
         [LCNPSettings floatingBallEdgeSnapEnabled] &&
@@ -777,8 +1062,9 @@ static void LCNPInstallScreenTouchHook(BOOL observeGuestTouch) {
             default: center.x = CGRectGetWidth(bounds); break;
         }
     }
-    return CGRectMake(center.x - diameter / 2.0,
-                      center.y - diameter / 2.0, diameter, diameter);
+    return CGRectMake(center.x - size.width / 2.0,
+                      center.y - size.height / 2.0,
+                      size.width, size.height);
 }
 
 - (void)layoutBallAnimated:(BOOL)animated {
@@ -845,6 +1131,7 @@ static const NSTimeInterval LCNPBallDoubleTapWindow = 0.32;
     self.touchStartTime = [NSDate timeIntervalSinceReferenceDate];
     self.touchMovedBeyondThreshold = NO;
     self.longPressTriggered = NO;
+    self.beadDragArmed = NO;
     self.panVelocity = CGPointZero;
     self.lastMovePoint = self.touchStartPoint;
     self.lastMoveTime = self.touchStartTime;
@@ -876,6 +1163,7 @@ static const NSTimeInterval LCNPBallDoubleTapWindow = 0.32;
     UITouch *touch = self.activeTouch;
     if (touch == nil || ![touches containsObject:touch]) return;
     if (self.longPressTriggered) return;
+    if ([self beadMode] && !self.beadDragArmed) return;
     CGPoint point = [touch locationInView:self.rootViewController.view];
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
     NSTimeInterval delta = now - self.lastMoveTime;
@@ -954,6 +1242,10 @@ static const NSTimeInterval LCNPBallDoubleTapWindow = 0.32;
 }
 
 - (void)performSingleTap {
+    if ([self beadMode]) {
+        [self fireBeadPrimaryAction];
+        return;
+    }
     [self ballActionFeedback];
     if (self.dockExpanded) {
         [self collapseDockAnimated:YES];
@@ -1002,6 +1294,14 @@ static const NSTimeInterval LCNPBallDoubleTapWindow = 0.32;
 }
 
 - (void)performLongPress {
+    if ([self beadMode]) {
+        // 照 LCSwitcher：长按 0.5 秒解锁拖动，松手吸附到左右边缘。
+        self.beadDragArmed = YES;
+        self.touchMovedBeyondThreshold = YES;
+        [[[UIImpactFeedbackGenerator alloc]
+            initWithStyle:UIImpactFeedbackStyleLight] impactOccurred];
+        return;
+    }
     self.longPressTriggered = YES;
     [self.pendingSingleTapTimer invalidate];
     self.pendingSingleTapTimer = nil;
@@ -1034,13 +1334,15 @@ static const NSTimeInterval LCNPBallDoubleTapWindow = 0.32;
     if (!self.panning) return;
     CGRect bounds = self.window.bounds;
     UIEdgeInsets safe = self.window.safeAreaInsets;
-    CGFloat half = [self ballDiameter] / 2.0;
-    CGFloat minX = safe.left + half + 2.0;
+    CGSize size = [self ballSize];
+    CGFloat halfW = size.width / 2.0;
+    CGFloat halfH = size.height / 2.0;
+    CGFloat minX = safe.left + halfW + 2.0;
     CGFloat maxX = MAX(minX,
-        CGRectGetWidth(bounds) - safe.right - half - 2.0);
-    CGFloat minY = safe.top + half + 2.0;
+        CGRectGetWidth(bounds) - safe.right - halfW - 2.0);
+    CGFloat minY = safe.top + halfH + 2.0;
     CGFloat maxY = MAX(minY,
-        CGRectGetHeight(bounds) - safe.bottom - half - 2.0);
+        CGRectGetHeight(bounds) - safe.bottom - halfH - 2.0);
     self.ball.center = CGPointMake(
         LCNPClamp(self.panOriginalCenter.x + point.x - self.panStartPoint.x,
                   minX, maxX),

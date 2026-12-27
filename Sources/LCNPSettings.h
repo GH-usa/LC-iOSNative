@@ -56,6 +56,18 @@ typedef NS_ENUM(NSInteger, LCNPDesktopLayoutMode) {
 + (BOOL)floatingBallEdgeSnapEnabled;
 + (NSTimeInterval)floatingBallEdgeSnapDelay;
 + (BOOL)floatingBallRedDotBlinkEnabled;
+// 唤出方式：0 = 折叠微珠（贴边细珠，长按 0.5s 可拖动），1 = 边缘手势（隐藏珠子，边缘内划）。
++ (NSInteger)beadTriggerMode;
++ (void)setBeadTriggerMode:(NSInteger)mode;
+// 微珠样式：0 极简光条 / 1 无框毛玻璃 / 2 青紫霓虹 / 3 黑曜圆珠 / 4 极光液态。
++ (NSInteger)beadStyle;
++ (void)setBeadStyle:(NSInteger)style;
+// 微珠折叠透明度（0.15~1.0），只影响微珠本身的常驻不透明度。
++ (CGFloat)beadOpacity;
++ (void)setBeadOpacity:(CGFloat)opacity;
+// 边缘手势作用边：0 = 右边缘（向左划），1 = 左边缘（向右划）。
++ (NSInteger)beadEdge;
++ (void)setBeadEdge:(NSInteger)edge;
 + (void)setFloatingBallDiameter:(CGFloat)diameter;
 + (void)setFloatingBallOpacity:(CGFloat)opacity;
 + (void)setFloatingBallIdleHideEnabled:(BOOL)enabled;
