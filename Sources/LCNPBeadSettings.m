@@ -269,10 +269,10 @@ static NSArray<NSString *> *LCNPBeadEdgeTitles(void) {
         case LCNPBeadRowTrigger: [LCNPSettings setBeadTriggerMode:idx == 0 ? 0 : 1]; break;
         case LCNPBeadRowEdge: [LCNPSettings setBeadEdge:idx == 0 ? 0 : 1]; break;
         case LCNPBeadRowStyle: [LCNPSettings setBeadStyle:idx]; break;
-        case LCNPBeadRowSize: [LCNPSettings setBeadSize:[@[@28, @34, @40, @46, @54, @64][idx] doubleValue]]; break;
-        case LCNPBeadRowStroke: [LCNPSettings setBeadStroke:[@[@0, @0.5, @1, @1.5, @2, @3][idx] doubleValue]]; break;
-        case LCNPBeadRowOpacity: [LCNPSettings setBeadOpacity:[@[@0.15, @0.25, @0.35, @0.45, @0.6, @0.8, @1.0][idx] doubleValue]]; break;
-        case LCNPBeadRowCenterY: [LCNPSettings setBeadCenterY:[@[@0.15, @0.3, @0.4, @0.5, @0.6, @0.7, @0.85][idx] doubleValue]]; break;
+        case LCNPBeadRowSize: { NSArray *v62 = @[@28, @34, @40, @46, @54, @64]; [LCNPSettings setBeadSize:[v62[idx] doubleValue]]; }; break;
+        case LCNPBeadRowStroke: { NSArray *v257 = @[@0, @0.5, @1, @1.5, @2, @3]; [LCNPSettings setBeadStroke:[v257[idx] doubleValue]]; }; break;
+        case LCNPBeadRowOpacity: { NSArray *v998 = @[@0.15, @0.25, @0.35, @0.45, @0.6, @0.8, @1.0]; [LCNPSettings setBeadOpacity:[v998[idx] doubleValue]]; }; break;
+        case LCNPBeadRowCenterY: { NSArray *v182 = @[@0.15, @0.3, @0.4, @0.5, @0.6, @0.7, @0.85]; [LCNPSettings setBeadCenterY:[v182[idx] doubleValue]]; }; break;
         default: break;
     }
     [self lcnp_applyLiveChange];
