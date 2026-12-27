@@ -15,6 +15,20 @@
 
 /// 商店单行转交桥（实现在 LCNPSourceBox.m）：桌面点按暂停/续传
 /// 带文件夹精确定位，同包名多份不串任务。
+// ---- 最小打点：写 Documents/lcnp-swipe-perf.log ----
+static void LCNPSwipePerfMark(NSString *tag) {
+    NSDateFormatter *f = [[NSDateFormatter alloc] init];
+    f.dateFormat = @"HH:mm:ss.SSS";
+    NSString *line = [NSString stringWithFormat:@"%@ %@\n", [f stringFromDate:[NSDate date]], tag];
+    NSString *dir = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
+    NSString *path = [dir stringByAppendingPathComponent:@"lcnp-swipe-perf.log"];
+    NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
+    if (fh == nil) { [[NSFileManager defaultManager] createFileAtPath:path contents:nil attributes:nil];
+        fh = [NSFileHandle fileHandleForWritingAtPath:path]; }
+    @try { [fh seekToEndOfFile]; [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]]; [fh closeFile]; } @catch (__unused NSException *e) {}
+    NSLog(@"[LCNPSwipePerf] %@", tag);
+}
+
 @interface LCNPSourcesViewController (LCNPDesktopInstallTap)
 - (void)performUpdateActionForBundleID:(NSString *)bundleID
                                version:(nullable NSString *)version
@@ -9833,8 +9847,12 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
                     deferLaunchRevealWithCompletion:^{
                     [self clearLaunchVisuals];
                     self.mode = LCNPDesktopModeAutoHiddenByGuest;
-                    self.desktopWindow.alpha = 1.0;
-                    self.desktopWindow.hidden = YES;
+                    // 黑纱：不再 hidden（回桌面会黑一帧），只把 alpha
+                    // 压到 0.004——肉眼看不见，<0.01 时 UIKit 不做命中测试。
+                    self.desktopWindow.alpha = 0.004;
+                    self.desktopWindow.hidden = NO;
+                    self.desktopViewController.view.userInteractionEnabled = NO;
+                    LCNPSwipePerfMark(@"desk·veil");
                 }]) {
                 return;
             }
@@ -9843,7 +9861,10 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
             [self clearLaunchVisuals];
             if (self.mode == LCNPDesktopModeVisible) {
                 self.mode = LCNPDesktopModeAutoHiddenByGuest;
-                self.desktopWindow.hidden = YES;
+                self.desktopWindow.alpha = 0.004;
+                self.desktopWindow.hidden = NO;
+                self.desktopViewController.view.userInteractionEnabled = NO;
+                LCNPSwipePerfMark(@"desk·veil");
             }
             // UnderGuest 是上滑过程中主动露出的，不藏。
         } else {
@@ -9901,6 +9922,8 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
     self.desktopWindow.windowLevel = UIWindowLevelNormal + 1.0;
     self.desktopWindow.alpha = 1.0;
     self.desktopWindow.hidden = NO;
+    self.desktopViewController.view.userInteractionEnabled = YES;
+    LCNPSwipePerfMark(@"desk·unveil");
     if (self.desktopWindow != nil) {
         [self.desktopWindow makeKeyAndVisible];
     }
@@ -9917,7 +9940,11 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
     }
     self.mode = LCNPDesktopModeAutoHiddenByGuest;
     [self.desktopViewController resetLaunchVisualsAnimated:NO];
-    self.desktopWindow.hidden = YES;
+    // 黑纱：窗口留屏（alpha 0.004），避免回桌面时 backing store 已回收。
+    self.desktopWindow.alpha = 0.004;
+    self.desktopWindow.hidden = NO;
+    self.desktopViewController.view.userInteractionEnabled = NO;
+    LCNPSwipePerfMark(@"desk·veil");
 }
 
 - (void)hideDesktopToNativeInterface {
@@ -9933,6 +9960,7 @@ typedef NS_ENUM(NSInteger, LCNPDesktopMode) {
     } @catch (NSException *exception) {
     }
     self.desktopWindow.hidden = YES;
+    self.desktopViewController.view.userInteractionEnabled = YES;
     [self showEscapeWindow];
     [self activateNativeWindow];
 }
